@@ -541,9 +541,10 @@ func assignClaim(vc *ValidatedClaims, key string, val any) {
 // selfIssuer is this authorization server's own issuer identifier. When
 // may_act carries an "iss" member, RFC 8693 §4.4 uses it together with "sub"
 // to identify the actor's namespace; this server only ever grants delegation
-// to its own clients (checkDelegationConsent compares may_act.sub against a
-// ToolHive client ID), so an "iss" naming any other issuer would mean sub is
-// being read out of the wrong namespace. Requiring iss == selfIssuer when
+// to its own actors (checkDelegationConsent compares may_act.sub against the
+// resolved actor: a ToolHive client ID, or the verified SPIFFE ID of a SPIFFE
+// client), so an "iss" naming any other issuer would mean
+// sub is being read out of the wrong namespace. Requiring iss == selfIssuer when
 // present — same fail-closed treatment as a malformed sub — prevents that
 // namespace confusion.
 //

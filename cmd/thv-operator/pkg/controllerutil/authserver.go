@@ -1254,6 +1254,12 @@ func BuildAuthServerRunConfig(
 	if err := validateDelegateClientsAndTrustedIssuers(config); err != nil {
 		return nil, err
 	}
+	// Same check the auth server runs at startup, so a redirect URI or issuer
+	// the callback cannot use is a reconcile error rather than a pod crash
+	// loop, and fails before the pod's DCR registers anything.
+	if err := config.ValidateUpstreamCallbacks(); err != nil {
+		return nil, err
+	}
 
 	return config, nil
 }
@@ -1655,6 +1661,7 @@ func buildOAuth2UpstreamRunConfig(
 	runConfig := &authserver.OAuth2UpstreamRunConfig{
 		AuthorizationEndpoint:         cfg.AuthorizationEndpoint,
 		TokenEndpoint:                 cfg.TokenEndpoint,
+		Issuer:                        cfg.Issuer,
 		ClientID:                      cfg.ClientID,
 		TokenEndpointAuthMethod:       cfg.TokenEndpointAuthMethod,
 		RedirectURI:                   redirectURI,

@@ -900,9 +900,16 @@ func classifyBackendError(err error, backendID string, operation string) error {
 		return fmt.Errorf("%w: failed to %s for backend %s (upstream token missing): %v",
 			vmcp.ErrAuthenticationFailed, operation, backendID, err)
 	}
+	if errors.Is(err, authtypes.ErrDirectCredentialNotForwardable) {
+		return fmt.Errorf("%w: failed to %s for backend %s (direct credential not forwardable): %v",
+			vmcp.ErrAuthenticationFailed, operation, backendID, err)
+	}
 
-	// 6. String-based detection: Fall back to pattern matching for cases where
-	// we don't have structured error types (MCP SDK, HTTP libraries with embedded status codes)
+	// 6. Fall back to message matching for library errors without a structured type.
+	return classifyBackendErrorByMessage(err, backendID, operation)
+}
+
+func classifyBackendErrorByMessage(err error, backendID, operation string) error {
 	// Authentication errors (401, 403, auth failures)
 	if vmcp.IsAuthenticationError(err) {
 		return fmt.Errorf("%w: failed to %s for backend %s: %v",

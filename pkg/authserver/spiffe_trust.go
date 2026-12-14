@@ -681,6 +681,8 @@ func validateSPIFFEClientAssociation(
 	if entry.ClientID == "" {
 		return "", fmt.Errorf("inbound_grants.spiffe_client_auth[%d]: client_id is required", index)
 	}
+	// EmbeddedAuthServerConfig.ValidateInboundGrants mirrors the reserved
+	// "spiffe:" check at reconcile time.
 	if err := storage.ValidateRegisterableClientID(entry.ClientID); err != nil {
 		return "", fmt.Errorf("inbound_grants.spiffe_client_auth[%d]: client_id: %w", index, err)
 	}

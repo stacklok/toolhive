@@ -507,8 +507,9 @@ with a `token_exchange` block, `checkSourcePolicy` and
    external-issuer authorization below is skipped entirely
    (`validateExternalToken` never calls `resolveActorAuthorization` when
    `may_act` is present), and `checkDelegationConsent` enforces `may_act.sub`
-   against the resolved actor (for a SPIFFE client, the client ID is also
-   accepted). A malformed `may_act` is rejected outright by
+   against the resolved actor. For a SPIFFE client the resolved actor is its
+   verified SPIFFE ID, and a `may_act` that names its client ID is accepted
+   too. A malformed `may_act` is rejected outright by
    `validateMayActShape`, not silently ignored. On the external path,
    `may_act.iss` is mandatory, not merely constrained when present as on the
    self-issued path — `validateMayActShape`'s `requireIss` parameter is `true`
@@ -620,40 +621,73 @@ with a `token_exchange` block, `checkSourcePolicy` and
 RFC 8693 also defines an optional `actor_token`/`actor_token_type` pair,
 which `resolveActorIdentity` (`handler.go`) supports for self-issued actor
 tokens only — an `actor_token` validated against any other issuer is
-rejected. Two claims on the `actor_token` matter, and they play different
-roles:
+rejected. An `actor_token` can confirm who the caller is, but it cannot name
+anyone else, so it never changes the resolved actor; it is accepted for compatibility (an authorization-details hook still sees `ActorTokenPresent` in `ExchangeContext`).
+No token ToolHive issues has a client that is not a SPIFFE client as its
+`sub`, so in practice every `actor_token` from such a client is rejected. Two
+claims on it are checked:
 
-- **`client_id`** is the authenticated-client binding: it must equal the
-  authenticated OAuth client ID (the client fosite already authenticated for
-  this request). This is the same role a `client_id` claim plays on a normal
-  issued token — it says which client the token was minted for.
-- **`sub`** is the actor identity that flows into the delegated token's
-  `act.sub`, in the same slot the authenticated client ID would otherwise
-  occupy. It is not required to equal the client ID: this is what lets a
-  single OAuth client present a more specific actor identity (e.g. a
-  particular agent instance or delegate persona) than its own `client_id`.
+- **`client_id`** must equal the authenticated OAuth client ID (the client
+  fosite already authenticated for this request). This is the same role a
+  `client_id` claim plays on a normal issued token — it says which client the
+  token was minted for.
+- **`sub`** must equal the caller's own identity: the verified SPIFFE ID for a
+  SPIFFE client, the client ID for every other client. Otherwise the request
+  fails with `invalid_request` and the hint `The actor token's subject does not
+  match the authenticated workload.` (SPIFFE client) or `The actor token's
+  subject does not match the authenticated client.` (any other client), and
+  the server logs a warning naming the `client_id`.
 
-Presenting a distinct `sub` this way does not itself grant any extra
-privilege — the resulting actor identity still has to clear
-`checkDelegationConsent` above like any other actor identity would (via
-`may_act`, `ExternalActor`, the `client_id` binding, or the configured-
-delegate exemption).
+So the outermost `act.sub` of the issued token is always the caller's own
+identity, with or without an `actor_token`.
 
-An authenticated SPIFFE client cannot present a distinct actor this way: its
-actor token's `sub` must equal the client's verified SPIFFE ID, or the request
-fails with `invalid_request`. See [SPIFFE association
-declarations](18-spiffe-association-declarations.md).
+The `sub` rule is what keeps a client from acting as someone whose token it
+holds. A client that is not a SPIFFE client cannot get a `client_credentials`
+token, so every self-issued token it holds names someone else: a user it
+logged in, or a subject it exchanged. For example, a delegate client D that
+exchanges workload A's token receives `{sub: A, client_id: D, act: {sub: D}}`.
+If D could present that token as its `actor_token` with `sub` taken as the
+actor, D would become `act.sub = A` and satisfy a `may_act` meant for A. For a
+SPIFFE client the same rule stops workload B from presenting workload A's
+`client_credentials` token when both share a client ID. See [SPIFFE
+association declarations](18-spiffe-association-declarations.md).
 
-A SPIFFE client that sends no `actor_token` is in the same position. Its
-acting party is its verified SPIFFE ID, not its client ID, so the outermost
-`act.sub` of the issued token is the workload's SPIFFE ID. The `client_id`
-claim is still the client ID. Non-SPIFFE clients without an `actor_token` keep
-their client ID as the outermost `act.sub`. See [Workloads that share a client
-ID](18-spiffe-association-declarations.md) for the full rules.
+A client that needs an actor identity different from its own does not get one
+from plain token exchange. That is available only through an actor profile on
+ID-JAG issuance; see [Actor-token validation at ID-JAG
+issuance](#actor-token-validation-at-id-jag-issuance).
 
-Plain token exchange is unchanged for every client, including a client with an
-`actor_profile`. The profile applies only to ID-JAG issuance from an exchange
-grant; see [Actor-token validation at ID-JAG issuance](#actor-token-validation-at-id-jag-issuance).
+For a SPIFFE client the acting party is its verified SPIFFE ID, not its client
+ID, so the outermost `act.sub` of the issued token is the workload's SPIFFE ID.
+The `client_id` claim is still the client ID. See [Workloads that share a
+client ID](18-spiffe-association-declarations.md) for the full rules.
+
+The one exception is a SPIFFE client exchanging its own marked
+`client_credentials` token: a token with no `act`, whose `sub` is the client's
+SPIFFE ID, that was issued to the client's own client ID and carries the
+no-upstream-session marker. This holds with or without an `actor_token` naming
+the workload itself. Nobody acts for anyone else, so the issued token gets no
+new `act` hop and keeps the marker. The client's own previously delegated token
+still gets a hop. See [Workloads that share a client
+ID](18-spiffe-association-declarations.md) for the conditions.
+
+Client IDs and SPIFFE IDs share `act.sub`, so client IDs in the SPIFFE ID
+namespace (starting with `spiffe:`, any case) are rejected.
+`RunConfig.Validate()` and `NewSPIFFETrustConfig` reject a SPIFFE association
+`clientId` with that prefix, and both `RunConfig.Validate()` and
+`Config.Validate()` reject such a delegate client ID. The operator rejects both
+at reconcile time (`ValidateInboundGrants`), and client registration in storage
+refuses the prefix. A
+stored client that is not a SPIFFE client and whose own ID still has the
+prefix, such as one an embedder wrote before the rule, cannot become `act.sub`
+either: its exchange fails with `unauthorized_client`, with or without an
+`actor_token`, and the server logs a warning naming the `client_id`. With that
+in place, an `actor_token` cannot put a SPIFFE ID in `act.sub` for any other
+client, because its `sub` must equal the client ID.
+
+Plain token exchange for a client with an `actor_profile` follows the same
+rules as for any other client. The profile applies only to ID-JAG issuance
+from an exchange grant; see [Actor-token validation at ID-JAG issuance](#actor-token-validation-at-id-jag-issuance).
 
 `actor_token_type` only accepts `access_token` or `jwt`; `id_token` is
 rejected outright. Similarly, `subject_token_type` accepts `access_token` or
@@ -878,8 +912,8 @@ including an empty `token_exchange: {}`, fails validation. It has two values:
   it also narrows `may_act`: a token whose `may_act` names this client is still
   refused when the client it was issued to is not listed. If the token passes
   and also carries `may_act`, `may_act.sub` must match the resolved actor as
-  well: the `actor_token` subject when one is supplied, otherwise the
-  authenticated client ID. The source check itself always uses the
+  well: the caller's own identity, which an `actor_token` cannot change. The
+  source check itself always uses the
   authenticated client. Both checks must pass and neither overrides the other.
 - **`any`.** The client keeps the blanket trust described above: it may
   exchange any self-issued subject token. The startup WARN is logged with
@@ -3801,16 +3835,19 @@ unrestricted token. The ID-JAG draft (section 4.4.1) defines the claim, and the
 ID-JAG handler processes it and carries the entries its hooks keep into the
 token.
 
-**Admission route.** The token validator records how it admitted a request's
-token in `Identity.AdmissionRoute`. `auth.AdmissionPolicy.Identity` sets it, and
-the token validator calls that method. It is internal provenance and is left out
-of `PrincipalInfo` and the JSON form of the identity.
+**Admission route.** `Identity.AdmissionRoute` records how a request's token
+was admitted. `auth.AdmissionPolicy.Identity` (which `TokenValidator` calls)
+can set `interactive` or `delegated` but never sets `direct`; only an embedder
+calling `Identity.AdmitDirect` sets that route. The route is internal
+provenance and is left out of `PrincipalInfo` and the JSON form of the
+identity.
 
 | Value | Meaning |
 | --- | --- |
 | `interactive` | The token came from an interactive login. It carries a non-empty token session ID (`tsid`), no delegated-access marker, and no proof of a session-less mint: no well-formed `act` chain and no `no_upstream_session` claim set to `true`. |
 | `delegated` | The token carries the delegated-access marker (any value) and has no usable `tsid`: the claim is absent, empty or not a string. |
-| (empty) | An admitted token that fits neither route. This is the zero value, `AdmissionRouteUnspecified`. |
+| `direct` (`AdmissionRouteDirect`) | An embedder verified a third-party access token and called `Identity.AdmitDirect` with its provider. |
+| (empty) | An admitted token with no classified route. This is the zero value, `AdmissionRouteUnspecified`. |
 
 The validator classifies a route only when all of these hold:
 
@@ -3922,8 +3959,41 @@ a nested `act: null` just ends the chain. Without an actor, the binding isolates
 only if each uses its own `client_id`. See
 [vMCP Session Ownership](10-virtual-mcp-architecture.md#session-ownership).
 The vMCP capability cache uses the same session binding in its key, so
-delegated and interactive identities never share a cached view, and an identity
-whose binding fails bypasses the cache.
+delegated and interactive identities never share a cached view. The cache key
+also includes direct admission status and the direct provider, so direct
+identities never share a cached view with interactive or unspecified identities
+or with identities admitted for a different direct provider. An identity whose
+binding fails bypasses the cache.
+
+### Direct admission for embedders
+
+A program that embeds ToolHive's handlers and verifies tokens itself can call
+`Identity.AdmitDirect(provider)` after verifying a third-party access token and
+before publishing the identity to the request context. `AdmitDirect` records
+provenance; it does not verify the token. If `AdmitDirect` returns an error, it
+leaves `Identity` unchanged, so the embedder must stop rather than publish it.
+`Identity.DirectProvider()` reports the provider only on the direct route. The
+bearer stays in `Identity.Token`; its provider must not have an entry in
+`UpstreamTokens` or `UpstreamIDTokens`.
+
+Session binding requires admission through `AdmitDirect` and uses the same
+`iss` + NUL + `sub` binding as interactive and unspecified identities. A direct
+route without an admitted provider returns `ErrInvalidBinding`. The provider,
+client, and actor do not contribute to this binding.
+
+The shared outgoing credential resolver uses `Identity.Token` as the exchange
+subject for `token_exchange`, `obo`, and `aws_sts` when the configured provider
+is the direct identity's own provider or no provider is named. `upstream_inject`
+and `xaa` refuse the own provider with `ErrDirectCredentialNotForwardable`
+without reading the maps. Other named providers read the appropriate upstream
+token map. Unknown routes fail closed for every use, including unnamed subjects.
+
+These rules apply to the built-in resolver; out-of-tree strategies can still
+read `Identity` directly. `AdmissionPolicy.LoadUpstreamTokens` rejects direct
+identities with an error when a reader is configured. Embedders must not
+configure Cedar's `primaryUpstreamProvider` to be the direct provider. STS
+accepts the token only when the IAM OIDC provider trusts its audience, and STS
+does not preserve `act`.
 
 ### Delegated upstream credentials in vMCP
 
@@ -3933,6 +4003,21 @@ than the acting agent, through `upstreamtoken.UserCredentialReader`. If the
 reader is missing or the read fails, the strategy fails closed; it never falls
 back to `Identity.UpstreamTokens` or the incoming bearer token. Interactive and
 unspecified routes are unchanged. See [embedder wiring](vmcp-library.md#delegated-upstream-credentials).
+
+The built-in `token_exchange`, `aws_sts`, and `obo` strategies also accept a
+credential reader at construction. With a named subject provider, these
+strategies read its access token through the reader on the delegated route and
+fail closed if it is unavailable. Interactive and unspecified routes read
+`Identity.UpstreamTokens`; direct identities follow the rules above. With no
+subject provider, supported routes use the incoming token.
+
+`xaa` also accepts a credential reader and reads the user's stored ID token for
+its configured subject provider on the delegated route. Before exchanging the
+token, it checks `exp` with zero skew locally and returns a
+`DelegatedAuthRequiredError` when the ID token is missing, malformed, or
+expired so the caller can prompt the user to reconnect the provider. Interactive
+and unspecified routes keep reading `Identity.UpstreamIDTokens` and leave
+expiry checks to the IdP; direct identities follow the rules above.
 
 If the read says the user must authorize the provider while vMCP lists a
 backend's tools, the backend stays in the view with no capabilities. An embedder

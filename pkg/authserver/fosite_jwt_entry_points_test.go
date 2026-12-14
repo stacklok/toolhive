@@ -62,6 +62,7 @@ func TestFositeJWTEntryPointsRefuseUnsafeTokens(t *testing.T) {
 			jwksFile := filepath.Join(t.TempDir(), "broker.jwks")
 			writeJWKS(t, jwksFile, newAssertionKey(t, "broker-key"))
 			srv, _, _, _ := startEmbeddedAuthServer(t, func(cfg *authserver.RunConfig, _ string) {
+				cfg.DeviceFlowEnabled = true
 				configuredClients(brokerClient(jwksFile))(cfg)
 			}, newStorageForBackend(t, backend))
 
@@ -75,6 +76,18 @@ func TestFositeJWTEntryPointsRefuseUnsafeTokens(t *testing.T) {
 				assert.Equal(t, http.StatusUnauthorized, result.status, result.body)
 				assert.Equal(t, "invalid_client", result.body["error"])
 				assert.Contains(t, result.body["error_description"], unsafeJWSHint)
+			})
+
+			t.Run("client assertion at the device authorization endpoint", func(t *testing.T) {
+				t.Parallel()
+				status, body := postDeviceAuthForm(t, srv.URL, url.Values{
+					"client_id":             {cfgBrokerID},
+					"client_assertion_type": {cfgAssertionType},
+					"client_assertion":      {unsafeJWT},
+				})
+				assert.Equal(t, http.StatusUnauthorized, status, body)
+				assert.Equal(t, "invalid_client", body["error"])
+				assert.Contains(t, body["error_description"], unsafeJWSHint)
 			})
 
 			t.Run("client assertion with a long header at the token endpoint", func(t *testing.T) {
@@ -141,7 +154,8 @@ func TestFositeJWTParsingInventory(t *testing.T) {
 		return nil
 	}))
 	assert.ElementsMatch(t, []string{
-		"GET /oauth/authorize", "POST /oauth/consent", "GET /oauth/callback", "GET /oauth/connect", "POST /oauth/token",
+		"GET /oauth/authorize", "POST /oauth/consent", "GET /oauth/callback", "GET /oauth/callback/{upstream}",
+		"GET /oauth/connect", "POST /oauth/token",
 		"POST /oauth/register", "POST /oauth/device_authorization", "GET /oauth/device", "POST /oauth/device",
 		"POST /oauth/device/confirm", "GET /.well-known/jwks.json",
 		"GET /.well-known/oauth-authorization-server", "GET /.well-known/oauth-authorization-server/*",
@@ -211,4 +225,24 @@ func authorizeError(t *testing.T, serverURL string, extra url.Values) (int, url.
 		values.Set(k, v)
 	}
 	return response.StatusCode, values
+}
+
+// postDeviceAuthForm sends a form-encoded POST to /oauth/device_authorization
+// and returns the HTTP status code and decoded JSON response body.
+func postDeviceAuthForm(t *testing.T, serverURL string, form url.Values) (int, map[string]string) {
+	t.Helper()
+	request, err := http.NewRequestWithContext(
+		t.Context(), http.MethodPost, serverURL+"/oauth/device_authorization", strings.NewReader(form.Encode()),
+	)
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
+	require.NoError(t, err)
+	defer func() {
+		_, _ = io.Copy(io.Discard, response.Body)
+		require.NoError(t, response.Body.Close())
+	}()
+	var body map[string]string
+	require.NoError(t, json.NewDecoder(response.Body).Decode(&body))
+	return response.StatusCode, body
 }

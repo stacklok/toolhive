@@ -47,6 +47,10 @@ func TestBinding(t *testing.T) {
 		{"no downgrade", UnauthenticatedSentinel, &auth.Identity{}, false},
 		{"no upgrade", UnauthenticatedSentinel, identity("issuer", "subject", "token"), false},
 		{"synthetic identity", owner, identity("issuer", "subject", ""), true},
+		{"hand-set direct caller", owner, &auth.Identity{
+			Token: "token", AdmissionRoute: auth.AdmissionRouteDirect,
+			PrincipalInfo: auth.PrincipalInfo{Claims: map[string]any{"iss": "issuer", "sub": "subject"}},
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -141,6 +145,31 @@ func TestFromIdentityRoutes(t *testing.T) {
 	}
 }
 
+func TestFromIdentityDirect(t *testing.T) {
+	t.Parallel()
+
+	id := identity("private-issuer", "private-subject", "test-token")
+	id.Claims["client_id"] = "private-client"
+	id.Claims["act"] = "private-malformed-actor"
+	id.DelegationChain = audit.ParseDelegationChain(id.Claims["act"], auth.DefaultMaxDelegationDepth)
+	unspecified, err := FromIdentity(id)
+	require.NoError(t, err)
+
+	require.NoError(t, id.AdmitDirect("direct-idp"))
+	got, err := FromIdentity(id)
+	require.NoError(t, err)
+	require.Equal(t, standardBinding, got)
+	require.Equal(t, unspecified, got)
+	legacy, err := fromIdentityV069(id)
+	require.NoError(t, err)
+	require.Equal(t, legacy, got)
+	iss, sub, ok := Parse(got)
+	require.True(t, ok)
+	require.Equal(t, "private-issuer", iss)
+	require.Equal(t, "private-subject", sub)
+	require.NoError(t, Validate(unspecified, id))
+}
+
 func TestFromIdentityRejectsInvalidBinding(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -177,6 +206,7 @@ func TestFromIdentityRejectsInvalidBinding(t *testing.T) {
 		{"NUL in actor issuer", func(id *auth.Identity) { id.DelegationChain.Chain[0].Issuer += "\x00tail" }},
 		{"NUL in actor subject", func(id *auth.Identity) { id.DelegationChain.Chain[0].Subject += "\x00tail" }},
 		{"unknown route", func(id *auth.Identity) { id.AdmissionRoute = auth.AdmissionRoute("future") }},
+		{"hand-set direct", func(id *auth.Identity) { id.AdmissionRoute = auth.AdmissionRouteDirect }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -335,7 +335,7 @@ func loginWith(t *testing.T, serverURL, clientID, redirectURI, resource, scope s
 	require.NoError(t, page.Body.Close())
 	upstreamState := locationOf(approved).Query().Get("state")
 
-	callback, err := browser.Callback("mock-auth-code", upstreamState)
+	callback, err := browser.Callback("/oauth/callback", "mock-auth-code", upstreamState)
 	require.NoError(t, err)
 	done := locationOf(callback)
 	require.Equal(t, "login-state", done.Query().Get("state"))

@@ -32,10 +32,16 @@ type awsStsContext struct {
 // AwsStsStrategy authenticates backend requests using AWS STS token exchange and SigV4 signing.
 //
 // For each authenticated request, the strategy:
-//  1. Extracts the bearer token and JWT claims from the incoming identity
+//  1. Resolves the web identity token and reads the claims from the incoming identity
 //  2. Selects the appropriate IAM role using a CEL-based role mapper
 //  3. Exchanges the identity token for temporary AWS credentials via AssumeRoleWithWebIdentity
 //  4. Signs the outgoing request with SigV4 using the temporary credentials
+//
+// An unnamed subject provider on a supported route uses Identity.Token. Direct
+// admission also uses Identity.Token for its own provider as the web identity
+// token. STS accepts that token only when the IAM OIDC provider trusts its
+// audience, and STS does not preserve act. Other named providers use the
+// delegated credential reader or Identity.UpstreamTokens, depending on the route.
 //
 // Required configuration fields (in BackendAuthStrategy.AwsSts):
 //   - Region: AWS region for STS endpoint and SigV4 signing
@@ -56,13 +62,16 @@ type awsStsContext struct {
 type AwsStsStrategy struct {
 	mu     sync.RWMutex
 	cached map[string]*awsStsContext
+	creds  upstreamCredentials
 }
 
 // NewAwsStsStrategy creates a new AwsStsStrategy instance.
-func NewAwsStsStrategy() *AwsStsStrategy {
-	return &AwsStsStrategy{
+func NewAwsStsStrategy(opts ...Option) *AwsStsStrategy {
+	s := &AwsStsStrategy{
 		cached: make(map[string]*awsStsContext),
 	}
+	s.creds.apply(opts...)
+	return s
 }
 
 // Name returns the strategy identifier.
@@ -106,12 +115,12 @@ func (s *AwsStsStrategy) Authenticate(
 		return err
 	}
 
-	return authenticateWithCached(ctx, req, cfg, stsCtx)
+	return s.authenticateWithCached(ctx, req, cfg, stsCtx)
 }
 
 // authenticateWithCached performs the STS token exchange and SigV4 signing
 // for an outgoing request using pre-built components from awsStsContext.
-func authenticateWithCached(
+func (s *AwsStsStrategy) authenticateWithCached(
 	ctx context.Context,
 	req *http.Request,
 	cfg *awssts.Config,
@@ -131,21 +140,12 @@ func authenticateWithCached(
 		return err
 	}
 
-	var bearerToken string
-	if cfg.SubjectProviderName != "" {
-		bearerToken = identity.UpstreamTokens[cfg.SubjectProviderName] // nil map safe in Go
-		if bearerToken == "" {
-			return fmt.Errorf("provider %q: %w", cfg.SubjectProviderName, authtypes.ErrUpstreamTokenNotFound)
-		}
-	} else {
-		// Fall back to the original incoming token captured in the identity.
-		// req is the outgoing backend request being constructed and is not
-		// guaranteed to carry the caller's Authorization header.
-		if identity.Token == "" {
-			return fmt.Errorf("identity has no token")
-		}
-		slog.Debug("aws_sts: SubjectProviderName empty, falling back to identity.Token")
-		bearerToken = identity.Token
+	bearerToken, err := s.creds.subjectToken(ctx, identity, cfg.SubjectProviderName)
+	if err != nil {
+		return err
+	}
+	if cfg.SubjectProviderName == "" {
+		slog.DebugContext(ctx, "aws_sts: SubjectProviderName empty, falling back to identity.Token")
 	}
 
 	sessionName, err := resolveSessionName(cfg, identity.Claims)

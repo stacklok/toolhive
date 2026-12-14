@@ -4283,6 +4283,11 @@ func TestClassifyRoute(t *testing.T) {
 			claims: jwt.MapClaims{tsid: ""}, want: AdmissionRouteUnspecified},
 		{name: "no tsid, no marker is unspecified", validator: bound("aud"),
 			claims: jwt.MapClaims{}, want: AdmissionRouteUnspecified},
+		{name: "third-party claims cannot assign direct admission", validator: bound("aud"),
+			claims:    jwt.MapClaims{"iss": "https://idp.example", "direct": true, "admissionRoute": "direct"},
+			keySource: new(KeySourceOther), want: AdmissionRouteUnspecified},
+		{name: "even a trusted signed claim cannot assign direct admission", validator: bound("aud"),
+			claims: jwt.MapClaims{"direct": true, "admissionRoute": "direct"}, want: AdmissionRouteUnspecified},
 
 		{name: "marker only", validator: bound("aud"), claims: jwt.MapClaims{marker: true}, want: AdmissionRouteDelegated},
 		{name: "marker false counts by presence", validator: bound("aud"),

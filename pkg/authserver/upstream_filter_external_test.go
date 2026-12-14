@@ -68,12 +68,14 @@ func TestEmbedderUpstreamFilter(t *testing.T) {
 					return nil, nil
 				}),
 			}
+			// Both are plain OAuth2 upstreams without an issuer, so each needs a
+			// callback route no other route sits under.
 			for _, upstreamName := range []string{"first", "optional"} {
 				cfg.Upstreams = append(cfg.Upstreams, authserver.UpstreamConfig{
 					Name: upstreamName, Type: authserver.UpstreamProviderTypeOAuth2,
 					OAuth2Config: &upstream.OAuth2Config{
 						CommonOAuthConfig: upstream.CommonOAuthConfig{
-							ClientID: "test-client-id", RedirectURI: issuer + "/oauth/callback",
+							ClientID: "test-client-id", RedirectURI: issuer + "/oauth/callback/" + upstreamName,
 						},
 						AuthorizationEndpoint: idp.URL() + "/authorize",
 						TokenEndpoint:         idp.URL() + "/token",
@@ -106,7 +108,7 @@ func TestEmbedderUpstreamFilter(t *testing.T) {
 			location, err := approved.Location()
 			require.NoError(t, err)
 			require.NoError(t, approved.Body.Close())
-			callback, err := browser.Callback("mock-auth-code", location.Query().Get("state"))
+			callback, err := browser.Callback("/oauth/callback/first", "mock-auth-code", location.Query().Get("state"))
 			require.NoError(t, err)
 			require.NoError(t, callback.Body.Close())
 			require.Equal(t, http.StatusSeeOther, callback.StatusCode)

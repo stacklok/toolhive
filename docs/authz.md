@@ -1381,7 +1381,12 @@ Two grants mint a token that is not tied to any upstream IdP login, so no
 upstream credential can ever exist for it:
 
 - **RFC 8693 delegation** — the token carries an `act` claim naming the actor
-  that obtained it on the subject's behalf.
+  that obtained it on the subject's behalf. The one exception is a SPIFFE
+  client that exchanges its own `client_credentials` token: nobody acts for
+  anyone else, so the issued token has no `act` claim. It keeps the
+  `https://toolhive.dev/no_upstream_session: true` marker from that subject
+  token instead. ToolHive's authorization server stamps the marker on every
+  `client_credentials` token, a grant only SPIFFE clients can use.
 - **RFC 7523 JWT-bearer** — the subject is a machine identity asserted by a
   separate trust root. ToolHive's authorization server stamps
   `https://toolhive.dev/no_upstream_session: true` on these tokens, because the
@@ -1418,7 +1423,32 @@ permit(principal, action == Action::"call_tool", resource) when {
 };
 ```
 
-For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. A policy that means "this client" should match `principal.thv_client_id` instead, because every workload that shares the client ID has the same `client_id` claim, and `thv_client_id` reads it on every path (see [The calling client and its scopes](#the-calling-client-and-its-scopes)). See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
+For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. The exception is a SPIFFE client that exchanges its own `client_credentials` token (the subject token's `sub` is its own SPIFFE ID, it was issued to the same client ID, it has no `act`, and it carries the no-upstream-session marker). That exchange adds no `act` hop: the issued token has no `act`, its `sub` is the workload's SPIFFE ID, and it keeps the no-upstream-session marker. A policy keyed on `principal.claim_act.sub` therefore does not match a self-exchanged token.
+
+To name a workload in a policy that must match both kinds of token, bind the policy to the SPIFFE association first and then match the claim that names the party making the request:
+
+- **Scope to the SPIFFE association with `thv_client_id`.** `thv_claim_source == "request:no-upstream-session"` only means the token has no upstream login — ID-JAG and JWT-bearer redemptions receive the same label, and ID-JAG copies an externally asserted `act` claim. Pinning `thv_client_id` to a SPIFFE association's client ID excludes those grants, because a SPIFFE association can only use `client_credentials` and RFC 8693 token exchange and cannot share its `client_id` with another client. On its own, `thv_client_id` matches every workload of the association (see [The calling client and its scopes](#the-calling-client-and-its-scopes)).
+- **When the token has `act`**, match the outermost `act.sub`. Do not use `claim_sub` for this: on a delegated token `sub` names the subject, not the actor, so a rule on `claim_sub == A` also matches a token where another workload D acts for A.
+- **When the token has no `act`** (a `client_credentials` or self-exchanged token under that association), match `claim_sub`.
+- **Check `thv_scopes`** for the required scope rather than relying on `claim_scope` string matching.
+
+```plain
+permit(principal, action == Action::"call_tool", resource) when {
+  principal.thv_claim_source == "request:no-upstream-session" &&
+  principal has thv_client_id &&
+  principal.thv_client_id == "my-spiffe-agents" &&
+  principal has thv_scopes &&
+  principal.thv_scopes.contains("mcp:tools") &&
+  ((principal has claim_act &&
+    principal.claim_act.sub == "spiffe://example.org/ns/default/agent") ||
+   (!(principal has claim_act) &&
+    principal.claim_sub == "spiffe://example.org/ns/default/agent"))
+};
+```
+
+Apply the same two-branch match to workload-scoped `forbid` rules as well: a `forbid` keyed only on `principal.claim_act.sub` does not match a `client_credentials` or self-exchanged token from that workload.
+
+See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
 
 Policies keyed on upstream attributes do not. A rule guarded on
 `principal has claim_department` simply stops matching, so the request is denied

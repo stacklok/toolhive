@@ -726,7 +726,7 @@ func (e *EmbeddedAuthServer) Issuer() string {
 
 // Handler returns the HTTP handler for OAuth/OIDC endpoints.
 // The handler uses internal chi routing and serves all endpoints:
-//   - /oauth/authorize, /oauth/callback, /oauth/token, /oauth/register
+//   - /oauth/authorize, /oauth/callback[/{upstream}], /oauth/token, /oauth/register
 //   - /oauth/connect (only with WithConnectEntryPoint and user-keyed upstream storage; otherwise 404)
 //   - /.well-known/jwks.json, /.well-known/oauth-authorization-server, /.well-known/openid-configuration
 //
@@ -1336,6 +1336,7 @@ func buildPureOAuth2Config(rc *authserver.UpstreamRunConfig, insecureAllowHTTP b
 		},
 		AuthorizationEndpoint:   oauth2.AuthorizationEndpoint,
 		TokenEndpoint:           oauth2.TokenEndpoint,
+		Issuer:                  oauth2.Issuer,
 		TokenEndpointAuthMethod: authMethod,
 		UserInfo:                convertUserInfoConfig(oauth2.UserInfo),
 		CAFilePath:              oauth2.CAFilePath,

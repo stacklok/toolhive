@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package sessionbinding binds sessions to the validated issuer and subject, plus
-// the client and optional outermost actor for delegated identities. It never binds
-// to a bearer token. Authentication must run before ownership enforcement.
+// the client and optional outermost actor for delegated identities. Direct
+// identities require an admitted provider but bind only issuer and subject.
+// It never binds to a bearer token. Authentication must run before ownership
+// enforcement.
 package sessionbinding
 
 import (
@@ -56,11 +58,18 @@ func Parse(value string) (iss, sub string, ok bool) {
 //
 // The binding depends on the admission route. Interactive and unspecified
 // identities, including sessionless grants without the delegated-access marker,
-// bind two fields: issuer and subject. A delegated identity binds four fields
-// (issuer, subject, route, client_id), or six when it carries an actor (plus
-// the outermost act issuer and subject). A delegated identity with a missing or
-// invalid client_id, a malformed, incomplete or explicitly null act, or an
-// unknown route returns ErrInvalidBinding. An absent act is not an error.
+// bind two fields: issuer and subject. Direct identities deliberately share the
+// same two-field iss/sub binding (same principal, avoiding a new parseBinding
+// shape) while returning ErrInvalidBinding if DirectProvider does not report a
+// provider; outgoing auth resolves per request from the current identity rather
+// than from the session, and the vMCP discovery cache key frames direct status
+// and provider separately, so resuming a session across routes still applies the
+// current route's rules. A delegated identity binds four fields (issuer,
+// subject, route, client_id), or six when it carries an actor (plus the
+// outermost act issuer and subject). A missing or invalid client_id or a
+// malformed, incomplete or explicitly null act returns ErrInvalidBinding for
+// delegated identities. An absent act is not an error. An unknown admission
+// route always returns ErrInvalidBinding.
 func FromIdentity(identity *auth.Identity) (string, error) {
 	if identity == nil {
 		return UnauthenticatedSentinel, nil
@@ -70,6 +79,11 @@ func FromIdentity(identity *auth.Identity) (string, error) {
 	b := parsedBinding{iss: iss, sub: sub}
 	switch identity.AdmissionRoute {
 	case auth.AdmissionRouteUnspecified, auth.AdmissionRouteInteractive:
+		return formatBinding(b)
+	case auth.AdmissionRouteDirect:
+		if _, ok := identity.DirectProvider(); !ok {
+			return "", fmt.Errorf("%w: direct identity missing provider", ErrInvalidBinding)
+		}
 		return formatBinding(b)
 	case auth.AdmissionRouteDelegated:
 		b.route = string(auth.AdmissionRouteDelegated)

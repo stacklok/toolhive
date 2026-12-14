@@ -10,7 +10,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ory/fosite"
@@ -48,9 +50,10 @@ const (
 	// deviceLoginStorageError means the lookup failed for a reason other than
 	// not-found/expired; a response has already been written.
 	deviceLoginStorageError
-	// deviceLoginRejected means the device login was found but the calling
-	// browser did not present its binding cookie; the login has been consumed
-	// and a 400 response has already been written.
+	// deviceLoginRejected means the device login was found but the response
+	// arrived on the wrong callback route (the login is left in place) or the
+	// calling browser did not present its binding cookie (the login has been
+	// consumed); a 400 response has already been written either way.
 	deviceLoginRejected
 )
 
@@ -60,7 +63,7 @@ const (
 // AuthorizeRequester. The upstream IDP's redirect_uri is fixed per upstream
 // at construction (see upstream.OAuth2Config.RedirectURI / AuthCodeURL), so
 // the device flow's verification-page login (DeviceVerificationSubmitHandler)
-// reuses this same /oauth/callback endpoint rather than a distinct one --
+// reuses the upstream's callback route rather than a distinct one --
 // there is no way to register a second redirect_uri per call. Accordingly,
 // when internalState genuinely does not match a pending OAuth-client
 // authorization (not found/expired -- never a backend error, see
@@ -73,11 +76,18 @@ const (
 // check runs only after the record loads, so the device-flow fallback, whose
 // browser never visited /oauth/authorize, is unaffected.
 //
+// Before anything else touches a loaded record, of either flow, req must be a
+// response from the upstream the record was sent to: it must arrive on that
+// upstream's callback route and carry a matching iss where one is due (see
+// callbackFromPendingUpstream). Any other response is refused with a 400 and
+// leaves the record in place.
+//
 // The bool return is false whenever a response has already been written
 // (either the connect callback, the device-login completion, a storage error,
-// a browser-binding failure, a not-found/corrupted error, or a failed lookup of
-// the pending authorization's client) and the caller must return immediately
-// without doing anything further.
+// a response from another upstream, a browser-binding failure, a
+// not-found/corrupted error, or a failed lookup of the pending authorization's
+// client) and the caller must return immediately without doing anything
+// further.
 //
 // A connect record (pending.Connect != nil) has no client and no consent stage.
 // It is checked for binding and deadline, consumed, and handed to
@@ -103,6 +113,10 @@ func (h *Handler) loadPendingOrCompleteDeviceLogin(
 			http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
 			return nil, nil, false
 		}
+	}
+
+	if !h.callbackFromPendingUpstream(w, req, pending.UpstreamProviderName, pendingFlow(pending)) {
+		return nil, nil, false
 	}
 
 	if pending.Connect != nil {
@@ -153,12 +167,7 @@ func (h *Handler) consumeBoundPending(
 ) bool {
 	if bindErr := h.verifyBrowserBinding(req, state, pending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr,
-			"flow", func() string {
-				if pending.Connect != nil {
-					return "connect"
-				}
-				return "authorization_code"
-			}(),
+			"flow", pendingFlow(pending),
 			"client_id", pending.ClientID,
 			"upstream_provider", pending.UpstreamProviderName,
 		)
@@ -199,10 +208,291 @@ func writeUnboundCallbackRejection(w http.ResponseWriter, bindErr error, attrs .
 		http.StatusBadRequest)
 }
 
-// CallbackHandler handles GET /oauth/callback requests.
+// CallbackPath is the callback route an upstream's redirect_uri points at
+// unless it names a per-upstream route, CallbackPath+"/{name}".
+const CallbackPath = "/oauth/callback"
+
+// CallbackRoute returns the callback route that redirectURI points at, the
+// value NamedUpstream.CallbackRoute takes: CallbackPath+"/"+seg when the URI's
+// path, as RoutingPath reads it, ends in /oauth/callback/{seg}, otherwise
+// CallbackPath. Only the tail of the path counts, so a redirect_uri under an
+// issuer path prefix that a reverse proxy strips resolves to the route the
+// handler serves. A path that names no callback route (one a reverse proxy
+// rewrites) resolves to CallbackPath, the only route such a URI could reach
+// before per-upstream routes existed. The path is read as for the request in
+// callbackRouteMatches, so an encoded slash stays inside its segment.
+func CallbackRoute(redirectURI string) string {
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		return CallbackPath
+	}
+	if route, ok := callbackRouteOf(RoutingPath(u)); ok {
+		return route
+	}
+	return CallbackPath
+}
+
+// CallbackRouteWithTrailingSlash reports whether the path of redirectURI is a
+// per-upstream callback route followed by a slash (.../oauth/callback/{seg}/).
+// The router does not serve it, and the URI resolves to CallbackPath (see
+// CallbackRoute), so a browser sent there never reaches the route it names.
+// A plain .../oauth/callback/ is not reported: it resolves to CallbackPath,
+// which a proxy that strips the slash reaches.
+func CallbackRouteWithTrailingSlash(redirectURI string) bool {
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		return false
+	}
+	p := RoutingPath(u)
+	if !strings.HasSuffix(p, "/") {
+		return false
+	}
+	route, ok := callbackRouteOf(strings.TrimSuffix(p, "/"))
+	return ok && route != CallbackPath
+}
+
+// RoutingPath returns the path of u as the router matches routes against it:
+// u.RawPath when it is set, otherwise u.EscapedPath(). chi matches on RawPath
+// whenever the request carries one. EscapedPath alone is not enough: it drops
+// a RawPath that holds a byte it would escape (such as | or ^) and re-escapes
+// the decoded Path, turning each %2F back into a slash. The decoded Path is
+// never used, because an encoded slash would then split a segment the router
+// treats as one, and a route such as /oauth/callback/my%20saas would no
+// longer match its redirect URI.
+func RoutingPath(u *url.URL) string {
+	if u.RawPath != "" {
+		return u.RawPath
+	}
+	return u.EscapedPath()
+}
+
+// callbackRouteOf returns the callback route that the URL path p ends in:
+// CallbackPath when p ends in /oauth/callback, CallbackPath+"/"+seg when it
+// ends in /oauth/callback/{seg}, and false otherwise. Only the tail counts, so
+// a handler mounted under a path prefix sees the same route as one mounted at
+// the root. p must be read with RoutingPath: in the decoded path an encoded
+// slash would split a segment the router treats as one.
+func callbackRouteOf(p string) (string, bool) {
+	if strings.HasSuffix(p, CallbackPath) {
+		return CallbackPath, true
+	}
+	dir, seg := path.Split(p)
+	if seg != "" && strings.HasSuffix(dir, CallbackPath+"/") {
+		return CallbackPath + "/" + seg, true
+	}
+	return "", false
+}
+
+// pendingFlow names the flow of a pending authorization for log lines.
+func pendingFlow(pending *storage.PendingAuthorization) string {
+	if pending.Connect != nil {
+		return "connect"
+	}
+	return "authorization_code"
+}
+
+// callbackFromPendingUpstream reports whether req is a response from
+// upstreamName, the upstream the pending record sent the browser to. The
+// pending record says only where ToolHive sent the browser, not which upstream
+// answered. Without this check a code one upstream issued, delivered with the
+// state of a leg sent to another upstream, is redeemed at that other upstream
+// (RFC 9700 section 4.4). Two things identify the upstream that
+// answered: the callback route the response arrived on (callbackRouteMatches)
+// and, for an upstream that sends it, the RFC 9207 iss parameter
+// (callbackIssuerMatches). The route alone is not enough when upstreams share
+// it, or when an upstream accepts a wildcard or subpath redirect_uri: it can
+// then be made to send its response to another upstream's route, but its iss,
+// when it sends one, still names it. Upstreams that share a route and send no
+// iss cannot be told apart; the auth server logs such layouts at startup.
+//
+// The route check assumes each identity provider matches redirect_uri exactly
+// against the URI registered with it. One that matches by string prefix
+// (accepting .../oauth/callback/corp2 for .../oauth/callback/corp) or by
+// subdirectory, as GitHub does (accepting .../oauth/callback/corp/../saas,
+// which the browser resolves before sending it), can deliver its response to
+// another upstream's route. Nothing in the request shows that, so only iss
+// can catch it: the response is refused when the upstream that owns that
+// route promises iss, and accepted otherwise.
+//
+// On a mismatch it logs the cause at WARN, writes a plain 400 and returns
+// false; the caller must then return without consuming the pending record or
+// contacting any upstream. The log line names the pending upstream, never the
+// code, the state or any other value the request carries.
+//
+// With fewer than two upstreams there is no other upstream to mix up with, so
+// both checks are skipped and the callback behaves exactly as before
+// per-upstream routes existed. That keeps a single upstream whose redirect_uri
+// a reverse proxy rewrites to /oauth/callback (say .../oauth/callback/mcp)
+// working, and keeps the existing answers for a pending record naming an
+// upstream that is no longer configured.
+func (h *Handler) callbackFromPendingUpstream(
+	w http.ResponseWriter, req *http.Request, upstreamName, flow string,
+) bool {
+	if len(h.upstreams) < 2 {
+		return true
+	}
+	return h.callbackRouteMatches(w, req, upstreamName, flow) &&
+		h.callbackIssuerMatches(w, req, upstreamName, flow)
+}
+
+// callbackRouteMatches accepts req only when the route the request path ends
+// in (see callbackRouteOf) is the callback route of upstreamName. An honest
+// upstream redirects only to its registered redirect_uri, so the route says
+// which upstream answered, or, when upstreams share it, narrows it to them;
+// callbackIssuerMatches then requires iss. See callbackFromPendingUpstream
+// for what a mismatch does.
+func (h *Handler) callbackRouteMatches(w http.ResponseWriter, req *http.Request, upstreamName, flow string) bool {
+	// The router matches {upstream} on the raw path when the request carries
+	// one, so the route is read the same way (RoutingPath): a segment such as
+	// corp%2Foauth%2Fcallback%2Fsaas, or corp|%2Foauth%2Fcallback%2Fsaas, is
+	// one segment to both, owned by nobody.
+	route, isCallback := callbackRouteOf(RoutingPath(req.URL))
+	var owners []string
+	expectedRoute := ""
+	for i := range h.upstreams {
+		if isCallback && h.upstreams[i].callbackRoute() == route {
+			owners = append(owners, h.upstreams[i].Name)
+		}
+		if h.upstreams[i].Name == upstreamName {
+			expectedRoute = h.upstreams[i].callbackRoute()
+		}
+	}
+	if slices.Contains(owners, upstreamName) {
+		return true
+	}
+	reason := "the route belongs to a different upstream"
+	if len(owners) == 0 {
+		reason = "no upstream's redirect_uri points at this route"
+	}
+	// The request path is not logged: it is caller-controlled and unbounded.
+	// The pending upstream's route and the upstreams owning the request's
+	// route say the same within the configuration.
+	slog.Warn("rejected upstream callback: route does not match the upstream the sign-in was sent to",
+		"reason", reason,
+		"flow", flow,
+		"pending_upstream", upstreamName,
+		"pending_upstream_route", expectedRoute,
+		"route_upstreams", owners,
+	)
+	http.Error(w, "sign-in response arrived on the wrong callback route", http.StatusBadRequest)
+	return false
+}
+
+// callbackIssuerMatches checks the RFC 9207 iss parameter of req against
+// upstreamName, the upstream the pending record sent the browser to. It
+// refuses a response that
+//   - carries a code but no iss although that upstream promises iss (see
+//     upstream.ResponseIssuerReporter);
+//   - carries more than one iss;
+//   - carries an iss that differs (simple string comparison, RFC 9207 section
+//     2.4) from the issuer that upstream reports;
+//   - carries an iss equal to the issuer of another upstream, unless that is
+//     also the pending upstream's issuer, or both upstreams redeem codes at
+//     the same token endpoint (two clients at one authorization server: a
+//     code is bound to the client it was issued to).
+//
+// An error response (error set) without iss is not refused: it redeems no
+// code, and ends only the leg whose state it carries, which the upstream that
+// leg was sent to could end just the same. Any other response passes,
+// including one without iss from an upstream that does not promise iss, and
+// one whose iss cannot be compared because no configured upstream reports
+// that issuer. See callbackFromPendingUpstream for what a mismatch does.
+func (h *Handler) callbackIssuerMatches(w http.ResponseWriter, req *http.Request, upstreamName, flow string) bool {
+	query := req.URL.Query()
+	values, present := query["iss"]
+	expected, promised := "", false
+	if provider, ok := h.upstreamByName(upstreamName); ok {
+		if reporter, ok := provider.(upstream.ResponseIssuerReporter); ok {
+			expected, promised = reporter.AuthorizationResponseIssuer()
+		}
+	}
+	if !present {
+		if !promised || query.Get("error") != "" {
+			return true
+		}
+		slog.Warn("rejected upstream callback: iss is missing",
+			"reason", "the upstream promises iss (authorization_response_iss_parameter_supported, "+
+				"or a configured issuer) but the response has no iss",
+			"flow", flow,
+			"pending_upstream", upstreamName,
+		)
+		http.Error(w, "sign-in response is missing the iss parameter its identity provider is configured to send",
+			http.StatusBadRequest)
+		return false
+	}
+	reason := ""
+	switch {
+	case len(values) != 1:
+		reason = "the response has more than one iss"
+	case expected != "" && values[0] != expected:
+		reason = "iss is not the issuer of the upstream the sign-in was sent to"
+	case h.isOtherUpstreamIssuer(upstreamName, expected, values[0]):
+		reason = "iss is the issuer of a different upstream"
+	}
+	if reason == "" {
+		return true
+	}
+	slog.Warn("rejected upstream callback: iss does not match the upstream the sign-in was sent to",
+		"reason", reason,
+		"flow", flow,
+		"pending_upstream", upstreamName,
+	)
+	http.Error(w, "sign-in response came from a different identity provider", http.StatusBadRequest)
+	return false
+}
+
+// isOtherUpstreamIssuer reports whether iss is the issuer that an upstream
+// other than upstreamName reports (see upstream.ResponseIssuerReporter).
+// Upstreams that are clients at the same authorization server as upstreamName
+// are skipped, because the code goes back to the server that issued it, which
+// binds it to the client it was issued to. Two upstreams count as clients at
+// one authorization server when the other upstream reports pendingIssuer, the
+// issuer of upstreamName, or when both report the same non-empty token
+// endpoint (upstream.TokenEndpointReporter): an OIDC upstream and an OAuth 2.0
+// upstream without issuer at one authorization server, whose responses both
+// carry the OIDC upstream's issuer. The token endpoint is compared, not the
+// issuer's or the authorization endpoint's origin, because it is where the
+// code is redeemed.
+func (h *Handler) isOtherUpstreamIssuer(upstreamName, pendingIssuer, iss string) bool {
+	pendingTokenEndpoint := ""
+	if provider, ok := h.upstreamByName(upstreamName); ok {
+		pendingTokenEndpoint = tokenEndpointOf(provider)
+	}
+	for i := range h.upstreams {
+		if h.upstreams[i].Name == upstreamName {
+			continue
+		}
+		reporter, ok := h.upstreams[i].Provider.(upstream.ResponseIssuerReporter)
+		if !ok {
+			continue
+		}
+		issuer, _ := reporter.AuthorizationResponseIssuer()
+		if issuer == "" || issuer == pendingIssuer || issuer != iss {
+			continue
+		}
+		if pendingTokenEndpoint != "" && tokenEndpointOf(h.upstreams[i].Provider) == pendingTokenEndpoint {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// tokenEndpointOf returns the token endpoint provider reports through
+// upstream.TokenEndpointReporter, or "" when it does not implement it.
+func tokenEndpointOf(provider upstream.OAuth2Provider) string {
+	if reporter, ok := provider.(upstream.TokenEndpointReporter); ok {
+		return reporter.TokenEndpointURL()
+	}
+	return ""
+}
+
+// CallbackHandler handles GET /oauth/callback and GET /oauth/callback/{upstream}.
 // It exchanges the upstream authorization code and issues our own authorization
-// code. The request must carry the browser-binding cookie set when the flow
-// started; see loadPendingOrCompleteDeviceLogin and browser_binding.go.
+// code. The request must come from the upstream the leg was sent to (see
+// callbackFromPendingUpstream) and carry the browser-binding cookie
+// set when the flow started; see loadPendingOrCompleteDeviceLogin and
+// browser_binding.go.
 // A connect record is handed to connectCallback there and never reaches the
 // code below.
 func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
@@ -244,9 +534,10 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Look up the upstream provider that was used for this authorization leg.
-	// Validating against pending.UpstreamProviderName (set during authorize) provides
-	// IDP mix-up defense: we only accept callbacks for the provider we redirected to.
+	// Look up the upstream provider this leg was sent to. pending.UpstreamProviderName
+	// records only where the browser was sent, not which upstream answered; the check
+	// that the right upstream answered is callbackFromPendingUpstream, which
+	// loadPendingOrCompleteDeviceLogin ran before consuming the pending record.
 	upstreamProvider, ok := h.upstreamByName(pending.UpstreamProviderName)
 	if !ok {
 		slog.Error("upstream provider not found", "provider", pending.UpstreamProviderName)
@@ -1079,6 +1370,11 @@ func (h *Handler) handleUpstreamError(
 	if internalState != "" {
 		pending, err := h.storage.LoadPendingAuthorization(ctx, internalState)
 		switch {
+		case err == nil && !h.callbackFromPendingUpstream(w, req, pending.UpstreamProviderName, pendingFlow(pending)):
+			// An error response from another upstream must not end, or
+			// consume, the leg of the upstream it was sent to (RFC 9207
+			// section 2.4: do not assume it comes from the intended one).
+			return
 		case err == nil && pending.Connect != nil:
 			// A connect ends on its own page, whatever the upstream said. Stored
 			// tokens stay untouched, as for any other record.

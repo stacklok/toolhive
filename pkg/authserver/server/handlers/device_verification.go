@@ -173,6 +173,11 @@ func (h *Handler) DeviceVerificationSubmitHandler(w http.ResponseWriter, req *ht
 // ordinary 400. Returns deviceLoginRejected (response already written) when
 // req does not carry the browser-binding cookie the verification page set
 // for internalState; the login is consumed so the state cannot be retried.
+// It also returns deviceLoginRejected, without consuming the login, when req
+// is not a response from the login's upstream (see
+// callbackFromPendingUpstream). The device flow runs only with exactly one
+// upstream, where that check is skipped; it stays in place in case that ever
+// changes.
 func (h *Handler) tryCompleteDeviceLogin(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, internalState, code string,
 ) deviceLoginOutcome {
@@ -184,6 +189,9 @@ func (h *Handler) tryCompleteDeviceLogin(
 		slog.Error("failed to load pending device login", "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return deviceLoginStorageError
+	}
+	if !h.callbackFromPendingUpstream(w, req, devicePending.UpstreamProviderName, "device") {
+		return deviceLoginRejected
 	}
 	if delErr := h.storage.DeletePendingDeviceLogin(ctx, internalState); delErr != nil {
 		slog.Warn("failed to delete pending device login", "error", delErr)
@@ -209,13 +217,18 @@ func (h *Handler) tryCompleteDeviceLogin(
 // pending device login either, so the caller falls through to its own
 // generic error page. A browser that does not present the login's binding
 // cookie gets a 400 and the login is consumed, but the DeviceRequest is left
-// pending: that browser did not start the login and may not decide it.
+// pending: that browser did not start the login and may not decide it. A
+// response that is not from the login's upstream gets a 400 and leaves both
+// in place (see callbackFromPendingUpstream).
 func (h *Handler) tryDenyDeviceLoginOnUpstreamError(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, internalState string,
 ) bool {
 	devicePending, err := h.storage.LoadPendingDeviceLogin(ctx, internalState)
 	if err != nil {
 		return false
+	}
+	if !h.callbackFromPendingUpstream(w, req, devicePending.UpstreamProviderName, "device") {
+		return true
 	}
 	if delErr := h.storage.DeletePendingDeviceLogin(ctx, internalState); delErr != nil {
 		slog.Warn("failed to delete pending device login", "error", delErr)

@@ -676,3 +676,118 @@ func TestAdmissionPolicyIdentity_SessionlessGrantGate(t *testing.T) {
 		})
 	}
 }
+
+// TestAdmissionPolicyAndMiddleware_NeverYieldDirect pins that neither
+// AdmissionPolicy.Identity nor TokenValidator.Middleware ever produces
+// AdmissionRouteDirect or populates DirectProvider, even for tokens carrying
+// direct-shaped claims or verified against a third-party JWKS.
+func TestAdmissionPolicyAndMiddleware_NeverYieldDirect(t *testing.T) {
+	t.Parallel()
+
+	jwksKey, jwksServer, caCertPath := newTestRSAJWKSServer(t)
+	ctx := t.Context()
+	thirdPartyIssuer := "https://idp.example"
+	validator, err := NewTokenValidator(ctx, TokenValidatorConfig{
+		Issuer: thirdPartyIssuer, Audience: admissionAudience, JWKSURL: jwksServer.URL,
+		ClientID: "c", CACertPath: caCertPath, AllowPrivateIP: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, validator.ensureJWKSRegistered(ctx))
+
+	directClaims := map[string]any{
+		"iss":            thirdPartyIssuer,
+		"aud":            admissionAudience,
+		"sub":            "alice",
+		"exp":            float64(time.Now().Add(time.Hour).Unix()),
+		"iat":            float64(time.Now().Unix()),
+		"direct":         true,
+		"admissionRoute": string(AdmissionRouteDirect),
+		"provider":       "okta",
+	}
+
+	t.Run("Middleware", func(t *testing.T) {
+		t.Parallel()
+
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims(directClaims))
+		tok.Header["kid"] = testKeyID
+		raw, signErr := tok.SignedString(jwksKey)
+		require.NoError(t, signErr)
+
+		var got *Identity
+		handler := validator.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got, _ = IdentityFromContext(r.Context())
+			w.WriteHeader(http.StatusOK)
+		}))
+		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		req.Header.Set("Authorization", "Bearer "+raw)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.NotNil(t, got)
+		assert.NotEqual(t, AdmissionRouteDirect, got.AdmissionRoute)
+		assert.Equal(t, AdmissionRouteUnspecified, got.AdmissionRoute)
+		provider, ok := got.DirectProvider()
+		assert.False(t, ok)
+		assert.Empty(t, provider)
+	})
+
+	t.Run("AdmissionPolicy.Identity", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name      string
+			policy    AdmissionPolicy
+			keySource KeySource
+			claims    map[string]any
+		}{
+			{
+				name:      "unbound policy with third-party claims",
+				policy:    AdmissionPolicy{Audience: admissionAudience},
+				keySource: KeySourceOther,
+				claims:    directClaims,
+			},
+			{
+				name:      "bound policy with embedded key and direct-shaped claims",
+				policy:    boundPolicy(),
+				keySource: KeySourceEmbedded,
+				claims: withClaims(validClaims(), func(c map[string]any) {
+					c["direct"] = true
+					c["admissionRoute"] = string(AdmissionRouteDirect)
+					c["provider"] = "okta"
+				}),
+			},
+			{
+				name:      "bound policy with interactive claims",
+				policy:    boundPolicy(),
+				keySource: KeySourceEmbedded,
+				claims: withClaims(validClaims(), func(c map[string]any) {
+					c[claimnames.TokenSessionIDKey] = "tsid-1"
+				}),
+			},
+			{
+				name:      "bound policy with delegated claims",
+				policy:    boundPolicy(),
+				keySource: KeySourceEmbedded,
+				claims: withClaims(validClaims(), func(c map[string]any) {
+					c[claimnames.DelegatedAccessKey] = true
+				}),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				id, idErr := tc.policy.Identity(VerifiedToken{
+					Raw:       "raw-token",
+					Claims:    tc.claims,
+					KeySource: tc.keySource,
+				})
+				require.NoError(t, idErr)
+				assert.NotEqual(t, AdmissionRouteDirect, id.AdmissionRoute)
+				provider, ok := id.DirectProvider()
+				assert.False(t, ok)
+				assert.Empty(t, provider)
+			})
+		}
+	})
+}

@@ -246,6 +246,51 @@ type IncomingAuthConfig struct {
 
 	// Authz contains authorization configuration (optional).
 	Authz *AuthzConfig `json:"authz,omitempty" yaml:"authz,omitempty"`
+
+	// ScopeAuthorization requires incoming OAuth scopes for selected advertised tools.
+	// Omitted leaves scope authorization disabled. Requires OIDC authentication.
+	// +optional
+	ScopeAuthorization *ScopeAuthorizationConfig `json:"scopeAuthorization,omitempty" yaml:"scopeAuthorization,omitempty"`
+}
+
+// ScopeAuthorizationConfig combines the incoming scope policy and refusal encoding.
+// +kubebuilder:object:generate=true
+// +gendoc
+type ScopeAuthorizationConfig struct {
+	vmcp.ScopeAuthorizationConfig `json:",omitempty" yaml:",inline"`
+
+	// ResponseMode is http (default HTTP 403), tool-result, or auto.
+	// Auto uses tool results only for exact configured client name/version pairs.
+	// +kubebuilder:validation:Enum=http;tool-result;auto
+	// +optional
+	ResponseMode string `json:"responseMode,omitempty" yaml:"responseMode,omitempty"`
+
+	// ToolResultClients lists client releases verified to support tool-result challenges.
+	// Unknown or missing client information falls back to HTTP 403 in auto mode.
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=map
+	// +listMapKey=name
+	// +listMapKey=version
+	// +optional
+	ToolResultClients []ScopeClientProfile `json:"toolResultClients,omitempty" yaml:"toolResultClients,omitempty"`
+}
+
+// ScopeClientProfile selects refusal encoding only; it never grants authorization.
+// +kubebuilder:object:generate=true
+// +gendoc
+type ScopeClientProfile struct {
+	// Name is the exact clientInfo.name value of a verified client release.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`[^\s\x0b\x85\p{Z}]`
+	// +required
+	Name string `json:"name" yaml:"name"`
+	// Version is the exact clientInfo.version value of a verified client release.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`[^\s\x0b\x85\p{Z}]`
+	// +required
+	Version string `json:"version" yaml:"version"`
 }
 
 // OIDCConfig configures OpenID Connect authentication.
@@ -282,7 +327,7 @@ type OIDCConfig struct {
 
 	// Resource is the OAuth 2.0 resource indicator (RFC 8707).
 	// Used in WWW-Authenticate header and OAuth discovery metadata (RFC 9728).
-	// If not specified, defaults to Audience.
+	// ScopeAuthorization requires an explicit canonical HTTP(S) gateway URL here.
 	Resource string `json:"resource,omitempty" yaml:"resource,omitempty"`
 
 	// JWKSURL is the explicit JWKS endpoint URL.

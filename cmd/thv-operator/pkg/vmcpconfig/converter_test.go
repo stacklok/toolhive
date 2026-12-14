@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -30,8 +31,50 @@ import (
 	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/telemetry"
+	vmcptypes "github.com/stacklok/toolhive/pkg/vmcp"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 )
+
+func TestConverter_ScopeAuthorization(t *testing.T) {
+	t.Parallel()
+
+	for _, configured := range []bool{false, true} {
+		t.Run(fmt.Sprint(configured), func(t *testing.T) {
+			t.Parallel()
+			server := newTestVMCPServer(nil)
+			if configured {
+				server.Spec.IncomingAuth.ScopeAuthorization = &vmcpconfig.ScopeAuthorizationConfig{
+					ScopeAuthorizationConfig: vmcptypes.ScopeAuthorizationConfig{
+						ClaimName:         "scp",
+						Tools:             map[string]vmcptypes.OAuthScopeSet{"backend_write": {"write"}},
+						ScopeImplications: map[string]vmcptypes.OAuthScopeSet{"admin": {"write"}},
+					},
+					ResponseMode:      "auto",
+					ToolResultClients: []vmcpconfig.ScopeClientProfile{{Name: "verified-client", Version: "1.0"}},
+				}
+			}
+			original := server.Spec.IncomingAuth.ScopeAuthorization.DeepCopy()
+			converted, _, err := newTestConverter(t, newNoOpMockResolver(t)).Convert(context.Background(), server, nil)
+			require.NoError(t, err)
+			assert.Equal(t, original, converted.IncomingAuth.ScopeAuthorization)
+
+			// Exercise the serialized ConfigMap shape, including the flattened core policy.
+			encoded, err := json.Marshal(converted.IncomingAuth)
+			require.NoError(t, err)
+			var decoded vmcpconfig.IncomingAuthConfig
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			assert.Equal(t, original, decoded.ScopeAuthorization)
+			if !configured {
+				assert.NotContains(t, string(encoded), "scopeAuthorization")
+				return
+			}
+			converted.IncomingAuth.ScopeAuthorization.Tools["backend_write"][0] = "changed"
+			converted.IncomingAuth.ScopeAuthorization.ScopeImplications["admin"][0] = "changed"
+			converted.IncomingAuth.ScopeAuthorization.ToolResultClients[0].Version = "changed"
+			assert.Equal(t, original, server.Spec.IncomingAuth.ScopeAuthorization)
+		})
+	}
+}
 
 // newNoOpMockResolver creates a mock resolver that returns (nil, nil) for all calls.
 // Use this in tests that don't care about OIDC configuration.

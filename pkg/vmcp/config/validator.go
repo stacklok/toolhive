@@ -59,6 +59,9 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 	if err := v.validateIncomingAuth(cfg.IncomingAuth); err != nil {
 		errors = append(errors, err.Error())
 	}
+	if err := ValidateScopeAuthorization(cfg); err != nil {
+		errors = append(errors, err.Error())
+	}
 
 	// The proxy token header rules also read passthroughHeaders, so they take
 	// the whole config.

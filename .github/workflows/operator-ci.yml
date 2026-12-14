@@ -36,6 +36,9 @@ jobs:
   operator-tests-integration:
     name: Operator Tests Integration
     runs-on: ubuntu-8cores-32gb
+    # A normal run takes about 5 minutes; fail a hung run early instead of
+    # at the 6-hour default.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

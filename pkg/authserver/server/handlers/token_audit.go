@@ -79,9 +79,9 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 // stampTokenID sets a fresh UUID as the jti of the access token request will
 // issue, so the issue event can name the token. fosite would otherwise
 // generate the jti while signing and keep it nowhere. The handler calls
-// clearStoredTokenID first, which explains why a stored jti is cleared. The
-// session is cloned before it is changed, so a session fosite loaded from
-// storage is not modified in place.
+// clearStoredTokenID before this; see its doc comment for why a stored jti
+// must be cleared. The session is cloned before it is changed, so a session
+// fosite loaded from storage is not modified in place.
 func (t *tokenAudit) stampTokenID(request fosite.AccessRequester) {
 	if t.eventType == "" || request.GetSession() == nil {
 		return

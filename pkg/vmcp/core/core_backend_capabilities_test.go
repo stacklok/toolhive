@@ -18,6 +18,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
+	"github.com/stacklok/toolhive/pkg/vmcp/composer"
 )
 
 // twoBackendView is an aggregated view of b1 and b2 with one item of every
@@ -520,4 +521,50 @@ func TestLookupBackendCapabilities_PaddingStopsWhenCancelled(t *testing.T) {
 	require.ErrorIs(t, err, vmcp.ErrNotFound, "the refusal is unchanged")
 	assert.Equal(t, []string{"t1"}, resourceIDs(decided(authorizer)),
 		"nothing after the item the request went away on is checked")
+}
+
+// TestLookupBackendCapabilities_ReservedCompositeName proves the per-backend
+// answer offers a backend tool only when tools/list does: a tool hidden by a
+// served composite of the same name is left out, and one whose composite is
+// withheld stays.
+func TestLookupBackendCapabilities_ReservedCompositeName(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		wrapStep string
+		want     []string
+	}{
+		{name: "served composite hides the backend tool", wrapStep: "keep", want: []string{"keep"}},
+		{name: "withheld composite leaves the backend tool", wrapStep: "missing.tool", want: []string{"keep", "shared"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			backends := []vmcp.Backend{{ID: "b1", HealthStatus: vmcp.BackendHealthy}}
+			c, m, _ := newBackendCapabilitiesCore(t, backends, "keep", "shared")
+			c.workflowDefs = map[string]*composer.WorkflowDefinition{
+				"shared": {Name: "shared", Steps: []composer.WorkflowStep{
+					{ID: "s1", Type: composer.StepTypeTool, Tool: tt.wrapStep},
+				}},
+			}
+			target := &vmcp.BackendTarget{WorkloadID: "b1", BaseURL: "http://b1:8080"}
+			m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(
+				&aggregator.AggregatedCapabilities{
+					Tools:             []vmcp.Tool{toolOn("keep", "b1"), toolOn("shared", "b1")},
+					ReservedToolNames: map[string]struct{}{"shared": {}},
+					RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
+						"keep": target, "shared": target,
+					}},
+				}, nil).AnyTimes()
+
+			caps, err := c.LookupBackendCapabilities(context.Background(), cedarIdentity(), "b1")
+			require.NoError(t, err)
+			got := make([]string, 0, len(caps.Tools))
+			for i := range caps.Tools {
+				got = append(got, caps.Tools[i].Name)
+			}
+			slices.Sort(got)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

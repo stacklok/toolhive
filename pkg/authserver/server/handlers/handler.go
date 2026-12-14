@@ -320,8 +320,7 @@ func WithConnectEntryPoint() Option {
 }
 
 // WithAuditor makes the handler write audit events through auditor. A nil
-// auditor, the default, writes none, which is the behavior before audit
-// events existed.
+// auditor, the default, writes no events.
 func WithAuditor(auditor *audit.AuthServerAuditor) Option {
 	return func(h *Handler) {
 		h.auditor = auditor

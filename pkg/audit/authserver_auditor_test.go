@@ -194,6 +194,23 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 			wantSource: map[string]any{"type": SourceTypeNetwork, "value": "192.0.2.10"},
 		},
 		{
+			// Every anonymous event goes through the limiter, so an error
+			// without a known user records no client address either.
+			name: "failed anonymously",
+			log: func(a *AuthServerAuditor, r *http.Request) {
+				a.TokenFailed(r, EventTypeAuthServerTokenRefresh,
+					coreaudit.NewAnonymousActor(coreaudit.WithActorClientID("claimed")), "server_error")
+			},
+			wantOutcome: OutcomeError,
+			wantReason:  "server_error",
+			wantSubjects: map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+				coreaudit.SubjectKeyClientID:      "claimed",
+			},
+			wantTarget: map[string]any{"type": "token_endpoint", "id": ""},
+			wantSource: map[string]any{"type": SourceTypeLocal},
+		},
+		{
 			name: "an invalid reason is left out",
 			log: func(a *AuthServerAuditor, r *http.Request) {
 				a.TokenRefused(r, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "Not A Token")
@@ -223,6 +240,9 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 			source := eventMap(t, event, "source")
 			for key, want := range tt.wantSource {
 				assert.Equal(t, want, source[key], "source.%s", key)
+			}
+			if tt.wantSource["type"] == SourceTypeLocal {
+				assert.NotEqual(t, "192.0.2.10", source["value"], "a local source never records RemoteAddr")
 			}
 			extra := eventExtra(t, event)
 			assert.Equal(t, "req-1", extra[MetadataExtraKeyRequestID])

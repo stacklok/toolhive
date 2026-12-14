@@ -34,7 +34,10 @@ import (
 const (
 	auditTestResource  = "https://api.example.com"
 	auditTestRequestID = "audit-test-request-id"
-	auditTestRemoteIP  = "192.0.2.1"
+	// auditTestCIMDClientID is a client id in the URL form CIMD clients use,
+	// which HTTP Basic credentials carry encoded.
+	auditTestCIMDClientID = "https://client.example.com/metadata"
+	auditTestRemoteIP     = "192.0.2.1"
 )
 
 // auditLog is a concurrency-safe audit log: the refusal limiter writes its
@@ -93,14 +96,24 @@ func auditedHandlerTestSetup(t *testing.T, opts ...baseTestSetupOption) (*Handle
 }
 
 // postToken sends form to the token endpoint of handler, with the request id
-// auditTestRequestID on the request context, and returns the response.
-func postToken(handler *Handler, form url.Values) *httptest.ResponseRecorder {
+// auditTestRequestID on the request context, and returns the response. Each
+// edit changes the request before it is sent.
+func postToken(handler *Handler, form url.Values, edits ...func(*http.Request)) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))
+	for _, edit := range edits {
+		edit(req)
+	}
 	rec := httptest.NewRecorder()
 	handler.TokenHandler(rec, req)
 	return rec
+}
+
+// withBasicAuth sets HTTP Basic credentials naming user, which the caller
+// encodes, with a fixed password.
+func withBasicAuth(user string) func(*http.Request) {
+	return func(req *http.Request) { req.SetBasicAuth(user, "client-password") }
 }
 
 func codeExchangeForm(code, verifier string) url.Values {
@@ -175,7 +188,7 @@ func TestTokenHandler_NoAuditor_WritesNothing(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	// Without an auditor the handler leaves fosite to generate the jti while
-	// signing, and stores sessions without one, as before audit existed.
+	// signing, and stores sessions without one.
 	assert.NotEmpty(t, accessTokenClaims(t, tokens.AccessToken)["jti"])
 	for _, stored := range storState.refreshSessions {
 		sess, ok := stored.GetSession().(*session.Session)
@@ -322,10 +335,13 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 		name string
 		// run performs the refused request on a fresh handler and returns
 		// its response.
-		run          func(t *testing.T, h *Handler, s *testStorageState) *httptest.ResponseRecorder
-		wantType     string
-		wantReason   string
-		wantStatus   int
+		run        func(t *testing.T, h *Handler, s *testStorageState) *httptest.ResponseRecorder
+		wantType   string
+		wantReason string
+		wantStatus int
+		// wantPrior is the number of events run writes before the refusal,
+		// such as the issue event of the tokens it refreshes.
+		wantPrior    int
 		wantSubjects func(t *testing.T, s *testStorageState) map[string]any
 	}{
 		{
@@ -355,6 +371,7 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			wantType:   audit.EventTypeAuthServerTokenRefresh,
 			wantReason: "invalid_target",
 			wantStatus: http.StatusBadRequest,
+			wantPrior:  1,
 			wantSubjects: func(t *testing.T, s *testStorageState) map[string]any {
 				t.Helper()
 				require.Len(t, s.users, 1)
@@ -387,6 +404,41 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "unknown client named only by HTTP Basic credentials",
+			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
+				return postToken(h, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"x"}},
+					withBasicAuth(url.QueryEscape(auditTestCIMDClientID)))
+			},
+			wantType:   audit.EventTypeAuthServerTokenRefresh,
+			wantReason: "invalid_client",
+			wantStatus: http.StatusUnauthorized,
+			wantSubjects: func(*testing.T, *testStorageState) map[string]any {
+				return map[string]any{
+					coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+					coreaudit.SubjectKeyClientID:      auditTestCIMDClientID,
+				}
+			},
+		},
+		{
+			// fosite authenticates the Basic client and ignores the form's
+			// client_id, so the event names the Basic client too.
+			name: "HTTP Basic credentials and a form client_id",
+			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
+				return postToken(h, url.Values{
+					"grant_type": {"refresh_token"}, "client_id": {"form-client"}, "refresh_token": {"x"},
+				}, withBasicAuth("basic-client"))
+			},
+			wantType:   audit.EventTypeAuthServerTokenRefresh,
+			wantReason: "invalid_client",
+			wantStatus: http.StatusUnauthorized,
+			wantSubjects: func(*testing.T, *testStorageState) map[string]any {
+				return map[string]any{
+					coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+					coreaudit.SubjectKeyClientID:      "basic-client",
+				}
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -404,12 +456,8 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			assert.Equal(t, plainRec.Header(), rec.Header())
 
 			events := log.events(t)
-			if tt.wantType == audit.EventTypeAuthServerTokenRefresh && tt.wantReason == "invalid_target" {
-				require.Len(t, events, 2, "the issue event, then the refusal")
-				events = events[1:]
-			}
-			event := events[0]
-			require.Len(t, events, 1)
+			require.Len(t, events, tt.wantPrior+1)
+			event := events[tt.wantPrior]
 			assert.Equal(t, tt.wantType, event["type"])
 			assert.Equal(t, audit.OutcomeDenied, event["outcome"])
 			assert.Equal(t, tt.wantReason, eventExtra(t, event)[coreaudit.MetadataExtraKeyReason])
@@ -426,7 +474,7 @@ func TestTokenHandler_Audit_CIMDRateLimited(t *testing.T) {
 
 	rec := postToken(handler, url.Values{
 		"grant_type": {"authorization_code"},
-		"client_id":  {"https://client.example.com/metadata"},
+		"client_id":  {auditTestCIMDClientID},
 		"code":       {"some-code"},
 	})
 
@@ -437,7 +485,7 @@ func TestTokenHandler_Audit_CIMDRateLimited(t *testing.T) {
 	assert.Equal(t, "cimd_rate_limited", eventExtra(t, events[0])[coreaudit.MetadataExtraKeyReason])
 	assert.Equal(t, map[string]any{
 		coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
-		coreaudit.SubjectKeyClientID:      "https://client.example.com/metadata",
+		coreaudit.SubjectKeyClientID:      auditTestCIMDClientID,
 	}, events[0]["subjects"])
 }
 
@@ -465,28 +513,73 @@ func TestTokenHandler_Audit_RefusalLimited(t *testing.T) {
 
 func TestTokenHandler_Audit_ServerError(t *testing.T) {
 	t.Parallel()
-	storageErr := withCreateAccessTokenSessionError(errors.New("storage unavailable"))
-	handler, storState, log := auditedHandlerTestSetup(t, storageErr)
-	plain, plainState, _ := handlerTestSetup(t, storageErr)
 
-	code := simulateAuthorizeFlow(t, handler, storState, auditTestResource)
-	rec := postToken(handler, codeExchangeForm(code, testPKCEVerifier))
-	plainCode := simulateAuthorizeFlow(t, plain, plainState, auditTestResource)
-	plainRec := postToken(plain, codeExchangeForm(plainCode, testPKCEVerifier))
+	tests := []struct {
+		name string
+		// opt makes storage fail the request with a 5xx.
+		opt baseTestSetupOption
+		// run performs the failing request on a fresh handler and returns its
+		// response.
+		run          func(t *testing.T, h *Handler, s *testStorageState) *httptest.ResponseRecorder
+		wantType     string
+		wantSubjects func(t *testing.T, subjects map[string]any)
+	}{
+		{
+			name: "code exchange whose token cannot be stored",
+			opt:  withCreateAccessTokenSessionError(errors.New("storage unavailable")),
+			run: func(t *testing.T, h *Handler, s *testStorageState) *httptest.ResponseRecorder {
+				t.Helper()
+				code := simulateAuthorizeFlow(t, h, s, auditTestResource)
+				return postToken(h, codeExchangeForm(code, testPKCEVerifier))
+			},
+			wantType: audit.EventTypeAuthServerTokenIssue,
+			wantSubjects: func(t *testing.T, subjects map[string]any) {
+				t.Helper()
+				assert.Equal(t, string(coreaudit.PrincipalKindUser), subjects[coreaudit.SubjectKeyPrincipalKind])
+				assert.NotEmpty(t, subjects[coreaudit.SubjectKeyUserID])
+				assert.Equal(t, testAuthClientID, subjects[coreaudit.SubjectKeyClientID])
+			},
+		},
+		{
+			// The session is unknown when storage fails the refresh token
+			// lookup, so the event names no user.
+			name: "refresh whose session cannot be read",
+			opt:  withGetRefreshTokenSessionError(errors.New("storage unavailable")),
+			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
+				return postToken(h, refreshForm("some-refresh-token"))
+			},
+			wantType: audit.EventTypeAuthServerTokenRefresh,
+			wantSubjects: func(t *testing.T, subjects map[string]any) {
+				t.Helper()
+				assert.Equal(t, map[string]any{
+					coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+					coreaudit.SubjectKeyClientID:      testAuthClientID,
+				}, subjects)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, storState, log := auditedHandlerTestSetup(t, tt.opt)
+			rec := tt.run(t, handler, storState)
 
-	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-	assert.Equal(t, plainRec.Body.String(), rec.Body.String())
+			// The same request to a handler without an auditor gets the same
+			// response.
+			plain, plainState, _ := handlerTestSetup(t, tt.opt)
+			plainRec := tt.run(t, plain, plainState)
+			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			assert.Equal(t, plainRec.Body.String(), rec.Body.String())
 
-	events := log.events(t)
-	require.Len(t, events, 1)
-	event := events[0]
-	assert.Equal(t, audit.EventTypeAuthServerTokenIssue, event["type"])
-	assert.Equal(t, audit.OutcomeError, event["outcome"])
-	assert.Equal(t, "server_error", eventExtra(t, event)[coreaudit.MetadataExtraKeyReason])
-	subjects := eventObject(t, event, "subjects")
-	assert.Equal(t, string(coreaudit.PrincipalKindUser), subjects[coreaudit.SubjectKeyPrincipalKind])
-	assert.NotEmpty(t, subjects[coreaudit.SubjectKeyUserID])
-	assert.Equal(t, testAuthClientID, subjects[coreaudit.SubjectKeyClientID])
+			events := log.events(t)
+			require.Len(t, events, 1)
+			event := events[0]
+			assert.Equal(t, tt.wantType, event["type"])
+			assert.Equal(t, audit.OutcomeError, event["outcome"])
+			assert.Equal(t, "server_error", eventExtra(t, event)[coreaudit.MetadataExtraKeyReason])
+			tt.wantSubjects(t, eventObject(t, event, "subjects"))
+		})
+	}
 }
 
 func TestTokenHandler_Audit_NoSecrets(t *testing.T) {

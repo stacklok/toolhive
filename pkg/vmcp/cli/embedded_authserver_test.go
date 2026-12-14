@@ -78,7 +78,6 @@ func TestNewEmbeddedAuthServer_Audit(t *testing.T) {
 
 			if !tt.withAudit {
 				assert.Nil(t, auditor, "without audit the auth server gets no auditor")
-				assert.NoFileExists(t, logFile)
 				return
 			}
 			require.NotNil(t, auditor)

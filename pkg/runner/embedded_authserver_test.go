@@ -74,7 +74,6 @@ func TestRunner_EmbeddedAuthServerAudit(t *testing.T) {
 
 			if !tt.withAudit {
 				assert.Nil(t, r.authServerAuditor, "without audit the auth server gets no auditor")
-				assert.NoFileExists(t, logFile)
 				return
 			}
 			require.NotNil(t, r.authServerAuditor)

@@ -29,14 +29,14 @@ import (
 // overflow summary. Other events go to the auditor's logger every time.
 //
 // Events record identifiers only: never a token, an authorization code, a
-// PKCE verifier or a client secret. The source of an event that is not a
-// refusal is the address of the connection the request arrived on
-// (RemoteAddr); a refusal has the builder's local source. Every event carries
+// PKCE verifier or a client secret. A success event, and an error event for a
+// user actor, record the address of the connection the request arrived on
+// (RemoteAddr). Refusals and every event for an anonymous actor go through the
+// limiter, which gives them its local source. Every event carries
 // the request id the request context holds (toolhive-core's
 // audit.ContextWithRequestID) as metadata.extra.request_id.
 //
-// A nil *AuthServerAuditor is valid and writes nothing, so a server built
-// without one behaves as it did before auditing existed. Its methods are safe
+// A nil *AuthServerAuditor is valid and writes nothing. Its methods are safe
 // for concurrent use.
 type AuthServerAuditor struct {
 	config *Config

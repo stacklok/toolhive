@@ -112,6 +112,9 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 				CodeField:        http.StatusBadRequest,
 			}
 			h.provider.WriteAccessError(ctx, w, accessRequest, dpopErr)
+			// A no-op today: only token exchange reaches this branch, and
+			// newTokenAudit audits authorization_code and refresh_token only.
+			// It keeps every error path audited for when exchange events land.
 			trail.accessError(accessRequest, dpopErr)
 			return
 		}
@@ -121,6 +124,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	h.applySubjectIdentifier(accessRequest)
+	clearStoredTokenID(accessRequest)
 	trail.stampTokenID(accessRequest)
 
 	// Generate the access response (tokens)
@@ -146,6 +150,8 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 		)
 		defectErr := fosite.ErrServerError.WithHint("The token could not be issued.")
 		h.provider.WriteAccessError(ctx, w, accessRequest, defectErr)
+		// A no-op today, like the DPoP refusal above: only an ID-JAG token
+		// exchange reaches this branch.
 		trail.accessError(accessRequest, defectErr)
 		return
 	}
@@ -175,10 +181,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 
 // applySubjectIdentifier removes stale sub_id and upstream subject claims from
 // every grant, then adds both claims only when the current runtime policy
-// permits the final login-token audience. It also clears a jti the session
-// carries from an earlier token: a server with an auditor stamps the jti on
-// the session, which fosite stores with the refresh token, and a stale jti
-// would otherwise be reused by every token refreshed from that session.
+// permits the final login-token audience.
 func (h *Handler) applySubjectIdentifier(request fosite.AccessRequester) {
 	stored := request.GetSession()
 	if stored == nil {
@@ -192,9 +195,6 @@ func (h *Handler) applySubjectIdentifier(request fosite.AccessRequester) {
 	}
 	request.SetSession(cloned)
 	sess.ClearSubjectIdentifier()
-	if sess.JWTSession != nil && sess.JWTClaims != nil {
-		sess.JWTClaims.JTI = ""
-	}
 
 	loginGrant := request.GetGrantTypes().HasOneOf(
 		oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeRefreshToken, oauthproto.GrantTypeDeviceCode)
@@ -223,6 +223,26 @@ func (h *Handler) applySubjectIdentifier(request fosite.AccessRequester) {
 		}
 	}
 	sess.SetSubjectIdentifier(sess.VerifiedUpstream)
+}
+
+// clearStoredTokenID clears a jti the session of request carries from an
+// earlier token, whether or not the handler has an auditor. A server with an
+// auditor stamps the jti on the session (tokenAudit.stampTokenID), and fosite
+// stores that session with the refresh token, so without this every token
+// refreshed from the session would reuse the stale jti. The session is cloned
+// before it is changed, so a session fosite loaded from storage is not
+// modified in place.
+func clearStoredTokenID(request fosite.AccessRequester) {
+	stored, ok := request.GetSession().(*session.Session)
+	if !ok || stored.JWTSession == nil || stored.JWTClaims == nil || stored.JWTClaims.JTI == "" {
+		return
+	}
+	cloned, ok := stored.Clone().(*session.Session)
+	if !ok {
+		return
+	}
+	cloned.JWTClaims.JTI = ""
+	request.SetSession(cloned)
 }
 
 func subjectIdentifierAudienceEnabled(configured []string, audience string) bool {

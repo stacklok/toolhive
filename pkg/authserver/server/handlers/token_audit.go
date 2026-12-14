@@ -78,7 +78,10 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 
 // stampTokenID sets a fresh UUID as the jti of the access token request will
 // issue, so the issue event can name the token. fosite would otherwise
-// generate the jti while signing and keep it nowhere. The session is cloned
+// generate the jti while signing and keep it nowhere. fosite stores the
+// stamped session with the refresh token; clearStoredTokenID, which the
+// handler calls first on every grant, clears that jti before the next token is
+// issued from the session. The session is cloned
 // before it is changed, so a session fosite loaded from storage is not
 // modified in place.
 func (t *tokenAudit) stampTokenID(request fosite.AccessRequester) {
@@ -175,19 +178,16 @@ func (t *tokenAudit) details(request fosite.AccessRequester) map[string]string {
 }
 
 // claimedClientID returns the client id an unauthenticated token request
-// names: its client_id form value, or else the user name of its HTTP Basic
-// credentials, decoded as RFC 6749 section 2.3.1 encodes it. The password is
-// never read. The value is the client's claim, not a verified identity.
+// names, in the order fosite authenticates the client: the user name of its
+// HTTP Basic credentials, decoded as RFC 6749 section 2.3.1 encodes it, or
+// else its client_id form value. The password is never read. The value is the
+// client's claim, not a verified identity.
 func claimedClientID(req *http.Request) string {
-	if clientID := req.PostForm.Get("client_id"); clientID != "" {
-		return clientID
+	if user, _, ok := req.BasicAuth(); ok {
+		if decoded, err := url.QueryUnescape(user); err == nil {
+			return decoded
+		}
+		return user
 	}
-	user, _, ok := req.BasicAuth()
-	if !ok {
-		return ""
-	}
-	if decoded, err := url.QueryUnescape(user); err == nil {
-		return decoded
-	}
-	return user
+	return req.PostForm.Get("client_id")
 }

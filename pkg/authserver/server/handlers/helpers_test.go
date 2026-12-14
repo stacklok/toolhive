@@ -161,12 +161,19 @@ type baseTestSetupConfig struct {
 	getClientErrAfter          int              // number of GetClient calls that succeed before getClientErr kicks in
 	userKeyedUpstreamMocks     bool             // wire GetUpstreamTokens and CompareAndSwapUpstreamTokens
 	createAccessTokenErr       error            // if non-nil, CreateAccessTokenSession always returns this error
+	getRefreshTokenErr         error            // if non-nil, GetRefreshTokenSession always returns this error
 }
 
 // withCreateAccessTokenSessionError makes every CreateAccessTokenSession call,
 // which fosite makes inside NewAccessResponse, fail with err.
 func withCreateAccessTokenSessionError(err error) baseTestSetupOption {
 	return func(c *baseTestSetupConfig) { c.createAccessTokenErr = err }
+}
+
+// withGetRefreshTokenSessionError makes every GetRefreshTokenSession call,
+// which fosite makes inside NewAccessRequest for a refresh grant, fail with err.
+func withGetRefreshTokenSessionError(err error) baseTestSetupOption {
+	return func(c *baseTestSetupConfig) { c.getRefreshTokenErr = err }
 }
 
 // withUserKeyedUpstreamMocks wires the single-row upstream token read and
@@ -430,6 +437,9 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 		}).AnyTimes()
 	stor.EXPECT().GetRefreshTokenSession(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
+			if setupCfg.getRefreshTokenErr != nil {
+				return nil, setupCfg.getRefreshTokenErr
+			}
 			if req, ok := storState.refreshSessions[signature]; ok {
 				return req, nil
 			}

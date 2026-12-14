@@ -519,6 +519,11 @@ func (c *coreVMCP) LookupResource(ctx context.Context, identity *auth.Identity, 
 	}
 
 	for i := range templates {
+		// Each match is uncancellable, so check between templates to stop
+		// promptly once the request is cancelled or times out.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if templateMatches(templates[i].URITemplate, uri) {
 			// Project the template onto a resource (the same projection
 			// filterResourceTemplates uses) so lookup and list agree on the shape.

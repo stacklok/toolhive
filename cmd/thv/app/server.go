@@ -141,7 +141,8 @@ var serveCmd = &cobra.Command{
 			WithKeySigningCapability(keySigningCapability).
 			WithOIDCConfig(oidcConfig).
 			WithAllowedOrigins(serveAllowedOrigins).
-			WithOtelEnabled(otelEnabled)
+			WithOtelEnabled(otelEnabled).
+			WithUsageInventory(true)
 
 		if ApplyServerExtensions != nil {
 			ApplyServerExtensions(builder)

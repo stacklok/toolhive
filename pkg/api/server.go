@@ -65,6 +65,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/storage/sqlite"
 	"github.com/stacklok/toolhive/pkg/transport/middleware/origin"
 	"github.com/stacklok/toolhive/pkg/updates"
+	"github.com/stacklok/toolhive/pkg/usagemetrics"
 	"github.com/stacklok/toolhive/pkg/workloads"
 )
 
@@ -95,6 +96,7 @@ type ServerBuilder struct {
 	oidcConfig           *auth.TokenValidatorConfig
 	allowedOrigins       []string
 	otelEnabled          bool
+	usageInventory       bool
 	middlewares          []func(http.Handler) http.Handler
 	customRoutes         map[string]http.Handler
 	containerRuntime     runtime.Runtime
@@ -176,6 +178,18 @@ func (b *ServerBuilder) WithAllowedOrigins(origins []string) *ServerBuilder {
 // (via telemetry.NewProvider) before the server starts.
 func (b *ServerBuilder) WithOtelEnabled(enabled bool) *ServerBuilder {
 	b.otelEnabled = enabled
+	return b
+}
+
+// WithUsageInventory enables the anonymous skill and plugin usage report. When
+// enabled, the server periodically sends how many skills and plugins are
+// installed, in total and per AI client, to the Stacklok usage metrics
+// endpoint. Names, references and paths are never sent. The report honours the
+// same opt-outs as other usage metrics (CI detection, TOOLHIVE_USAGE_METRICS_ENABLED
+// and `thv config usage-metrics disable`). Disabled by default so embedders
+// opt in explicitly; `thv serve` enables it.
+func (b *ServerBuilder) WithUsageInventory(enabled bool) *ServerBuilder {
+	b.usageInventory = enabled
 	return b
 }
 
@@ -630,6 +644,8 @@ type Server struct {
 	keySigningCapability string
 	skillStoreCloser     io.Closer
 	pluginStoreCloser    io.Closer
+	// inventoryReporter is nil unless the builder enabled WithUsageInventory.
+	inventoryReporter *usagemetrics.InventoryReporter
 }
 
 // NewServer creates a new Server instance from a pre-configured builder
@@ -637,6 +653,17 @@ func NewServer(ctx context.Context, builder *ServerBuilder) (*Server, error) {
 	handler, err := builder.Build(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build server handler: %w", err)
+	}
+
+	var inventoryReporter *usagemetrics.InventoryReporter
+	if builder.usageInventory {
+		inventoryReporter, err = usagemetrics.NewInventoryReporter(
+			inventorySnapshot(builder.skillManager, builder.pluginManager),
+			usageMetricsEnabled,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create usage inventory reporter: %w", err)
+		}
 	}
 
 	listener, addrType, err := createListener(builder.address, builder.isUnixSocket)
@@ -670,6 +697,7 @@ func NewServer(ctx context.Context, builder *ServerBuilder) (*Server, error) {
 		keySigningCapability: builder.keySigningCapability,
 		skillStoreCloser:     builder.skillStoreCloser,
 		pluginStoreCloser:    builder.pluginStoreCloser,
+		inventoryReporter:    inventoryReporter,
 	}, nil
 }
 
@@ -689,6 +717,13 @@ func (s *Server) Start(ctx context.Context) error {
 	// Write server discovery file so clients can find this instance.
 	if err := s.writeDiscoveryFile(ctx); err != nil {
 		return err
+	}
+
+	// The reporter stops when Start returns, whichever way it returns.
+	if s.inventoryReporter != nil {
+		reportCtx, cancelReport := context.WithCancel(ctx)
+		defer cancelReport()
+		go s.inventoryReporter.Run(reportCtx)
 	}
 
 	// Start server in a goroutine

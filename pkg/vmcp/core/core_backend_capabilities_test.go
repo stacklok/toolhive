@@ -524,9 +524,8 @@ func TestLookupBackendCapabilities_PaddingStopsWhenCancelled(t *testing.T) {
 }
 
 // TestLookupBackendCapabilities_CompositeNameShadowing proves the per-backend
-// answer offers a backend tool only when tools/list does: a tool hidden by a
-// served composite of the same name is left out, and one whose composite is
-// withheld stays.
+// answer offers a backend tool only when tools/list does: a tool named like a
+// configured composite is left out, whether or not the composite is served.
 func TestLookupBackendCapabilities_CompositeNameShadowing(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -535,7 +534,7 @@ func TestLookupBackendCapabilities_CompositeNameShadowing(t *testing.T) {
 		want     []string
 	}{
 		{name: "served composite hides the backend tool", wrapStep: "keep", want: []string{"keep"}},
-		{name: "withheld composite leaves the backend tool", wrapStep: "missing.tool", want: []string{"keep", "shared"}},
+		{name: "withheld composite still hides the backend tool", wrapStep: "missing.tool", want: []string{"keep"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -581,8 +580,8 @@ func (backendScopedAuthorizer) AuthorizeWithJWTClaims(
 }
 
 // TestCompositeNameShadowing_DeniedComposite pins the trade-off of shadowing by
-// configuration rather than per caller: a served composite hides the backend
-// tool of the same name for every caller, so a caller that admission refuses
+// configuration rather than per caller: a configured composite hides the
+// backend tool of the same name for every caller, so a caller that admission refuses
 // the composite gets neither under that name. The call is refused and never
 // reaches the backend tool.
 func TestCompositeNameShadowing_DeniedComposite(t *testing.T) {

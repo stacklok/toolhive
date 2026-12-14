@@ -186,8 +186,10 @@ func TestCallTool_CompositeNotAccessible(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 
+	// A configured composite that cannot run now is unavailable, not unknown.
 	_, err = c.CallTool(context.Background(), nil, "wf", nil, nil)
-	assert.ErrorIs(t, err, vmcp.ErrNotFound)
+	assert.ErrorIs(t, err, vmcp.ErrBackendUnavailable)
+	assert.NotErrorIs(t, err, vmcp.ErrNotFound)
 }
 
 // TestStepAnnotationResolver_DottedNameResolution (Q5) verifies that a
@@ -482,8 +484,8 @@ func TestCompositeShadowsBackendTool_AdvertisedEqualsExecuted(t *testing.T) {
 
 // TestCompositeNameShadowing covers a backend tool named like a composite. A
 // served composite hides the backend tool and the other composites stay; a
-// composite can wrap the backend tool it hides; a withheld composite hides
-// nothing.
+// composite can wrap the backend tool it hides; a withheld composite still
+// hides it, so the name is not listed at all.
 func TestCompositeNameShadowing(t *testing.T) {
 	t.Parallel()
 
@@ -516,12 +518,12 @@ func TestCompositeNameShadowing(t *testing.T) {
 			wantTools: []string{"shared@"},
 		},
 		{
-			name: "withheld composite leaves the backend tool listed",
+			name: "withheld composite still hides the backend tool",
 			defs: map[string]*composer.WorkflowDefinition{
 				"shared": {Name: "shared", Steps: stepOn("missing.tool")},
 			},
-			advertise: []vmcp.Tool{{Name: "shared", BackendID: "be1"}},
-			wantTools: []string{"shared@be1"},
+			advertise: []vmcp.Tool{{Name: "shared", BackendID: "be1"}, {Name: "be1.echo", BackendID: "be1"}},
+			wantTools: []string{"be1.echo@be1"},
 		},
 	}
 	for _, tt := range tests {
@@ -558,7 +560,7 @@ func TestCompositeNameShadowing(t *testing.T) {
 // TestCompositeAnnotationContradiction_AdvertisedEqualsExecuted is the parity
 // guard for annotation drop: a composite whose explicit annotations contradict
 // the derived floor is omitted from ListTools and must also be uncallable via
-// CallTool (ErrNotFound). No backend CallTool expectation is set — if the
+// CallTool (ErrBackendUnavailable: it is configured but cannot run). No backend CallTool expectation is set — if the
 // composite incorrectly remains executable, CallTool would hit the composer and
 // invoke the backend, failing the mock.
 func TestCompositeAnnotationContradiction_AdvertisedEqualsExecuted(t *testing.T) {
@@ -599,54 +601,74 @@ func TestCompositeAnnotationContradiction_AdvertisedEqualsExecuted(t *testing.T)
 	// No m.client.EXPECT().CallTool — a regression that executes the workflow
 	// would call the backend and fail the mock controller.
 	_, err = c.CallTool(context.Background(), nil, "wf", nil, nil)
-	assert.ErrorIs(t, err, vmcp.ErrNotFound,
+	assert.ErrorIs(t, err, vmcp.ErrBackendUnavailable,
 		"contradicting composite must be uncallable; advertised equals executed")
 }
 
-// TestCompositeNameConflict_WithOptimisticAnnotations_RoutesToBackend covers a
-// composite named like a backend tool whose optimistic annotations
-// (readOnlyHint:true) contradict its derived floor. The annotation guardrail
-// withholds it, and a withheld composite hides nothing: ListTools keeps the
-// backend tool and CallTool routes the name to the backend, never to the
-// withheld workflow.
-func TestCompositeNameConflict_WithOptimisticAnnotations_RoutesToBackend(t *testing.T) {
+// TestCompositeNameConflict_WithheldComposite_NeverRunsBackendTool covers a
+// composite named like a backend tool that is withheld in the current view:
+// by the annotation guardrail, or because a step's backend left the healthy
+// view. The name still belongs to the composite: ListTools lists neither tool,
+// and CallTool answers ErrBackendUnavailable without calling the backend tool
+// with the composite's arguments.
+func TestCompositeNameConflict_WithheldComposite_NeverRunsBackendTool(t *testing.T) {
 	t.Parallel()
-	cfg, m := baseConfig(t)
-	cfg.WorkflowDefs = map[string]*composer.WorkflowDefinition{
-		"be1.echo": {
-			Name:        "be1.echo",
-			Annotations: &config.ToolAnnotationsOverride{ReadOnlyHint: boolPtr(true)},
-			Steps:       []composer.WorkflowStep{{ID: "s1", Type: composer.StepTypeTool, Tool: "be1.echo"}},
-		},
-	}
 
 	beTarget := backendTarget()
-	agg := &aggregator.AggregatedCapabilities{
-		Tools: []vmcp.Tool{{Name: "be1.echo", BackendID: testBackendID}},
-		RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
-			"be1.echo": beTarget,
-		}},
+	tests := []struct {
+		name string
+		def  *composer.WorkflowDefinition
+	}{
+		{
+			name: "annotation contradiction",
+			def: &composer.WorkflowDefinition{
+				Name:        "be1.echo",
+				Annotations: &config.ToolAnnotationsOverride{ReadOnlyHint: boolPtr(true)},
+				Steps:       []composer.WorkflowStep{{ID: "s1", Type: composer.StepTypeTool, Tool: "be1.echo"}},
+			},
+		},
+		{
+			name: "step backend not in the healthy view",
+			def: &composer.WorkflowDefinition{
+				Name: "be1.echo",
+				Steps: []composer.WorkflowStep{
+					{ID: "s1", Type: composer.StepTypeTool, Tool: "be1.echo"},
+					{ID: "s2", Type: composer.StepTypeTool, Tool: "slack.notify", DependsOn: []string{"s1"}},
+				},
+			},
+		},
 	}
-	// Two aggregations: one for ListTools, one for CallTool.
-	m.reg.EXPECT().List(gomock.Any()).Return(nil).Times(2)
-	m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(agg, nil).Times(2)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, m := baseConfig(t)
+			cfg.WorkflowDefs = map[string]*composer.WorkflowDefinition{"be1.echo": tt.def}
 
-	c, err := New(cfg)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = c.Close() })
+			agg := &aggregator.AggregatedCapabilities{
+				Tools: []vmcp.Tool{{Name: "be1.echo", BackendID: testBackendID}},
+				RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
+					"be1.echo": beTarget,
+				}},
+			}
+			// Two aggregations: one for ListTools, one for CallTool.
+			m.reg.EXPECT().List(gomock.Any()).Return(nil).Times(2)
+			m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(agg, nil).Times(2)
+			m.client.EXPECT().
+				CallTool(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Times(0)
 
-	tools, err := c.ListTools(context.Background(), nil)
-	require.NoError(t, err)
-	require.Len(t, tools, 1)
-	assert.Equal(t, "be1.echo", tools[0].Name)
-	assert.Equal(t, testBackendID, tools[0].BackendID)
+			c, err := New(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = c.Close() })
 
-	want := &vmcp.ToolCallResult{StructuredContent: map[string]any{"from": "backend"}}
-	m.client.EXPECT().CallTool(gomock.Any(), beTarget, "be1.echo", gomock.Any(), gomock.Any(), gomock.Any()).Return(want, nil)
+			tools, err := c.ListTools(context.Background(), nil)
+			require.NoError(t, err)
+			assert.Empty(t, tools, "the withheld composite still hides the backend tool")
 
-	got, err := c.CallTool(context.Background(), nil, "be1.echo", nil, nil)
-	require.NoError(t, err)
-	assert.Equal(t, want, got, "conflicting composite with optimistic annotations must route to the backend")
+			_, err = c.CallTool(context.Background(), nil, "be1.echo", map[string]any{"x": 1}, nil)
+			require.ErrorIs(t, err, vmcp.ErrBackendUnavailable)
+		})
+	}
 }
 
 // TestComplete_RoutesPromptRef verifies a ref/prompt completion resolves the

@@ -153,7 +153,8 @@ func TestReservedSignInName_NeverRouted(t *testing.T) {
 }
 
 // TestCompositeStepOnSignInTool: a composite whose step names a sign-in tool is
-// not accessible, because the sign-in tool is not in the routing table.
+// not accessible, because the sign-in tool is not in the routing table. A call
+// to it is answered as unavailable.
 func TestCompositeStepOnSignInTool(t *testing.T) {
 	t.Parallel()
 
@@ -174,5 +175,5 @@ func TestCompositeStepOnSignInTool(t *testing.T) {
 	assert.Equal(t, []string{"x_sign_in"}, toolNames(tools), "the sign-in tool is listed, the workflow is not")
 
 	_, err = c.CallTool(context.Background(), nil, "wf", nil, nil)
-	require.ErrorIs(t, err, vmcp.ErrNotFound)
+	require.ErrorIs(t, err, vmcp.ErrBackendUnavailable)
 }

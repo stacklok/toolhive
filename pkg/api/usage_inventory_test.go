@@ -91,7 +91,7 @@ func TestDisabledInConfigFile(t *testing.T) {
 		{name: "missing file sets no opt-out", want: false},
 		{name: "opted out", content: ptr("disable_usage_metrics: true\n"), want: true},
 		{name: "not opted out", content: ptr("registry_url: \"\"\n"), want: false},
-		{name: "unparseable file counts as opted out", content: ptr("disable_usage_metrics: [\n"), want: true},
+		{name: "unparsable file counts as opted out", content: ptr("disable_usage_metrics: [\n"), want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -96,6 +96,8 @@ const (
 	CopilotCli ClientApp = "copilot-cli"
 	// Qoder represents the Qoder IDE.
 	Qoder ClientApp = "qoder"
+	// Kilo represents the Kilo Desktop App/ CLI/ Extension for IDE.
+	Kilo ClientApp = "kilo"
 	// Pi represents the Pi coding agent.
 	Pi ClientApp = "pi"
 )
@@ -791,6 +793,28 @@ var supportedClientIntegrations = []clientAppConfig{
 			PlatformLinux:  {".config"},
 			PlatformDarwin: {".config"},
 		},
+	},
+	{
+		ClientType:           Kilo,
+		Description:          "Kilo",
+		SettingsFile:         "kilo.jsonc",
+		MCPServersPathPrefix: "/mcp",
+		RelPath:              []string{".config", "kilo"},
+		Extension:            JSON,
+		SupportedTransportTypesMap: map[types.TransportType]string{
+			types.TransportTypeStdio:          "remote", // Kilo only accepts "local" or "remote"; ToolHive writes URL-based => remote
+			types.TransportTypeSSE:            "remote",
+			types.TransportTypeStreamableHTTP: "remote",
+		},
+		IsTransportTypeFieldSupported: true,
+		MCPServersUrlLabelMap: map[types.TransportType]string{
+			types.TransportTypeStdio:          defaultURLFieldName,
+			types.TransportTypeSSE:            defaultURLFieldName,
+			types.TransportTypeStreamableHTTP: defaultURLFieldName,
+		},
+		SupportsSkills:    true,
+		SkillsGlobalPath:  []string{".kilo", skillsDirName},
+		SkillsProjectPath: []string{".kilo", skillsDirName},
 	},
 	{
 		ClientType:           Kiro,

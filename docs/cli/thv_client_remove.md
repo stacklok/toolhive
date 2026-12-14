@@ -29,6 +29,7 @@ Valid clients:
   - factory: Factory.ai Droid CLI
   - gemini-cli: Google Gemini CLI
   - goose: Goose AI agent
+  - kilo: Kilo
   - kimi-cli: Kimi Code CLI
   - kiro: Kiro AI IDE
   - lm-studio: LM Studio application

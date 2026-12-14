@@ -1743,6 +1743,7 @@ components:
       - factory
       - copilot-cli
       - qoder
+      - kilo
       - pi
       type: string
       x-enum-varnames:
@@ -1771,6 +1772,7 @@ components:
       - Factory
       - CopilotCli
       - Qoder
+      - Kilo
       - Pi
     github_com_stacklok_toolhive_pkg_client.ClientAppStatus:
       properties:

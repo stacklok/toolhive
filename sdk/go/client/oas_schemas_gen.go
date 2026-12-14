@@ -3630,6 +3630,7 @@ const (
 	ClientClientAppFactory           ClientClientApp = "factory"
 	ClientClientAppCopilotCli        ClientClientApp = "copilot-cli"
 	ClientClientAppQoder             ClientClientApp = "qoder"
+	ClientClientAppKilo              ClientClientApp = "kilo"
 	ClientClientAppPi                ClientClientApp = "pi"
 )
 
@@ -3661,6 +3662,7 @@ func (ClientClientApp) AllValues() []ClientClientApp {
 		ClientClientAppFactory,
 		ClientClientAppCopilotCli,
 		ClientClientAppQoder,
+		ClientClientAppKilo,
 		ClientClientAppPi,
 	}
 }
@@ -3717,6 +3719,8 @@ func (s ClientClientApp) MarshalText() ([]byte, error) {
 	case ClientClientAppCopilotCli:
 		return []byte(s), nil
 	case ClientClientAppQoder:
+		return []byte(s), nil
+	case ClientClientAppKilo:
 		return []byte(s), nil
 	case ClientClientAppPi:
 		return []byte(s), nil
@@ -3802,6 +3806,9 @@ func (s *ClientClientApp) UnmarshalText(data []byte) error {
 		return nil
 	case ClientClientAppQoder:
 		*s = ClientClientAppQoder
+		return nil
+	case ClientClientAppKilo:
+		*s = ClientClientAppKilo
 		return nil
 	case ClientClientAppPi:
 		*s = ClientClientAppPi

@@ -716,6 +716,20 @@ func TestRefTarget(t *testing.T) {
 	}
 }
 
+func TestCheckReferences_RootUnopenable(t *testing.T) {
+	t.Parallel()
+
+	// When the containment root cannot be opened, the checks are skipped with
+	// one warning that names the cause, instead of a ref-unresolved warning
+	// for every link.
+	dir := filepath.Join(t.TempDir(), "missing")
+	findings := newRefChecker(dir, dir, true, nil).checkReferences([]byte("[a](a.md)\n[b](b.md)\n"), 5)
+	require.Len(t, findings, 1)
+	assert.Equal(t, RuleRefFindingsTruncated, findings[0].Rule)
+	assert.Equal(t, SeverityWarning, findings[0].Severity)
+	assert.Contains(t, findings[0].Message, "cannot open the skill directory")
+}
+
 func TestScriptInterpreter(t *testing.T) {
 	t.Parallel()
 
@@ -764,10 +778,6 @@ func TestScriptInterpreter(t *testing.T) {
 			assert.Equal(t, tt.interp, interp)
 		})
 	}
-
-	// Without a root (it could not be opened), nothing is a script.
-	_, ok := scriptInterpreter(nil, "a.py")
-	assert.False(t, ok)
 }
 
 func TestRefPositionFallbacks(t *testing.T) {

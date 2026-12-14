@@ -70,7 +70,8 @@ type refChecker struct {
 	md       parser.Parser
 	// rootFS confines the stat and read of skill files (link targets, scanned
 	// markdown, scripts checked for direct execution) to root, so that a
-	// symlinked directory inside the tree cannot lead them outside it.
+	// symlinked directory inside the tree cannot lead them outside it. It is
+	// open for the whole checkReferences run; no check runs without it.
 	rootFS *os.Root
 
 	visited  map[string]bool
@@ -103,10 +104,16 @@ func newRefChecker(skillDir, root string, checkExec bool, embedded map[string]bo
 // checkReferences runs the reference checks starting from SKILL.md, whose
 // body starts on line bodyLine, and returns the findings.
 func (c *refChecker) checkReferences(body []byte, bodyLine int) []Finding {
-	if rootFS, err := os.OpenRoot(c.root); err == nil {
-		c.rootFS = rootFS
-		defer func() { _ = c.rootFS.Close() }() // read-only; a close error changes nothing
+	rootFS, err := os.OpenRoot(c.root)
+	if err != nil {
+		// Without the root, no path can be checked safely. Say so once rather
+		// than report every link as missing.
+		c.truncate("root", fmt.Sprintf("reference checks skipped: cannot open the %s directory: %v",
+			c.rootLabel, err))
+		return c.findings
 	}
+	c.rootFS = rootFS
+	defer func() { _ = c.rootFS.Close() }() // read-only; a close error changes nothing
 	skillMD := filepath.Join(c.skillDir, SkillMDFile)
 	c.visited[skillMD] = true
 	c.scan(skillMD, body, bodyLine)
@@ -226,11 +233,10 @@ func (c *refChecker) readFile(p string) ([]byte, error) {
 	return c.rootFS.ReadFile(rel)
 }
 
-// rootRel returns p relative to root, or an error when p is outside root or
-// root could not be opened.
+// rootRel returns p relative to root, or an error when p is outside root.
 func (c *refChecker) rootRel(p string) (string, error) {
 	rel, ok := relWithin(c.root, p)
-	if !ok || c.rootFS == nil {
+	if !ok {
 		return "", fs.ErrNotExist
 	}
 	return rel, nil
@@ -482,9 +488,6 @@ func refTarget(raw string, isLink bool) (string, bool) {
 // has no extension. It also returns the interpreter to suggest, or "" if
 // unknown. A path that leaves root, also through a symlink, is not a script.
 func scriptInterpreter(root *os.Root, name string) (string, bool) {
-	if root == nil {
-		return "", false
-	}
 	info, err := root.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", false

@@ -23,8 +23,7 @@ const MaxFrontmatterSize = 64 * 1024 // 64KB
 // of the frontmatter with its YAML aliases expanded. Frontmatter without
 // aliases weighs about its own size, so this leaves room for anchors while
 // stopping a 64KB document of aliases to one large anchored value from
-// decoding into hundreds of megabytes, which the yaml decoder can then copy
-// into an error message.
+// decoding into hundreds of megabytes.
 const maxFrontmatterExpandedSize = 4 * MaxFrontmatterSize
 
 // MaxDependencies is the maximum number of dependencies allowed per skill.

@@ -62,7 +62,7 @@ require (
 	github.com/prometheus/common v0.74.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/shirou/gopsutil/v4 v4.26.11
-	github.com/sigstore/protobuf-specs v0.5.3-0.20261203203448-755809c7f712
+	github.com/sigstore/protobuf-specs v0.5.3-0.20261214072624-7b8eb99c5bab
 	github.com/sigstore/sigstore v1.11.4
 	github.com/sigstore/sigstore-go v1.4.1
 	github.com/spf13/cobra v1.10.2
@@ -73,8 +73,8 @@ require (
 	github.com/stacklok/toolhive-core v0.0.65
 	github.com/stacklok/toolhive-core/redisconn v0.0.65
 	github.com/stretchr/testify v1.12.1
-	github.com/swaggo/swag/v2 v2.0.0-rc5
-	github.com/tailscale/hujson v0.0.0-20261128205455-cb690bbf4833
+	github.com/swaggo/swag/v2 v2.0.0-rc6
+	github.com/tailscale/hujson v0.0.0-20261208193648-91791f591629
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/tidwall/gjson v1.20.7
 	github.com/xeipuuv/gojsonreference v0.0.0-20180127040603-bd5ef7bd5415
@@ -95,7 +95,7 @@ require (
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.ngrok.com/ngrok/v2 v2.6.0
 	golang.org/x/crypto v0.60.0
-	golang.org/x/exp/jsonrpc2 v0.0.0-20261206190424-7640f1e0f9bf
+	golang.org/x/exp/jsonrpc2 v0.0.0-20261214193729-c46b427933ef
 	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.64.0
 	golang.org/x/oauth2 v0.38.0
@@ -108,7 +108,7 @@ require (
 	k8s.io/apiextensions-apiserver v0.37.3
 	k8s.io/apimachinery v0.37.3
 	k8s.io/client-go v0.37.3
-	k8s.io/utils v0.0.0-20261203222508-229abab9d2c4
+	k8s.io/utils v0.0.0-20261209134722-0fdc4ec4e9cd
 	modernc.org/sqlite v1.63.0
 	oras.land/oras-go/v2 v2.7.0
 	sigs.k8s.io/controller-runtime v0.25.3
@@ -331,7 +331,7 @@ require (
 	go.yaml.in/yaml/v2 v2.4.5 // indirect
 	golang.ngrok.com/muxado/v2 v2.0.1 // indirect
 	golang.org/x/exp v0.0.0-20261206190424-7640f1e0f9bf // indirect
-	golang.org/x/exp/event v0.0.0-20261113113407-e3970619a1a4 // indirect
+	golang.org/x/exp/event v0.0.0-20261206190424-7640f1e0f9bf // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/tools v0.53.1-0.20261126161324-9b1bd87ef490 // indirect
 	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect

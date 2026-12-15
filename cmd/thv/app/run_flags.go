@@ -320,7 +320,9 @@ func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
 			"servers that write anywhere else outside their mounted volumes will fail.")
 	cmd.Flags().BoolVar(&config.AllowDockerGateway, "allow-docker-gateway", false,
 		"Allow outbound connections to Docker/Podman host addresses (all daemon bridge gateways, runtime host-alias IPs, "+
-			"host.docker.internal, gateway.docker.internal, and host.containers.internal). Only applies when --isolate-network is set. "+
+			"host.docker.internal, gateway.docker.internal, and host.containers.internal), and stop refusing the host's own "+
+			"interface addresses, which the permission profile then decides about. "+
+			"Only applies when --isolate-network is set. "+
 			"Addresses are snapshotted at deployment; redeploy after runtime network changes. "+
 			"These are blocked by default even when insecure_allow_all is enabled. "+
 			"Gateway access is port-independent: it ignores the permission profile's allowed ports, so once enabled the "+

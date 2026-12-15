@@ -42,6 +42,7 @@ import (
 	thvjson "github.com/stacklok/toolhive/pkg/json"
 	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/workloads"
 )
@@ -63,6 +64,105 @@ func newTestConverter(t *testing.T, resolver *oidcmocks.MockResolver, options ..
 	converter, err := vmcpconfigconv.NewConverter(resolver, fakeClient, options...)
 	require.NoError(t, err)
 	return converter
+}
+
+func TestEnsureVmcpConfigConfigMap_ScopeAuthorization(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		resource    string
+		header      string
+		noPolicy    bool
+		optimizer   bool
+		wantFailure bool
+	}{
+		{name: "explicit gateway resource", resource: "https://gateway.example.com/mcp"},
+		{name: "operator default resource rejected with policy", wantFailure: true},
+		{name: "blank explicit resource", resource: " \t", wantFailure: true},
+		{name: "explicit internal gateway resource", resource: "http://scope-vmcp.default.svc.cluster.local:8080/mcp"},
+		{name: "legacy default resource without policy", noPolicy: true},
+		{name: "custom header with policy", resource: "https://gateway.example.com/mcp", header: "Cf-Access-Jwt-Assertion", wantFailure: true},
+		{name: "mixed case authorization header", resource: "https://gateway.example.com/mcp", header: "aUtHoRiZaTiOn"},
+		{name: "custom header without policy", noPolicy: true, header: "Cf-Access-Jwt-Assertion"},
+		{name: "invalid resolved gateway resource", resource: "ftp://gateway.example.com", wantFailure: true},
+		{name: "materialized optimizer", resource: "https://gateway.example.com/mcp", optimizer: true, wantFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			server := v1beta1test.NewVirtualMCPServer("scope-vmcp", "default",
+				v1beta1test.WithVMCPGroupRef("test-group"),
+				v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{
+					Type: "oidc",
+					OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
+						Name: "test-oidc", Audience: "gateway", ResourceURL: tc.resource, TokenHeader: tc.header,
+					},
+					ScopeAuthorization: &vmcpconfig.ScopeAuthorizationConfig{
+						ScopeAuthorizationConfig: vmcp.ScopeAuthorizationConfig{
+							Tools: map[string]vmcp.OAuthScopeSet{"backend_write": {"write"}},
+						},
+						ResponseMode: "http",
+					},
+				}),
+			)
+			if tc.noPolicy {
+				server.Spec.IncomingAuth.ScopeAuthorization = nil
+			}
+			server.Generation = 3
+			objects := []client.Object{
+				&mcpv1beta1.MCPGroup{ObjectMeta: metav1.ObjectMeta{Name: "test-group", Namespace: "default"}},
+				&mcpv1beta1.MCPOIDCConfig{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-oidc", Namespace: "default"},
+					Spec: mcpv1beta1.MCPOIDCConfigSpec{
+						Type: mcpv1beta1.MCPOIDCConfigTypeInline,
+						Inline: &mcpv1beta1.InlineOIDCSharedConfig{
+							Issuer: "https://issuer.example.com",
+						},
+					},
+				},
+			}
+			if tc.optimizer {
+				server.Spec.EmbeddingServerRef = &mcpv1beta1.EmbeddingServerRef{Name: "embedding"}
+				server.ApplyDefaults()
+				objects = append(objects, v1beta1test.NewEmbeddingServer("embedding", "default",
+					v1beta1test.WithEmbeddingStatus(mcpv1beta1.EmbeddingServerStatus{
+						URL: "http://embedding.default.svc.cluster.local:8080",
+					})))
+			}
+			scheme := testutil.NewScheme(t)
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+			reconciler := &VirtualMCPServerReconciler{Client: fakeClient, Scheme: scheme}
+			status := virtualmcpserverstatus.NewStatusManager(server)
+			err := reconciler.ensureVmcpConfigConfigMap(ctx, server, nil, nil, status)
+			configMap := &corev1.ConfigMap{}
+			key := types.NamespacedName{Name: vmcpConfigMapName(server.Name), Namespace: server.Namespace}
+			if tc.wantFailure {
+				var specErr *SpecValidationError
+				require.ErrorAs(t, err, &specErr)
+				assert.Contains(t, specErr.Message, "invalid scope authorization configuration")
+				status.UpdateStatus(ctx, &server.Status)
+				assert.Equal(t, mcpv1beta1.VirtualMCPServerPhaseFailed, server.Status.Phase)
+				assert.Equal(t, server.Generation, server.Status.ObservedGeneration)
+				condition := meta.FindStatusCondition(server.Status.Conditions, mcpv1beta1.ConditionTypeAuthConfigured)
+				require.NotNil(t, condition)
+				assert.Equal(t, metav1.ConditionFalse, condition.Status)
+				assert.Equal(t, mcpv1beta1.ConditionReasonAuthInvalid, condition.Reason)
+				assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, key, configMap)))
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, fakeClient.Get(ctx, key, configMap))
+			var config vmcpconfig.Config
+			require.NoError(t, yaml.Unmarshal([]byte(configMap.Data["config.yaml"]), &config))
+			assert.Equal(t, server.Spec.IncomingAuth.ScopeAuthorization, config.IncomingAuth.ScopeAuthorization)
+			if tc.resource != "" {
+				assert.Equal(t, tc.resource, config.IncomingAuth.OIDC.Resource)
+			} else {
+				assert.Contains(t, config.IncomingAuth.OIDC.Resource, "scope-vmcp.default.svc.cluster.local")
+			}
+			assert.NotEmpty(t, configMap.Annotations[checksum.ContentChecksumAnnotation])
+		})
+	}
 }
 
 // TestCreateVmcpConfigFromVirtualMCPServer tests vmcp config generation
@@ -111,6 +211,7 @@ func TestConvertOutgoingAuth(t *testing.T) {
 		expectedSource string
 		hasDefault     bool
 		backendCount   int
+		backendTypes   map[string]string
 	}{
 		{
 			name: "discovered mode",
@@ -146,6 +247,25 @@ func TestConvertOutgoingAuth(t *testing.T) {
 			expectedSource: "discovered",
 			hasDefault:     false,
 			backendCount:   1,
+			// A per-backend "discovered" entry defers to the workload's auth: it
+			// travels as a marker, never as an unauthenticated override.
+			backendTypes: map[string]string{"backend-1": authtypes.StrategyTypeDiscovered},
+		},
+		{
+			name: "per-backend discovered entry in inline mode",
+			outgoingAuth: &mcpv1beta1.OutgoingAuthConfig{
+				Source: "inline",
+				Backends: map[string]mcpv1beta1.BackendAuthConfig{
+					"backend-1": {
+						Type: mcpv1beta1.BackendAuthTypeDiscovered,
+					},
+				},
+			},
+			// The reconciler embeds the workload's strategy in inline mode, so the
+			// converter drops the entry instead of emitting a marker.
+			expectedSource: "inline",
+			hasDefault:     false,
+			backendCount:   0,
 		},
 	}
 
@@ -171,6 +291,10 @@ func TestConvertOutgoingAuth(t *testing.T) {
 			}
 
 			assert.Len(t, config.OutgoingAuth.Backends, tt.backendCount)
+			for name, wantType := range tt.backendTypes {
+				require.Contains(t, config.OutgoingAuth.Backends, name)
+				assert.Equal(t, wantType, config.OutgoingAuth.Backends[name].Type)
+			}
 		})
 	}
 }
@@ -1663,9 +1787,12 @@ func TestConfigMapContent_StaticMode_InlineOverrides(t *testing.T) {
 	assert.Equal(t, "inline", config.OutgoingAuth.Source, "source should be inline")
 	require.NotEmpty(t, config.OutgoingAuth.Backends, "backends should be present in static mode")
 
-	// Verify the inline backend from spec is present
-	_, exists := config.OutgoingAuth.Backends["test-backend"]
-	assert.True(t, exists, "inline backend from spec should be present in ConfigMap")
+	// Verify the inline backend from spec is present. Its "discovered" entry
+	// defers to the workload, which references no auth, so it resolves to
+	// unauthenticated rather than an unrunnable "discovered" strategy.
+	strategy, exists := config.OutgoingAuth.Backends["test-backend"]
+	require.True(t, exists, "inline backend from spec should be present in ConfigMap")
+	assert.Equal(t, authtypes.StrategyTypeUnauthenticated, strategy.Type)
 
 	t.Log("Static mode ConfigMap preserves inline backend overrides from spec")
 }

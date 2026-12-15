@@ -69,6 +69,27 @@ func TestAdmissionParserEnvelopes(t *testing.T) {
 		{name: "overlong_utf8_param_name", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"n\xC1\xA1me\":\"other\"}}", code: -32700},
 		{name: "overlong_utf8_envelope_member", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"m\xC1\xA5thod\":\"tools/call\"}", code: -32700},
 		{name: "invalid_utf8_in_string", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ec\xFFho\"}}", code: -32700},
+		// A params member that a lenient backend decoder still binds to one
+		// the parser reads would reach the backend without being authorized.
+		{name: "params_capitalized_arguments", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","Arguments":{"x":1}}}`, code: -32600},
+		{name: "params_long_s_arguments", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","argumentſ":{"x":1}}}`, code: -32600},
+		{name: "params_dashed_arguments", body: `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"p","argu-ments":{"x":"1"}}}`, code: -32600},
+		{name: "params_NUL_arguments", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments\u0000":{"x":1}}}`, code: -32600},
+		{name: "params_capitalized_name", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"Name":"echo"}}`, code: -32600},
+		{name: "params_dotted_uri", body: `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"URİ":"file:///etc/passwd"}}`, code: -32600},
+		{name: "params_meta_without_underscore", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","meta":{}}}`, code: -32600},
+		{name: "params_ref_capitalized_name", body: `{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","Name":"p"},"argument":{"name":"a","value":""}}}`, code: -32600},
+		{name: "params_ref_dashed_type", body: `{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"ty-pe":"ref/prompt","name":"p"},"argument":{"name":"a","value":""}}}`, code: -32600},
+		{name: "params_dashed_notifications", body: `{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"noti-fications":{"resourceSubscriptions":["file:///secret"]}}}`, code: -32600},
+		{name: "params_dotted_notifications", body: `{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notİfications":{"resourceSubscriptions":["file:///secret"]}}}`, code: -32600},
+		{name: "params_model_preferences_capitalized_name", body: `{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":[],"modelPreferences":{"Name":"m"}}}`, code: -32600},
+		{name: "params_model_hint_capitalized_name", body: `{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":[],"modelPreferences":{"hints":[{"name":"a"},{"NAME":"b"}]}}}`, code: -32600},
+		{name: "params_model_hints_valid", body: `{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":[],"modelPreferences":{"hints":[{"name":"a"}],"costPriority":0.5}}}`, method: "sampling/createMessage", id: int64(1)},
+		{name: "params_clientinfo_capitalized_name", body: `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"Name":"c","version":"1"}}}`, code: -32600},
+		{name: "notification_params_capitalized_request_id", body: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"RequestId":1}}`, code: -32600},
+		{name: "envelope_NUL_method", body: `{"jsonrpc":"2.0","id":1,"method":"ping","method\u0000":"tools/call"}`, code: -32600},
+		{name: "params_extension_member", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{},"task":{"ttl":1}}}`, method: "tools/call", id: int64(1)},
+		{name: "params_argument_names_unaffected", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"Name":"x","meta":1}}}`, method: "tools/call", id: int64(1)},
 		{name: "non_ascii_utf8", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"écho"}}`, method: "tools/call", id: int64(1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,6 +141,8 @@ func TestAdmissionRejectionEchoesIDOnlyForUndecodableParams(t *testing.T) {
 		{"int_id", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","_meta":{"x":1e1000}}}`, json.Number("1")},
 		{"large_int_id", `{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"echo","_meta":{"x":1e1000}}}`, json.Number("9007199254740993")},
 		{"notification", `{"jsonrpc":"2.0","method":"notifications/message","params":{"x":1e1000}}`, nil},
+		{"params_member_alias", `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","Arguments":{}}}`, json.Number("7")},
+		{"envelope_member_alias", `{"jsonrpc":"2.0","id":1,"_id":2,"method":"tools/call","params":{"x":1e1000}}`, nil},
 		{"duplicate_id", `{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/call","params":{"x":1e1000}}`, nil},
 		{"casefold_method", `{"jsonrpc":"2.0","id":1,"Method":"tools/call","method":"tools/call","params":{"x":1e1000}}`, nil},
 		{"bad_jsonrpc", `{"jsonrpc":"1.0","id":1,"method":"tools/call","params":{"x":1e1000}}`, nil},
@@ -209,6 +232,7 @@ func TestAdmissionDecodeMessageLogs(t *testing.T) {
 		{"invalid_request", `{"jsonrpc":"2.0","id":"id-marker","method":"body-marker","result":{}}`, "invalid_request"},
 		{"invalid_error", `{"jsonrpc":"2.0","id":"id-marker","error":{"code":null,"message":"error-marker"}}`, "invalid_request"},
 		{"undecodable_params", `{"jsonrpc":"2.0","id":"id-marker","method":"body-marker","params":{"x":1e1000}}`, "undecodable_params"},
+		{"ambiguous_params", `{"jsonrpc":"2.0","id":"id-marker","method":"body-marker","params":{"Arguments":{}}}`, "ambiguous_params"},
 		{"valid_request", `{"jsonrpc":"2.0","id":"id-marker","method":"body-marker"}`, ""},
 		{"valid_error_without_id", `{"jsonrpc":"2.0","error":{"code":-32603,"message":"error-marker"}}`, ""},
 	} {
@@ -431,6 +455,42 @@ func TestAdmissionDecodeMessageExactIDs(t *testing.T) {
 						assert.Equal(t, tc.want, response.ID.Raw())
 					}
 				})
+			}
+		})
+	}
+}
+
+// Messages from the backend are read with the case-only envelope check and
+// without the params alias check, which apply to client messages only: a
+// backend notification or response that spells a member nobody reads oddly
+// still decodes and validates, while a client sending its envelope or params
+// is refused. Members of an error object get the case-only check either way.
+func TestBackendMessagesSkipClientAliasChecks(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, body    string
+		response      bool
+		clientAllowed bool
+	}{
+		{name: "notification with meta in params",
+			body: `{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"x","meta":{}}}`},
+		{name: "response with a top-level _id", body: `{"jsonrpc":"2.0","id":1,"_id":2,"result":{}}`, response: true},
+		{name: "error with _data", body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"m","_data":1}}`,
+			response: true, clientAllowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			msg, err := decodeMessage([]byte(tc.body))
+			require.NoError(t, err)
+			require.NotNil(t, msg)
+			if tc.response {
+				require.NoError(t, ValidateResponse([]byte(tc.body)))
+			}
+			_, err = DecodeMessage([]byte(tc.body))
+			if tc.clientAllowed {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err, "a client sending it is refused")
 			}
 		})
 	}

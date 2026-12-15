@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
 var (
@@ -96,3 +99,42 @@ func GenerateUniqueOBOSecretEnvVarName(configName string) string {
 // header-name normalizer) moved to pkg/vmcp/headerforward/wirefmt so the
 // runtime can consume them without inverting Go layering. Operator code
 // imports them from there.
+
+// SetUniqueSecretEnvNames points each secret-bearing field of a vMCP outgoing
+// auth strategy at the env var name the VirtualMCPServer Deployment mounts that
+// secret under. The names incorporate the ExternalAuthConfig name so several
+// configs of one type never collide. Both the reconciler and the vmcp config
+// converter call it, so a strategy written to the ConfigMap always names an env
+// var the Deployment actually mounts.
+func SetUniqueSecretEnvNames(
+	strategy *authtypes.BackendAuthStrategy,
+	externalAuthConfig *mcpv1beta1.MCPExternalAuthConfig,
+) {
+	if strategy == nil || externalAuthConfig == nil {
+		return
+	}
+	spec := externalAuthConfig.Spec
+	if strategy.TokenExchange != nil && spec.TokenExchange != nil && spec.TokenExchange.ClientSecretRef != nil {
+		strategy.TokenExchange.ClientSecretEnv = GenerateUniqueTokenExchangeEnvVarName(externalAuthConfig.Name)
+	}
+	if strategy.HeaderInjection != nil && spec.HeaderInjection != nil && spec.HeaderInjection.ValueSecretRef != nil {
+		strategy.HeaderInjection.HeaderValueEnv = GenerateUniqueHeaderInjectionEnvVarName(externalAuthConfig.Name)
+	}
+	if strategy.OBO != nil && spec.OBO != nil && spec.OBO.ClientSecretRef != nil {
+		strategy.OBO.ClientSecretEnv = GenerateUniqueOBOSecretEnvVarName(externalAuthConfig.Name)
+	}
+	if strategy.XAA != nil && spec.XAA != nil {
+		setXAASecretEnvNames(strategy.XAA, spec.XAA, externalAuthConfig.Name)
+	}
+}
+
+// setXAASecretEnvNames is the xaa part of SetUniqueSecretEnvNames: XAA carries
+// two independent client secrets, each mounted under its own env var.
+func setXAASecretEnvNames(xaa *authtypes.XAAConfig, spec *mcpv1beta1.XAASpec, configName string) {
+	if spec.IDPClientSecretRef != nil {
+		xaa.IDPClientSecretEnv = GenerateUniqueXAAIDPSecretEnvVarName(configName)
+	}
+	if spec.TargetClientSecretRef != nil {
+		xaa.TargetClientSecretEnv = GenerateUniqueXAATargetSecretEnvVarName(configName)
+	}
+}

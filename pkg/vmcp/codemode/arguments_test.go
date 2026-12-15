@@ -118,6 +118,11 @@ func TestCallTool_NormalizesToolArguments(t *testing.T) {
 			wantErr: errAmbiguousArgumentNames.Error(),
 		},
 		{
+			name:    "member name with a NUL",
+			script:  `return echo(value="x", opts={"path\x00": "/b"})`,
+			wantErr: errAmbiguousArgumentNames.Error(),
+		},
+		{
 			name:    "number with no JSON form",
 			script:  `return echo(value="x", amount=float("nan"))`,
 			wantErr: "NaN",

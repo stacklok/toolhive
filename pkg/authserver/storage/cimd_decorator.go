@@ -701,7 +701,7 @@ func buildFositeClient(p fositeClientParams) fosite.Client {
 
 	defaultClient := &fosite.DefaultClient{
 		ID:            p.doc.ClientID,
-		RedirectURIs:  p.doc.RedirectURIs,
+		RedirectURIs:  slices.Clone(p.doc.RedirectURIs),
 		GrantTypes:    p.grantTypes,
 		ResponseTypes: p.responseTypes,
 		Scopes:        scopes,

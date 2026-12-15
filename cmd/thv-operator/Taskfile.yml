@@ -225,7 +225,9 @@ tasks:
     cmds:
       # Pinned to the release-0.22 head; branch queries for this nested module can fail on the Go proxy.
       - go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.0.0-20260125163108-a19ec76a3c5d
-      - go install github.com/onsi/ginkgo/v2/ginkgo@latest
+      # Install the Ginkgo CLI at the version go.mod pins: a CLI that differs
+      # from the library can hang parallel runs without output (v2.37.0 did).
+      - go install github.com/onsi/ginkgo/v2/ginkgo
       # Run tests in parallel using ginkgo -p flag (uses number of CPU cores by default)
       - KUBEBUILDER_ASSETS="$($(go env GOPATH)/bin/setup-envtest use 1.31.0 -p path)" $(go env GOPATH)/bin/ginkgo --succinct -v -p ./cmd/thv-operator/test-integration/...
 
@@ -281,7 +283,7 @@ tasks:
     cmds:
       - task: build-load-spiffe-e2e-client-image
       - echo "Running Ginkgo E2E tests..."
-      - go install github.com/onsi/ginkgo/v2/ginkgo@latest
+      - go install github.com/onsi/ginkgo/v2/ginkgo # version from go.mod, see operator-test-integration
       # The last --label-filter wins, so a GINKGO_ARGS filter replaces this
       # exclusion: write it as e.g. --label-filter='mcpserver && !entra-live'.
       - |
@@ -317,7 +319,7 @@ tasks:
             exit 1
           fi
         silent: true
-      - go install github.com/onsi/ginkgo/v2/ginkgo@latest
+      - go install github.com/onsi/ginkgo/v2/ginkgo # version from go.mod, see operator-test-integration
       - |
         KUBECONFIG="{{.ROOT_DIR}}/kconfig.yaml" $(go env GOPATH)/bin/ginkgo -v \
           --procs=1 \

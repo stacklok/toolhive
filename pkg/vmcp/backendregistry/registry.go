@@ -55,8 +55,8 @@ func WithRESTConfig(cfg *rest.Config) Option {
 
 // WithOutgoingAuth supplies the vMCP config-level outgoing auth configuration.
 // The watcher applies it to every reconciled backend with the same precedence
-// startup discovery uses (discovered CR-side auth first, then backends[<name>],
-// then Default). The default (no option) is nil: reconciled backends keep only
+// startup discovery uses (backends[<name>] first, then discovered CR-side auth,
+// then Default; see config.OutgoingAuthConfig.ApplyToBackend). The default (no option) is nil: reconciled backends keep only
 // the auth discovered from their own resource references.
 func WithOutgoingAuth(authConfig *config.OutgoingAuthConfig) Option {
 	return func(o *options) {

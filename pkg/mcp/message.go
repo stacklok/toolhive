@@ -36,23 +36,53 @@ func DecodeMessage(body []byte) (jsonrpc2.Message, error) {
 }
 
 func decodeMessageWithParams(body []byte) (jsonrpc2.Message, map[string]any, error) {
-	msg, params, err := decodeMessageWithoutWarning(body)
+	msg, params, err := decodeClientMessage(body)
 	if err != nil {
 		slog.Warn("rejected invalid MCP JSON-RPC message", "reason", messageRejectionReason(err))
 	}
 	return msg, params, err
 }
 
-// decodeMessage is DecodeMessage without the warning, for a caller that reads
-// a message rather than rejects it: the tool filter reads the id of the
-// request the backend answers, and of an event it withholds for what its
-// result holds (see requestID and withheldEventID).
+// decodeClientMessage is decodeMessageWithoutWarning with the checks that
+// apply only to what a client sends: an envelope or params member that a
+// lenient backend decoder may read as one ToolHive reads by its exact name
+// (see MemberNameAliases and paramsMemberAlias). Messages from the backend
+// are read with the case-only envelope check, so that a backend notification
+// or response that spells an unread member oddly is not refused.
+func decodeClientMessage(body []byte) (jsonrpc2.Message, map[string]any, error) {
+	msg, params, err := decodeMessageParts(body, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	if request, ok := msg.(*jsonrpc2.Request); ok && paramsMemberAlias(params) {
+		return nil, nil, newAmbiguousParams(request.ID)
+	}
+	return msg, params, nil
+}
+
+// decodeMessage is DecodeMessage without the warning and without the
+// client-only alias checks that DecodeMessage runs (see decodeClientMessage),
+// for a caller that reads a message from the backend rather than rejects it:
+// the tool filter reads the id of the request the backend answers, and of an
+// event it withholds for what its result holds (see requestID and
+// withheldEventID).
 func decodeMessage(body []byte) (jsonrpc2.Message, error) {
 	msg, _, err := decodeMessageWithoutWarning(body)
 	return msg, err
 }
 
 func decodeMessageWithoutWarning(body []byte) (jsonrpc2.Message, map[string]any, error) {
+	return decodeMessageParts(body, false)
+}
+
+// envelopeMembers are the JSON-RPC envelope members.
+var envelopeMembers = []string{"jsonrpc", "id", "method", "params", "result", "error"}
+
+// decodeMessageParts decodes body. With strictEnvelope, it refuses an envelope
+// member that aliases a JSON-RPC member (see MemberNameAliases) rather than
+// only one in another letter case, before params are decoded, so that such a
+// message is refused as a whole and its id is not echoed.
+func decodeMessageParts(body []byte, strictEnvelope bool) (jsonrpc2.Message, map[string]any, error) {
 	body = bytes.Trim(bytes.TrimPrefix(body, UTF8BOM), " \t\r\n")
 	// json.Valid accepts ill-formed UTF-8, which every decode below reads as
 	// U+FFFD while the original bytes are forwarded. A backend whose parser
@@ -64,9 +94,13 @@ func decodeMessageWithoutWarning(body []byte) (jsonrpc2.Message, map[string]any,
 	if IsBatchRequest(body) {
 		return nil, nil, &BatchUnsupportedError{}
 	}
+	envelopeCheck := reservedMemberCaseVariant
+	if strictEnvelope {
+		envelopeCheck = reservedMemberAlias
+	}
 	var envelope map[string]json.RawMessage
 	if body[0] != '{' || json.Unmarshal(body, &envelope) != nil ||
-		HasAmbiguousJSONMembers(body) || reservedMemberAlias(envelope, "jsonrpc", "id", "method", "params", "result", "error") {
+		HasAmbiguousJSONMembers(body) || envelopeCheck(envelope, envelopeMembers...) {
 		return nil, nil, ambiguousRequest
 	}
 	if !validMessageEnvelope(envelope) {
@@ -120,24 +154,40 @@ func messageRejectionReason(err error) string {
 	case errors.As(err, &batch):
 		return "batch"
 	case errors.As(err, &undecodable):
-		return "undecodable_params"
+		return undecodable.reason
 	default:
 		return "invalid_request"
 	}
 }
 
 // undecodableParamsError rejects a request whose envelope is otherwise valid
-// but whose params do not decode. Only then is the request ID unambiguous, so
+// but whose params do not decode, or do not decode unambiguously (see
+// paramsMemberAlias). Only then is the request ID unambiguous, so
 // it is carried to let the client correlate the error. Error is fixed so no
-// request content is reflected.
-type undecodableParamsError struct{ id any }
+// request content is reflected. reason is the logged rejection reason.
+type undecodableParamsError struct {
+	id     any
+	reason string
+}
 
-// newUndecodableParams carries id only when it is valid (a notification has none).
+// newUndecodableParams rejects params that do not decode. It carries id only
+// when it is valid (a notification has none).
 func newUndecodableParams(id jsonrpc2.ID) *undecodableParamsError {
+	return newParamsError(id, "undecodable_params")
+}
+
+// newAmbiguousParams rejects params that decode but have a member that
+// aliases one the parser reads (see paramsMemberAlias), with the same wire
+// error as newUndecodableParams.
+func newAmbiguousParams(id jsonrpc2.ID) *undecodableParamsError {
+	return newParamsError(id, "ambiguous_params")
+}
+
+func newParamsError(id jsonrpc2.ID, reason string) *undecodableParamsError {
 	if !id.IsValid() {
-		return &undecodableParamsError{}
+		return &undecodableParamsError{reason: reason}
 	}
-	return &undecodableParamsError{id: id.Raw()}
+	return &undecodableParamsError{id: id.Raw(), reason: reason}
 }
 
 func (*undecodableParamsError) Error() string { return "Invalid Request" }
@@ -222,7 +272,7 @@ func validResponseEnvelope(envelope map[string]json.RawMessage) bool {
 
 func validMessageError(raw json.RawMessage) bool {
 	var fields map[string]json.RawMessage
-	if raw[0] != '{' || json.Unmarshal(raw, &fields) != nil || reservedMemberAlias(fields, "code", "message", "data") {
+	if raw[0] != '{' || json.Unmarshal(raw, &fields) != nil || reservedMemberCaseVariant(fields, "code", "message", "data") {
 		return false
 	}
 	var code int64
@@ -231,12 +281,55 @@ func validMessageError(raw json.RawMessage) bool {
 		fields["message"] != nil && string(fields["message"]) != "null" && json.Unmarshal(fields["message"], &message) == nil
 }
 
-func reservedMemberAlias(fields map[string]json.RawMessage, reserved ...string) bool {
+// reservedMemberCaseVariant reports whether fields has a member that matches
+// one of reserved only when letter case is ignored, which a case-insensitive
+// decoder would read as that member. It is the check applied to every
+// message, including what the backend sends; reservedMemberAlias is the
+// stricter one applied to client requests.
+func reservedMemberCaseVariant(fields map[string]json.RawMessage, reserved ...string) bool {
 	for key := range fields {
 		for _, name := range reserved {
 			if key != name && strings.EqualFold(key, name) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// reservedMemberAlias reports whether fields has a member that is not spelled
+// as one of reserved but that a lenient decoder may read as one of them (see
+// MemberNameAliases).
+func reservedMemberAlias(fields map[string]json.RawMessage, reserved ...string) bool {
+	for key := range fields {
+		for _, name := range reserved {
+			if MemberNameAliases(key, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// paramsMemberAlias reports whether request params, or an object in them that
+// the parser reads into, has a member that aliases one the parser reads (see
+// paramsMembersRead). The parser reads only the exact spelling, so such a
+// member would reach a lenient backend decoder without having been read for
+// authorization: a lone "Arguments" would leave the policy with no arguments.
+func paramsMemberAlias(params map[string]any) bool {
+	if paramsMemberNames.aliasedIn(params) {
+		return true
+	}
+	for member, nested := range paramsNestedMemberNames {
+		if object, ok := params[member].(map[string]any); ok && nested.aliasedIn(object) {
+			return true
+		}
+	}
+	prefs, _ := params["modelPreferences"].(map[string]any)
+	hints, _ := prefs["hints"].([]any)
+	for _, element := range hints {
+		if hint, ok := element.(map[string]any); ok && paramsHintMemberNames.aliasedIn(hint) {
+			return true
 		}
 	}
 	return false

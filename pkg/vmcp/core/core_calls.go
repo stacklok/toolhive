@@ -15,6 +15,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/callbinding"
 	"github.com/stacklok/toolhive/pkg/vmcp/composer"
@@ -29,6 +30,14 @@ import (
 // identity's access token is bound to one call (pkg/vmcp/callbinding) and the
 // name dispatches to a composite tool or to a backend other than the one the
 // token names.
+//
+// A composite tool is authorized and run on prepared arguments: a JSON string
+// sent for a non-string parameter is decoded when it holds a value of the
+// declared type ("3" for an integer), and the declared parameter defaults are
+// filled in for the arguments the caller omits or sends as null. Admission
+// sees every number as a float64, as a client sends it. An argument whose
+// JSON type is still not the declared one is refused with vmcp.ErrInvalidInput
+// after admission allows the call.
 //
 // With sign-in tools enabled (aggregator.WithSignInTools), a backend whose
 // upstream provider identity has not connected is answered without calling it:
@@ -76,15 +85,21 @@ func (c *coreVMCP) CallTool(
 	// Resolve the advertised view ONCE and thread it through the three consumers
 	// below (admission, the not-found guard, the composite branch). Each of
 	// accessibleComposites and advertisedTools re-runs FilterWorkflowDefsForSession,
-	// ValidateNoToolConflicts and ConvertWorkflowDefsToTools, so computing them per
+	// FilterWorkflowDefsByAnnotations and ConvertWorkflowDefsToTools, so computing them per
 	// consumer meant three passes and two concatenated-slice allocations per call.
 	// Sharing one result also removes any chance of the admission lookup and the
 	// guard below disagreeing about what is advertised.
 	composites := c.accessibleComposites(agg)
-	advertised := advertisedToolsWith(agg, composites)
+	advertised := c.advertisedToolsWith(agg, composites)
 	tool := findAdvertisedTool(advertised, name)
 
-	if err := c.authorizeToolCall(ctx, identity, name, argsCopy,
+	// A composite tool is authorized, and then runs, with JSON-string arguments
+	// decoded and its declared parameter defaults filled in, so a policy over an
+	// argument sees the value the workflow uses even when the caller omits it or
+	// sends it as a string.
+	argsCopy, authzArgs := compositeCallArgs(composites, name, argsCopy)
+
+	if err := c.authorizeToolCall(ctx, identity, name, authzArgs,
 		toolForAuthorization(identity, agg, tool, name)); err != nil {
 		return nil, err
 	}
@@ -114,19 +129,12 @@ func (c *coreVMCP) CallTool(
 	}
 
 	// Composite tool: execute only when the workflow is actually advertised in the
-	// current view — accessible AND not shadowed by a conflicting backend tool. This
-	// uses the same gate as ListTools (accessibleComposites), so advertised equals
-	// executed. A name that collides with a backend tool is NOT in the set and falls
-	// through to backend routing, matching the legacy decorator.
+	// current view. This uses the same gate as ListTools (accessibleComposites), so
+	// advertised equals executed. A backend tool named like a configured composite
+	// is never advertised (unshadowedTools), so that name runs the composite or,
+	// while the composite is withheld, is answered as unavailable above.
 	if def, ok := composites[name]; ok {
-		if err := checkCallBinding(ctx, identity, name, nil); err != nil {
-			return nil, err
-		}
-		// A composite step's authorization error is not converted: a retry after
-		// the connect would re-run the whole workflow, repeating steps that
-		// already had side effects.
-		engine := c.composerFactory(agg.RoutingTable, agg.Tools)
-		return executeComposite(ctx, identity, engine, def, argsCopy)
+		return c.callComposite(ctx, identity, agg, name, def, args, argsCopy)
 	}
 
 	// Backend tool: route by the fresh table's entry for the advertised name. The
@@ -233,10 +241,10 @@ func (c *coreVMCP) connectAnswer(
 // call-bound token may not run. The server's call-binding middleware checked
 // the route before admitting the call, on an earlier aggregation; a backend
 // that dropped out of the view in between could move the name to another
-// backend or to a composite it shadowed. Like the admission decision above,
-// the check is repeated here on the view the call is dispatched from, and
-// fails closed with ErrAuthorizationFailed, as it does for a list-call entry or
-// an unusable claim. A token without an entry passes.
+// backend. Like the admission decision above, the check is repeated here on the
+// view the call is dispatched from, and fails closed with
+// ErrAuthorizationFailed, as it does for a list-call entry or an unusable
+// claim. A token without an entry passes.
 func checkCallBinding(ctx context.Context, identity *auth.Identity, name string, target *vmcp.BackendTarget) error {
 	if identity == nil {
 		return nil
@@ -405,6 +413,73 @@ func (c *coreVMCP) Complete(
 // answer for an unroutable or unknown completion ref.
 func emptyCompletion() *vmcp.CompletionResult {
 	return &vmcp.CompletionResult{Values: []string{}}
+}
+
+// callComposite runs the admitted call to name, the composite tool def. args
+// is the caller's map, and filled is its prepared copy (compositeCallArgs),
+// which admission decided on and the workflow runs with.
+//
+// The parameter types are checked after admission, like CallTool's not-found
+// guard, so a denied caller learns nothing from them. Only the arguments the
+// caller sent are checked, as prepared; a default filled in for an omitted
+// argument comes from the configuration and is not.
+func (c *coreVMCP) callComposite(
+	ctx context.Context,
+	identity *auth.Identity,
+	agg *aggregator.AggregatedCapabilities,
+	name string,
+	def *composer.WorkflowDefinition,
+	args map[string]any,
+	filled map[string]any,
+) (*vmcp.ToolCallResult, error) {
+	if err := checkCallBinding(ctx, identity, name, nil); err != nil {
+		return nil, err
+	}
+	// A null the caller sent counts as omitted: it is not checked, even when
+	// a default replaced it.
+	sent := make(map[string]any, len(args))
+	for k, v := range args {
+		if v != nil {
+			sent[k] = filled[k]
+		}
+	}
+	if err := composer.CheckParameterTypes(def.Parameters, sent); err != nil {
+		slog.WarnContext(ctx, "refused a composite tool call with a wrongly typed argument",
+			"tool", name, "error", err)
+		return nil, err
+	}
+	// A composite step's authorization error is not converted: a retry after
+	// the connect would re-run the whole workflow, repeating steps that
+	// already had side effects.
+	engine := c.composerFactory(agg.RoutingTable, agg.Tools)
+	return executeComposite(ctx, identity, engine, def, filled)
+}
+
+// compositeCallArgs prepares args for a call to the composite tool name. It
+// decodes JSON strings sent for non-string parameters
+// (composer.DecodeStringParameters), then fills in the declared defaults for
+// omitted or null parameters (composer.ApplyParameterDefaults). Decoding
+// comes first so that "null" sent for a nullable parameter gets its default
+// too.
+//
+// It returns the prepared arguments the workflow runs with, and the same
+// values with every number as a float64 (composer.NumbersAsFloat64) for
+// CallTool and CheckToolCall to authorize. A default loaded from YAML is a Go
+// int, which Cedar reads as a Long, while a number a client sends is a
+// float64, which Cedar reads as a decimal; policies are written for the
+// decimal. The workflow keeps the int, so a template renders 1000000, not
+// 1e+06. For a name not in composites, both results are args itself. args is
+// not modified.
+func compositeCallArgs(
+	composites map[string]*composer.WorkflowDefinition, name string, args map[string]any,
+) (run, authz map[string]any) {
+	def, ok := composites[name]
+	if !ok {
+		return args, args
+	}
+	run = composer.ApplyParameterDefaults(def.Parameters,
+		composer.DecodeStringParameters(def.Parameters, args))
+	return run, composer.NumbersAsFloat64(run)
 }
 
 // executeComposite runs a composite-tool workflow and converts the result to a

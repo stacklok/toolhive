@@ -311,6 +311,7 @@ func TestInstructionsMiddleware_EventStream(t *testing.T) {
 
 	cfg := instructions.Config{Mode: instructions.ModeAppend, Value: "policy"}
 	notification := `{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"x"}}`
+	oddNotification := `{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"x","meta":{}}}`
 	otherResponse := `{"jsonrpc":"2.0","id":0,"result":{}}`
 	duplicateResult := `{"jsonrpc":"2.0","id":5,"result":{"protocolVersion":"2024-11-05",` +
 		`"serverInfo":{"name":"s","version":"1"},"capabilities":{},"instructions":"a","instructions":"b"}}`
@@ -328,6 +329,16 @@ func TestInstructionsMiddleware_EventStream(t *testing.T) {
 				"event: message\r\nid: 7\r\ndata: " + initializeWithInstructions + "\r\n\r\n",
 			want: "event: message\ndata: " + notification + "\n\n" +
 				"event: message\r\nid: 7\r\ndata: " + rewrittenInitialize("server text\n\npolicy") + "\r\n\r\n",
+		},
+		{
+			// The backend's notification spells a member oddly; it is read,
+			// not refused, so it passes ahead of the result, which is rewritten.
+			name:    "POST initialize answered after a notification with an odd member",
+			request: initializeRequest,
+			response: "event: message\ndata: " + oddNotification + "\n\n" +
+				"event: message\ndata: " + initializeWithInstructions + "\n\n",
+			want: "event: message\ndata: " + oddNotification + "\n\n" +
+				"event: message\ndata: " + rewrittenInitialize("server text\n\npolicy") + "\n\n",
 		},
 		{
 			name:    "POST server/discover answered on a stream",

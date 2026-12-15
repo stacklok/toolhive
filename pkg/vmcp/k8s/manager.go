@@ -86,7 +86,8 @@ type BackendWatcher struct {
 //   - registry: DynamicRegistry to update when backends change
 //   - outgoingAuth: vMCP config-level outgoing auth configuration, applied to
 //     every reconciled backend with the same precedence startup discovery uses
-//     (discovered CR-side auth first, then backends[<name>], then Default).
+//     (backends[<name>] first, then discovered CR-side auth, then Default; see
+//     config.OutgoingAuthConfig.ApplyToBackend).
 //     May be nil: reconciled backends then keep only their discovered auth.
 //
 // Returns:

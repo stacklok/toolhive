@@ -60,6 +60,14 @@ const (
 	// (A) exchange an ID token for an ID-JAG at the IdP, then
 	// (B) exchange the ID-JAG for an access token at the target AS.
 	StrategyTypeXAA = "xaa"
+
+	// StrategyTypeDiscovered marks an outgoingAuth.backends entry that defers to
+	// the auth the backend's own workload references (its externalAuthConfigRef).
+	// It is a configuration marker, not a runtime strategy: it is only valid as a
+	// per-backend entry when outgoingAuth.source is "discovered", and
+	// OutgoingAuthConfig.ApplyToBackend replaces it before the backend is used. No
+	// strategy is ever registered under this name.
+	StrategyTypeDiscovered = "discovered"
 )
 
 // BackendAuthStrategy defines how to authenticate to a specific backend.

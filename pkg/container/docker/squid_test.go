@@ -97,7 +97,7 @@ func TestCreateTempEgressSquidConf_AllowAllWhenNil(t *testing.T) {
 
 	fp, err := createTempEgressSquidConf(nil, "server", false, testGatewayIPs, testInternalSubnets, nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(fp) })
+	t.Cleanup(func() { removeProxyFile(fp) })
 
 	b, err := os.ReadFile(fp)
 	require.NoError(t, err)
@@ -132,7 +132,7 @@ func TestCreateTempEgressSquidConf_AllowAllWhenInsecure(t *testing.T) {
 	}
 	fp, err := createTempEgressSquidConf(cfg, "server", false, testGatewayIPs, testInternalSubnets, nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(fp) })
+	t.Cleanup(func() { removeProxyFile(fp) })
 
 	b, err := os.ReadFile(fp)
 	require.NoError(t, err)
@@ -169,7 +169,7 @@ func TestCreateTempEgressSquidConf_WithACLs(t *testing.T) {
 	}
 	fp, err := createTempEgressSquidConf(cfg, "edge", false, testGatewayIPs, testInternalSubnets, nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(fp) })
+	t.Cleanup(func() { removeProxyFile(fp) })
 
 	b, err := os.ReadFile(fp)
 	require.NoError(t, err)
@@ -245,7 +245,7 @@ func TestCreateTempEgressSquidConf_AllowACLsDisableReverseLookup(t *testing.T) {
 
 			fp, err := createTempEgressSquidConf(tt.permissions, "edge", tt.allowDockerGateway, testGatewayIPs, testInternalSubnets, nil)
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = os.Remove(fp) })
+			t.Cleanup(func() { removeProxyFile(fp) })
 
 			b, err := os.ReadFile(fp)
 			require.NoError(t, err)
@@ -430,7 +430,7 @@ func TestCreateTempEgressSquidConf_DockerGatewayBlocking(t *testing.T) {
 
 			fp, err := createTempEgressSquidConf(tt.permissions, "server", tt.allowDockerGateway, testGatewayIPs, testInternalSubnets, nil)
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = os.Remove(fp) })
+			t.Cleanup(func() { removeProxyFile(fp) })
 
 			b, err := os.ReadFile(fp)
 			require.NoError(t, err)
@@ -509,18 +509,20 @@ func TestGetSquidImage(t *testing.T) {
 	assert.Equal(t, override, getSquidImage())
 }
 
-// Safety: the egress config, which holds no secret, is written under the system
-// temp directory for cleanup logic assumptions. The ingress config holds the
-// ingress token and goes to the private ingress config directory instead.
-func TestTempFilesWrittenToSystemTempDir(t *testing.T) {
+// TestEgressSquidFilesWrittenToPrivateDir verifies that the egress config and
+// the error page go to new private directories below proxyFileRoot, like the
+// ingress configs, rather than to the shared temp directory.
+func TestEgressSquidFilesWrittenToPrivateDir(t *testing.T) {
 	t.Parallel()
 
-	fp1, err := createTempEgressSquidConf(nil, "s1", false, testGatewayIPs, testInternalSubnets, nil)
+	conf, err := createTempEgressSquidConf(nil, "s1", false, testGatewayIPs, testInternalSubnets, nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(fp1) })
+	t.Cleanup(func() { removeProxyFile(conf) })
 
-	tempDir := os.TempDir()
-	assert.True(t, strings.HasPrefix(filepath.Clean(fp1), filepath.Clean(tempDir)))
+	root, err := filepath.EvalSymlinks(proxyFileRoot)
+	require.NoError(t, err)
+	assert.Equal(t, root, filepath.Dir(filepath.Dir(conf)))
+	assert.Equal(t, "squid.conf", filepath.Base(conf))
 }
 
 func TestEgressSquidConfigRendersEveryGatewayBeforeProfileAllows(t *testing.T) {
@@ -532,7 +534,7 @@ func TestEgressSquidConfigRendersEveryGatewayBeforeProfileAllows(t *testing.T) {
 	}
 	path, err := createTempEgressSquidConf(nil, "server", false, gateways, testInternalSubnets, nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(path) })
+	t.Cleanup(func() { removeProxyFile(path) })
 
 	contents, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -555,7 +557,7 @@ func TestEgressSquidAdmitsOnlyTheWorkload(t *testing.T) {
 	for _, allowGateway := range []bool{false, true} {
 		path, err := createTempEgressSquidConf(allowAll, "server", allowGateway, testGatewayIPs, testInternalSubnets, nil)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = os.Remove(path) })
+		t.Cleanup(func() { removeProxyFile(path) })
 		contents, err := os.ReadFile(path)
 		require.NoError(t, err)
 		config := string(contents)
@@ -620,7 +622,7 @@ func TestEgressSquidBlockedDestinationRules(t *testing.T) {
 			path, err := createTempEgressSquidConf(tt.perm, "server", tt.allowGateway, testGatewayIPs,
 				testInternalSubnets, spec.blockedDestinations(squidNilProfileAllowsAll))
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = os.Remove(path) })
+			t.Cleanup(func() { removeProxyFile(path) })
 			contents, err := os.ReadFile(path)
 			require.NoError(t, err)
 			config := string(contents)
@@ -681,7 +683,7 @@ func TestEgressSquidAllowedGatewayIsCutOutOfBlocked(t *testing.T) {
 	gateways := []netip.Addr{netip.MustParseAddr("169.254.1.2"), netip.MustParseAddr("172.17.0.1")}
 	path, err := createTempEgressSquidConf(nil, "server", true, gateways, testInternalSubnets, refusedDestinations)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(path) })
+	t.Cleanup(func() { removeProxyFile(path) })
 	contents, err := os.ReadFile(path)
 	require.NoError(t, err)
 	config := string(contents)
@@ -720,7 +722,7 @@ func TestEgressSquidWritesWildcardHostsAsDomains(t *testing.T) {
 	path, err := createTempEgressSquidConf(perm, "server", false, testGatewayIPs, testInternalSubnets,
 		spec.blockedDestinations(squidNilProfileAllowsAll))
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(path) })
+	t.Cleanup(func() { removeProxyFile(path) })
 	contents, err := os.ReadFile(path)
 	require.NoError(t, err)
 	config := string(contents)
@@ -740,9 +742,9 @@ func TestEgressSquidIPv6ConfigValidatesAgainstRealSquid(t *testing.T) {
 	wildcard := &permissions.NetworkPermissions{Outbound: &permissions.OutboundNetworkPermissions{
 		AllowHost: []string{".nip.io", "db.lan", "10.1.2.3"},
 	}}
-	page, err := writeTempSquidFile("squid-page-*.html", squidBlockedPage)
+	page, err := writeProxyFile("squid-page.html", squidBlockedPage)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(page) })
+	t.Cleanup(func() { removeProxyFile(page) })
 	for i, perm := range []*permissions.NetworkPermissions{nil, wildcard, nil} {
 		blocked := append(slices.Clone(refusedDestinations), netip.MustParsePrefix("172.17.0.0/16"))
 		allowGateway, gws := false, gateways
@@ -752,7 +754,7 @@ func TestEgressSquidIPv6ConfigValidatesAgainstRealSquid(t *testing.T) {
 		}
 		path, err := createTempEgressSquidConf(perm, "server", allowGateway, gws, testInternalSubnets, blocked)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = os.Remove(path) })
+		t.Cleanup(func() { removeProxyFile(path) })
 
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		//nolint:gosec // fixed command; paths are test-created

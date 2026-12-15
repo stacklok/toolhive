@@ -78,7 +78,7 @@ func createIngressSquidContainer(
 	portBindings map[string][]runtime.PortBinding,
 	ingressToken string,
 ) (string, error) {
-	squidConfPath, err := writeIngressConfig("squid.conf",
+	squidConfPath, err := writeProxyFile("squid.conf",
 		ingressSquidConf(containerName, upstreamHost, upstreamPort, squidPort, ingressToken))
 	if err != nil {
 		return "", err
@@ -95,7 +95,7 @@ func createIngressSquidContainer(
 		squidConfPath,
 	)
 	if err != nil {
-		removeIngressConfig(squidConfPath)
+		removeProxyFile(squidConfPath)
 	}
 	return id, err
 }
@@ -118,13 +118,13 @@ func createEgressSquidContainer(
 	squidConfPath, err := createTempEgressSquidConf(
 		perm, containerName, allowDockerGateway, gatewayIPs, workloadSubnets, blocked)
 	if err != nil {
-		return "", fmt.Errorf("failed to create temporary squid.conf: %w", err)
+		return "", fmt.Errorf("failed to create squid.conf: %w", err)
 	}
 	var extraMounts []runtime.Mount
 	if len(blocked) > 0 {
-		pagePath, err := writeTempSquidFile("squid-page-*.html", squidBlockedPage)
+		pagePath, err := writeProxyFile("squid-page.html", squidBlockedPage)
 		if err != nil {
-			return "", fmt.Errorf("failed to create temporary squid error page: %w", err)
+			return "", fmt.Errorf("failed to create squid error page: %w", err)
 		}
 		extraMounts = append(extraMounts, runtime.Mount{Source: pagePath, Target: squidBlockedPagePath, ReadOnly: true})
 	}
@@ -241,7 +241,8 @@ func createSquidContainer(
 // before any http_access allow rules: Squid evaluates access control in
 // first-match-wins order, so a deny placed after an allow is never reached.
 //
-// gatewayIPs contains every bridge gateway and discovered Podman host-alias IP.
+// gatewayIPs contains every bridge gateway, every discovered runtime host-alias
+// IP and the host's own interface addresses.
 // hostGatewayNames covers hostname-based access; the dst rule also covers direct
 // IPs and other names resolving to a protected address.
 //
@@ -252,7 +253,7 @@ func writeDockerGatewayDenyRules(sb *strings.Builder, gatewayIPs []netip.Addr) {
 		"# Block Docker gateway addresses — opt in with --allow-docker-gateway\n" +
 			"acl docker_gateway_hosts dstdomain " +
 			strings.Join(hostGatewayNames[:], " ") + "\n" +
-			"acl docker_gateway_ip dst " + gatewayAddrList(gatewayIPs) + "\n" +
+			gatewayAddrACL(gatewayDenyEntries(gatewayIPs)) +
 			"http_access deny docker_gateway_hosts\n" +
 			"http_access deny docker_gateway_ip\n\n",
 	)
@@ -286,7 +287,7 @@ func writeDockerGatewayAllowRules(sb *strings.Builder, gatewayIPs []netip.Addr) 
 		"# Grant Docker gateway access — enabled via --allow-docker-gateway\n" +
 			"acl docker_gateway_hosts dstdomain -n " +
 			strings.Join(hostGatewayNames[:], " ") + "\n" +
-			"acl docker_gateway_ip dst " + gatewayAddrList(gatewayIPs) + "\n" +
+			gatewayAddrACL(gatewayAddrEntries(gatewayIPs)) +
 			"http_access allow docker_gateway_hosts\n" +
 			"http_access allow docker_gateway_ip\n\n",
 	)
@@ -394,7 +395,7 @@ func writeBlockedDestinationRules(
 }
 
 // squidACLEntriesPerLine is how many addresses writeBlockedDestinationRules
-// puts on one acl line.
+// and gatewayAddrACL put on one acl line.
 const squidACLEntriesPerLine = 16
 
 // squidEmbeddedIPv4Forms returns the IPv6 forms that embed the IPv4 prefixes
@@ -442,12 +443,41 @@ func squidDomains(hosts []string) []string {
 	return domains
 }
 
-func gatewayAddrList(gateways []netip.Addr) string {
-	parts := make([]string, len(gateways))
-	for i, gateway := range gateways {
-		parts[i] = gateway.String()
+// gatewayAddrACL returns the docker_gateway_ip acl lines, a few entries per
+// line for the reason given in writeBlockedDestinationRules.
+func gatewayAddrACL(entries []string) string {
+	var sb strings.Builder
+	for chunk := range slices.Chunk(entries, squidACLEntriesPerLine) {
+		sb.WriteString("acl docker_gateway_ip dst " + strings.Join(chunk, " ") + "\n")
 	}
-	return strings.Join(parts, " ")
+	return sb.String()
+}
+
+// gatewayAddrEntries returns the gateway addresses as acl entries.
+func gatewayAddrEntries(gateways []netip.Addr) []string {
+	entries := make([]string, len(gateways))
+	for i, gateway := range gateways {
+		entries[i] = gateway.String()
+	}
+	return entries
+}
+
+// gatewayDenyEntries returns the gateway addresses and the IPv6 forms that
+// embed the IPv4 ones (see squidEmbeddedIPv4Forms), as Envoy refuses them.
+// Only the deny side lists the embedded forms: the allow side grants the
+// plain addresses and nothing that reaches them through a translator.
+func gatewayDenyEntries(gateways []netip.Addr) []string {
+	var v4 []netip.Prefix
+	for _, gateway := range gateways {
+		if gateway.Is4() {
+			v4 = append(v4, netip.PrefixFrom(gateway, gateway.BitLen()))
+		}
+	}
+	entries := gatewayAddrEntries(gateways)
+	for _, form := range squidEmbeddedIPv4Forms(v4) {
+		entries = append(entries, form.String())
+	}
+	return entries
 }
 
 func createTempEgressSquidConf(
@@ -485,33 +515,7 @@ func createTempEgressSquidConf(
 
 	sb.WriteString("http_access deny all\n")
 
-	return writeTempSquidFile("squid-*.conf", sb.String())
-}
-
-// writeTempSquidFile writes contents to a new temporary file that the squid
-// user in the container can read, and returns its path.
-func writeTempSquidFile(pattern, contents string) (string, error) {
-	tmpFile, err := os.CreateTemp("", pattern)
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		if err := tmpFile.Close(); err != nil {
-			// Non-fatal: temp file cleanup failure
-			slog.Warn("failed to close temp file", "error", err)
-		}
-	}()
-
-	if _, err := tmpFile.WriteString(contents); err != nil {
-		return "", fmt.Errorf("failed to write to temporary file: %w", err)
-	}
-
-	// Set file permissions to be readable by all users (including squid user in container)
-	if err := tmpFile.Chmod(0644); err != nil {
-		return "", fmt.Errorf("failed to set file permissions: %w", err)
-	}
-
-	return tmpFile.Name(), nil
+	return writeProxyFile("squid.conf", sb.String())
 }
 
 func writeCommonConfig(sb *strings.Builder, hostnameBase string, direction proxyDirection) {

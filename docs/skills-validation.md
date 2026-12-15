@@ -80,7 +80,7 @@ share rule IDs; `file` tells them apart.
 | `ref-unresolved` | warning | A relative link, image, or link reference definition points at a file that does not exist. | the markdown file |
 | `ref-escapes-root` | warning | A reference leaves the skill directory (the plugin directory for a bundled skill). | the markdown file |
 | `script-direct-exec` | warning | A file shipped in the skill is run directly instead of through an interpreter. Standalone skills only. | the markdown file |
-| `ref-findings-truncated` | warning | Reference checking stopped at a limit (see below). | `SKILL.md` |
+| `ref-findings-truncated` | warning | Reference checking stopped at a limit, or was skipped because the skill or plugin directory could not be opened (see below). | `SKILL.md` |
 
 ## Reference checks
 
@@ -95,7 +95,10 @@ definition is reported once, on its own line.
 
 **`ref-unresolved`** checks link and image destinations and link reference
 definitions, resolved against the directory of the file that contains them. A
-link to an existing directory counts as resolved.
+link to an existing directory counts as resolved. A link whose path passes
+through a symlinked directory that leads outside the skill directory (the
+plugin directory for a bundled skill) counts as unresolved, and its target is
+not scanned.
 
 A standalone skill with `toolhive.requires-mode: embedded` gets each
 `toolhive.requires` dependency installed in a subdirectory named after it (the
@@ -138,8 +141,10 @@ untagged fences, indented code blocks and inline code spans (outside link text)
 only for commands that start with `./`, since those often just list or name
 files. A leading `$ ` prompt is removed; in `console` blocks only lines starting
 with a `$ ` or `# ` prompt are commands. `command -v` and `command -V` only
-look a command up and are not reported. The check is skipped for skills
-bundled in a plugin, which are installed with executable bits.
+look a command up and are not reported. A file reached through a symlinked
+directory that leads outside the skill directory is not read and not reported.
+The check is skipped for skills bundled in a plugin, which are installed with
+executable bits.
 
 **Skipped references.** URLs and other schemes, `#anchors`, `<placeholders>`,
 `${VAR}` and `$VAR`, `{{ templates }}`, glob characters (`* ? [ ] { }`),
@@ -149,7 +154,9 @@ path is resolved.
 
 **Limits.** At most 100 reference findings and 50 scanned markdown files per
 skill; reaching either adds one `ref-findings-truncated` warning. Linked files
-over 1 MiB, unreadable files, and symlinks are not scanned.
+over 1 MiB, unreadable files, and symlinks are not scanned. If the skill directory (the
+plugin directory for a bundled skill) cannot be opened, the reference checks
+are skipped and one `ref-findings-truncated` warning gives the cause.
 
 Command detection is a heuristic, not a shell parser: heredocs and complex
 quoting may be misread, and wrapper flags that take an argument

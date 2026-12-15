@@ -741,7 +741,7 @@ func TestWriteEnvoyBootstrap_FileMode(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, path, "returned path must be non-empty")
 
-	t.Cleanup(func() { removeIngressConfig(path) })
+	t.Cleanup(func() { removeProxyFile(path) })
 
 	// File must exist and be readable.
 	info, err := os.Stat(path)
@@ -777,7 +777,7 @@ func TestEnvoyAdmin_Absent(t *testing.T) {
 	path, err := writeEnvoyBootstrap(b)
 	require.NoError(t, err)
 	require.NotEmpty(t, path)
-	t.Cleanup(func() { removeIngressConfig(path) })
+	t.Cleanup(func() { removeProxyFile(path) })
 
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)

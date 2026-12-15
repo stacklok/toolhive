@@ -44,7 +44,7 @@ func ValidateResponse(body []byte) error {
 	if _, isRequest := envelope["method"]; isRequest {
 		return errNotAResponse
 	}
-	if reservedMemberAlias(envelope, "jsonrpc", "id", "method", "params", "result", "error") ||
+	if reservedMemberCaseVariant(envelope, envelopeMembers...) ||
 		hasDuplicateEnvelopeMembers(body) || !validMessageEnvelope(withoutNullAbsentMember(envelope)) {
 		return errInvalidResponse
 	}

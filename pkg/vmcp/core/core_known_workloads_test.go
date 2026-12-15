@@ -145,8 +145,8 @@ func TestCore_DottedToolNameWithoutWorkloadPrefix(t *testing.T) {
 // not registered, as the Kubernetes reconciler leaves a member whose pod has
 // no URL yet: backend notes advertises a tool literally named "stripe.charge"
 // while member stripe is reserved. The composite whose step is "stripe.charge"
-// is neither advertised nor executed, and no backend is called; the tool
-// itself stays listed.
+// is neither advertised nor executed (it is unavailable until the member
+// registers), and no backend is called; the tool itself stays listed.
 func TestCore_StepNamingReservedMember(t *testing.T) {
 	t.Parallel()
 	cfg, m := baseConfig(t)
@@ -181,5 +181,5 @@ func TestCore_StepNamingReservedMember(t *testing.T) {
 		"a composite whose step names a reserved member must not be advertised")
 
 	_, err = c.CallTool(context.Background(), nil, "checkout", nil, nil)
-	require.ErrorIs(t, err, vmcp.ErrNotFound)
+	require.ErrorIs(t, err, vmcp.ErrBackendUnavailable)
 }

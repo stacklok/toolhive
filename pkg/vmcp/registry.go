@@ -436,6 +436,7 @@ func BackendToTarget(backend *Backend) *BackendTarget {
 		SessionAffinity: false, // TODO: Add session affinity support in future phases
 		HealthStatus:    backend.HealthStatus,
 		HeaderForward:   backend.HeaderForward,
+		ListExclusions:  backend.ListExclusions,
 		Metadata:        backend.Metadata,
 	}
 }

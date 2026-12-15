@@ -37,8 +37,10 @@ const MaxMappingKeys = 4096
 // Unmarshal decodes YAML data into out like yaml.Unmarshal, with two extra
 // checks done in linear time before decoding: duplicate mapping keys are
 // rejected (the same rule yaml.Unmarshal applies), and so is any mapping with
-// more than MaxMappingKeys keys. Together they keep decoding time
-// proportional to the input size.
+// more than MaxMappingKeys keys. Together they bound the cost of mapping keys,
+// but not of aliases: decoding writes out the anchored value for every alias,
+// so a caller decoding untrusted input should also bound the expanded size
+// with CheckExpandedSize.
 func Unmarshal(data []byte, out any) error {
 	doc, err := parse(data, MaxMappingKeys)
 	if err != nil || doc == nil {

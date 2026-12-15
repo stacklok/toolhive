@@ -19,6 +19,14 @@ var frontmatterDelimiter = []byte("---")
 // This prevents YAML parsing attacks (e.g., billion laughs).
 const MaxFrontmatterSize = 64 * 1024 // 64KB
 
+// maxFrontmatterExpandedSize bounds the weight (see yamlutil.CheckExpandedSize)
+// of the frontmatter with its YAML aliases expanded. Frontmatter without
+// aliases weighs about its own size, so this leaves room for anchors while
+// stopping a 64KB document of aliases to one large anchored value from
+// decoding into hundreds of megabytes, which the yaml decoder can then copy
+// into an error message.
+const maxFrontmatterExpandedSize = 4 * MaxFrontmatterSize
+
 // MaxDependencies is the maximum number of dependencies allowed per skill.
 // This prevents resource exhaustion from malicious or misconfigured skills.
 const MaxDependencies = 100
@@ -90,6 +98,12 @@ func extractFrontmatter(content []byte) (*SkillFrontmatter, []byte, int, error) 
 	frontmatterBytes := rest[:endIdx]
 	body := rest[endIdx+len(frontmatterDelimiter):]
 	body = bytes.TrimPrefix(body, []byte("\n"))
+
+	// yaml's alias checks count nodes, not bytes, so bound the expanded size
+	// before decoding into Go values.
+	if err := yamlutil.CheckExpandedSize(frontmatterBytes, maxFrontmatterExpandedSize); err != nil {
+		return nil, nil, 0, fmt.Errorf("%w: %v", ErrInvalidFrontmatter, err)
+	}
 
 	// yamlutil.Unmarshal rejects duplicate keys in linear time before
 	// decoding; yaml.Unmarshal's own check is quadratic on repeated keys.

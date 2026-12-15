@@ -550,6 +550,10 @@ func (p *CachedAPIRegistryProvider) ListAvailablePlugins() ([]types.Plugin, erro
 		if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden) {
 			return nil, err
 		}
+		// A token that cannot be acquired is an auth failure too, not a transient one.
+		if errors.Is(err, auth.ErrRegistryAuthRequired) {
+			return nil, err
+		}
 		// Transient failures: degrade to stale cache if available.
 		p.pluginsMu.RLock()
 		defer p.pluginsMu.RUnlock()

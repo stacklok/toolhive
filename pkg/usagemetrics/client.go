@@ -64,19 +64,12 @@ func NewClient(endpoint string) *Client {
 
 // SendMetrics sends the metrics record to the API
 func (c *Client) SendMetrics(instanceID string, record MetricRecord) error {
-	return c.send(context.Background(), instanceID, record)
+	return c.send(context.Background(), instanceID, c.component, record)
 }
 
-// SendInventory sends an inventory record to the client's endpoint, following
-// the same anonymous ID rules as tool call reports. Build the client with the
-// inventory endpoint; inventory records do not belong in tool count data.
-// Cancelling ctx aborts a request that is in flight.
-func (c *Client) SendInventory(ctx context.Context, instanceID string, record InventoryRecord) error {
-	return c.send(ctx, instanceID, record)
-}
-
-// send posts one JSON payload to the metrics endpoint.
-func (c *Client) send(ctx context.Context, instanceID string, payload any) error {
+// send posts one JSON payload to the metrics endpoint, reporting component in
+// the User-Agent (empty means local or operator).
+func (c *Client) send(ctx context.Context, instanceID, component string, payload any) error {
 	// For operator-deployed proxies without filesystem access, anonymous_id will be empty,
 	// but we still send metrics with a default value.
 	anonymousID := c.currentAnonymousID()
@@ -103,7 +96,7 @@ func (c *Client) send(ctx context.Context, instanceID string, payload any) error
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(instanceIDHeader, instanceID)   // Proxy instance ID
 	req.Header.Set(anonymousIDHeader, anonymousID) // User anonymous ID (or default for operator)
-	req.Header.Set(userAgentHeader, generateUserAgentWithEnv(&env.OSReader{}, c.component))
+	req.Header.Set(userAgentHeader, generateUserAgentWithEnv(&env.OSReader{}, component))
 
 	resp, err := c.client.Do(req) // #nosec G704 -- URL is the hardcoded usage metrics endpoint
 	if err != nil {

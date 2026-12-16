@@ -33,8 +33,8 @@ const (
 )
 
 // tokenAudit writes the audit events of one token request. It audits the
-// authorization_code and refresh_token grants only; for any other grant, or
-// when the handler has no auditor, every method does nothing.
+// authorization_code, device_code and refresh_token grants only; for any
+// other grant, or when the handler has no auditor, every method does nothing.
 type tokenAudit struct {
 	auditor   authaudit.Auditor
 	req       *http.Request
@@ -59,7 +59,7 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 	grantType := singleGrantType(req.PostForm.Get("grant_type"))
 	eventType := func() string {
 		switch grantType {
-		case oauthproto.GrantTypeAuthorizationCode:
+		case oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeDeviceCode:
 			return authaudit.EventTypeTokenIssue
 		case oauthproto.GrantTypeRefreshToken:
 			return authaudit.EventTypeTokenRefresh
@@ -143,12 +143,25 @@ func (t *tokenAudit) accessError(request oauth2.AccessRequester, err error) {
 // code as the reason. Callers check that the request is audited.
 func (t *tokenAudit) writeError(actor coreaudit.Actor, err error) {
 	rfcErr := oauth2.ErrorToRFC6749Error(err)
+	if isDevicePollAnswer(rfcErr) {
+		return
+	}
 	switch {
 	case rfcErr.CodeField >= http.StatusInternalServerError:
 		t.auditor.TokenFailed(t.req, t.eventType, actor, rfcErr.ErrorField)
 	case rfcErr.CodeField >= http.StatusBadRequest:
 		t.auditor.TokenRefused(t.req, t.eventType, actor, rfcErr.ErrorField)
 	}
+}
+
+// isDevicePollAnswer reports whether rfcErr is how RFC 8628 section 3.5 tells
+// a polling device to keep waiting: authorization_pending or slow_down. These
+// answer every poll until the user decides, so they are part of the protocol,
+// not refusals, and writing them would spend the anonymous refusal budget on
+// healthy devices.
+func isDevicePollAnswer(rfcErr *oauth2.RFC6749Error) bool {
+	return rfcErr.ErrorField == oauth2.ErrAuthorizationPending.ErrorField ||
+		rfcErr.ErrorField == oauth2.ErrSlowDown.ErrorField
 }
 
 // actor returns the actor of an event about request, which NewAccessRequest

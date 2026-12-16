@@ -294,7 +294,6 @@ func TestTokenHandler_Audit_OtherGrantsSilent(t *testing.T) {
 	t.Parallel()
 
 	for _, grantType := range []string{
-		"urn:ietf:params:oauth:grant-type:device_code",
 		"client_credentials",
 		"urn:ietf:params:oauth:grant-type:token-exchange",
 		"urn:ietf:params:oauth:grant-type:jwt-bearer",

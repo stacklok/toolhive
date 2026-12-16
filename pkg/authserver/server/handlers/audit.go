@@ -4,6 +4,8 @@
 package handlers
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
@@ -30,6 +32,9 @@ const (
 	// targetTypeAuthorizationEndpoint is an /oauth/authorize request the
 	// server refused before it stored anything.
 	targetTypeAuthorizationEndpoint = "authorization_endpoint"
+	// targetTypeDeviceRequest is a pending device authorization request. Its
+	// id is deviceRequestID of the device code, never the code itself.
+	targetTypeDeviceRequest = "device_request"
 )
 
 // Keys of the target extra of the handlers' audit events. They hold
@@ -49,9 +54,13 @@ const (
 // Reasons of the handlers' refusals and failures. The token endpoint and
 // /oauth/authorize use the OAuth error code instead.
 const (
-	reasonUpstreamError  = "upstream_error"
-	reasonStateMismatch  = "state_mismatch"
-	reasonExchangeFailed = "exchange_failed"
+	reasonUpstreamError   = "upstream_error"
+	reasonStateMismatch   = "state_mismatch"
+	reasonExchangeFailed  = "exchange_failed"
+	reasonInvalidUserCode = "invalid_user_code"
+	// reasonAccessDenied is the reason of a device request the user declined,
+	// the OAuth error code the device then receives.
+	reasonAccessDenied = "access_denied"
 )
 
 // record writes event for req through the handler's auditor, if it has one.
@@ -206,4 +215,49 @@ func (h *Handler) auditAuthorizeRefusal(req *http.Request, err error) {
 		Target:  coreaudit.Target{Type: targetTypeAuthorizationEndpoint},
 		Reason:  reason,
 	})
+}
+
+// auditDeviceApproval writes the event for the signed-in user's decision on
+// the pending device request with deviceCode: outcome success when approved,
+// and a refusal with reason access_denied when declined. It records
+// deviceRequestID of the code, never the code.
+func (h *Handler) auditDeviceApproval(
+	req *http.Request, confirmation *storage.PendingDeviceConfirmation, approved bool,
+) {
+	clientID := ""
+	if confirmation.UpstreamTokens != nil {
+		clientID = confirmation.UpstreamTokens.ClientID
+	}
+	event := authaudit.Event{
+		Type:    authaudit.EventTypeDeviceAuthorizationApprove,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   h.userActor(confirmation.ResolvedUserID, clientID),
+		Target:  coreaudit.Target{Type: targetTypeDeviceRequest, ID: deviceRequestID(confirmation.DeviceCode)},
+	}
+	if !approved {
+		event.Outcome, event.Reason = coreaudit.OutcomeDenied, reasonAccessDenied
+	}
+	h.record(req, event)
+}
+
+// auditInvalidUserCode writes the refusal of a submitted user code that
+// matches no pending device request. Nothing identifies the caller, and the
+// submitted code is never recorded.
+func (h *Handler) auditInvalidUserCode(req *http.Request) {
+	h.record(req, authaudit.Event{
+		Type:    authaudit.EventTypeDeviceAuthorizationApprove,
+		Outcome: coreaudit.OutcomeDenied,
+		Actor:   coreaudit.NewAnonymousActor(),
+		Target:  coreaudit.Target{Type: targetTypeDeviceRequest},
+		Reason:  reasonInvalidUserCode,
+	})
+}
+
+// deviceRequestID returns the id an audit event names a device request by:
+// the hex SHA-256 digest of its device code, cut to 128 bits. The device code
+// is a high-entropy secret, so the digest identifies the request without
+// disclosing the code, and the same request always gets the same id.
+func deviceRequestID(deviceCode string) string {
+	sum := sha256.Sum256([]byte(deviceCode))
+	return hex.EncodeToString(sum[:16])
 }

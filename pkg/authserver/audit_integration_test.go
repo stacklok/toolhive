@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -213,4 +214,41 @@ func TestAuthServerAudit_Refresh(t *testing.T) {
 	assertTokenEvent(t, refreshes[0], refreshed)
 	assert.Equal(t, issued[0]["subjects"], refreshes[0]["subjects"], "the refresh names the same actor")
 	assert.NotEqual(t, issued[0]["target"].(map[string]any)["id"], refreshes[0]["target"].(map[string]any)["id"])
+}
+
+// TestAuthServerAudit_DeviceFlow drives the device authorization grant end to
+// end and pins its events: the user's approval, then the token issued for the
+// device_code grant, both naming the same user, and no refusal for the polls
+// that ask the device to keep waiting.
+func TestAuthServerAudit_DeviceFlow(t *testing.T) {
+	t.Parallel()
+	ts, logFile := startAuditedServer(t,
+		withExtraClient(deviceFlowClient()), withDeviceFlowEnabled(), withDeviceCodeInterval())
+
+	accessToken := deviceFlowAccessToken(t, ts.Server.URL)
+
+	events := readAuditLog(t, logFile)
+	approvals := eventsOfType(events, audit.EventTypeAuthServerDeviceAuthorizationApprove)
+	issued := eventsOfType(events, audit.EventTypeAuthServerTokenIssue)
+	require.Len(t, approvals, 1)
+	require.Len(t, issued, 1, "one token event, and none for the polls before the approval")
+	approval, issue := approvals[0], issued[0]
+
+	assert.Equal(t, audit.OutcomeSuccess, approval["outcome"])
+	assert.Equal(t, audit.OutcomeSuccess, issue["outcome"])
+	issueTarget, ok := issue["target"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "urn:ietf:params:oauth:grant-type:device_code", issueTarget["grant_type"])
+
+	sub := unverifiedClaims(t, accessToken)["sub"]
+	require.NotEmpty(t, sub)
+	for _, event := range []map[string]any{approval, issue} {
+		subjects, ok := event["subjects"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, sub, subjects[coreaudit.SubjectKeyUserID], "both events name the user the token is issued to")
+		assert.Equal(t, testDeviceFlowClientID, subjects[coreaudit.SubjectKeyClientID])
+	}
+	approvedAt := slices.IndexFunc(events, func(e map[string]any) bool { return e["audit_id"] == approval["audit_id"] })
+	issuedAt := slices.IndexFunc(events, func(e map[string]any) bool { return e["audit_id"] == issue["audit_id"] })
+	assert.Less(t, approvedAt, issuedAt, "the approval is written before the token is issued")
 }

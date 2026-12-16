@@ -128,6 +128,52 @@ func TestUnmarshal(t *testing.T) {
 	assert.Equal(t, map[string]string{"author": "x", "team": "z"}, out.Metadata)
 }
 
+func TestUnmarshal_NonScalarKeys(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		data    string
+		wantErr string
+	}{
+		{name: "sequence key", data: "? [a, b]\n: v\n", wantErr: "line 1: mapping key is not a scalar"},
+		{name: "mapping key", data: "a:\n  ? {b: c}\n  : v\n", wantErr: "line 2: mapping key is not a scalar"},
+		{name: "alias to a sequence", data: "a: &s [x]\n*s : v\n", wantErr: "line 2: mapping key is not a scalar"},
+		{
+			// Before the check, the decoder formatted the alias-expanded key
+			// into an "invalid map key" error of about 1 MB.
+			name: "nested key of aliases under a merge key",
+			data: "x: &a [" + strings.Repeat("{},", 2000) + "{}]\n<<: {}\n? {? {? [" +
+				strings.Repeat("{},", 1000) + strings.Repeat("*a,", 20) + "*a] : v} : v}\n: v\n",
+			wantErr: "line 3: mapping key is not a scalar",
+		},
+		{name: "alias to a scalar", data: "a: &k b\n*k : v\n"},
+		{name: "null key", data: "? \n: v\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var out map[string]any
+			err := Unmarshal([]byte(tt.data), &out)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Equal(t, tt.wantErr, err.Error())
+		})
+	}
+
+	t.Run("Parse accepts them", func(t *testing.T) {
+		t.Parallel()
+
+		doc, err := Parse([]byte("? [a, b]\n: v\n"))
+		require.NoError(t, err)
+		require.NotNil(t, doc)
+	})
+}
+
 // distinctKeys returns a block mapping of n distinct keys, or of distinct
 // keys filling about size bytes when n is 0.
 func distinctKeys(n, size int) string {

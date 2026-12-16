@@ -164,6 +164,8 @@ func TestCallbackHandler_Audit_Failures(t *testing.T) {
 		wantReason   string
 		wantSubjects map[string]any
 		wantTarget   map[string]any
+		// wantNone means the request writes no event at all.
+		wantNone bool
 	}{
 		{
 			name: "upstream error on the first leg",
@@ -215,6 +217,48 @@ func TestCallbackHandler_Audit_Failures(t *testing.T) {
 			wantTarget:   map[string]any{"type": "upstream_login", "id": "", "upstream_provider": "test-upstream"},
 		},
 		{
+			name:  "failed upstream code exchange on a later leg",
+			multi: true,
+			send: func(t *testing.T, h *Handler, s *testStorageState) *httptest.ResponseRecorder {
+				t.Helper()
+				h.upstreams[1].Provider.(*mockIDPProvider).exchangeErr = errors.New("upstream token endpoint down")
+				cookie := bindPending(t, s, "second-leg-state", secondLegPending("second-leg-state", "chain-session", "resolved-user-id"))
+				rec := httptest.NewRecorder()
+				h.CallbackHandler(rec, newLegCallbackRequest(t, h, "provider-2", "code=provider2-code&state=second-leg-state", cookie))
+				return rec
+			},
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "exchange_failed",
+			wantSubjects: map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+				coreaudit.SubjectKeyUserID:        "resolved-user-id",
+				coreaudit.SubjectKeyIssuer:        "http://test-auth-issuer",
+				coreaudit.SubjectKeyClientID:      testAuthClientID,
+			},
+			wantTarget: map[string]any{"type": "upstream_login", "id": "", "upstream_provider": "provider-2", "leg": "connect"},
+		},
+		{
+			// A record still awaiting consent is checked by the consent form,
+			// not by an upstream callback, so its binding mismatch is not a
+			// login refusal.
+			name: "browser binding mismatch on a record awaiting consent",
+			send: func(t *testing.T, h *Handler, s *testStorageState) *httptest.ResponseRecorder {
+				t.Helper()
+				pending := newSeededPending(testInternalState)
+				bindPending(t, s, testInternalState, pending)
+				pending.ConsentStage = storage.ConsentStageAwaiting
+				req := consentRequest(testInternalState, "approve", testAuthIssuer, nil)
+				req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))
+				rec := httptest.NewRecorder()
+				h.ConsentHandler(rec, req)
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), "browser that started it", "the binding check refused it")
+				require.Contains(t, s.pendingAuths, testInternalState, "an unbound request keeps the record")
+				return rec
+			},
+			wantNone: true,
+		},
+		{
 			name: "browser binding mismatch",
 			send: func(t *testing.T, h *Handler, s *testStorageState) *httptest.ResponseRecorder {
 				t.Helper()
@@ -257,6 +301,10 @@ func TestCallbackHandler_Audit_Failures(t *testing.T) {
 
 			tt.send(t, handler, storState)
 
+			if tt.wantNone {
+				assert.Empty(t, log.String())
+				return
+			}
 			events := log.events(t)
 			require.Len(t, events, 1, "one event for the failed leg, and no code: %s", log.String())
 			event := events[0]

@@ -205,7 +205,8 @@ func TestIntegration_TokenExchange_AuditDelegationChain(t *testing.T) {
 // TestIntegration_TokenExchange_AuthServerAuditEvent pins the auth server's
 // own event for an RFC 8693 token exchange: one auth_server.token.exchange
 // whose actor is the delegated user and whose delegation chain names the
-// acting agent from the issued token's act claim, never the subject token.
+// acting agent from the issued token's act claim, never the subject token or
+// the actor token the request carried.
 func TestIntegration_TokenExchange_AuthServerAuditEvent(t *testing.T) {
 	t.Parallel()
 
@@ -226,7 +227,24 @@ func TestIntegration_TokenExchange_AuthServerAuditEvent(t *testing.T) {
 	ts, logFile := startAuditedServer(t, withExtraClient(agentClient))
 
 	subjectToken := signTestJWT(t, ts.PrivateKey, delegatedUserSub, map[string]any{"client_id": agentClientID})
-	delegated := exchangeForDelegatedToken(t, ts.Server.URL, agentClientID, agentClientSecret, subjectToken)
+	// A self-issued actor token naming the agent itself, which the exchange
+	// accepts; the success event must not carry it.
+	actorToken := signTestJWT(t, ts.PrivateKey, agentClientID, map[string]any{"client_id": agentClientID})
+	resp := makeTokenRequest(t, ts.Server.URL, url.Values{
+		"grant_type":         {oauthproto.GrantTypeTokenExchange},
+		"subject_token":      {subjectToken},
+		"subject_token_type": {oauthproto.TokenTypeAccessToken},
+		"actor_token":        {actorToken},
+		"actor_token_type":   {oauthproto.TokenTypeAccessToken},
+		"client_id":          {agentClientID},
+		"client_secret":      {agentClientSecret},
+	})
+	defer resp.Body.Close()
+	body := parseTokenResponse(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "token exchange with an actor token should succeed: %v", body)
+	delegated, ok := body["access_token"].(string)
+	require.True(t, ok)
+	require.NotEmpty(t, delegated)
 
 	events := eventsOfType(readAuditLog(t, logFile), audit.EventTypeAuthServerTokenExchange)
 	require.Len(t, events, 1)
@@ -258,7 +276,9 @@ func TestIntegration_TokenExchange_AuthServerAuditEvent(t *testing.T) {
 
 	raw, err := os.ReadFile(logFile)
 	require.NoError(t, err)
-	for _, secret := range []string{subjectToken, delegated, agentClientSecret} {
+	for _, secret := range []string{
+		subjectToken, actorToken, strings.Split(actorToken, ".")[1], delegated, agentClientSecret,
+	} {
 		assert.NotContains(t, string(raw), secret)
 	}
 }

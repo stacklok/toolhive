@@ -4,6 +4,7 @@
 package authserver
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/audit"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // startAuditedServer starts a server with mockoidc as its upstream and an
@@ -252,6 +254,153 @@ func TestAuthServerAudit_DeviceFlow(t *testing.T) {
 	approvedAt := slices.IndexFunc(events, func(e map[string]any) bool { return e["audit_id"] == approval["audit_id"] })
 	issuedAt := slices.IndexFunc(events, func(e map[string]any) bool { return e["audit_id"] == issue["audit_id"] })
 	assert.Less(t, approvedAt, issuedAt, "the approval is written before the token is issued")
+}
+
+// withDeviceCodeIntervalOf sets Config.DeviceCodeInterval to d.
+func withDeviceCodeIntervalOf(d time.Duration) testServerOption {
+	return func(opts *testServerOptions) {
+		opts.deviceCodeInterval = d
+	}
+}
+
+// TestAuthServerAudit_DevicePolls pins that the polls RFC 8628 answers with
+// authorization_pending or slow_down write no event, and that the poll after
+// the approval writes exactly one token event.
+func TestAuthServerAudit_DevicePolls(t *testing.T) {
+	t.Parallel()
+	// Long enough that two back-to-back polls trip slow_down even under the
+	// race detector, short enough to wait out once.
+	const interval = time.Second
+	ts, logFile := startAuditedServer(t,
+		withExtraClient(deviceFlowClient()), withDeviceFlowEnabled(), withDeviceCodeIntervalOf(interval))
+
+	resp, body := postDeviceAuthorization(t, ts.Server.URL, url.Values{
+		"client_id": {testDeviceFlowClientID}, "scope": {"openid"},
+	})
+	require.Equal(t, http.StatusOK, resp.StatusCode, body)
+	deviceCode, ok := body["device_code"].(string)
+	require.True(t, ok)
+	userCode, ok := body["user_code"].(string)
+	require.True(t, ok)
+	pollParams := url.Values{
+		"grant_type": {oauthproto.GrantTypeDeviceCode}, "device_code": {deviceCode}, "client_id": {testDeviceFlowClientID},
+	}
+	poll := func() (int, map[string]any) {
+		resp := makeTokenRequest(t, ts.Server.URL, pollParams)
+		defer resp.Body.Close()
+		return resp.StatusCode, parseTokenResponse(t, resp)
+	}
+	before := len(readAuditLog(t, logFile))
+
+	status, answer := poll()
+	require.Equal(t, http.StatusBadRequest, status, answer)
+	require.Equal(t, "authorization_pending", answer["error"], "the first poll before the approval")
+	status, answer = poll()
+	require.Equal(t, http.StatusBadRequest, status, answer)
+	require.Equal(t, "slow_down", answer["error"], "a poll sooner than the interval")
+
+	afterPolls := readAuditLog(t, logFile)
+	assert.Empty(t, eventsOfType(afterPolls, audit.EventTypeAuthServerTokenIssue),
+		"no token event for authorization_pending or slow_down")
+	assert.Len(t, afterPolls, before, "the polls that ask the device to wait write no event at all")
+
+	completeDeviceVerification(t, ts.Server.URL, userCode)
+	// Each poll restarts the interval, so wait it out before every retry.
+	for range 5 {
+		time.Sleep(interval + 100*time.Millisecond)
+		if status, answer = poll(); answer["error"] != "slow_down" {
+			break
+		}
+	}
+	require.Equal(t, http.StatusOK, status, answer)
+	accessToken, _ := answer["access_token"].(string)
+	require.NotEmpty(t, accessToken)
+
+	events := readAuditLog(t, logFile)
+	issued := eventsOfType(events, audit.EventTypeAuthServerTokenIssue)
+	require.Len(t, issued, 1, "one token event, for the poll after the approval")
+	assert.Equal(t, audit.OutcomeSuccess, issued[0]["outcome"])
+	target, ok := issued[0]["target"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, unverifiedClaims(t, accessToken)["jti"], target["id"])
+	assert.Equal(t, oauthproto.GrantTypeDeviceCode, target["grant_type"])
+}
+
+// TestAuthServerAudit_UpstreamRefresh drives refresh grants through a server
+// built by New with Config.Auditor set, and pins that the refresher and the
+// refresh guard New wires write through it: a refresh grant over an expired
+// upstream row writes one upstream token refresh event, and one over an
+// expired row without a refresh token writes one grant revocation.
+func TestAuthServerAudit_UpstreamRefresh(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// dropRefreshToken removes the upstream refresh token, so the guard
+		// finds the credential dead and revokes the grant.
+		dropRefreshToken bool
+		wantStatus       int
+		wantType         string
+		wantTargetType   string
+	}{
+		{
+			name:           "expired upstream row is refreshed",
+			wantStatus:     http.StatusOK,
+			wantType:       audit.EventTypeAuthServerUpstreamTokenRefresh,
+			wantTargetType: "upstream_session",
+		},
+		{
+			name:             "expired upstream row without a refresh token is revoked",
+			dropRefreshToken: true,
+			wantStatus:       http.StatusBadRequest,
+			wantType:         audit.EventTypeAuthServerGrantRevoke,
+			wantTargetType:   "grant",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ts, logFile := startAuditedServer(t)
+			accessToken, refreshToken := loginTokens(t, ts)
+			tsid := extractTSID(t, accessToken, ts.PrivateKey.Public())
+			row := storedUpstreamRow(t, ts, tsid)
+			require.NotEmpty(t, row.UserID, "the login stores the row with its user")
+			row.ExpiresAt = time.Now().Add(-time.Minute)
+			if tt.dropRefreshToken {
+				row.RefreshToken = ""
+			}
+			require.NoError(t, ts.storage.StoreUpstreamTokens(context.Background(), tsid, "default", row))
+
+			resp := makeTokenRequest(t, ts.Server.URL, url.Values{
+				"grant_type": {"refresh_token"}, "refresh_token": {refreshToken}, "client_id": {testClientID},
+			})
+			defer resp.Body.Close()
+			body := parseTokenResponse(t, resp)
+			require.Equal(t, tt.wantStatus, resp.StatusCode, body)
+
+			events := readAuditLog(t, logFile)
+			got := eventsOfType(events, tt.wantType)
+			require.Len(t, got, 1, "one %s event", tt.wantType)
+			assert.Equal(t, audit.OutcomeSuccess, got[0]["outcome"])
+			assert.Equal(t, map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+				coreaudit.SubjectKeyUserID:        unverifiedClaims(t, accessToken)["sub"],
+				coreaudit.SubjectKeyIssuer:        testIssuer,
+				coreaudit.SubjectKeyClientID:      testClientID,
+			}, got[0]["subjects"], "the actor names Config.Issuer")
+			target, ok := got[0]["target"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantTargetType, target["type"])
+			assert.Equal(t, "default", target["upstream_provider"])
+			if tt.wantType == audit.EventTypeAuthServerUpstreamTokenRefresh {
+				assert.Equal(t, tsid, target["id"])
+				assert.Empty(t, eventsOfType(events, audit.EventTypeAuthServerGrantRevoke))
+			} else {
+				assert.Empty(t, eventsOfType(events, audit.EventTypeAuthServerUpstreamTokenRefresh),
+					"no refresh reaches the IdP without a refresh token")
+			}
+		})
+	}
 }
 
 // TestAuthServerAudit_JWTBearer pins the issue event of a plain jwt-bearer

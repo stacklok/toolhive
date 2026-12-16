@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -24,6 +25,7 @@ import (
 	"github.com/stacklok/toolhive-core/audit/audittest"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storagemocks "github.com/stacklok/toolhive/pkg/authserver/storage/mocks"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	upstreammocks "github.com/stacklok/toolhive/pkg/authserver/upstream/mocks"
 )
@@ -241,14 +243,33 @@ func TestRefresher_Audit_Dedup(t *testing.T) {
 func TestUpstreamAudit_Revoked(t *testing.T) {
 	t.Parallel()
 
+	wantSubjects := map[string]any{
+		coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+		coreaudit.SubjectKeyUserID:        guardUserID,
+		coreaudit.SubjectKeyIssuer:        testIssuer,
+		coreaudit.SubjectKeyClientID:      testClientID,
+	}
 	tests := []struct {
 		name        string
 		subject     string
+		provider    string
 		ok          bool
 		wantOutcome string
+		wantTarget  map[string]any
 	}{
-		{name: "revoked", subject: guardUserID, ok: true, wantOutcome: audit.OutcomeSuccess},
-		{name: "revocation failed", subject: guardUserID, ok: false, wantOutcome: audit.OutcomeError},
+		{
+			name: "revoked", subject: guardUserID, ok: true, wantOutcome: audit.OutcomeSuccess,
+			wantTarget: map[string]any{"type": "grant", "id": guardTestRequestID},
+		},
+		{
+			name: "revocation failed", subject: guardUserID, ok: false, wantOutcome: audit.OutcomeError,
+			wantTarget: map[string]any{"type": "grant", "id": guardTestRequestID},
+		},
+		{
+			name: "revoked for one provider names it", subject: guardUserID, provider: "idp", ok: true,
+			wantOutcome: audit.OutcomeSuccess,
+			wantTarget:  map[string]any{"type": "grant", "id": guardTestRequestID, "upstream_provider": "idp"},
+		},
 		{name: "session without a user writes nothing", subject: ""},
 	}
 	for _, tt := range tests {
@@ -257,7 +278,7 @@ func TestUpstreamAudit_Revoked(t *testing.T) {
 			auditor, log := newBufferedAuditAuditor(t)
 			a := upstreamAudit{auditor: auditor, issuer: testIssuer}
 
-			a.revoked(context.Background(), guardRequestFor(tt.subject, guardTestTSID), "", tt.ok)
+			a.revoked(context.Background(), guardRequestFor(tt.subject, guardTestTSID), tt.provider, tt.ok)
 
 			events := log.events(t)
 			if tt.wantOutcome == "" {
@@ -265,10 +286,16 @@ func TestUpstreamAudit_Revoked(t *testing.T) {
 				return
 			}
 			require.Len(t, events, 1)
-			assert.Equal(t, audit.EventTypeAuthServerGrantRevoke, events[0]["type"])
-			assert.Equal(t, tt.wantOutcome, events[0]["outcome"])
-			assert.Equal(t, map[string]any{"type": "grant", "id": guardTestRequestID}, events[0]["target"],
+			event := events[0]
+			assert.Equal(t, audit.EventTypeAuthServerGrantRevoke, event["type"])
+			assert.Equal(t, tt.wantOutcome, event["outcome"])
+			assert.Equal(t, tt.wantTarget, event["target"],
 				"a revocation for the whole session names no provider")
+			assert.Equal(t, wantSubjects, event["subjects"], "the actor is the grant's user acting through its client")
+			extra, ok := event["metadata"].(map[string]any)["extra"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, "upstream_refresh_rejected", extra[coreaudit.MetadataExtraKeyReason],
+				"the reason is the same whatever the outcome")
 		})
 	}
 
@@ -279,4 +306,117 @@ func TestUpstreamAudit_Revoked(t *testing.T) {
 			upstreamAudit{}.refreshed(context.Background(), "tsid", &storage.UpstreamTokens{UserID: "u"}, nil)
 		})
 	})
+}
+
+// TestUpstreamAudit_Refreshed_NoUser pins that an upstream refresh of a row
+// with no user writes nothing, whatever its outcome, since there is no actor
+// to name.
+func TestUpstreamAudit_Refreshed_NoUser(t *testing.T) {
+	t.Parallel()
+
+	for name, err := range map[string]error{
+		"success":  nil,
+		"rejected": fmt.Errorf("refresh: %w", upstream.ErrGrantRejected),
+		"failed":   errors.New("dial tcp: connection refused"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			auditor, log := newBufferedAuditAuditor(t)
+			a := upstreamAudit{auditor: auditor, issuer: testIssuer}
+
+			a.refreshed(context.Background(), refreshAuditSession,
+				&storage.UpstreamTokens{ProviderID: "github", ClientID: testClientID}, err)
+
+			assert.Empty(t, log.events(t))
+		})
+	}
+}
+
+// TestRefresher_Audit_RotatedElsewhere pins that an IdP rejection of a
+// refresh token another replica already rotated writes no event: the winning
+// replica wrote its own, and this rejection is the expected answer to the
+// losing redemption.
+func TestRefresher_Audit_RotatedElsewhere(t *testing.T) {
+	t.Parallel()
+	f := newAuditedRefresherFixture(t)
+	winner := *f.row
+	winner.AccessToken = "winner-access-token-value"
+	winner.RefreshToken = "winner-refresh-token-value"
+	winner.ExpiresAt = time.Now().Add(time.Hour)
+	f.provider.EXPECT().RefreshTokens(gomock.Any(), f.row.RefreshToken, f.row.UpstreamSubject).
+		DoAndReturn(func(ctx context.Context, _, _ string) (*upstream.Tokens, error) {
+			// Another replica redeems the same refresh token first and
+			// stores its rotation, so the IdP rejects this redemption.
+			require.NoError(t, f.refresher.storage.StoreUpstreamTokens(ctx, refreshAuditSession, "github", &winner))
+			return nil, fmt.Errorf("refresh: %w", upstream.ErrGrantRejected)
+		})
+
+	got, err := f.refresher.RefreshAndStore(context.Background(), refreshAuditSession, f.row)
+	require.NoError(t, err)
+	assert.Equal(t, winner.RefreshToken, got.RefreshToken, "the caller gets the winning replica's row")
+	assert.Empty(t, f.log.events(t), "the losing redemption writes no event")
+}
+
+// TestUpstreamRefreshGuard_Audit pins that the guard writes a grant.revoke
+// event only for a refusal that revokes the grant.
+func TestUpstreamRefreshGuard_Audit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// refreshToken is the expired row's upstream refresh token. Without
+		// one the credential is dead and the guard revokes the grant.
+		refreshToken string
+		refreshErr   error
+		refreshes    int
+		wantRevoke   bool
+	}{
+		{
+			name:         "refusal after an IdP rejection does not revoke and writes nothing",
+			refreshToken: "upstream-refresh",
+			refreshErr:   fmt.Errorf("upstream token refresh failed: %w", upstream.ErrGrantRejected),
+			refreshes:    1,
+		},
+		{
+			name:       "refusal without a refresh token revokes and writes one event",
+			wantRevoke: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			stor := storage.NewMemoryStorage()
+			t.Cleanup(func() { _ = stor.Close() })
+			require.NoError(t, stor.StoreUpstreamTokens(ctx, guardTestTSID, "idp",
+				guardTestRow(time.Now().Add(-time.Minute), tt.refreshToken)))
+			req := guardTestRequest(guardTestTSID, "refresh_token")
+			require.NoError(t, stor.CreateRefreshTokenSession(ctx, "rt-sig", "at-sig", req))
+			require.NoError(t, stor.CreateAccessTokenSession(ctx, "at-sig", req))
+
+			refresher := storagemocks.NewMockUpstreamTokenRefresher(gomock.NewController(t))
+			refresher.EXPECT().RefreshAndStore(gomock.Any(), guardTestTSID, gomock.Any()).
+				Times(tt.refreshes).Return(nil, tt.refreshErr)
+			guard, err := newUpstreamRefreshGuard(stor, refresher, []string{"idp"})
+			require.NoError(t, err)
+			guard.recheckDelay = 0
+			auditor, log := newBufferedAuditAuditor(t)
+			guard.audit = upstreamAudit{auditor: auditor, issuer: testIssuer}
+
+			require.ErrorIs(t, guard.HandleTokenEndpointRequest(ctx, req), oauth2.ErrInvalidGrant)
+
+			_, rtErr := stor.GetRefreshTokenSession(ctx, "rt-sig", nil)
+			revokes := eventsOfType(log.events(t), audit.EventTypeAuthServerGrantRevoke)
+			if !tt.wantRevoke {
+				require.NoError(t, rtErr, "the refusal must not revoke the refresh token")
+				assert.Empty(t, revokes, "a refusal that does not revoke writes no grant.revoke event")
+				return
+			}
+			require.Error(t, rtErr, "the refusal must revoke the refresh token")
+			require.Len(t, revokes, 1)
+			assert.Equal(t, audit.OutcomeSuccess, revokes[0]["outcome"])
+			assert.Equal(t, map[string]any{"type": "grant", "id": guardTestRequestID, "upstream_provider": "idp"},
+				revokes[0]["target"])
+		})
+	}
 }

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"authelia.com/provider/oauth2"
 	"authelia.com/provider/oauth2/compose"
@@ -27,6 +28,7 @@ import (
 	"github.com/stacklok/toolhive-core/audit/audittest"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
+	"github.com/stacklok/toolhive/pkg/authserver/server/deviceflow"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 )
@@ -467,10 +469,13 @@ func TestTokenHandler_Audit_DelegatedSkipped(t *testing.T) {
 	}
 }
 
-// TestTokenHandler_Audit_MachineNoSecrets scans the lines the machine grants
-// write for the subject token, actor token, assertion and client secret the
-// requests carried.
-func TestTokenHandler_Audit_MachineNoSecrets(t *testing.T) {
+// TestTokenHandler_Audit_RefusalPathNoSecrets scans the refusal lines the
+// machine grants write for the subject token, actor token, assertion and
+// client secret the requests carried. Every request here is refused, so it
+// covers only the refusal path; the success path of a token exchange that
+// carries an actor token is scanned by the integration tests in
+// pkg/authserver.
+func TestTokenHandler_Audit_RefusalPathNoSecrets(t *testing.T) {
 	t.Parallel()
 	handler, _, log := auditedHandlerTestSetup(t)
 	const (
@@ -1075,5 +1080,101 @@ func TestSingleGrantType(t *testing.T) {
 	}
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, singleGrantType(tt.value), "value %q", tt.value)
+	}
+}
+
+// devicePollHandler returns the device verification test handler serving the
+// RFC 8628 device_code grant at its token endpoint, with polls closer together
+// than minInterval answered slow_down, an auditor writing to the returned log,
+// and the device code of a pending device request. The handler cannot issue a
+// token: only the poll answers before the user decides are under test.
+func devicePollHandler(t *testing.T, minInterval time.Duration) (*Handler, *auditLog, string) {
+	t.Helper()
+	h, _ := setupDeviceVerificationHandler(t)
+	h.config.TokenEndpointHandlers.Append(&deviceflow.Handler{
+		DeviceStorage: h.deviceStorage,
+		Config:        h.config.Config,
+		MinInterval:   minInterval,
+	})
+	deviceCode, _ := issueDeviceCode(t, h)
+	return h, withTestAuditor(t, h, &audit.Config{}), deviceCode
+}
+
+func devicePollForm(deviceCode string) url.Values {
+	return url.Values{
+		"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
+		"client_id":   {"device-client"},
+		"device_code": {deviceCode},
+	}
+}
+
+// TestTokenHandler_Audit_DevicePolls pins isDevicePollAnswer from both sides:
+// authorization_pending and slow_down, the answers that tell a healthy device
+// to keep polling, write no event, while a poll answered with any other error
+// is still a refusal.
+func TestTokenHandler_Audit_DevicePolls(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		minInterval time.Duration
+		// prepare changes the device request before the polls.
+		prepare func(t *testing.T, h *Handler, deviceCode string)
+		// wantErrors are the OAuth error codes the polls get, one poll each.
+		wantErrors []string
+		// wantRefusal is the reason of the one refusal the polls write, or
+		// empty when they write nothing.
+		wantRefusal string
+	}{
+		{
+			name:        "authorization_pending then slow_down write nothing",
+			minInterval: time.Hour,
+			wantErrors:  []string{"authorization_pending", "slow_down"},
+		},
+		{
+			name: "access_denied is a refusal",
+			prepare: func(t *testing.T, h *Handler, deviceCode string) {
+				t.Helper()
+				require.NoError(t, h.deviceStorage.MarkDeviceRequestDenied(context.Background(), deviceCode))
+			},
+			wantErrors:  []string{"access_denied"},
+			wantRefusal: "access_denied",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h, log, deviceCode := devicePollHandler(t, tt.minInterval)
+			if tt.prepare != nil {
+				tt.prepare(t, h, deviceCode)
+			}
+
+			for _, wantErr := range tt.wantErrors {
+				rec := postToken(h, devicePollForm(deviceCode))
+				require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest, rec.Body.String())
+				var body struct {
+					Error string `json:"error"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body), rec.Body.String())
+				require.Equal(t, wantErr, body.Error)
+			}
+
+			events := log.events(t)
+			if tt.wantRefusal == "" {
+				assert.Empty(t, events, "a poll told to keep waiting writes no event: %s", log.String())
+				return
+			}
+			require.Len(t, events, 1, log.String())
+			event := events[0]
+			assert.Equal(t, audit.EventTypeAuthServerTokenIssue, event["type"])
+			assert.Equal(t, audit.OutcomeDenied, event["outcome"])
+			assert.Equal(t, tt.wantRefusal, eventExtra(t, event)[coreaudit.MetadataExtraKeyReason])
+			assert.Equal(t, map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+				coreaudit.SubjectKeyClientID:      "device-client",
+			}, eventObject(t, event, "subjects"))
+			assert.NotContains(t, log.String(), deviceCode, "the event never records the device code")
+			audittest.NewChecker(audittest.WithSecrets(deviceCode)).AssertConforms(t, []byte(log.String()))
+		})
 	}
 }

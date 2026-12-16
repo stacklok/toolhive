@@ -4,6 +4,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive-core/audit/audittest"
 	"github.com/stacklok/toolhive/pkg/audit"
 )
 
@@ -104,4 +106,121 @@ func TestDeviceVerification_Audit_Decision(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDeviceVerification_Audit_LoginFailures drives the device-flow login's
+// failure call sites: each writes one refusal of the login leg, by an
+// anonymous actor, and no user or login event.
+func TestDeviceVerification_Audit_LoginFailures(t *testing.T) {
+	t.Parallel()
+
+	anonymous := map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)}
+	tests := []struct {
+		name string
+		// exchangeErr, when set, fails the upstream code exchange.
+		exchangeErr error
+		// query is the callback query after state.
+		query string
+		// withCookie sends the binding cookie the verification page set.
+		withCookie   bool
+		wantCode     int
+		wantReason   string
+		wantSubjects map[string]any
+	}{
+		{
+			name:         "binding mismatch on the login callback",
+			query:        "code=upstream-code",
+			wantCode:     http.StatusBadRequest,
+			wantReason:   "state_mismatch",
+			wantSubjects: anonymous,
+		},
+		{
+			name:         "binding mismatch on an upstream error",
+			query:        "error=access_denied",
+			wantCode:     http.StatusBadRequest,
+			wantReason:   "state_mismatch",
+			wantSubjects: anonymous,
+		},
+		{
+			name:         "upstream error on a pending device login",
+			query:        "error=access_denied",
+			withCookie:   true,
+			wantCode:     http.StatusOK, // the denied page
+			wantReason:   "upstream_error",
+			wantSubjects: anonymous,
+		},
+		{
+			// The device request is known by then, so the refusal names its
+			// client.
+			name:        "failed code exchange",
+			exchangeErr: errors.New("upstream token endpoint down"),
+			query:       "code=upstream-code",
+			withCookie:  true,
+			wantCode:    http.StatusInternalServerError,
+			wantReason:  "exchange_failed",
+			wantSubjects: map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+				coreaudit.SubjectKeyClientID:      "device-client",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h, mockUpstream := setupDeviceVerificationHandler(t)
+			mockUpstream.exchangeErr = tt.exchangeErr
+			log := withTestAuditor(t, h, &audit.Config{})
+			deviceCode, userCode := issueDeviceCode(t, h)
+
+			submitRec, state := submitDeviceUserCode(t, h, mockUpstream, userCode)
+			var cookies []*http.Cookie
+			if tt.withCookie {
+				cookies = append(cookies, bindingCookieFrom(t, submitRec, state))
+			}
+			rec := httptest.NewRecorder()
+			h.CallbackHandler(rec, newCallbackRequest(tt.query+"&state="+state, cookies...))
+			require.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
+
+			events := log.events(t)
+			require.Len(t, events, 1, log.String())
+			event := events[0]
+			assert.Equal(t, audit.EventTypeAuthServerUpstreamLoginComplete, event["type"])
+			assert.Equal(t, audit.OutcomeDenied, event["outcome"])
+			assert.Equal(t, tt.wantReason, eventExtra(t, event)[coreaudit.MetadataExtraKeyReason])
+			assert.Equal(t, tt.wantSubjects, eventObject(t, event, "subjects"))
+			assert.Equal(t, map[string]any{"type": "upstream_login", "id": "", "upstream_provider": "test-upstream"},
+				eventObject(t, event, "target"))
+			audittest.NewChecker(audittest.WithSecrets(deviceCode, userCode)).AssertConforms(t, []byte(log.String()))
+		})
+	}
+}
+
+// TestDeviceVerification_Audit_RepeatLogin pins that a second device login of
+// the same upstream identity resolves the user the first one created and
+// writes no second user.create.
+func TestDeviceVerification_Audit_RepeatLogin(t *testing.T) {
+	t.Parallel()
+	h, mockUpstream := setupDeviceVerificationHandler(t)
+	log := withTestAuditor(t, h, &audit.Config{})
+
+	for range 2 {
+		_, userCode := issueDeviceCode(t, h)
+		submitRec, state := submitDeviceUserCode(t, h, mockUpstream, userCode)
+		rec := httptest.NewRecorder()
+		h.CallbackHandler(rec, newCallbackRequest("code=upstream-code&state="+state, bindingCookieFrom(t, submitRec, state)))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+
+	events := log.events(t)
+	created := eventsOfType(events, audit.EventTypeAuthServerUserCreate)
+	require.Len(t, created, 1, "only the first login creates the user: %s", log.String())
+	logins := eventsOfType(events, audit.EventTypeAuthServerUpstreamLoginComplete)
+	require.Len(t, logins, 2, "each login writes its sign-in leg")
+	userID := eventObject(t, created[0], "subjects")[coreaudit.SubjectKeyUserID]
+	require.NotEmpty(t, userID)
+	for _, login := range logins {
+		assert.Equal(t, audit.OutcomeSuccess, login["outcome"])
+		assert.Equal(t, userID, eventObject(t, login, "subjects")[coreaudit.SubjectKeyUserID], "both logins resolve one user")
+	}
+	audittest.NewChecker().AssertConforms(t, []byte(log.String()))
 }

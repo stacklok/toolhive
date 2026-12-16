@@ -27,10 +27,10 @@ const (
 
 // newAuthServerTestAuditor returns an auth server auditor for cfg writing to
 // the returned buffer, closed when the test ends.
-func newAuthServerTestAuditor(t *testing.T, cfg *Config, opts ...Option) (*AuthServerAuditor, *syncBuffer) {
+func newAuthServerTestAuditor(t *testing.T, cfg *Config) (*AuthServerAuditor, *syncBuffer) {
 	t.Helper()
 	logger, buf := newHandlerLogger()
-	auditor, err := NewAuthServerAuditor(cfg, append([]Option{WithLogger(logger)}, opts...)...)
+	auditor, err := NewAuthServerAuditor(cfg, WithLogger(logger))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, auditor.Close()) })
 	return auditor, buf
@@ -348,6 +348,84 @@ func TestAuthServerAuditor_Filtering(t *testing.T) {
 				want = append(want, eventType, eventType, eventType)
 			}
 			assert.Equal(t, want, got)
+		})
+	}
+}
+
+// authServerRecordedEventTypes are the auth server event types beyond token
+// issue and refresh, listed by hand so that dropping one from
+// authServerEventTypes fails a test.
+var authServerRecordedEventTypes = []string{
+	EventTypeAuthServerTokenExchange,
+	EventTypeAuthServerUserCreate,
+	EventTypeAuthServerUpstreamLoginComplete,
+	EventTypeAuthServerAuthCodeIssue,
+	EventTypeAuthServerAuthorizationRequest,
+	EventTypeAuthServerDeviceAuthorizationApprove,
+	EventTypeAuthServerUpstreamTokenRefresh,
+	EventTypeAuthServerGrantRevoke,
+}
+
+func TestAuthServerEventTypes_PassValidate(t *testing.T) {
+	t.Parallel()
+
+	assert.ElementsMatch(t,
+		append([]string{EventTypeAuthServerTokenIssue, EventTypeAuthServerTokenRefresh}, authServerRecordedEventTypes...),
+		authServerEventTypes,
+		"authServerEventTypes holds exactly the auth server's event types")
+
+	for _, eventType := range authServerRecordedEventTypes {
+		t.Run(eventType, func(t *testing.T) {
+			t.Parallel()
+			for _, cfg := range []Config{
+				{EventTypes: []string{eventType}},
+				{ExcludeEventTypes: []string{eventType}},
+			} {
+				assert.NoError(t, cfg.Validate(),
+					"EventTypes %v, ExcludeEventTypes %v", cfg.EventTypes, cfg.ExcludeEventTypes)
+			}
+		})
+	}
+}
+
+func TestAuthServerAuditor_RecordFiltering(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		config *Config
+		want   []string
+	}{
+		{
+			name:   "type absent from a non-empty EventTypes",
+			config: &Config{EventTypes: []string{EventTypeAuthServerGrantRevoke}},
+			want:   []string{EventTypeAuthServerGrantRevoke},
+		},
+		{
+			name:   "excluded type",
+			config: &Config{ExcludeEventTypes: []string{EventTypeAuthServerGrantRevoke}},
+			want:   []string{EventTypeAuthServerUserCreate},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			auditor, buf := newAuthServerTestAuditor(t, tt.config)
+			req := authServerTestRequest()
+			for _, eventType := range []string{EventTypeAuthServerUserCreate, EventTypeAuthServerGrantRevoke} {
+				auditor.Record(req.Context(), req, authaudit.Event{
+					Type: eventType, Outcome: OutcomeSuccess,
+					Actor:  authServerTestUserActor(),
+					Target: coreaudit.Target{Type: "user", ID: authServerTestUser},
+				})
+			}
+
+			var got []string
+			for _, event := range decodeLines(t, buf.String()) {
+				eventType, _ := event["type"].(string)
+				got = append(got, eventType)
+			}
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

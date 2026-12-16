@@ -409,11 +409,12 @@ func TestUserResolver_CreateUserWithIdentity_LinkFailure(t *testing.T) {
 			}
 			gomock.InOrder(calls...)
 
-			user, _, err := NewUserResolver(m).ResolveUser(context.Background(), providerID, providerSubject)
+			user, created, err := NewUserResolver(m).ResolveUser(context.Background(), providerID, providerSubject)
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.wantErr)
 				require.Nil(t, user)
+				assert.False(t, created, "a failed resolution created no user")
 				return
 			}
 			require.NoError(t, err)
@@ -422,6 +423,10 @@ func TestUserResolver_CreateUserWithIdentity_LinkFailure(t *testing.T) {
 			} else {
 				require.Equal(t, winnerID, user.ID)
 			}
+			// created drives the user.create audit event: true only when the
+			// link points at the candidate this call created, false when it
+			// adopted the race winner.
+			assert.Equal(t, tt.wantUser == "self", created, "created flag")
 		})
 	}
 }

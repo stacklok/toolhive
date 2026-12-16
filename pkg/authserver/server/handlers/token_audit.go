@@ -254,11 +254,11 @@ func (t *tokenAudit) actor(request oauth2.AccessRequester) coreaudit.Actor {
 	}
 	if sess, ok := request.GetSession().(*session.Session); ok && sess.JWTSession != nil &&
 		sess.JWTClaims != nil && sess.JWTClaims.Subject != "" {
-		var opts []coreaudit.ActorOption
+		clientID := ""
 		if client := request.GetClient(); client != nil {
-			opts = append(opts, coreaudit.WithActorClientID(client.GetID()))
+			clientID = client.GetID()
 		}
-		return coreaudit.NewUserActor(sess.JWTClaims.Subject, t.issuer, opts...)
+		return authaudit.UserActor(sess.JWTClaims.Subject, t.issuer, clientID)
 	}
 	return t.anonymousActor(request)
 }

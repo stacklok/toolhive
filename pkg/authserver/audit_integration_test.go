@@ -256,23 +256,15 @@ func TestAuthServerAudit_DeviceFlow(t *testing.T) {
 	assert.Less(t, approvedAt, issuedAt, "the approval is written before the token is issued")
 }
 
-// withDeviceCodeIntervalOf sets Config.DeviceCodeInterval to d.
-func withDeviceCodeIntervalOf(d time.Duration) testServerOption {
-	return func(opts *testServerOptions) {
-		opts.deviceCodeInterval = d
-	}
-}
-
-// TestAuthServerAudit_DevicePolls pins that the polls RFC 8628 answers with
-// authorization_pending or slow_down write no event, and that the poll after
-// the approval writes exactly one token event.
+// TestAuthServerAudit_DevicePolls pins, through a server built by New, that a
+// poll answered authorization_pending writes no event and that the poll after
+// the approval writes exactly one token event. slow_down, which needs a poll
+// sooner than the interval, is pinned without wall-clock timing by
+// TestTokenHandler_Audit_DevicePolls in package handlers.
 func TestAuthServerAudit_DevicePolls(t *testing.T) {
 	t.Parallel()
-	// Long enough that two back-to-back polls trip slow_down even under the
-	// race detector, short enough to wait out once.
-	const interval = time.Second
 	ts, logFile := startAuditedServer(t,
-		withExtraClient(deviceFlowClient()), withDeviceFlowEnabled(), withDeviceCodeIntervalOf(interval))
+		withExtraClient(deviceFlowClient()), withDeviceFlowEnabled(), withDeviceCodeInterval())
 
 	resp, body := postDeviceAuthorization(t, ts.Server.URL, url.Values{
 		"client_id": {testDeviceFlowClientID}, "scope": {"openid"},
@@ -294,23 +286,21 @@ func TestAuthServerAudit_DevicePolls(t *testing.T) {
 
 	status, answer := poll()
 	require.Equal(t, http.StatusBadRequest, status, answer)
-	require.Equal(t, "authorization_pending", answer["error"], "the first poll before the approval")
-	status, answer = poll()
-	require.Equal(t, http.StatusBadRequest, status, answer)
-	require.Equal(t, "slow_down", answer["error"], "a poll sooner than the interval")
+	require.Equal(t, "authorization_pending", answer["error"], "the poll before the approval")
 
-	afterPolls := readAuditLog(t, logFile)
-	assert.Empty(t, eventsOfType(afterPolls, audit.EventTypeAuthServerTokenIssue),
-		"no token event for authorization_pending or slow_down")
-	assert.Len(t, afterPolls, before, "the polls that ask the device to wait write no event at all")
+	afterPoll := readAuditLog(t, logFile)
+	assert.Empty(t, eventsOfType(afterPoll, audit.EventTypeAuthServerTokenIssue),
+		"no token event for authorization_pending")
+	assert.Len(t, afterPoll, before, "a poll that asks the device to wait writes no event at all")
 
 	completeDeviceVerification(t, ts.Server.URL, userCode)
-	// Each poll restarts the interval, so wait it out before every retry.
+	// The interval is one millisecond; retry the rare poll that still lands
+	// inside it.
 	for range 5 {
-		time.Sleep(interval + 100*time.Millisecond)
 		if status, answer = poll(); answer["error"] != "slow_down" {
 			break
 		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	require.Equal(t, http.StatusOK, status, answer)
 	accessToken, _ := answer["access_token"].(string)

@@ -82,6 +82,18 @@ func TestAuthorizeHandler_Audit_Refusals(t *testing.T) {
 			wantClientID: testAuthClientID,
 		},
 		{
+			// A token-only server serves no authorization endpoint flow, so
+			// admitAuthorization refuses an otherwise valid request.
+			name: "token-only server",
+			prepare: func(t *testing.T, h *Handler, _ *testStorageState) string {
+				t.Helper()
+				h.tokenOnly = true
+				return validAuthorizeParams().Encode()
+			},
+			wantReason:   "unsupported_response_type",
+			wantClientID: testAuthClientID,
+		},
+		{
 			name:         "two resources",
 			query:        with(func(p url.Values) { p["resource"] = []string{"https://a.example.com", "https://b.example.com"} }),
 			wantReason:   "invalid_target",

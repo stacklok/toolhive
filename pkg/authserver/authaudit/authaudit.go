@@ -3,7 +3,9 @@
 
 // Package authaudit defines the contract between the embedded authorization
 // server and the auditor that writes its audit events: the Auditor interface
-// the server calls, and the event types it writes.
+// the server calls, the event types it writes, and the pieces of the event
+// schema that more than one package of the server builds events with (the
+// shared target types and target extra keys, and the UserActor helper).
 //
 // It imports only toolhive-core's audit package and the standard library, so
 // any package of the auth server can depend on it. pkg/audit's

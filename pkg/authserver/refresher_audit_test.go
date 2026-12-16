@@ -290,7 +290,7 @@ func TestUpstreamAudit_Revoked(t *testing.T) {
 			assert.Equal(t, audit.EventTypeAuthServerGrantRevoke, event["type"])
 			assert.Equal(t, tt.wantOutcome, event["outcome"])
 			assert.Equal(t, tt.wantTarget, event["target"],
-				"a revocation for the whole session names no provider")
+				"the target names the grant and, for a provider-scoped revocation, the provider")
 			assert.Equal(t, wantSubjects, event["subjects"], "the actor is the grant's user acting through its client")
 			extra, ok := event["metadata"].(map[string]any)["extra"].(map[string]any)
 			require.True(t, ok)

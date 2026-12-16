@@ -52,8 +52,9 @@ func ParseSignedJWT(rawToken string) (*jwt.JSONWebToken, error) {
 // one signature. The value is not normalized. The token endpoint routes a
 // JWT-bearer request to the ID-JAG handler exactly when this value is
 // oauthproto.JWTTypeIDJAG (tokenexchange's CanHandleTokenEndpointRequest of
-// both JWT-bearer handlers, and CanSkipClientAuth), and the token endpoint's
-// audit leaves exactly those requests to the ID-JAG events.
+// both JWT-bearer handlers, and JWTBearerHandler's CanSkipClientAuth), and
+// the token endpoint's audit leaves exactly those requests to the ID-JAG
+// events.
 //
 // The comparison is exact: "oauth-id-jag+jwt" is the spelling the ID-JAG
 // draft requires of an issuer. RFC 7515 Section 4.1.9 would also treat a
@@ -64,8 +65,9 @@ func ParseSignedJWT(rawToken string) (*jwt.JSONWebToken, error) {
 // which is safe because a WAG needs no client authentication, so every
 // spelling lands in the plain handler either way. The deny side is the
 // opposite for ID-JAG: rejecting an authorization grant JWT used as an access
-// token compares with oauthproto.IsJOSEType, so no spelling of the ID-JAG or
-// WAG type passes as an access token. Revisit the exactness if an issuer is
+// token calls oauthproto.IsAuthorizationGrantJWT, which compares per RFC 7515
+// Section 4.1.9, so no spelling of the ID-JAG or WAG type passes as an access
+// token. Revisit the exactness if an issuer is
 // found to emit a variant spelling.
 //
 // It lives in this package, not in tokenexchange, because package handlers

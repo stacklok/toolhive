@@ -38,8 +38,8 @@ var _ authaudit.Auditor = (*AuthServerAuditor)(nil)
 // event built from a request records the address of the connection the
 // request arrived on (RemoteAddr): a success event, and a failure or error
 // event for a user actor. An event Record writes without a request has the
-// builder's local source. Refusals and every event for an anonymous actor go through the
-// limiter, which gives them its local source. Every event carries
+// builder's local source. Refusals and every event for an anonymous actor go
+// through the limiter, which gives them its local source. Every event carries
 // the request id the request context holds (toolhive-core's
 // audit.ContextWithRequestID) as metadata.extra.request_id.
 //

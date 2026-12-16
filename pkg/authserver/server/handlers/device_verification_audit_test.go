@@ -215,11 +215,12 @@ func TestDeviceVerification_Audit_RepeatLogin(t *testing.T) {
 	created := eventsOfType(events, audit.EventTypeAuthServerUserCreate)
 	require.Len(t, created, 1, "only the first login creates the user: %s", log.String())
 	logins := eventsOfType(events, audit.EventTypeAuthServerUpstreamLoginComplete)
-	require.Len(t, logins, 2, "each login writes its sign-in leg")
+	require.Len(t, logins, 2, "each login writes one upstream login event")
 	userID := eventObject(t, created[0], "subjects")[coreaudit.SubjectKeyUserID]
 	require.NotEmpty(t, userID)
 	for _, login := range logins {
 		assert.Equal(t, audit.OutcomeSuccess, login["outcome"])
+		assert.Equal(t, legSignIn, eventObject(t, login, "target")[auditKeyLeg], "a device login is a sign-in leg")
 		assert.Equal(t, userID, eventObject(t, login, "subjects")[coreaudit.SubjectKeyUserID], "both logins resolve one user")
 	}
 	audittest.NewChecker().AssertConforms(t, []byte(log.String()))

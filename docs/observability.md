@@ -384,11 +384,25 @@ Total number of MCP requests processed.
 > **Note**: SSE connection establishment events also increment this counter
 > with `mcp_method="sse_connection"` and do not include `mcp_resource_id`.
 
+A request is counted when it ends, however it ends: also when the client
+goes away before the response is complete, or when a panic reaches the
+telemetry middleware (counted as `status_code="500"`). A push stream
+(`events/stream`, `subscriptions/listen`) is therefore counted once, only when
+it closes; an open stream does not appear here yet.
+
 #### `toolhive_mcp_request_duration` (Histogram, seconds)
 
-Duration of MCP requests. Uses default histogram bucket boundaries.
+Duration of MCP requests. Uses the same bucket boundaries as
+`mcp.server.operation.duration`.
 
 **Attributes**: Same as `toolhive_mcp_requests`.
+
+Long-lived push streams, `events/stream` and `subscriptions/listen`, are not
+recorded: a stream stays open as long as the client keeps it, minutes to days,
+and would skew the percentiles of every other method. The exclusion is by
+method, so a short answer to one of them (a denial or a JSON-RPC error) is
+left out too. They are still counted in `toolhive_mcp_requests`, and
+`toolhive_mcp_active_connections` tracks the streams that are open.
 
 #### `mcp.server.operation.duration` (Histogram, seconds)
 
@@ -396,6 +410,9 @@ Duration of MCP server operations per the
 [OTEL MCP semantic conventions](https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/mcp.md).
 
 **Bucket boundaries**: `[0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300]`
+
+Like `toolhive_mcp_request_duration`, it does not record `events/stream` or
+`subscriptions/listen`.
 
 | Attribute | Type | Condition | Description |
 |-----------|------|-----------|-------------|
@@ -685,6 +702,39 @@ replaced with `[REDACTED]` at any nesting depth, including inside arrays.
 - HTTP 5xx: Span status set to `Error` with message `"HTTP {code}"`
 - HTTP 4xx: Span status left as `Unset` (client errors per OTEL semconv)
 - HTTP 2xx/3xx: Span status set to `Ok`
+- A panic that reaches the telemetry middleware, other than a client abort:
+  recorded as HTTP 500 (`http.response.status_code`, `error.type`, span
+  status `Error` and the metrics), whatever status was written before it, as
+  the recovery middleware would have answered. The panic is re-raised after
+  the span is finalized
+- A 5xx answer to a request the client abandoned: span status left as
+  `Unset`, with no `error.type` (see [Abandoned Requests](#abandoned-requests))
+
+### Abandoned Requests
+
+| Attribute | Type | Condition | Description |
+|-----------|------|-----------|-------------|
+| `mcp.request.client_aborted` | bool | Client went away | `true` when the request ended because the client disconnected |
+
+A request counts as abandoned when:
+
+- the handler panics with `http.ErrAbortHandler`, which
+  `httputil.ReverseProxy` raises when it can no longer write to the client; or
+- the request context is canceled before the response started: the handler
+  wrote nothing, or started writing only after the client had left.
+
+A context canceled after the response started, for example when the client
+closes the connection once it has read a complete answer, does not count.
+The span still gets its MCP name and attributes, and the request is counted
+in the metrics.
+
+The span status keeps following the HTTP status, so a client-closed push
+stream is `Ok`: closing `events/stream` is how a client ends it. The one
+exception is a 5xx answer: when the client leaves before the upstream server
+answers, the transparent proxy's upstream request fails and the proxy writes
+502. That is not a server fault, so the span status is left `Unset` and no
+`error.type` is set. The metrics still record the HTTP status. The attribute
+tells a tool call the client gave up on apart from one that completed.
 
 ### Environment and Custom Attributes
 
@@ -714,12 +764,22 @@ Span names follow the OTEL MCP semantic conventions:
 
 | Pattern | When | Example |
 |---------|------|---------|
-| `{mcp.method.name} {target}` | MCP request with resource ID | `"tools/call fetch"` |
+| `{mcp.method.name} {target}` | MCP request with resource ID | `"tools/call fetch"`, `"events/stream clock-tick"` |
 | `{mcp.method.name}` | MCP request without resource ID | `"initialize"` |
 | `{HTTP_METHOD} {url.path}` | Non-MCP requests (fallback) | `"GET /health"` |
 | `sse.connection_established` | SSE connection setup | — |
 
 All proxy spans use `SpanKindServer`.
+
+An `events/stream` push stream gets one span for its whole life, named after
+the event, such as `"events/stream clock-tick"`. The span, like the stream's
+count in `toolhive_mcp_requests`, is exported only when the stream closes.
+Through the transparent proxy (a server on SSE or streamable HTTP), a stream
+the client closed ends with the `http.ErrAbortHandler` panic, so its span also
+carries `mcp.request.client_aborted=true` (see
+[Abandoned Requests](#abandoned-requests)). Through the stdio proxy the
+stream handler returns normally when the client leaves, after the stream has
+started, so the attribute is not set.
 
 ## Distributed Tracing
 

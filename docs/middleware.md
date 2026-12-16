@@ -890,7 +890,10 @@ mode writes the differences described in
       bytes, starting at the first whole entry within them
 - `subjects`: Information about the authenticated user/client
   - `user_id`: User subject identifier from JWT
-  - `user`: User display name (from `name` claim, `preferred_username`, or `email`)
+  - `user`: User display name or identifier, falling back in order: `name`,
+    `preferred_username`, `email`, `sub` (subject); defaults to `anonymous`
+    only when unauthenticated (no identity present) or none of those fields
+    are populated
   - `client_name`: MCP client name (from JWT claims)
   - `client_version`: MCP client version (from JWT claims)
   - Additional keys from a subject enricher, when a vMCP embedder sets one

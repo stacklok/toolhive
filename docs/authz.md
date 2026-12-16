@@ -809,15 +809,23 @@ passes through as the server sends it.
 
 **Webhooks need a server that can see the caller.** The Events extension requires a
 server to keep each caller's webhook subscriptions apart, which it can only do when
-it learns who the caller is. A stdio MCP server never does, so the streamable
-HTTP proxy in front of a `stdio` workload (the default `--proxy-mode`) answers `events/subscribe` and `events/unsubscribe` with the
+it learns who the caller is, and to refuse `events/subscribe` and
+`events/unsubscribe` from a caller it cannot identify. ToolHive applies that rule
+where it knows the server cannot see the caller, and answers both methods with the
 JSON-RPC error `-32024` (Forbidden) without forwarding them, after authorization has
-admitted them. Polling and push streams are not affected. Webhook subscriptions on
-other workloads where the server cannot see the caller are not kept apart per
-caller. These include a `stdio` workload run with `--proxy-mode sse`, a workload that strips client credentials (an embedded
-authorization server with no upstreams, or `disableUpstreamTokenInjection`) and an
-isolated workload behind the default Squid ingress proxy, which drops the
-`Authorization` header.
+admitted them:
+
+- every `stdio` workload, under either `--proxy-mode` (with `sse`, the error arrives
+  on the session's event stream, like any other response);
+- a workload that strips client credentials before the backend (an embedded
+  authorization server with no upstreams, or `disableUpstreamTokenInjection`). This
+  holds even when header forwarding adds a fixed credential, since that credential
+  is the same for every caller.
+
+The same methods sent as notifications get HTTP 400. Polling and push streams are not
+affected. Webhook subscriptions on an isolated workload behind the default Squid
+ingress proxy, which drops the `Authorization` header, are still not kept apart per
+caller.
 
 #### Example policies
 

@@ -820,6 +820,10 @@ stdin, stdout, err := t.deployer.AttachToWorkload(ctx, t.containerName)
   [Tool annotation attributes](../authz.md#tool-annotation-attributes)).
   `/health`, `/metrics` and `/.well-known/` stay outside the chain
 - Message channel per client
+- `events/subscribe` and `events/unsubscribe` are never forwarded: the stdio
+  backend cannot see the caller, so the proxy answers them on the session's
+  stream with `-32024` (Forbidden), as the streamable proxy does (see
+  [Events](../authz.md#events-mcp-events-extension))
 - No replay buffer: a message the backend emits while no client is connected
   reaches nobody, then or later (same as the streamable proxy)
 - Automatic cleanup after TTL

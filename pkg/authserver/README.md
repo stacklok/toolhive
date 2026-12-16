@@ -175,8 +175,11 @@ writes the `auth_server.*` events: the token endpoint's grants
 (`auth_server.token.issue`, `.refresh` and `.exchange`, with outcome `success`
 when it issues a token, `denied` when it refuses the request, and `error` when
 it fails), logins (`auth_server.user.create`,
-`auth_server.upstream_login.complete`, `auth_server.auth_code.issue`),
-`/oauth/authorize` refusals (`auth_server.authorization.request`), device-flow
+`auth_server.upstream_login.complete`, `auth_server.auth_code.issue`), the
+open endpoints (`auth_server.client.register`,
+`auth_server.authorization.request`, `auth_server.consent.decide`,
+`auth_server.device_authorization.request`, whose successes carry the
+anonymous actor with outcome `success`), device-flow
 approval (`auth_server.device_authorization.approve`), upstream token refresh
 (`auth_server.upstream_token.refresh`) and the refresh guard's revocations
 (`auth_server.grant.revoke`). `docs/middleware.md` describes each. A nil
@@ -206,7 +209,9 @@ two options:
   own toolhive-core `audit.RefusalLimiter`, which you close. Without it the
   auditor builds a limiter on its own logger and closes it on `Close`. Every
   anonymous auth server event shares the limiter's one budget per minute, so
-  keep one auditor per process, across rebuilds of the server.
+  keep one auditor per process, across rebuilds of the server. An open
+  endpoint's anonymous success is not a refusal and does not spend that
+  budget; the endpoint's own rate limit bounds it.
 
 To select these events in a log, match the `auth_server.` prefix of the event
 `type` rather than the component, which the audit config can change (the vMCP

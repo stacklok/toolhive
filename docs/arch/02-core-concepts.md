@@ -678,8 +678,9 @@ permit(
 - Notification events (MCP notifications, ping, logging, completion)
 - Generic fallback events (unrecognized MCP requests, HTTP requests)
 - Authorization server events (`auth_server.*`): the embedded auth server's
-  token endpoint grants, logins and user creation, `/oauth/authorize`
-  refusals, device-flow approval, upstream token refresh and the refresh
+  token endpoint grants, logins and user creation, the open endpoints
+  (client registration, authorization starts and refusals, consent decisions,
+  device authorization requests), device-flow approval, upstream token refresh and the refresh
   guard's revocations. The auth server's handlers, its upstream token
   refresher and its refresh guard write them through the `authaudit.Auditor`
   interface (`pkg/authserver/authaudit`, which imports only toolhive-core and

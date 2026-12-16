@@ -8,6 +8,7 @@ package transparent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -207,6 +209,22 @@ const (
 	// tracingTransport.RoundTrip rewrites the outbound Mcp-Session-Id header to this
 	// value so the backend sees its own session ID while the client keeps its original one.
 	sessionMetadataBackendSID = "backend_sid"
+
+	// sessionMetadataEndpointPath stores the normalized MCP endpoint path the session
+	// was initialized on (or the message endpoint path for legacy SSE).
+	sessionMetadataEndpointPath = "endpoint_path"
+
+	// sessionMetadataStreamPath stores the normalized GET stream path for a legacy
+	// SSE session when it differs from sessionMetadataEndpointPath.
+	sessionMetadataStreamPath = "stream_path"
+
+	// sessionMetadataInitURI stores the request URI (path + query) of the original
+	// initialize request so transparent recovery replays the same endpoint and query.
+	sessionMetadataInitURI = "init_uri"
+
+	// sessionMetadataInitHeaders stores a JSON-encoded allowlist of headers from the
+	// original initialize request for replay during transparent recovery.
+	sessionMetadataInitHeaders = "init_headers"
 
 	// HealthCheckPingTimeoutEnvVar is the environment variable name for configuring health check ping timeout.
 	HealthCheckPingTimeoutEnvVar = "TOOLHIVE_HEALTH_CHECK_PING_TIMEOUT"
@@ -695,6 +713,9 @@ func (t *tracingTransport) roundTripUpstream(req *http.Request) (*http.Response,
 		if err != nil {
 			return ownershipErrorResponse(req, requestID, err), nil
 		}
+		if !sessionAllowsPath(routedSession, req.Method, req.URL.Path) {
+			return session.NotFoundResponse(req, requestID), nil
+		}
 	}
 
 	if clientSID != "" {
@@ -809,8 +830,13 @@ func (t *tracingTransport) roundTripUpstream(req *http.Request) (*http.Response,
 			internalID := normalizeSessionID(ct)
 			sess := session.NewProxySession(internalID)
 			sess.SetMetadata(sessionMetadataBackendURL, t.recovery.podBackendURL(capturedPodAddr))
+			sess.SetMetadata(sessionMetadataEndpointPath, normalizeEndpointPath(req.URL.Path))
 			if sawInitialize && len(reqBody) > 0 {
 				sess.SetMetadata(sessionMetadataInitBody, string(reqBody))
+				sess.SetMetadata(sessionMetadataInitURI, req.URL.RequestURI())
+				if hdrs := marshalInitHeaders(req.Header); hdrs != "" {
+					sess.SetMetadata(sessionMetadataInitHeaders, hdrs)
+				}
 			}
 			if err := sessionbinding.AddOwnedSession(req.Context(), t.p.sessionManager, sess); err != nil {
 				_, _ = io.Copy(io.Discard, resp.Body)
@@ -1007,6 +1033,80 @@ func (r *backendRecovery) loadOwnedSession(req *http.Request, id string) (sessio
 	return stored, expectedOwner, nil
 }
 
+// initHeaderAllowlist lists the headers saved from the original initialize
+// request and replayed during transparent session recovery. Credentials such as
+// Authorization and Cookie are intentionally excluded so they are never
+// persisted in session storage.
+var initHeaderAllowlist = []string{
+	"Accept",
+	"Accept-Language",
+	"MCP-Protocol-Version",
+	"User-Agent",
+}
+
+// normalizeEndpointPath returns the cleaned absolute path for p.
+func normalizeEndpointPath(p string) string {
+	return path.Clean("/" + p)
+}
+
+// sessionAllowsPath reports whether a request with method to reqPath is allowed
+// for sess. Sessions bound to an endpoint path allow requests to that path, and
+// legacy SSE sessions also allow GET requests to their stream path.
+func sessionAllowsPath(sess session.Session, method, reqPath string) bool {
+	endpointPath, exists := sess.GetMetadataValue(sessionMetadataEndpointPath)
+	if !exists || endpointPath == "" {
+		return true
+	}
+	norm := normalizeEndpointPath(reqPath)
+	if norm == endpointPath {
+		return true
+	}
+	if method == http.MethodGet {
+		if streamPath, ok := sess.GetMetadataValue(sessionMetadataStreamPath); ok && streamPath != "" && norm == streamPath {
+			return true
+		}
+	}
+	return false
+}
+
+// marshalInitHeaders serializes the allowlisted headers from h as JSON, or
+// returns "" when none are present.
+func marshalInitHeaders(h http.Header) string {
+	kept := make(http.Header)
+	for _, name := range initHeaderAllowlist {
+		if vals := h.Values(name); len(vals) > 0 {
+			cp := make([]string, len(vals))
+			copy(cp, vals)
+			kept[textproto.CanonicalMIMEHeaderKey(name)] = cp
+		}
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(kept)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// applyInitHeaders restores allowlisted headers serialized by marshalInitHeaders
+// into dst.
+func applyInitHeaders(dst http.Header, raw string) {
+	var saved http.Header
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		return
+	}
+	for _, name := range initHeaderAllowlist {
+		key := textproto.CanonicalMIMEHeaderKey(name)
+		if vals := saved.Values(key); len(vals) > 0 {
+			cp := make([]string, len(vals))
+			copy(cp, vals)
+			dst[key] = cp
+		}
+	}
+}
+
 // reinitializeAndReplay is called when the proxy detects that the backend pod
 // that owned a session is no longer reachable (dial error) or has lost its
 // in-memory session state (backend returned 404). It transparently:
@@ -1066,6 +1166,11 @@ func (r *backendRecovery) reinitializeAndReplay(req *http.Request, origBody []by
 		return nil, nil
 	}
 	initURL := *req.URL
+	if initURI, ok := sess.GetMetadataValue(sessionMetadataInitURI); ok && initURI != "" {
+		if parsedInit, parseErr := url.ParseRequestURI(initURI); parseErr == nil {
+			initURL = *parsedInit
+		}
+	}
 	initURL.Scheme = parsedTarget.Scheme
 	initURL.Host = parsedTarget.Host
 	rewriteSessionQuery(&initURL, "")
@@ -1074,16 +1179,16 @@ func (r *backendRecovery) reinitializeAndReplay(req *http.Request, origBody []by
 	if err != nil {
 		return nil, nil
 	}
-	// Propagate headers from the original request (Authorization, tenant headers, etc.)
-	// so the backend accepts the re-initialize. Mcp-Session-Id must not be forwarded —
-	// the backend assigns a new session ID in the response. Content-Length and
-	// Transfer-Encoding are deleted because http.NewRequestWithContext already set
-	// ContentLength from the body; leaving stale header values would be misleading
-	// (Go's transport ignores them in favour of the struct field, but clarity matters).
-	initReq.Header = req.Header.Clone()
-	initReq.Header.Del("Mcp-Session-Id")
-	initReq.Header.Del("Content-Length")
-	initReq.Header.Del("Transfer-Encoding")
+	// Replay only the allowlisted headers saved from the original initialize
+	// request plus the current request's Authorization header (which belongs to
+	// the same authenticated owner and may carry a refreshed token). Arbitrary
+	// headers from the triggering request are not forwarded.
+	if rawHdrs, ok := sess.GetMetadataValue(sessionMetadataInitHeaders); ok && rawHdrs != "" {
+		applyInitHeaders(initReq.Header, rawHdrs)
+	}
+	if authz := req.Header.Get("Authorization"); authz != "" {
+		initReq.Header.Set("Authorization", authz)
+	}
 	initReq.Header.Set("Content-Type", "application/json")
 
 	initResp, err := r.forward(initReq)
@@ -1110,6 +1215,12 @@ func (r *backendRecovery) reinitializeAndReplay(req *http.Request, origBody []by
 	reservedBackend := backendInternalSID != internalSID
 	if reservedBackend {
 		backendSession := session.NewProxySession(backendInternalSID)
+		if ep, ok := sess.GetMetadataValue(sessionMetadataEndpointPath); ok && ep != "" {
+			backendSession.SetMetadata(sessionMetadataEndpointPath, ep)
+		}
+		if sp, ok := sess.GetMetadataValue(sessionMetadataStreamPath); ok && sp != "" {
+			backendSession.SetMetadata(sessionMetadataStreamPath, sp)
+		}
 		if err := sessionbinding.AddOwnedSession(req.Context(), r.sessions, backendSession); err != nil {
 			return ownershipErrorResponse(req, nil, err), nil
 		}

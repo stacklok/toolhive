@@ -393,7 +393,7 @@ Filtering a list removes the tools the filter hides and applies the overrides, a
 
 **What each report contains**:
 
-Each proxy (and each vMCP server) sends one report every 15 minutes, including when no tools were called. When it stops, it sends a final report only if it counted tool calls, including tool calls from code mode scripts. Outside Kubernetes it needs an anonymous ID first: until the first update check creates one, nothing is sent. Every string field is limited to a fixed set of values defined in `pkg/usagemetrics/types.go`; anything else is reported as `other`.
+Each proxy (and each vMCP server) sends one report every 15 minutes, including when no tools were called. When it stops, it sends a final report only if it counted tool calls, including tool calls from code mode scripts. Outside Kubernetes it needs an anonymous ID first: the update checker saves one to `updates.json` in the ToolHive data directory before it sends its first check, and nothing is sent until it does. A process that cannot save the ID keeps using the same one for its update checks until it exits, and `thv serve` sends at most one update check per component (`API` or `UI`) every 30 minutes. Every string field is limited to a fixed set of values defined in `pkg/usagemetrics/types.go`; anything else is reported as `other`.
 
 | Field | Values |
 |-------|--------|

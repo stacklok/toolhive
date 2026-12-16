@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -280,7 +281,7 @@ func (b *ServerBuilder) Build(ctx context.Context) (*chi.Mux, error) {
 	)
 
 	// Add update check middleware
-	r.Use(updateCheckMiddleware())
+	r.Use(updateCheckMiddleware(newUpdateCheckScheduler(runUpdateCheck, updates.ShouldSkipUpdateChecks, time.Now)))
 
 	// Reject cross-origin and DNS-rebinding browser requests before they reach
 	// auth or handlers. The management API creates workloads with caller-named
@@ -604,32 +605,89 @@ func headersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// updateCheckMiddleware triggers update checks for API usage
-func updateCheckMiddleware() func(next http.Handler) http.Handler {
+// updateCheckMiddleware triggers update checks for API usage. The scheduler is
+// built once per router, so its throttle covers every request the server
+// handles.
+func updateCheckMiddleware(scheduler *updateCheckScheduler) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			go func() {
-				if updates.ShouldSkipUpdateChecks() {
-					return
-				}
-				component, version, uiReleaseBuild := getComponentAndVersionFromRequest(r)
-				versionClient := updates.NewVersionClientForComponent(component, version, uiReleaseBuild)
-
-				updateChecker, err := updates.NewUpdateChecker(versionClient)
-				if err != nil {
-					//nolint:gosec // G706: component is an internal string constant
-					slog.Warn("unable to create update client", "component", component, "error", err)
-					return
-				}
-
-				err = updateChecker.CheckLatestVersion()
-				if err != nil {
-					//nolint:gosec // G706: component is an internal string constant
-					slog.Warn("could not check for updates", "component", component, "error", err)
-				}
-			}()
+			scheduler.maybeCheck(r)
 			next.ServeHTTP(w, r)
 		})
+	}
+}
+
+// updateCheckScheduler starts at most one update check per component per
+// updates.CheckInterval, counted from the last attempt. The update file
+// throttles checks too, but it cannot when the file cannot be written, and a
+// failed check writes nothing, so without this every API request could send a
+// check.
+type updateCheckScheduler struct {
+	mu sync.Mutex
+	// lastAttempt is keyed by component, which getComponentAndVersionFromRequest
+	// limits to "API" and "UI".
+	lastAttempt map[string]time.Time
+	now         func() time.Time
+	skip        func() bool
+	check       func(component, version string, uiReleaseBuild bool)
+}
+
+// newUpdateCheckScheduler returns a scheduler that runs check in the
+// background when one is due, reads the time from now, and starts nothing
+// while skip reports true.
+func newUpdateCheckScheduler(
+	check func(component, version string, uiReleaseBuild bool),
+	skip func() bool,
+	now func() time.Time,
+) *updateCheckScheduler {
+	return &updateCheckScheduler{
+		lastAttempt: make(map[string]time.Time),
+		now:         now,
+		skip:        skip,
+		check:       check,
+	}
+}
+
+// maybeCheck starts an update check in the background for the request's
+// component, unless update checks are disabled or one was started within the
+// last updates.CheckInterval.
+func (s *updateCheckScheduler) maybeCheck(r *http.Request) {
+	if s.skip() {
+		return
+	}
+	component, version, uiReleaseBuild := getComponentAndVersionFromRequest(r)
+	if !s.claim(component) {
+		return
+	}
+	go s.check(component, version, uiReleaseBuild)
+}
+
+// claim reports whether a check for component is due and, if so, records the
+// attempt, so concurrent requests start one check between them.
+func (s *updateCheckScheduler) claim(component string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if last, ok := s.lastAttempt[component]; ok && now.Sub(last) < updates.CheckInterval {
+		return false
+	}
+	s.lastAttempt[component] = now
+	return true
+}
+
+// runUpdateCheck sends an update check for component, which the update file
+// may still throttle.
+func runUpdateCheck(component, version string, uiReleaseBuild bool) {
+	versionClient := updates.NewVersionClientForComponent(component, version, uiReleaseBuild)
+	updateChecker, err := updates.NewUpdateChecker(versionClient)
+	if err != nil {
+		//nolint:gosec // G706: component is an internal string constant
+		slog.Warn("unable to create update client", "component", component, "error", err)
+		return
+	}
+	if err := updateChecker.CheckLatestVersion(); err != nil {
+		//nolint:gosec // G706: component is an internal string constant
+		slog.Warn("could not check for updates", "component", component, "error", err)
 	}
 }
 

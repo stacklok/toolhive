@@ -15,6 +15,7 @@ import (
 
 	client "github.com/stacklok/toolhive/pkg/client"
 	core "github.com/stacklok/toolhive/pkg/core"
+	types "github.com/stacklok/toolhive/pkg/transport/types"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -43,17 +44,17 @@ func (m *MockManager) EXPECT() *MockManagerMockRecorder {
 }
 
 // AddServerToClients mocks base method.
-func (m *MockManager) AddServerToClients(ctx context.Context, serverName, serverURL, transportType, group string) error {
+func (m *MockManager) AddServerToClients(ctx context.Context, serverName, serverURL, transportType string, proxyMode types.ProxyMode, group string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AddServerToClients", ctx, serverName, serverURL, transportType, group)
+	ret := m.ctrl.Call(m, "AddServerToClients", ctx, serverName, serverURL, transportType, proxyMode, group)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // AddServerToClients indicates an expected call of AddServerToClients.
-func (mr *MockManagerMockRecorder) AddServerToClients(ctx, serverName, serverURL, transportType, group any) *gomock.Call {
+func (mr *MockManagerMockRecorder) AddServerToClients(ctx, serverName, serverURL, transportType, proxyMode, group any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddServerToClients", reflect.TypeOf((*MockManager)(nil).AddServerToClients), ctx, serverName, serverURL, transportType, group)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddServerToClients", reflect.TypeOf((*MockManager)(nil).AddServerToClients), ctx, serverName, serverURL, transportType, proxyMode, group)
 }
 
 // ListClients mocks base method.

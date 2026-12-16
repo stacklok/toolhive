@@ -19,6 +19,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/core"
 	"github.com/stacklok/toolhive/pkg/groups"
+	"github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/workloads"
 )
 
@@ -330,7 +331,9 @@ func updateClientConfigurations(ctx context.Context, groupWorkloads []core.Workl
 		if err := clientManager.RemoveServerFromClients(ctx, w.Name, groupFrom); err != nil {
 			return fmt.Errorf("failed to remove server %s from client configurations: %w", w.Name, err)
 		}
-		if err := clientManager.AddServerToClients(ctx, w.Name, w.URL, string(w.TransportType), groupTo); err != nil {
+		if err := clientManager.AddServerToClients(
+			ctx, w.Name, w.URL, string(w.TransportType), types.ProxyMode(w.ProxyMode), groupTo,
+		); err != nil {
 			return fmt.Errorf("failed to add server %s to client configurations: %w", w.Name, err)
 		}
 	}

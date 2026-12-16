@@ -230,6 +230,8 @@ type clientAppConfig struct {
 	Extension                     Extension
 	SupportedTransportTypesMap    map[types.TransportType]string // stdio mapped to streamable-http (SSE deprecated)
 	IsTransportTypeFieldSupported bool
+	// UnsupportedProxyModes lists client-facing protocols this client cannot use.
+	UnsupportedProxyModes []types.ProxyMode
 	// MCPServersUrlLabelMap maps transport type to URL field name (e.g., "url", "serverUrl", "httpUrl")
 	MCPServersUrlLabelMap map[types.TransportType]string
 	// YAML-specific configuration (only used when Extension == YAML)
@@ -825,9 +827,8 @@ var supportedClientIntegrations = []clientAppConfig{
 		RelPath:                       []string{".gemini", "config"},
 		Extension:                     JSON,
 		IsTransportTypeFieldSupported: false,
-		// Antigravity only supports Streamable HTTP for remote servers; an SSE
-		// URL written here loads no tools. Skipping unsupported transports is
-		// tracked in https://github.com/stacklok/toolhive/issues/7408.
+		// Antigravity only supports Streamable HTTP for remote servers.
+		UnsupportedProxyModes: []types.ProxyMode{types.ProxyModeSSE},
 		MCPServersUrlLabelMap: map[types.TransportType]string{
 			types.TransportTypeStdio:          "serverUrl",
 			types.TransportTypeSSE:            "serverUrl",
@@ -1082,8 +1083,8 @@ var supportedClientIntegrations = []clientAppConfig{
 		MCPServersPathPrefix: "/mcpServers",
 		RelPath:              []string{".pi", "agent"},
 		Extension:            JSON,
-		// Pi rejects the legacy "sse" type, so SSE is intentionally unmapped
-		// and no type field is written for SSE servers.
+		// Pi does not support legacy SSE for remote servers.
+		UnsupportedProxyModes: []types.ProxyMode{types.ProxyModeSSE},
 		SupportedTransportTypesMap: map[types.TransportType]string{
 			types.TransportTypeStdio:          httpTransportLabel,
 			types.TransportTypeStreamableHTTP: httpTransportLabel,

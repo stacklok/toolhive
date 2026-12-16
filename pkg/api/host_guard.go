@@ -22,9 +22,9 @@ import (
 //
 // Accepted host names (case-insensitive, port and one trailing dot ignored, so
 // "localhost." matches "localhost"):
-//   - "localhost";
-//   - a loopback IP literal (127.0.0.0/8 or ::1, as networking.IsLoopbackHost
-//     defines it), which names this machine;
+//   - "localhost" and any loopback IP literal (127.0.0.0/8 or ::1), which name
+//     this machine; networking.IsLoopbackHost decides these, so the allowed set
+//     below holds only operator-configured hosts;
 //   - bindHost, the --host value;
 //   - the host of each --allowed-origins entry, which is how an operator admits
 //     another name or address (a reverse proxy, a compose or Kubernetes service
@@ -43,7 +43,7 @@ import (
 // What this does NOT solve: Host spoofing by non-browser clients, which can
 // already reach the API directly.
 func hostGuard(bindHost string, allowedOrigins []string) func(http.Handler) http.Handler {
-	allowed := map[string]struct{}{"localhost": {}}
+	allowed := make(map[string]struct{})
 	if bindHost != "" {
 		allowed[normalizeConfiguredHost(bindHost)] = struct{}{}
 	}

@@ -247,8 +247,9 @@ rejects with HTTP 403:
   Docker Desktop) is rejected with a WARN log; if the API is really served
   under that name or address, bind to it with `--host <address>` or add it
   with `--allowed-origins=http://<name-or-address>:<port>`. On a
-  `--host 0.0.0.0` (or `::`) bind, only the exact spelling of `--host` is
-  admitted, so `Host: [::]:PORT` is rejected there.
+  `--host 0.0.0.0` (or `::`) bind, only the configured unspecified address is
+  admitted, so `Host: [::]:PORT` is rejected on a `0.0.0.0` bind and
+  `Host: 0.0.0.0:PORT` on a `::` bind.
 
   The check also covers `/health`. A health checker that sends the target's IP
   address as Host gets 403 when that address is not loopback, not the `--host`
@@ -275,8 +276,9 @@ rejects with HTTP 403:
 
 Non-browser clients (curl, SDKs, scripts) send neither Origin nor
 `Sec-Fetch-Site`, so only the Host check applies to them: they are unaffected
-when they reach the API as `localhost` or an IP address, but one that uses
-another DNS name gets 403 until that name is added with `--allowed-origins`.
+when they reach the API as `localhost` or a loopback IP address, but one that
+uses another DNS name or a non-loopback IP address gets 403 until that name or
+address is the `--host` value or is added with `--allowed-origins`.
 The same Origin and `Sec-Fetch-Site` rules guard the `thv llm` localhost proxy,
 which admits no browser Origin at all.
 

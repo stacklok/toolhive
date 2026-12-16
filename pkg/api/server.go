@@ -203,8 +203,8 @@ func (b *ServerBuilder) WithUsageInventory(enabled bool) *ServerBuilder {
 
 // WithMiddleware appends HTTP middleware that runs after the default middleware
 // stack (request-ID, body-size limit, headers, update-check, Origin validation,
-// JSON content-type enforcement, auth, Studio client tracking) and before route
-// handlers. Part of the ApplyServerExtensions extension point — used by
+// JSON content-type enforcement, auth) and before Studio client tracking and the
+// route handlers. Part of the ApplyServerExtensions extension point — used by
 // downstream consumers to inject custom authentication or request-scoping
 // middleware into the API server.
 //
@@ -327,15 +327,16 @@ func (b *ServerBuilder) Build(ctx context.Context) (*chi.Mux, error) {
 	}
 	r.Use(authMiddleware)
 
-	// Record whether ToolHive Studio uses this server, for the usage inventory.
-	// It runs after the browser guards and authentication, so a request they
-	// reject cannot set it.
-	r.Use(studioClientMiddleware(&b.studioClientSeen))
-
 	// Apply custom middleware
 	for _, mw := range b.middlewares {
 		r.Use(mw)
 	}
+
+	// Record whether ToolHive Studio uses this server, for the usage inventory.
+	// It runs after the browser guards, authentication and the custom
+	// middleware (which embedders use for their own authentication), so a
+	// request any of them rejects cannot set it.
+	r.Use(studioClientMiddleware(&b.studioClientSeen))
 
 	// Create default managers if not provided
 	if err := b.createDefaultManagers(ctx); err != nil {

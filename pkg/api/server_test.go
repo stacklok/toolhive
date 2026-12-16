@@ -198,6 +198,49 @@ func TestStudioClientMiddleware(t *testing.T) {
 	}
 }
 
+// TestStudioClientFlagAfterCustomMiddleware checks that the Studio flag runs
+// after middleware added with WithMiddleware, which embedders use for their own
+// authentication: a request that middleware rejects must not set it.
+//
+//nolint:paralleltest // t.Setenv forbids t.Parallel in this test and its subtests.
+func TestStudioClientFlagAfterCustomMiddleware(t *testing.T) {
+	// Not parallel: t.Setenv keeps the update check middleware from calling
+	// the real update service for these Studio requests.
+	t.Setenv("TOOLHIVE_SKIP_UPDATE_CHECK", "true")
+
+	tests := []struct {
+		name     string
+		reject   bool
+		wantSeen bool
+	}{
+		{name: "custom middleware allows the request", wantSeen: true},
+		{name: "custom middleware rejects the request", reject: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, rt := newTestServerBuilder(t)
+			rt.EXPECT().IsRunning(gomock.Any()).Return(nil).AnyTimes()
+			b.WithMiddleware(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if tt.reject {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					next.ServeHTTP(w, r)
+				})
+			})
+			router, err := b.Build(context.Background())
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "/health", nil)
+			req.Header.Set("X-Client-Type", studioClientType)
+			router.ServeHTTP(httptest.NewRecorder(), req)
+
+			assert.Equal(t, tt.wantSeen, b.studioClientSeen.Load())
+		})
+	}
+}
+
 // TestServerBuilderExtensionPoints exercises WithMiddleware and WithRoute so
 // they remain reachable to deadcode analysis. Both methods form the public
 // surface for ApplyServerExtensions consumers, whose callers may live in

@@ -1852,7 +1852,7 @@ The middleware chain execution order is critical and controlled by the order in 
 7. **MCP Parser Middleware** (always present) - Parses JSON-RPC MCP requests
 8. **Instructions Middleware** (if configured) - Sets the instructions of `initialize` and `server/discover` results
 9. **Telemetry Middleware** (if enabled) - Starts the request span; finalizes MCP identity after the inner chain returns
-10. **Rate Limit Middleware** (if configured) - Enforces per-identity/tool limits using the parsed request
+10. **Rate Limit Middleware** (if configured) - Enforces per-identity/tool limits using the parsed request; see [Rate-limited methods](#rate-limited-methods)
 11. **Mutating Webhook Middleware** (if configured) - Patches the parsed MCP request and republishes the parse
 12. **Validating Webhook Middleware** (if configured) - Approves or denies the (possibly mutated) request
 13. **Usage Metrics Middleware** (if enabled) - Tracks tool call counts
@@ -1879,6 +1879,19 @@ The middleware chain execution order is critical and controlled by the order in 
 - Recovery is always last in config, making it the innermost wrapper (the chain wraps in reverse config order, so the first entry is the outermost and runs first)
 - Body-size limit and Origin validation stay OUTSIDE audit: oversized bodies must be rejected before audit buffers request data, and origin validation is a pre-auth DNS-rebind guard. The transparent proxy's `Connection` header check (see [Client `Connection` header](#client-connection-header)) runs before all of them. Their rejections (400/413/403) are the only ones not audited.
 - The list above (steps 1-17) describes the operator/proxyrunner path (`PopulateMiddlewareConfigs` in `pkg/runner/middleware.go`). The CLI flag path (`WithMiddlewareFromFlags` in `pkg/runner/config_builder.go`) has no rate limiting at all, and orders Usage Metrics before the webhooks rather than after (see the comment in `WithMiddlewareFromFlags`) — both paths still run Mutating before Validating webhooks and both before Authorization.
+
+### Rate-limited methods
+
+The rate limit middleware (`pkg/ratelimit/middleware.go`) applies the configured `rateLimiting` buckets to these MCP methods only:
+
+| Method | Limited as |
+|--------|------------|
+| `tools/call` | the tool `params.name` |
+| `events/poll`, `events/stream` (each stream open), `events/subscribe` (refreshes included) | the event `params.name` |
+
+Every other method, including `tools/list`, `events/list` and `events/unsubscribe`, is never limited. Unsubscribing is cleanup and must not be blockable. A limited request over its budget gets HTTP 429 with a `Retry-After` header and a JSON-RPC error with code `429`, whatever its method.
+
+Events spend the server-level `shared` and `perUser` buckets, together with tool calls. A `rateLimiting.tools[]` entry never matches an event, even one with the same name as the tool. Inside the limiter, each request has a key that tells the two apart: an event is keyed `event:<name>`, a tool whose name starts with `event:` or `tool:` is keyed `tool:<name>`, and any other tool is keyed by its name. So a tool literally named `event:x` keeps its own `tools[]` entry and is never mistaken for the event `x`. This key is internal: the Redis buckets of a `tools[]` entry are still named after the tool (`shared:tool:<name>`, `user-tool:<name>:<user>`), so every tool, including one named `event:x` or `tool:x`, keeps the Redis keys it had before events were limited. There is no per-event limit yet.
 
 ### Origin validation
 

@@ -162,9 +162,10 @@ func (h *Handler) auditClientRegistered(
 ) {
 	extra := map[string]string{auditKeyTokenEndpointAuthMethod: authMethod}
 	// The name is free text from an unauthenticated caller: strip control and
-	// format runes (bidi overrides, zero-width characters) and cut it, as the
-	// consent page does before showing it.
-	if name := truncateConsentText(displayClientName(validated.ClientName)); name != "" {
+	// format runes (bidi overrides, zero-width characters), trim it and cut
+	// it, as the consent page does before showing an upstream's label. A name
+	// with nothing left is left out.
+	if name := truncateConsentText(strings.TrimSpace(displayClientName(validated.ClientName))); name != "" {
 		extra[auditKeyClientName] = name
 	}
 	if grantTypes := strings.Join(validated.GrantTypes, " "); grantTypes != "" {

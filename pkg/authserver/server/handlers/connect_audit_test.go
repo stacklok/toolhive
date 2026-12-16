@@ -206,7 +206,8 @@ func TestConnectHandler_Audit(t *testing.T) {
 			}
 			log := withTestAuditor(t, h, &audit.Config{})
 
-			rec := serveConnect(h, tt.query)
+			rec := httptest.NewRecorder()
+			h.Routes().ServeHTTP(rec, newCallbackRequestAt(ConnectPath, tt.query))
 			require.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
 			if !tt.wantEvent {
 				assert.Empty(t, log.String())
@@ -243,6 +244,7 @@ func TestConnectHandler_Audit(t *testing.T) {
 			} else {
 				assert.NotContains(t, extra, coreaudit.MetadataExtraKeyOpenEndpoint)
 			}
+			audittest.NewChecker().AssertConforms(t, []byte(log.String()))
 		})
 	}
 }

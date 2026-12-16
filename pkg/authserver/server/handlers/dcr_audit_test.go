@@ -10,7 +10,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
@@ -165,19 +167,66 @@ func TestRegisterClientHandler_Audit_NoSecret(t *testing.T) {
 	audittest.NewChecker(audittest.WithSecrets(secret)).AssertConforms(t, []byte(log.String()))
 }
 
-// TestRegisterClientHandler_Audit_ClientNameSanitized registers a client whose
-// name carries a control character, a bidi override and a zero-width space,
-// and checks that the register event records the name as the consent page
-// would display it.
+// TestRegisterClientHandler_Audit_ClientNameSanitized registers clients whose
+// names carry control, bidi, isolate and zero-width runes, run past the
+// consent page's length, or hold nothing printable, and checks that the
+// register event records each name as the consent page would display it, or
+// leaves it out when nothing is left.
 func TestRegisterClientHandler_Audit_ClientNameSanitized(t *testing.T) {
 	t.Parallel()
 
-	rec, log := runAuditedDCR(t, false,
-		`{"redirect_uris":["http://127.0.0.1:8080/callback"],"client_name":"Good\u0007 App\u202eexe.\u200bevil"}`,
-		"application/json", nil)
-	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	tests := []struct {
+		name       string
+		clientName string
+		want       string // empty: no client_name key
+	}{
+		{
+			name:       "control bidi and zero-width runes stripped",
+			clientName: `Good\u0007 App\u202eexe.\u200bevil`,
+			want:       "Good Appexe.evil",
+		},
+		{
+			name:       "isolates and byte order mark stripped",
+			clientName: `\ufeffA\u2066B\u2067C\u2068D\u2069E`,
+			want:       "ABCDE",
+		},
+		{
+			name:       "long multibyte name cut on a rune boundary",
+			clientName: strings.Repeat("é", maxConsentTextRunes+5),
+			want:       strings.Repeat("é", maxConsentTextRunes) + "…",
+		},
+		{
+			name:       "padded name trimmed",
+			clientName: `  My App\u00a0`,
+			want:       "My App",
+		},
+		{
+			name:       "only format runes leaves no name",
+			clientName: `\u200b\u202e\ufeff\u2066`,
+		},
+		{
+			name:       "only whitespace leaves no name",
+			clientName: `   \u00a0\u2003`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	events := log.events(t)
-	require.Len(t, events, 1, log.String())
-	assert.Equal(t, "Good Appexe.evil", eventObject(t, events[0], "target")["client_name"])
+			body := `{"redirect_uris":["http://127.0.0.1:8080/callback"],"client_name":"` + tt.clientName + `"}`
+			rec, log := runAuditedDCR(t, false, body, "application/json", nil)
+			require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+			events := log.events(t)
+			require.Len(t, events, 1, log.String())
+			target := eventObject(t, events[0], "target")
+			if tt.want == "" {
+				assert.NotContains(t, target, "client_name")
+				return
+			}
+			got, _ := target["client_name"].(string)
+			assert.True(t, utf8.ValidString(got), "client_name must be valid UTF-8")
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

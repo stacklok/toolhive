@@ -658,7 +658,7 @@ The token endpoint writes one event per request for these grants:
 |------|-------|----------------------|----------|
 | `auth_server.token.issue` | `authorization_code`, `device_code` | the user | `success` (a token was issued), `denied` (the request was refused), `error` (the server failed) |
 | `auth_server.token.issue` | `client_credentials` | the client, `principal_kind` `service_account` with `user_id` the client id | the same |
-| `auth_server.token.issue` | JWT-bearer (plain or WAG) | the user the issued token's `sub` names, acting through the client the request authenticated (`client_id`), which a credential-free assertion leaves out. It is never the server-minted `synthetic:jwt-bearer-...` client the issued token's `client_id` claim names | the same |
+| `auth_server.token.issue` | JWT-bearer (plain or WAG) | the user the issued token's `sub` names, acting through the client the request authenticated (`client_id`): a confidential client whose secret or client assertion the server verified. A credential-free assertion, or one sent with only a public client's `client_id`, names no client, since a public client proves nothing. It is never the server-minted `synthetic:jwt-bearer-...` client the issued token's `client_id` claim names | the same |
 | `auth_server.token.refresh` | `refresh_token` | the user | the same |
 | `auth_server.token.exchange` | RFC 8693 token exchange | the user the issued token's `sub` names, acting through the authenticated exchange client (`client_id`), with the issued token's `act` chain as `delegation` | the same |
 

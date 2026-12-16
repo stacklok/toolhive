@@ -31,7 +31,8 @@ func ContextWithReplacedClient(ctx context.Context) (context.Context, *ReplacedC
 
 // RecordReplacedClient records on ctx's ReplacedClient, if it carries one,
 // that the request's client was replaced, and the id of the client the
-// provider had authenticated, or "" when it authenticated none.
+// provider had authenticated, or "" when no client proved its identity (none
+// was sent, or a public client was only looked up by its id).
 func RecordReplacedClient(ctx context.Context, authenticatedID string) {
 	if rec, ok := ctx.Value(replacedClientKey{}).(*ReplacedClient); ok {
 		rec.replaced, rec.id = true, authenticatedID

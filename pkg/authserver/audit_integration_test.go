@@ -25,6 +25,7 @@ import (
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/audit"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
+	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -400,15 +401,34 @@ func TestAuthServerAudit_UpstreamRefresh(t *testing.T) {
 func TestAuthServerAudit_JWTBearer(t *testing.T) {
 	t.Parallel()
 
+	const publicClientID = "audit-jwt-bearer-public-client"
+	publicClient, err := registration.New(registration.Config{
+		ID:                      publicClientID,
+		TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodNone,
+		GrantTypes:              []string{oauthproto.GrantTypeJWTBearer},
+		Scopes:                  registration.DefaultScopes,
+		Audience:                []string{testAudience},
+	})
+	require.NoError(t, err)
+
 	tests := []struct {
 		name string
-		// clientID and clientSecret authenticate a client, when set.
+		// clientID and clientSecret are sent with the assertion, when set.
 		clientID, clientSecret string
+		// wantClientID is the client the event names, or empty for none.
+		wantClientID string
 	}{
 		{name: "credential-free assertion names no client"},
 		{
 			name:     "assertion with client credentials names the authenticated client",
-			clientID: idJAGClientID, clientSecret: idJAGClientSecret,
+			clientID: idJAGClientID, clientSecret: idJAGClientSecret, wantClientID: idJAGClientID,
+		},
+		{
+			// A public client_id proves nothing: the provider looks the client
+			// up without a secret, so the event must not attribute the grant
+			// to it.
+			name:     "public client_id without a secret names no client",
+			clientID: publicClientID,
 		},
 	}
 	for i, tt := range tests {
@@ -418,7 +438,7 @@ func TestAuthServerAudit_JWTBearer(t *testing.T) {
 			auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: logFile})
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, auditor.Close()) })
-			ts, signAssertion := setupJWTBearerGrantTestServer(t, withAuditor(auditor))
+			ts, signAssertion := setupJWTBearerGrantTestServer(t, withAuditor(auditor), withExtraClient(publicClient))
 			now := time.Now()
 			assertion := signAssertion("external-subject", now, now.Add(2*time.Minute), fmt.Sprintf("audit-assertion-%d", i))
 
@@ -429,6 +449,8 @@ func TestAuthServerAudit_JWTBearer(t *testing.T) {
 			}
 			if tt.clientID != "" {
 				form.Set("client_id", tt.clientID)
+			}
+			if tt.clientSecret != "" {
 				form.Set("client_secret", tt.clientSecret)
 			}
 			resp := makeTokenRequest(t, ts.Server.URL, form)
@@ -451,8 +473,8 @@ func TestAuthServerAudit_JWTBearer(t *testing.T) {
 				coreaudit.SubjectKeyUserID:        claims["sub"],
 				coreaudit.SubjectKeyIssuer:        testIssuer,
 			}
-			if tt.clientID != "" {
-				wantSubjects[coreaudit.SubjectKeyClientID] = tt.clientID
+			if tt.wantClientID != "" {
+				wantSubjects[coreaudit.SubjectKeyClientID] = tt.wantClientID
 			}
 			assert.Equal(t, wantSubjects, event["subjects"])
 			target, ok := event["target"].(map[string]any)

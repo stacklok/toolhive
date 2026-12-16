@@ -563,6 +563,31 @@ func TestTokenAudit_AnonymousActor(t *testing.T) {
 	}
 }
 
+// TestTokenHandler_Audit_ClaimedClientIDBounded pins that a huge claimed
+// client id cannot make an anonymous refusal write a huge line:
+// toolhive-core's builder cuts every subjects value to MaxActorStringBytes and
+// records the cut, so each line stays within MaxLineBytes.
+func TestTokenHandler_Audit_ClaimedClientIDBounded(t *testing.T) {
+	t.Parallel()
+	handler, _, log := auditedHandlerTestSetup(t)
+	hugeClientID := strings.Repeat("c", 1<<20)
+
+	rec := postToken(handler, url.Values{
+		"grant_type": {"refresh_token"}, "client_id": {hugeClientID}, "refresh_token": {"x"},
+	})
+	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+
+	lines := strings.Split(strings.TrimSpace(log.String()), "\n")
+	require.Len(t, lines, 1)
+	assert.LessOrEqual(t, len(lines[0])+1, coreaudit.MaxLineBytes)
+	event := log.events(t)[0]
+	clientID, ok := eventObject(t, event, "subjects")[coreaudit.SubjectKeyClientID].(string)
+	require.True(t, ok)
+	assert.LessOrEqual(t, len(clientID), coreaudit.MaxActorStringBytes)
+	assert.True(t, strings.HasPrefix(hugeClientID, clientID), "the client id is cut, not replaced")
+	assert.Contains(t, eventExtra(t, event), coreaudit.MetadataExtraKeyTruncated)
+}
+
 func TestTokenHandler_Audit_CIMDRateLimited(t *testing.T) {
 	t.Parallel()
 	handler, _, log := auditedHandlerTestSetup(t,

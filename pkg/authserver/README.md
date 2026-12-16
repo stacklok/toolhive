@@ -208,7 +208,10 @@ two options:
   anonymous auth server event shares the limiter's one budget per minute, so
   keep one auditor per process, across rebuilds of the server.
 
-Events carry identifiers only, never a token, code, verifier or secret. See
+To select these events in a log, match the `auth_server.` prefix of the event
+`type` rather than the component, which the audit config can change (the vMCP
+sets its own). Events carry identifiers only, never a token, code, verifier or
+secret. See
 "Embedded auth server events" in [docs/middleware.md](../../docs/middleware.md)
 for the event shape.
 

@@ -563,6 +563,41 @@ func TestExtractSubjects(t *testing.T) {
 		assert.Equal(t, "jane@example.com", subjects[SubjectKeyUser])
 	})
 
+	t.Run("with subject fallback", func(t *testing.T) {
+		t.Parallel()
+		const wagSubject = "https://identity.anthropic.com/issuers/iss_123#wimse://identity.anthropic.com/issuers/iss_123/agent/agent_456"
+		claims := jwt.MapClaims{
+			"sub":       wagSubject,
+			"client_id": "workload-client",
+		}
+
+		req := httptest.NewRequest("GET", "/test", nil)
+		identity := &auth.Identity{
+			PrincipalInfo: auth.PrincipalInfo{
+				Subject: wagSubject,
+				Claims:  claims,
+			},
+		}
+		ctx := auth.WithIdentity(req.Context(), identity)
+		req = req.WithContext(ctx)
+
+		subjects := auditor.extractSubjects(req, EventTypeHTTPRequest)
+
+		assert.Equal(t, wagSubject, subjects[SubjectKeyUserID])
+		assert.Equal(t, wagSubject, subjects[SubjectKeyUser])
+	})
+
+	t.Run("with empty identity falls back to anonymous", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest("GET", "/test", nil)
+		req = req.WithContext(auth.WithIdentity(req.Context(), &auth.Identity{}))
+
+		subjects := auditor.extractSubjects(req, EventTypeHTTPRequest)
+
+		assert.Equal(t, "anonymous", subjects[SubjectKeyUser])
+		assert.NotContains(t, subjects, SubjectKeyUserID)
+	})
+
 	t.Run("without claims", func(t *testing.T) {
 		t.Parallel()
 		req := httptest.NewRequest("GET", "/test", nil)
@@ -570,6 +605,7 @@ func TestExtractSubjects(t *testing.T) {
 		subjects := auditor.extractSubjects(req, EventTypeHTTPRequest)
 
 		assert.Equal(t, "anonymous", subjects[SubjectKeyUser])
+		assert.NotContains(t, subjects, SubjectKeyUserID)
 	})
 
 	t.Run("with delegation chain", func(t *testing.T) {
@@ -1597,6 +1633,37 @@ func TestMiddlewareAuditsInnerChainOutcomes(t *testing.T) {
 		require.True(t, ok, "event must carry subjects")
 		assert.Equal(t, "user-123", subjects[SubjectKeyUserID],
 			"identity attached by an inner auth middleware must reach the audit event via the holder")
+		assert.Equal(t, "Test User", subjects[SubjectKeyUser])
+	})
+
+	t.Run("subject-only identity attached by inner auth logs subject as user", func(t *testing.T) {
+		t.Parallel()
+		auditor, logBuf := newBufferAuditor(t)
+
+		const wagSubject = "https://identity.anthropic.com/issuers/iss_123#wimse://identity.anthropic.com/issuers/iss_123/agent/agent_456"
+		innerWAGAuth := func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				id := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+					Subject: wagSubject,
+					Claims:  jwt.MapClaims{"sub": wagSubject, "client_id": "agent-client"},
+				}}
+				next.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), id)))
+			})
+		}
+
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		auditor.Middleware(innerWAGAuth(handler)).ServeHTTP(httptest.NewRecorder(), newToolsCallRequest())
+
+		events := decodeAuditEvents(t, logBuf)
+		require.Len(t, events, 1)
+		assert.Equal(t, OutcomeSuccess, events[0]["outcome"])
+		subjects, ok := events[0]["subjects"].(map[string]any)
+		require.True(t, ok, "event must carry subjects")
+		assert.Equal(t, wagSubject, subjects[SubjectKeyUserID])
+		assert.Equal(t, wagSubject, subjects[SubjectKeyUser],
+			"subject-only tokens must fall back to Subject rather than anonymous")
 	})
 
 	t.Run("inner 401 rejection is audited as denied with anonymous subject", func(t *testing.T) {
@@ -1615,6 +1682,7 @@ func TestMiddlewareAuditsInnerChainOutcomes(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "anonymous", subjects[SubjectKeyUser],
 			"no identity exists when authentication fails")
+		assert.NotContains(t, subjects, SubjectKeyUserID)
 	})
 
 	t.Run("authz refusal without a parsed request is audited as denied", func(t *testing.T) {
@@ -1947,6 +2015,8 @@ func TestStreamOpenAuditEvents(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "user-123", subjects[SubjectKeyUserID],
 			"deferring the log to first write makes the inner auth identity available")
+		assert.Equal(t, "user-123", subjects[SubjectKeyUser],
+			"subject-only identity on stream open must fall back to Subject rather than anonymous")
 	})
 
 	t.Run("rejected stream open logs a denied event", func(t *testing.T) {
@@ -1962,6 +2032,10 @@ func TestStreamOpenAuditEvents(t *testing.T) {
 		require.Len(t, events, 1)
 		assert.Equal(t, EventTypeSSEConnection, events[0]["type"])
 		assert.Equal(t, OutcomeDenied, events[0]["outcome"])
+		subjects, ok := events[0]["subjects"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "anonymous", subjects[SubjectKeyUser])
+		assert.NotContains(t, subjects, SubjectKeyUserID)
 	})
 
 	t.Run("handler that never writes still produces one event", func(t *testing.T) {

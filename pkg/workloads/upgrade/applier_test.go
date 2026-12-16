@@ -644,38 +644,8 @@ func TestApplier_Apply_PreservesFullUserConfig(t *testing.T) {
 	assert.Equal(t, "https://api.example", got.RegistryAPIURL)
 	assert.Equal(t, "https://reg.example", got.RegistryURL)
 
-	// Everything else preserved from old (the config-loss regression guard).
-	assert.Equal(t, old.Name, got.Name)
-	assert.Equal(t, old.Group, got.Group)
-	assert.Equal(t, old.Transport, got.Transport, "HTTP transport preserved")
-	assert.Equal(t, old.Host, got.Host)
-	assert.Equal(t, old.Port, got.Port, "HTTP proxy port preserved")
-	assert.Equal(t, old.TargetPort, got.TargetPort, "HTTP target port preserved")
-	assert.Equal(t, "10.0.0.5", got.TargetHost, "target host preserved (not re-derived)")
-	assert.Equal(t, old.Publish, got.Publish, "published ports preserved")
-	assert.Equal(t, old.ProxyMode, got.ProxyMode)
-	assert.Equal(t, old.CmdArgs, got.CmdArgs)
-	assert.Equal(t, old.PermissionProfileNameOrPath, got.PermissionProfileNameOrPath, "named profile preserved")
-	assert.Equal(t, old.IsolateNetwork, got.IsolateNetwork)
-	assert.True(t, got.ReadOnlyRootfs, "read-only rootfs preserved (security)")
-	assert.Equal(t, old.TrustProxyHeaders, got.TrustProxyHeaders)
-	assert.Equal(t, old.StrictProtocolValidation, got.StrictProtocolValidation)
-	assert.Equal(t, old.Stateless, got.Stateless)
-	assert.Equal(t, old.EndpointPrefix, got.EndpointPrefix)
-	assert.Equal(t, old.SessionTTL, got.SessionTTL)
-	assert.Equal(t, old.MaxRequestBodySize, got.MaxRequestBodySize)
-	assert.Equal(t, old.ProxyReadTimeout, got.ProxyReadTimeout, "proxy read timeout preserved")
-	assert.Equal(t, old.Debug, got.Debug)
+	// Fields the builder rebuilds keep what the user set.
 	assert.Equal(t, "platform", got.ContainerLabels["team"], "user label preserved")
-	assert.Equal(t, old.OIDCConfig, got.OIDCConfig, "OIDC config preserved")
-	assert.Equal(t, old.AuthzConfigPath, got.AuthzConfigPath, "authz path preserved")
-	assert.Equal(t, old.AuditConfigPath, got.AuditConfigPath, "audit path preserved")
-	assert.Equal(t, old.TelemetryConfig, got.TelemetryConfig, "telemetry preserved")
-	assert.Equal(t, old.ToolsFilter, got.ToolsFilter, "tools filter preserved (security)")
-	assert.Equal(t, old.ToolsOverride, got.ToolsOverride)
-	assert.Equal(t, old.Instructions, got.Instructions, "instructions preserved")
-	assert.Equal(t, old.MiddlewareConfigs, got.MiddlewareConfigs, "middleware chain preserved")
-	assert.Equal(t, old.AllowedOrigins, got.AllowedOrigins, "allowed origins preserved")
 	require.NotNil(t, got.PermissionProfile)
 	assert.Equal(t, old.PermissionProfile.Name, got.PermissionProfile.Name)
 	assert.Equal(t, old.PermissionProfile.Network, got.PermissionProfile.Network, "network mode preserved")
@@ -683,7 +653,8 @@ func TestApplier_Apply_PreservesFullUserConfig(t *testing.T) {
 		assert.Equal(t, v, got.EnvVars[k], "env var %s preserved", k)
 	}
 
-	// Every other field is carried over unchanged.
+	// Every other field is carried over unchanged (the config-loss regression
+	// guard).
 	assertEveryFieldPreserved(t, old, got)
 }
 
@@ -778,42 +749,71 @@ func TestApplier_Apply_PreservesHTTPTransportPorts(t *testing.T) {
 // TestApplier_Apply_DegradesLegacyHostIsolation verifies that upgrading a legacy
 // config that persisted network isolation together with a host network mode
 // degrades (isolation dropped) rather than failing: the upgrade path
-// intentionally does not pass WithNetworkIsolationExplicit. See #5775.
+// intentionally does not pass WithNetworkIsolationExplicit. See #5775. The named
+// profile case covers the path where the builder reloads the profile by name
+// and the mode is passed through with WithNetworkMode.
 func TestApplier_Apply_DegradesLegacyHostIsolation(t *testing.T) {
 	t.Parallel()
-	h := newApplierHarness(t)
 
-	old := &runner.RunConfig{
-		Name:               "wl",
-		Image:              "ghcr.io/example/server:1.0.0",
-		RegistryServerName: applyServerName,
-		Group:              "default",
-		Transport:          transporttypes.TransportTypeStreamableHTTP,
-		ProxyMode:          transporttypes.ProxyModeStreamableHTTP,
-		Port:               21000,
-		TargetPort:         22000,
-		IsolateNetwork:     true,
-		PermissionProfile: &permissions.Profile{
-			Network: &permissions.NetworkPermissions{Mode: "host"},
+	namedProfile := permissions.BuiltinNetworkProfile()
+	namedProfile.Network.Mode = "host"
+
+	tests := []struct {
+		name        string
+		profileName string
+		profile     *permissions.Profile
+	}{
+		{
+			name:    "unnamed profile",
+			profile: &permissions.Profile{Network: &permissions.NetworkPermissions{Mode: "host"}},
 		},
-		EnvVars: map[string]string{},
+		{
+			name:        "named profile",
+			profileName: permissions.ProfileNetwork,
+			profile:     namedProfile,
+		},
 	}
-	h.loadConfig = old
-	h.provider.EXPECT().
-		GetServer(applyServerName).
-		Return(&regtypes.ImageMetadata{Image: "ghcr.io/example/server:1.2.0"}, nil)
-	candidate := &regtypes.ImageMetadata{Image: "ghcr.io/example/server:1.2.0"}
-	candidate.Transport = string(transporttypes.TransportTypeStreamableHTTP)
-	h.resolveImageURL = "ghcr.io/example/server:1.2.0"
-	h.resolveMeta = candidate
-	h.configMock.EXPECT().GetConfig().Return(&appconfig.Config{}).AnyTimes()
-	h.expectUpdate()
 
-	_, err := h.applier.Apply(context.Background(), "wl", ApplyOptions{
-		EnvVarValidator: &runner.DetachedEnvVarValidator{},
-	})
-	require.NoError(t, err, "legacy host+isolation config must degrade, not fail, on upgrade")
-	require.NotNil(t, h.updatedConfig)
-	assert.False(t, h.updatedConfig.IsolateNetwork,
-		"isolation must be dropped when upgrading a host-network workload")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newApplierHarness(t)
+
+			h.loadConfig = &runner.RunConfig{
+				Name:                        "wl",
+				Image:                       "ghcr.io/example/server:1.0.0",
+				RegistryServerName:          applyServerName,
+				Group:                       "default",
+				Transport:                   transporttypes.TransportTypeStreamableHTTP,
+				ProxyMode:                   transporttypes.ProxyModeStreamableHTTP,
+				Port:                        21000,
+				TargetPort:                  22000,
+				IsolateNetwork:              true,
+				PermissionProfileNameOrPath: tc.profileName,
+				PermissionProfile:           tc.profile,
+				EnvVars:                     map[string]string{},
+			}
+			h.provider.EXPECT().
+				GetServer(applyServerName).
+				Return(&regtypes.ImageMetadata{Image: "ghcr.io/example/server:1.2.0"}, nil)
+			candidate := &regtypes.ImageMetadata{Image: "ghcr.io/example/server:1.2.0"}
+			candidate.Transport = string(transporttypes.TransportTypeStreamableHTTP)
+			h.resolveImageURL = "ghcr.io/example/server:1.2.0"
+			h.resolveMeta = candidate
+			h.configMock.EXPECT().GetConfig().Return(&appconfig.Config{}).AnyTimes()
+			h.expectUpdate()
+
+			_, err := h.applier.Apply(context.Background(), "wl", ApplyOptions{
+				EnvVarValidator: &runner.DetachedEnvVarValidator{},
+			})
+			require.NoError(t, err, "legacy host+isolation config must degrade, not fail, on upgrade")
+			require.NotNil(t, h.updatedConfig)
+			assert.False(t, h.updatedConfig.IsolateNetwork,
+				"isolation must be dropped when upgrading a host-network workload")
+			require.NotNil(t, h.updatedConfig.PermissionProfile)
+			require.NotNil(t, h.updatedConfig.PermissionProfile.Network)
+			assert.Equal(t, "host", h.updatedConfig.PermissionProfile.Network.Mode)
+			assert.Equal(t, tc.profileName, h.updatedConfig.PermissionProfileNameOrPath)
+		})
+	}
 }

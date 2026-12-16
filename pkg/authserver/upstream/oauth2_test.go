@@ -1112,6 +1112,76 @@ func TestBaseOAuth2Provider_RefreshTokens(t *testing.T) {
 		assert.Equal(t, "token request failed: invalid_grant - The refresh token has expired", err.Error())
 	})
 
+	// Slack and GitHub answer a refresh with HTTP 200 even when it fails,
+	// carrying the verdict in a non-standard 'error' member.
+	t.Run("200 OK with a provider error body", func(t *testing.T) {
+		t.Parallel()
+
+		slackMapping := &TokenResponseMapping{AccessTokenPath: "authed_user.access_token"}
+		tests := []struct {
+			name         string
+			body         string
+			mapping      *TokenResponseMapping
+			wantRejected bool
+		}{
+			{
+				name:         "invalid_refresh_token is a rejected grant",
+				body:         `{"ok":false,"error":"invalid_refresh_token"}`,
+				wantRejected: true,
+			},
+			{
+				name:         "invalid_refresh_token through a token response mapping is a rejected grant",
+				body:         `{"ok":false,"error":"invalid_refresh_token"}`,
+				mapping:      slackMapping,
+				wantRejected: true,
+			},
+			{
+				name: "internal_error is not a rejected grant",
+				body: `{"ok":false,"error":"internal_error"}`,
+			},
+			{
+				name:         "GitHub bad_refresh_token is a rejected grant",
+				body:         `{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}`,
+				wantRejected: true,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				mock := newMockOAuth2Server()
+				t.Cleanup(mock.Close)
+
+				mock.tokenHandler = func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tt.body))
+				}
+
+				provider, err := NewOAuth2Provider(&OAuth2Config{
+					CommonOAuthConfig: CommonOAuthConfig{
+						ClientID:     "test-client",
+						ClientSecret: "test-secret",
+						RedirectURI:  "http://localhost:8080/callback",
+					},
+					AuthorizationEndpoint: mock.URL + "/authorize",
+					TokenEndpoint:         mock.URL + "/token",
+					TokenResponseMapping:  tt.mapping,
+				})
+				require.NoError(t, err)
+
+				_, err = provider.RefreshTokens(ctx, "refresh-token", "")
+				require.Error(t, err)
+				if tt.wantRejected {
+					require.ErrorIs(t, err, ErrGrantRejected)
+				} else {
+					assert.NotErrorIs(t, err, ErrGrantRejected)
+				}
+			})
+		}
+	})
+
 	t.Run("empty refresh token returns error", func(t *testing.T) {
 		t.Parallel()
 
@@ -3482,8 +3552,16 @@ func TestFormatOAuth2Error_GrantRejected(t *testing.T) {
 		name             string
 		err              error
 		wantInvalidGrant bool
+		wantMsg          string
 	}{
-		{name: "invalid_grant with 400", err: retrieveErr(http.StatusBadRequest, "invalid_grant"), wantInvalidGrant: true},
+		{name: "invalid_grant with 400", err: retrieveErr(http.StatusBadRequest, "invalid_grant"), wantInvalidGrant: true,
+			wantMsg: "token request failed: invalid_grant - "},
+		{name: "Slack invalid_refresh_token keeps its code in the message",
+			err: retrieveErr(http.StatusOK, "invalid_refresh_token"), wantInvalidGrant: true,
+			wantMsg: "token request failed: invalid_grant (invalid_refresh_token) - "},
+		{name: "GitHub bad_refresh_token keeps its code in the message",
+			err: retrieveErr(http.StatusOK, "bad_refresh_token"), wantInvalidGrant: true,
+			wantMsg: "token request failed: invalid_grant (bad_refresh_token) - "},
 		{name: "invalid_grant with 401", err: retrieveErr(http.StatusUnauthorized, "invalid_grant"), wantInvalidGrant: true},
 		{name: "invalid_grant with 200", err: retrieveErr(http.StatusOK, "invalid_grant"), wantInvalidGrant: true},
 		{name: "invalid_grant without response", err: &oauth2.RetrieveError{ErrorCode: "invalid_grant"}},
@@ -3500,6 +3578,9 @@ func TestFormatOAuth2Error_GrantRejected(t *testing.T) {
 			err := formatOAuth2Error(tt.err)
 			require.Error(t, err)
 			assert.Equal(t, tt.wantInvalidGrant, errors.Is(err, ErrGrantRejected), "err = %v", err)
+			if tt.wantMsg != "" {
+				assert.Equal(t, tt.wantMsg, err.Error())
+			}
 		})
 	}
 }

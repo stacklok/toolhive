@@ -644,8 +644,12 @@ resurrect the deleted row.
 ### Upstream Refresh Rejections and the Refresh Grant
 
 An upstream refresh fails in one of three ways. In a definitive rejection, the
-IdP answers with the OAuth `invalid_grant` code on anything but a 5xx or 429,
-and ToolHive treats that upstream refresh token as dead. Some IdPs also use
+IdP answers with the OAuth `invalid_grant` code, or a provider's own code for
+the same verdict (Slack's `invalid_refresh_token` and GitHub's
+`bad_refresh_token`, both sent with HTTP 200), on anything but a 5xx or 429, and ToolHive treats that
+upstream refresh token as dead. Only codes whose sole meaning is a dead refresh
+token are counted; a provider's code for an outage (Slack's `internal_error`)
+or for a broken client registration stays a structured verdict below. Some IdPs also use
 the code for account or policy state that can clear without a new sign-in; see
 the [trade-offs](#remembered-rejections) below. In another structured
 verdict, the IdP answers with a different OAuth error code (for example
@@ -668,8 +672,8 @@ map.
 
 #### Remembered rejections
 
-Each auth server process remembers the refresh tokens its IdP rejected with a
-definitive `invalid_grant` for 5 minutes (at most 10,000 entries). While an
+Each auth server process remembers the refresh tokens its IdP definitively
+rejected for 5 minutes (at most 10,000 entries). While an
 entry exists, the refresher answers a refresh of that token without calling
 the IdP, except when the [refresh grant guard](#upstream-refresh-guard) is
 asking: it skips the memory and asks the IdP (see the guard section for a
@@ -726,8 +730,6 @@ Trade-offs:
   re-authentication` where it collects credentials) and one from the auth
   middleware (`upstream token refresh failed; returning 401`). The error text
   in the first two says the rejection was remembered.
-- GitHub answers a dead refresh token with HTTP 200 and `bad_refresh_token`,
-  which is not a definitive rejection, so nothing is remembered there.
 
 Every answer from the token endpoint, on refresh and on the authorization code
 exchange alike, also keeps its `*oauth2.RetrieveError` in the same chain,
@@ -778,7 +780,7 @@ other docs link here.
 | A row's access token is expired and its provider is no longer configured, so nothing can refresh it | No |
 | A row's access token is expired and the row has no refresh token | Yes |
 | The row was deleted while the guard refreshed it, including by the refresher itself when the IdP rotated the refresh token and the new one could not be saved | No |
-| The IdP rejects the row's refresh with `invalid_grant` (`upstream.ErrGrantRejected`) | No (the session's upstream rows are deleted; session-keyed storage) |
+| The IdP rejects the row's refresh with `invalid_grant`, `invalid_refresh_token` or `bad_refresh_token` (`upstream.ErrGrantRejected`) | No (the session's upstream rows are deleted; session-keyed storage) |
 
 A revoking refusal also revokes the grant's access tokens, as an RFC 7009
 revocation of the refresh token would. It applies only when the stored rows
@@ -1338,8 +1340,9 @@ user's clients share one row per provider. The guard changes to fit:
   add or lose without ending the login, so they no longer decide a refresh.
 - It refuses when that row is missing (or was deleted during the refresh), has
   a placeholder or empty access token, belongs to another user, is expired with
-  no refresh token, or its refresh was rejected with `invalid_grant` and the
-  rejection is confirmed by the recheck described under
+  no refresh token, or its refresh was rejected (`upstream.ErrGrantRejected`:
+  `invalid_grant` or a provider's equivalent code) and the rejection is
+  confirmed by the recheck described under
   [Upstream refresh guard](#upstream-refresh-guard). It also refuses when the
   session has no user, or when the identity provider is not configured on this
   server. This recheck compares against the refresh token the guard read before

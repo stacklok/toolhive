@@ -56,6 +56,15 @@ var MCPMethodToFeatureOperation = map[string]featureOperation{
 	"skills/get":  {Feature: authorizers.MCPFeatureSkill, Operation: authorizers.MCPOperationGet},
 	"skills/list": {Feature: authorizers.MCPFeatureSkill, Operation: authorizers.MCPOperationList},
 
+	// Events extension. Every delivery mode, and unsubscribing, asks for the
+	// same subscribe decision on the event named by params.name. The list
+	// response is filtered by that decision.
+	"events/poll":        {Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationSubscribe},
+	"events/stream":      {Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationSubscribe},
+	"events/subscribe":   {Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationSubscribe},
+	"events/unsubscribe": {Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationSubscribe},
+	"events/list":        {Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationList},
+
 	// Discovery and capability methods - always allowed
 	"features/list": {Feature: "", Operation: authorizers.MCPOperationList}, // Capability discovery
 	"roots/list":    {Feature: "", Operation: ""},                           // Root directory discovery
@@ -131,7 +140,8 @@ func shouldSkipSubsequentAuthorization(method string) bool {
 
 // missingTargetID reports whether a request that identifies its target by
 // params.name or params.uri (tools/call, prompts/get, resources/read,
-// resources/subscribe, resources/unsubscribe, skills/get) lacks a valid one.
+// resources/subscribe, resources/unsubscribe, skills/get, and the events
+// methods other than events/list) lacks a valid one.
 // The parser yields an empty resource ID for an absent, empty or non-string
 // value.
 func missingTargetID(featureOp featureOperation, resourceID string) bool {
@@ -159,10 +169,11 @@ func resourceURIError(featureOp featureOperation, resourceID string) error {
 // targetedOperations are the feature/operations whose authorization target is
 // params.name or params.uri.
 var targetedOperations = map[featureOperation]struct{}{
-	{Feature: authorizers.MCPFeatureTool, Operation: authorizers.MCPOperationCall}:     {},
-	{Feature: authorizers.MCPFeaturePrompt, Operation: authorizers.MCPOperationGet}:    {},
-	{Feature: authorizers.MCPFeatureResource, Operation: authorizers.MCPOperationRead}: {},
-	{Feature: authorizers.MCPFeatureSkill, Operation: authorizers.MCPOperationGet}:     {},
+	{Feature: authorizers.MCPFeatureTool, Operation: authorizers.MCPOperationCall}:       {},
+	{Feature: authorizers.MCPFeaturePrompt, Operation: authorizers.MCPOperationGet}:      {},
+	{Feature: authorizers.MCPFeatureResource, Operation: authorizers.MCPOperationRead}:   {},
+	{Feature: authorizers.MCPFeatureSkill, Operation: authorizers.MCPOperationGet}:       {},
+	{Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationSubscribe}: {},
 }
 
 // handleUnauthorized handles unauthorized requests. The client always sees the fixed
@@ -176,7 +187,15 @@ var targetedOperations = map[featureOperation]struct{}{
 // injected it, with mcp.DenialReasonPolicyDenied, so the audit records the 403 as
 // a refusal made here rather than an answer from the backend.
 func handleUnauthorized(w http.ResponseWriter, r *http.Request, msgID interface{}, err error) {
-	mcp.MarkDenied(r.Context(), mcp.DenialReasonPolicyDenied)
+	writeDenial(w, r, msgID, err, mcp.DenialReasonPolicyDenied)
+}
+
+// writeDenial answers r with handleUnauthorized's 403, after marking r's
+// mcp.AuthzDenialMarker with reason. The marker is set before anything is
+// written, because an audit middleware may record the request as soon as the
+// response starts.
+func writeDenial(w http.ResponseWriter, r *http.Request, msgID interface{}, err error, reason string) {
+	mcp.MarkDenied(r.Context(), reason)
 	if err != nil {
 		slog.Warn("authorization denied", "error", err)
 	}
@@ -231,11 +250,12 @@ func rejectInexactNumber(w http.ResponseWriter, r *http.Request, parsedRequest *
 // operation, and resource ID, and authorizes the request using the configured authorizer.
 //
 // For protected list operations (tools/list, prompts/list, resources/list,
-// resources/templates/list, and skills/list), the middleware allows the request to
-// proceed only when a response filter is registered, then filters out items that
-// the user is not authorized to access based on the corresponding call/get/read
-// policies. In particular, skills/list entries are filtered individually by
-// get_skill authorization.
+// resources/templates/list, skills/list, and events/list), the middleware allows
+// the request to proceed only when a response filter is registered, then filters
+// out items that the user is not authorized to access based on the corresponding
+// call/get/read/subscribe policies. In particular, skills/list entries are
+// filtered individually by get_skill authorization, and events/list entries by
+// subscribe_event authorization.
 //
 // Tool annotations are learned per MCP session: the caller's session binding
 // plus the Mcp-Session-Id header or the legacy SSE session query parameter.
@@ -308,9 +328,10 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 			// explicitly added to MCPMethodToFeatureOperation to be allowed.
 			// This is expected traffic (e.g. a newer-spec client), not an
 			// operational failure, so it's Debug rather than the Warn
-			// handleUnauthorized logs for an actual authorizer error.
+			// handleUnauthorized logs for an actual authorizer error. The
+			// audit records it as unsupported_method, not as a policy decision.
 			slog.Debug("MCP method denied by default", "method", parsedRequest.Method)
-			handleUnauthorized(w, r, parsedRequest.ID, nil)
+			writeDenial(w, r, parsedRequest.ID, nil, mcp.DenialReasonUnsupportedMethod)
 			return
 		}
 

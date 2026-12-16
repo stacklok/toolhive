@@ -151,6 +151,12 @@ const errorDetectionBufferSize = 512
 // in audit event metadata to keep log entries compact.
 const maxAuditErrorMessageLength = 256
 
+// methodEventsStream is the MCP Events method that opens a push stream.
+const methodEventsStream = "events/stream"
+
+// redactedValue replaces a secret in the captured request data.
+const redactedValue = "[REDACTED]"
+
 // responseWriter wraps http.ResponseWriter to capture response data and status.
 type responseWriter struct {
 	http.ResponseWriter
@@ -162,10 +168,32 @@ type responseWriter struct {
 	// is true, independent of IncludeResponseData.
 	errorDetectionBody *bytes.Buffer
 	auditor            *Auditor
+	// recordStreamOpen, when set, is called once, when the response is
+	// committed, and reports whether it wrote the request's audit record.
+	// streamRecorded keeps its answer (see Auditor.Middleware).
+	recordStreamOpen func() bool
+	committed        bool
+	streamRecorded   bool
+}
+
+// commit runs when the response is committed: on the first WriteHeader with
+// a final status, Write or Flush. Only the first call does anything.
+func (rw *responseWriter) commit() {
+	if rw.committed {
+		return
+	}
+	rw.committed = true
+	if rw.recordStreamOpen != nil {
+		rw.streamRecorded = rw.recordStreamOpen()
+	}
 }
 
 func (rw *responseWriter) WriteHeader(statusCode int) {
 	rw.statusCode = statusCode
+	// Informational (1xx) responses are not the final status.
+	if statusCode >= http.StatusOK {
+		rw.commit()
+	}
 	rw.ResponseWriter.WriteHeader(statusCode)
 }
 
@@ -189,11 +217,13 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 			rw.errorDetectionBody.Write(data[:remaining])
 		}
 	}
+	rw.commit()
 	return rw.ResponseWriter.Write(data)
 }
 
 // Flush implements http.Flusher if the underlying ResponseWriter supports it.
 func (rw *responseWriter) Flush() {
+	rw.commit()
 	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
@@ -325,25 +355,61 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 			rw.errorDetectionBody = &bytes.Buffer{}
 		}
 
+		// An events/stream push stream lives until the client closes it, so it
+		// is recorded once, when its response is committed as an event stream:
+		// by then authentication and authorization have decided. It is keyed
+		// on the parsed method, never the Mcp-Method header, which the proxies
+		// do not check against the body. Any other answer to events/stream,
+		// such as a denial or a JSON-RPC error, is recorded when it completes,
+		// like every other request.
+		rw.recordStreamOpen = func() bool {
+			if mcpMethodFor(r) != methodEventsStream || !isEventStreamResponse(rw.Header()) {
+				return false
+			}
+			a.logAuditEvent(r, source, rw, requestData, requestOversized, time.Since(startTime), "")
+			return true
+		}
+
 		// Log the audit event in a defer so panics (including http.ErrAbortHandler
 		// from httputil.ReverseProxy when a client disconnects mid-response) are
 		// still audited before re-panicking to net/http.
 		defer func() {
-			duration := time.Since(startTime)
-			if rec := recover(); rec != nil {
-				outcome := OutcomeError
-				if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
-					outcome = OutcomeFailure
-				}
-				a.logAuditEvent(r, source, rw, requestData, requestOversized, duration, outcome)
+			rec := recover()
+			a.recordCompletion(r, source, rw, requestData, requestOversized, time.Since(startTime), rec)
+			if rec != nil {
 				panic(rec)
 			}
-			a.logAuditEvent(r, source, rw, requestData, requestOversized, duration, "")
 		}()
 
 		// Process the request
 		next.ServeHTTP(rw, r)
 	})
+}
+
+// recordCompletion writes the audit record for a request whose handler has
+// returned, or panicked with rec. A push stream already recorded when it
+// opened gets no second record when it ends: closing the stream is how a
+// client ends a push subscription, and the http.ErrAbortHandler panic that
+// causes is not a failure. Any other panic is a server fault and is recorded
+// as an error, also for such a stream. The caller re-raises rec.
+func (a *Auditor) recordCompletion(
+	r *http.Request, source EventSource, rw *responseWriter, requestData []byte, requestOversized bool,
+	duration time.Duration, rec any,
+) {
+	aborted := false
+	if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+		aborted = true
+	}
+	switch {
+	case rw.streamRecorded && (rec == nil || aborted):
+		return
+	case rec == nil:
+		a.logAuditEvent(r, source, rw, requestData, requestOversized, duration, "")
+	case aborted:
+		a.logAuditEvent(r, source, rw, requestData, requestOversized, duration, OutcomeFailure)
+	default:
+		a.logAuditEvent(r, source, rw, requestData, requestOversized, duration, OutcomeError)
+	}
 }
 
 // logAuditEvent creates and logs an audit event for the HTTP request.
@@ -516,6 +582,10 @@ func (*Auditor) mapMCPMethodToEventType(mcpMethod string) string {
 		return EventTypeMCPPromptGet
 	case "prompts/list":
 		return EventTypeMCPPromptsList
+	case "events/poll", methodEventsStream, "events/subscribe", "events/unsubscribe":
+		return EventTypeMCPEventSubscribe
+	case "events/list":
+		return EventTypeMCPEventsList
 	case "notifications/message":
 		return EventTypeMCPNotification
 	case "ping":
@@ -903,10 +973,19 @@ func (a *Auditor) addEventData(event *AuditEvent, _ *http.Request, rw *responseW
 	data := make(map[string]any)
 
 	if a.config.IncludeRequestData && len(requestData) > 0 {
-		// Try to parse as JSON, otherwise store as string
+		// Decode the body the way the MCP parser does (a leading UTF-8 BOM is
+		// accepted there), so a request the backend receives is always
+		// redacted. A body that looks like JSON but does not decode is a
+		// malformed request the parser refuses; it is not stored verbatim,
+		// because redaction cannot reach a secret inside it (a member name
+		// may be escaped or case-folded). Other bodies are stored as sent.
+		body := bytes.TrimPrefix(requestData, mcp.UTF8BOM)
 		var requestJSON any
-		if err := json.Unmarshal(requestData, &requestJSON); err == nil {
+		if err := json.Unmarshal(body, &requestJSON); err == nil {
+			redactDeliverySecret(requestJSON)
 			data["request"] = requestJSON
+		} else if looksLikeJSON(body) {
+			data["request"] = undecodableRequestPlaceholder
 		} else {
 			data["request"] = string(requestData)
 		}
@@ -1088,4 +1167,60 @@ func (a *Auditor) logBuilt(r *http.Request, event *AuditEvent, targetID string, 
 		return // counted by the builder, as no_actor when there is no actor
 	}
 	coreaudit.LogEvents(ctx, a.auditLogger, events)
+}
+
+// isEventStreamResponse reports whether header labels the body text/event-stream.
+func isEventStreamResponse(header http.Header) bool {
+	mediaType, _, _ := strings.Cut(header.Get("Content-Type"), ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
+}
+
+// redactDeliverySecret replaces params.delivery.secret in a decoded request
+// body with redactedValue, in place. The member is the key an events/subscribe
+// or events/unsubscribe request gives the server to sign webhook deliveries
+// with. It is redacted whichever method the body names, with member names
+// matched case-insensitively, as a lenient JSON decoder on the backend would
+// match them. Each element of a batch is redacted too.
+func redactDeliverySecret(body any) {
+	switch v := body.(type) {
+	case []any:
+		for _, element := range v {
+			redactDeliverySecret(element)
+		}
+	case map[string]any:
+		for _, params := range objectMembersFold(v, "params") {
+			for _, delivery := range objectMembersFold(params, "delivery") {
+				for name := range delivery {
+					if strings.EqualFold(name, "secret") {
+						delivery[name] = redactedValue
+					}
+				}
+			}
+		}
+	}
+}
+
+// objectMembersFold returns the object values of obj's members whose name
+// matches name case-insensitively.
+func objectMembersFold(obj map[string]any, name string) []map[string]any {
+	var members []map[string]any
+	for key, value := range obj {
+		if member, ok := value.(map[string]any); ok && strings.EqualFold(key, name) {
+			members = append(members, member)
+		}
+	}
+	return members
+}
+
+// undecodableRequestPlaceholder replaces request data that may contain a JSON
+// object but does not decode. The MCP parser refuses such a body, and a secret inside it
+// could not be redacted, so it is never recorded verbatim.
+const undecodableRequestPlaceholder = "[OMITTED: request body is not valid JSON]"
+
+// looksLikeJSON reports whether body may contain a JSON object.
+func looksLikeJSON(body []byte) bool {
+	// Any '{' counts, wherever it is: a JSON object (the only place a
+	// delivery secret can be) may follow a prefix, a second byte order mark
+	// or a UTF-16 encoding, none of which json.Unmarshal decodes.
+	return bytes.IndexByte(body, '{') >= 0
 }

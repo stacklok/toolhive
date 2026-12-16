@@ -103,6 +103,26 @@ func TestMiddlewareRejectsNumbersWithoutExactFloat64Form(t *testing.T) {
 			rejected: true,
 		},
 		{
+			name:     "refuses 2^53+1 in events/poll arguments",
+			body:     request("events/poll", `{"name":"clock-tick","arguments":{"amount":`+rounded+`}}`),
+			rejected: true,
+		},
+		{
+			name:     "refuses 2^53+1 in events/stream arguments",
+			body:     request("events/stream", `{"name":"clock-tick","arguments":{"amount":`+rounded+`}}`),
+			rejected: true,
+		},
+		{
+			name:     "refuses 2^53+1 in events/subscribe arguments",
+			body:     request("events/subscribe", `{"name":"repo.push","arguments":{"amount":`+rounded+`}}`),
+			rejected: true,
+		},
+		{
+			name:     "refuses 2^53+1 in events/unsubscribe arguments",
+			body:     request("events/unsubscribe", `{"name":"repo.push","arguments":{"amount":`+rounded+`}}`),
+			rejected: true,
+		},
+		{
 			name:       "allows 2^53",
 			body:       request("tools/call", `{"name":"transfer","arguments":{"amount":9007199254740992}}`),
 			wantPDPArg: "9007199254740992",

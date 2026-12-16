@@ -95,6 +95,7 @@ func TestSSEStreamFiltersEachListShape(t *testing.T) {
 		{name: "resources", result: `{"resources":[{"uri":"weather","name":"weather"},{"uri":"secret","name":"secret"}]}`},
 		{name: "resourceTemplates", result: `{"resourceTemplates":[{"uriTemplate":"weather","name":"weather"},{"uriTemplate":"secret","name":"secret"}]}`},
 		{name: "skills", result: `{"skills":[{"uri":"weather","name":"weather"},{"uri":"secret","name":"secret"}]}`},
+		{name: "events", result: `{"events":[{"name":"weather","description":"w"},{"name":"secret","description":"s"}]}`},
 	}
 
 	for _, tc := range testCases {
@@ -627,6 +628,7 @@ func TestListMembersMapToListFilters(t *testing.T) {
 		"resources":         string(mcp.MethodResourcesList),
 		"resourceTemplates": string(mcp.MethodResourcesTemplatesList),
 		"skills":            "skills/list",
+		"events":            "events/list",
 	}
 	assert.Equal(t, want, listMembers, "listMembers must match the expected list kinds")
 

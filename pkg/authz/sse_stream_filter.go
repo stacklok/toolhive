@@ -72,8 +72,8 @@ var listMembers = func() map[string]string {
 // GET stream the handler only returns when the client disconnects.
 //
 // Each event is classified by the shape of its result, not by request method:
-// a result carrying tools, prompts, resources, resourceTemplates or skills is
-// filtered with the matching filter. A frame that is not a clean Response but
+// a result carrying tools, prompts, resources, resourceTemplates, skills or
+// events is filtered with the matching filter. A frame that is not a clean Response but
 // still carries a result fails closed. Everything else, including a body with
 // no result, passes through unchanged.
 type sseStreamFilterWriter struct {

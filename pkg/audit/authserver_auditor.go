@@ -144,12 +144,12 @@ func (a *AuthServerAuditor) Close() error {
 // builder's local source; ctx carries the request id. An event with outcome
 // denied is built as a refusal, and an event with OpenEndpoint set is built
 // with toolhive-core's audit.WithOpenEndpoint, so an anonymous actor may have
-// outcome success. Refusals and anonymous events go through the limiter,
-// which writes an open-endpoint success straight through; the rest go to the
-// logger. An event that cannot be built is logged
-// at WARN and not written: every input that could make the build fail comes
-// from the server, not from the caller, so this cannot be driven at request
-// rate. Nothing here can change the response the request gets.
+// outcome success. Refusals and anonymous events go through the limiter (see
+// the type comment for the open-endpoint exception); the rest go to the
+// logger. An event that cannot be built is logged at WARN and not written:
+// every input that could make the build fail comes from the server, not from
+// the caller, so this cannot be driven at request rate. Nothing here can
+// change the response the request gets.
 func (a *AuthServerAuditor) Record(ctx context.Context, r *http.Request, event authaudit.Event) {
 	if a == nil || !a.config.ShouldAuditEvent(event.Type) {
 		return

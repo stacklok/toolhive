@@ -169,9 +169,9 @@ func (h *Handler) RegisterClientHandler(w http.ResponseWriter, req *http.Request
 	// Successful DCR registration is a normal operational event, not a
 	// long-running operation, so it logs at Debug to stay silent at INFO+.
 	// client_id, software_id, token_endpoint_auth_method, and scopes are
-	// public client metadata per RFC 7591 and not credentials. If audit
-	// signal is desired in future, the right home is a dedicated audit-
-	// log emission path rather than promoting this record to INFO.
+	// public client metadata per RFC 7591 and not credentials. The audit
+	// signal for a registration is the auth_server.client.register event
+	// auditClientRegistered writes below, not this record.
 	//
 	// Note: the "issuer" attribute here identifies THIS server (the
 	// ToolHive-embedded AS that is performing the registration), not the

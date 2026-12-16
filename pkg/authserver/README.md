@@ -178,8 +178,9 @@ it fails), logins (`auth_server.user.create`,
 `auth_server.upstream_login.complete`, `auth_server.auth_code.issue`), the
 open endpoints (`auth_server.client.register`,
 `auth_server.authorization.request`, `auth_server.consent.decide`,
-`auth_server.device_authorization.request`, whose successes carry the
-anonymous actor with outcome `success`), device-flow
+`auth_server.device_authorization.request`; their successes carry the
+anonymous actor with outcome `success`, except a confidential client's
+device authorization, which names its service account), device-flow
 approval (`auth_server.device_authorization.approve`), upstream token refresh
 (`auth_server.upstream_token.refresh`) and the refresh guard's revocations
 (`auth_server.grant.revoke`). `docs/middleware.md` describes each. A nil

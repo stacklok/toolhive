@@ -50,8 +50,9 @@ const (
 	EventTypeAuthCodeIssue = "auth_server.auth_code.issue"
 	// EventTypeAuthorizationRequest is written when /oauth/authorize or the
 	// connect entry point starts an authorization (outcome success, by the
-	// anonymous actor on an open endpoint), and when /oauth/authorize refuses
-	// a request (outcome denied) or fails to serve it (outcome error).
+	// anonymous actor on an open endpoint), and when either refuses a request
+	// (outcome denied) or fails to serve it (outcome error) before anything
+	// is stored.
 	EventTypeAuthorizationRequest = "auth_server.authorization.request"
 	// EventTypeConsentDecide is written when the browser approves (success)
 	// or declines (denied) the consent page of a pending authorization, by
@@ -64,7 +65,8 @@ const (
 	// EventTypeDeviceAuthorizationRequest is written when
 	// /oauth/device_authorization issues a device request (success, by the
 	// client's service account, or by the anonymous actor on an open endpoint
-	// for a public client) or refuses one (denied).
+	// for a public client), refuses one (denied) or fails to serve it
+	// (error).
 	EventTypeDeviceAuthorizationRequest = "auth_server.device_authorization.request"
 	// EventTypeDeviceAuthorizationApprove is written when a signed-in user
 	// approves (success) or declines (denied) a pending device request, and as

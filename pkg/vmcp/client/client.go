@@ -1562,6 +1562,7 @@ func newCapabilityListFromMCP(
 			OutputSchema: conversion.ConvertToolOutputSchema(tool.OutputSchema),
 			Annotations:  conversion.ConvertToolAnnotations(tool.Annotations),
 			BackendID:    backendID,
+			Meta:         conversion.FromMCPMeta(tool.Meta),
 		})
 	}
 

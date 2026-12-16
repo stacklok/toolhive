@@ -1009,3 +1009,27 @@ func TestModernDescriptorFieldMapping(t *testing.T) {
 		})
 	}
 }
+
+// #7547: a backend's custom vendor-namespaced tool _meta must reach the wire
+// tools/list item. modernToolFromDomain is the Modern adaptation and is a
+// field-for-field mirror of coreSessionTools' Legacy one, so this is the shape
+// both revisions publish. The reserved and ToolHive namespaces are vMCP's own
+// and must not travel with it.
+func TestModernToolFromDomainCarriesBackendToolMeta(t *testing.T) {
+	t.Parallel()
+
+	wire, err := modernToolFromDomain(vmcp.Tool{
+		Name:        "list_items",
+		Description: "List items",
+		InputSchema: map[string]any{"type": "object"},
+		Meta: map[string]any{
+			"io.example/activityTitle":                  "Listing items",
+			mcpparser.ReservedMetaPrefix + "serverInfo": "forged",
+			mcpparser.ToolHiveMetaPrefix + "sign_in":    "forged",
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, wire.Meta, "the backend's custom _meta must reach the list item")
+	require.Equal(t, map[string]any{"io.example/activityTitle": "Listing items"}, wire.Meta.AdditionalFields)
+	require.Nil(t, wire.Meta.ProgressToken)
+}

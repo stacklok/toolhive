@@ -453,6 +453,12 @@ type Tool struct {
 	// BackendID identifies the backend that provides this tool.
 	BackendID string
 
+	// Meta is the backend's own `_meta` for this tool, as discovered. It is
+	// published on list items through ListMeta, which drops the reserved
+	// io.modelcontextprotocol/* keys and every com.stacklok.toolhive/ key first:
+	// vMCP, not the backend, speaks for itself on those.
+	Meta map[string]any
+
 	// SignIn marks vMCP's own sign-in tool for a backend the caller has not
 	// connected. Set only by vMCP itself, never from backend data. It is
 	// rendered only on list items, under SignInMetaKey. If backend tool _meta
@@ -472,16 +478,26 @@ type SignInMarker struct {
 	Provider string
 }
 
-// ListMeta returns the _meta a list item for t carries: the SignInMetaKey entry
-// as {"server": ..., "provider": ...}, or nil when t has no SignIn marker.
+// ListMeta returns the _meta a list item for t carries: the backend's own
+// custom keys from t.Meta, plus the SignInMetaKey entry as {"server": ...,
+// "provider": ...} when t has a SignIn marker, or nil when there is neither.
+//
+// The backend's map is filtered through StripReservedMeta, which drops the
+// reserved io.modelcontextprotocol/* keys and every com.stacklok.toolhive/ key:
+// a backend must not speak for vMCP on either namespace, and the ToolHive
+// namespace carries vMCP's own markers (SignInMetaKey among them).
 func (t Tool) ListMeta() map[string]any {
-	if t.SignIn == nil {
-		return nil
+	meta := mcp.StripReservedMeta(t.Meta)
+	if t.SignIn != nil {
+		if meta == nil {
+			meta = make(map[string]any, 1)
+		}
+		meta[SignInMetaKey] = map[string]any{
+			"server":   t.SignIn.Server,
+			"provider": t.SignIn.Provider,
+		}
 	}
-	return map[string]any{SignInMetaKey: map[string]any{
-		"server":   t.SignIn.Server,
-		"provider": t.SignIn.Provider,
-	}}
+	return meta
 }
 
 // ToolAnnotations describes behavioral hints for a tool.

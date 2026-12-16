@@ -61,6 +61,11 @@ const (
 	// client (success, by the anonymous actor on an open endpoint), refuses a
 	// registration (denied) or fails to serve it (error).
 	EventTypeClientRegister = "auth_server.client.register"
+	// EventTypeDeviceAuthorizationRequest is written when
+	// /oauth/device_authorization issues a device request (success, by the
+	// client's service account, or by the anonymous actor on an open endpoint
+	// for a public client) or refuses one (denied).
+	EventTypeDeviceAuthorizationRequest = "auth_server.device_authorization.request"
 	// EventTypeDeviceAuthorizationApprove is written when a signed-in user
 	// approves (success) or declines (denied) a pending device request, and as
 	// a refusal when a submitted user code matches no pending request.

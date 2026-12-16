@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -83,6 +84,7 @@ func issueDeviceCode(t *testing.T, h *Handler) (deviceCode, userCode string) {
 	form := url.Values{"client_id": {"device-client"}, "scope": {"openid"}}
 	req := httptest.NewRequest(http.MethodPost, "/oauth/device_authorization", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))
 	rec := httptest.NewRecorder()
 
 	h.DeviceAuthorizationHandler(rec, req)

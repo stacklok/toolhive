@@ -236,6 +236,41 @@ func pendingAuthorizationTarget(pending *storage.PendingAuthorization) coreaudit
 	return coreaudit.Target{Type: targetTypePendingAuthorization, ID: pending.SessionID, Extra: extra}
 }
 
+// deviceClientActor returns the actor of a device authorization request by
+// client, which the request authenticated: the client's service account for
+// a confidential client, and for a public client, whose authentication proves
+// nothing, the anonymous actor naming its client id.
+func deviceClientActor(client oauth2.Client) coreaudit.Actor {
+	if client.IsPublic() {
+		return claimedClientActor(client.GetID())
+	}
+	return coreaudit.NewServiceAccountActor(client.GetID())
+}
+
+// auditDeviceAuthorization writes the event of a device authorization
+// request by actor with outcome and reason. deviceCode is the code of the
+// device request it stored, or empty when it stored none; the target names
+// the request by deviceRequestID of the code, never the code, and records
+// the granted scopes. The user code is never recorded.
+func (h *Handler) auditDeviceAuthorization(
+	req *http.Request, actor coreaudit.Actor, outcome, reason, deviceCode string, scopes []string,
+) {
+	target := coreaudit.Target{Type: targetTypeDeviceRequest}
+	if deviceCode != "" {
+		target.ID = deviceRequestID(deviceCode)
+	}
+	if scope := strings.Join(scopes, " "); scope != "" {
+		target.Extra = map[string]string{tokenAuditKeyScope: scope}
+	}
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeDeviceAuthorizationRequest,
+		Outcome: outcome,
+		Actor:   actor,
+		Target:  target,
+		Reason:  reason,
+	})
+}
+
 // auditUserCreate writes the event for the user userID a login through
 // provider created, acting through clientID.
 func (h *Handler) auditUserCreate(req *http.Request, userID, clientID, provider string) {

@@ -20,7 +20,7 @@ import (
 )
 
 // rejectionRecheckDelay is how long the guard waits after an upstream
-// invalid_grant before re-reading the row, giving a replica that won a
+// refresh rejection (upstream.ErrGrantRejected) before re-reading the row, giving a replica that won a
 // cross-replica refresh race time to land its write. The refresher's own
 // re-read runs immediately and misses a write still in flight.
 const rejectionRecheckDelay = 500 * time.Millisecond
@@ -339,7 +339,7 @@ func (g *upstreamRefreshGuard) checkRow(
 		return true, nil
 	}
 	g.dropSession(ctx, tsid)
-	return false, &refusal{provider: name, reason: "upstream refresh was rejected with invalid_grant", rejected: true}
+	return false, &refusal{provider: name, reason: "upstream refresh token was rejected by the provider", rejected: true}
 }
 
 // refresh runs the refresher, returning ctx's error without calling the IdP

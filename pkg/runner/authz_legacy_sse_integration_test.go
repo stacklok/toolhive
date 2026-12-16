@@ -96,17 +96,29 @@ func newLegacySSEAuthzChain(t *testing.T) []types.NamedMiddleware {
 // from the stream.
 type legacySSEClient struct {
 	t        *testing.T
+	client   *http.Client
 	endpoint string
 	events   chan string
 }
 
+// newLegacySSEHTTPClient returns an HTTP client with its own transport so
+// httptest.Server.Close in parallel tests calling CloseIdleConnections on
+// http.DefaultTransport cannot break in-flight requests on this client.
+func newLegacySSEHTTPClient(t *testing.T) *http.Client {
+	t.Helper()
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
+
 func connectLegacySSE(t *testing.T, base string) *legacySSEClient {
 	t.Helper()
-	resp := openLegacySSEStream(t, base, http.MethodGet)
+	client := newLegacySSEHTTPClient(t)
+	resp := openLegacySSEStream(t, client, base, http.MethodGet)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	endpoints := make(chan string, 1)
-	c := &legacySSEClient{t: t, events: make(chan string, 16)}
+	c := &legacySSEClient{t: t, client: client, events: make(chan string, 16)}
 	ctx := t.Context()
 	go func() {
 		reader := bufio.NewReader(resp.Body)
@@ -156,11 +168,11 @@ func connectLegacySSE(t *testing.T, base string) *legacySSEClient {
 
 // openLegacySSEStream sends a request with method to the stream endpoint and
 // returns the response. Its body is closed at cleanup.
-func openLegacySSEStream(t *testing.T, base, method string) *http.Response {
+func openLegacySSEStream(t *testing.T, client *http.Client, base, method string) *http.Response {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, base+"/sse", nil)
 	require.NoError(t, err)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp
@@ -173,7 +185,7 @@ func (c *legacySSEClient) post(id int, method, params string) int {
 	req, err := http.NewRequestWithContext(c.t.Context(), http.MethodPost, c.endpoint, strings.NewReader(body))
 	require.NoError(c.t, err)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.client.Do(req)
 	require.NoError(c.t, err)
 	_, _ = io.Copy(io.Discard, resp.Body)
 	require.NoError(c.t, resp.Body.Close())
@@ -386,7 +398,7 @@ func TestTransparentProxyFiltersListsOnLegacySSEStream(t *testing.T) {
 
 			base := "http://" + proxy.ListenerAddr()
 			if tc.rejectedMethod != "" {
-				resp := openLegacySSEStream(t, base, tc.rejectedMethod)
+				resp := openLegacySSEStream(t, newLegacySSEHTTPClient(t), base, tc.rejectedMethod)
 				body, err := io.ReadAll(resp.Body)
 				require.NoError(t, err)
 				assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode)
@@ -431,9 +443,13 @@ func TestTransparentProxyEventStreamMethods(t *testing.T) {
 			t.Parallel()
 
 			backendURL := legacySSEBackend(t, false, wholeEvents)
+			client := newLegacySSEHTTPClient(t)
 			// Queue an unfiltered list result, so a stream that got through would carry it.
-			queued, err := http.Post(backendURL+"/messages", "application/json", //nolint:gosec // test-only URL
+			queueReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, backendURL+"/messages",
 				strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+			require.NoError(t, err)
+			queueReq.Header.Set("Content-Type", "application/json")
+			queued, err := client.Do(queueReq)
 			require.NoError(t, err)
 			_, _ = io.Copy(io.Discard, queued.Body)
 			require.NoError(t, queued.Body.Close())
@@ -460,7 +476,7 @@ func TestTransparentProxyEventStreamMethods(t *testing.T) {
 			if tc.body != "" {
 				req.Header.Set("Content-Type", "application/json")
 			}
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := client.Do(req)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = resp.Body.Close() })
 

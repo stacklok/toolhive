@@ -254,8 +254,10 @@ func sameIssuer(a, b string) bool {
 	return a != "" && strings.EqualFold(a, b)
 }
 
-// displayName returns the identity's name for the audit event, in the order the
-// audit middleware uses: the name, the preferred username, then the email.
+// displayName returns the identity's name for the audit event: the name, the
+// preferred username, then the email. Unlike the audit middleware, it does not
+// fall back to the subject: user_id here is the Entra object id, and the sub
+// claim is not recorded because Entra issues a different sub per application.
 func displayName(identity *auth.Identity) string {
 	if identity.Name != "" {
 		return identity.Name

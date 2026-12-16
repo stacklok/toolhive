@@ -191,7 +191,7 @@ func (s *InProcessService) GetValidTokens(ctx context.Context, sessionID, provid
 //     ErrRefreshFailed and its upstream.ErrGrantRejected cause) when the user
 //     has no usable connection: no row, a placeholder row, a live row with an
 //     empty access token, an expired row that cannot be refreshed, or a
-//     refresh the provider rejected with invalid_grant. A refresh that
+//     refresh the provider rejected (upstream.ErrGrantRejected). A refresh that
 //     succeeds but yields an empty access token counts as a row with no
 //     access token
 //   - ErrInvalidBinding for a row owned by another user, whether found on the
@@ -835,8 +835,8 @@ func classifyUserReadError(err error) error {
 // errors. Only a failure that more retries cannot fix needs authorization: a
 // row gone (including one the refresher deleted, or cleared of its refresh token,
 // after it could not save a rotated refresh token, which carries storage.ErrNotFound), an expired row
-// with nothing to refresh it with, or a refresh the provider rejected with
-// invalid_grant. A 5xx, a timeout or a lost refresh race is returned as it
+// with nothing to refresh it with, or a refresh the provider rejected
+// (upstream.ErrGrantRejected). A 5xx, a timeout or a lost refresh race is returned as it
 // came.
 func classifyUserRefreshError(err error) error {
 	switch {

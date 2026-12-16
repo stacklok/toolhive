@@ -76,6 +76,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 	accessRequest, err := h.provider.NewAccessRequest(ctx, req, sess)
 	restoreResource(accessRequest)
 	if err != nil {
+		err = normalizeMissingCredentialsError(req, err)
 		if errors.Is(err, storage.ErrCIMDRateLimited) {
 			writeCIMDRateLimitedOAuth(w)
 			return
@@ -183,6 +184,48 @@ func stashLegacyResourceParam(req *http.Request) func(oauth2.AccessRequester) {
 			accessRequest.GetRequestForm()["resource"] = stashed
 		}
 	}
+}
+
+// normalizeMissingCredentialsError maps a provider-emitted 401 invalid_client
+// to 400 invalid_client when the token request presented no client credentials
+// at all (no Authorization header and no non-empty client_id, client_secret,
+// client_assertion, or client_assertion_type form field). Per RFC 6749 §5.2
+// and RFC 9110 §15.5.2, a 401 response requires an applicable WWW-Authenticate
+// challenge, whereas 400 invalid_client is the standard status when HTTP
+// authentication was not attempted. Requests that attempted HTTP Basic auth
+// keep 401 with the provider's Basic challenge, requests presenting form
+// secrets or client assertions keep their provider status, and handler-authored
+// refusals with custom descriptions (such as ID-JAG's
+// client_authentication_required) are left untouched. The error is copied
+// before the status is changed, so the provider's value is never mutated.
+func normalizeMissingCredentialsError(req *http.Request, err error) error {
+	rfcErr, ok := oauth2.AsRFC6749Error(err)
+	if !ok ||
+		rfcErr.ErrorField != oauth2.ErrInvalidClient.ErrorField ||
+		rfcErr.CodeField != http.StatusUnauthorized ||
+		rfcErr.DescriptionField != oauth2.ErrInvalidClient.DescriptionField {
+		return err
+	}
+	if hasTokenRequestClientCredentials(req) {
+		return err
+	}
+	normalized := *rfcErr
+	normalized.CodeField = http.StatusBadRequest
+	return &normalized
+}
+
+// hasTokenRequestClientCredentials reports whether req carried an Authorization
+// header or any non-empty client authentication form parameter.
+func hasTokenRequestClientCredentials(req *http.Request) bool {
+	if req == nil || len(req.Header.Values("Authorization")) > 0 {
+		return true
+	}
+	for _, field := range []string{"client_id", "client_secret", "client_assertion", "client_assertion_type"} {
+		if slices.ContainsFunc(req.PostForm[field], func(v string) bool { return v != "" }) {
+			return true
+		}
+	}
+	return false
 }
 
 // applySubjectIdentifier removes stale sub_id and upstream subject claims from

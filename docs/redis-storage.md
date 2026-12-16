@@ -355,6 +355,7 @@ All keys use the prefix `thv:auth:{namespace:name}:` where `{namespace:name}` is
 | `{prefix}revoked_grant:{request_id}` | Marker, value `1` (about 100 bytes with the key). Written when reuse is detected. A live refresh token of a marked grant is refused on first use, and the reuse warning logs once per grant | 30 days and 1 hour: the longest refresh token lifespan the server accepts (30 days) plus one hour |
 | `{prefix}authcode:{code}` | Authorization code | 10 minutes |
 | `{prefix}pkce:{signature}` | PKCE challenge data | 10 minutes |
+| `{prefix}pkce:challenge:{digest}` | Marker that a PKCE challenge was already used. `digest` is the SHA-256 of the length-prefixed `(client_id, code_challenge)` pair (`SetPKCEChallengeUsed`, `KeyTypePKCEChallenge`) | Authorization code lifespan (10 minutes by default) |
 | `{prefix}client:{client_id}` | OAuth client registration | DCR-issued: 24 hours until first token exchange, then 30 days sliding, renewed on use / none (pre-provisioned) |
 | `{prefix}client-idx` | Sorted set of DCR-issued client IDs counted against the DCR client cap, scored by expiry (Unix ms) | None; entries are trimmed as their score passes |
 | `{prefix}user:{user_id}` | User account | None |

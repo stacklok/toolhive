@@ -1963,10 +1963,16 @@ the server's current time, and it must not be before `iat`. Refusals use
 The server decides the replay marker deadline, 65 seconds after the assertion
 `exp` (the 60 second margin plus a 5 second grace), and hands it to the store, so
 an assertion cannot be replayed during the margin. This holds for any store
-that keeps the `jti` until the deadline it is given, provided the store's
-`ClientAssertionJWTValid` or `SetClientAssertionJWT` is atomic for a `jti`.
-ToolHive's backends reserve the `jti` in `ClientAssertionJWTValid`; the OAuth2 provider's
-`MemoryStore` checks and inserts in `SetClientAssertionJWT`. The grace does not
+that keeps the `(client_id, jti)` marker until the deadline it is given,
+provided the store's `ClientAssertionJWTValid` or `SetClientAssertionJWT` is
+atomic for a `(client_id, jti)` pair.
+ToolHive's backends reserve the client-scoped `(client_id, jti)` marker in
+`ClientAssertionJWTValid` (and on Redis also read/mirror the legacy unscoped
+`{prefix}jwt:{jti}` key during rolling upgrades; see [Redis Storage](../redis-storage.md));
+the OAuth2 provider's `MemoryStore` checks and inserts in `SetClientAssertionJWT`.
+Because markers are scoped by `(client_id, jti)` on current replicas, two
+distinct clients presenting the same `jti` are accepted once all replicas are
+upgraded, while same-client replay is always rejected. The grace does not
 cover clock differences between replicas that share Redis, and during an upgrade
 a replica on the older version keeps the marker only until `exp`; see
 [the limits](17-token-exchange-delegation.md#secretless-dcr-delegate-flow) in

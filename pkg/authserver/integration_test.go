@@ -802,8 +802,9 @@ func TestIntegration_JWTBearerGrantWithoutClientAuthentication(t *testing.T) {
 	})
 	defer exchangeResponse.Body.Close()
 	exchangeResult := parseTokenResponse(t, exchangeResponse)
-	assert.Equal(t, http.StatusUnauthorized, exchangeResponse.StatusCode, exchangeResult)
+	assert.Equal(t, http.StatusBadRequest, exchangeResponse.StatusCode, exchangeResult)
 	assert.Equal(t, "invalid_client", exchangeResult["error"])
+	assert.Empty(t, exchangeResponse.Header.Get("WWW-Authenticate"))
 }
 
 func TestIntegration_JWTBearerGrantReplay_RedisStorage(t *testing.T) {

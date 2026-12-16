@@ -517,7 +517,7 @@ func TestEmbeddedAuthServer_TokenEndpoint(t *testing.T) {
 		result, statusCode, err := client.ExchangeToken(params)
 		require.NoError(t, err)
 
-		assert.Equal(t, http.StatusUnauthorized, statusCode)
+		assert.Equal(t, http.StatusBadRequest, statusCode)
 		assert.Equal(t, "invalid_client", result["error"])
 	})
 }

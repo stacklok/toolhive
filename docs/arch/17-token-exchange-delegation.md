@@ -2055,9 +2055,10 @@ A resolved redemption issues a token with these properties. `sub` is the local
 user, not `<iss>#<sub>`. It carries the delegated-access marker (see
 "Delegated-access marker") and `no_upstream_session`, has no `tsid`, and gets
 no refresh token even when the client asks for `offline_access`. It is granted
-no scope: requested scopes, `offline_access` included, are ignored, the
-response's `scope` member is the empty string and the token's `scp` claim is
-empty. Its granted audience is the resource, and its lifetime is capped as described below. `act`
+no scope: requested scopes, `offline_access` included, are ignored, and a
+request that omits `scope` succeeds identically. The response omits the `scope`
+member (RFC 6749 §3.3 does not allow an empty value) and the token's `scp`
+claim is empty. Its granted audience is the resource, and its lifetime is capped as described below. `act`
 is copied from the ID-JAG. The token's `iss` is this server, so when the
 ID-JAG's `act` has no `iss` the server writes the ID-JAG issuer into the copy,
 the same issuer the actor check used. An `act.iss` the ID-JAG already carries,
@@ -2066,9 +2067,10 @@ and any nested actor, stay as they are, and the ID-JAG itself is not changed.
 A `namespaced` redemption copies `act` as is, and its `sub` stays
 `<iss>#<sub>`. It carries the no-upstream-session claim but not the
 delegated-access marker, has no `tsid`, and gets no refresh token. It is also
-granted no scope: requested scopes, `offline_access` included, are ignored, the
-response's `scope` member is the empty string and the token's `scp` claim is
-empty.
+granted no scope: requested scopes, `offline_access` included, are ignored, and a
+request that omits `scope` succeeds identically. The response omits the `scope`
+member (RFC 6749 §3.3 does not allow an empty value) and the token's `scp`
+claim is empty.
 
 The token's lifetime is the shortest of: the client's `access_token_lifespan`
 (the server's access-token lifespan when the client sets none), the ID-JAG's

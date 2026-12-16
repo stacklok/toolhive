@@ -335,28 +335,43 @@ func TestIDJAGRedemptionIssuesNoRefreshToken(t *testing.T) {
 			return h.as2, h.mintResolveIDJAG(t, idp, realLoginUpstreamSubject), user
 		}},
 	}
+	// Each ID-JAG is single use, so every scope case starts a fresh AS-2 and
+	// mints its own assertion. The omitted-scope case is the control: it must
+	// succeed identically to the one that asks for offline_access.
+	scopeCases := []struct {
+		name  string
+		scope string // empty means the scope parameter is omitted
+	}{
+		{"scope offline_access requested", "openid offline_access"},
+		{"scope omitted", ""},
+	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			as2, assertion, wantSub := tt.start(t)
+		for _, sc := range scopeCases {
+			t.Run(tt.name+"/"+sc.name, func(t *testing.T) {
+				t.Parallel()
+				as2, assertion, wantSub := tt.start(t)
 
-			res := postToken(t, as2.srv.URL, as2.client, url.Values{
-				"grant_type": {oauthproto.GrantTypeJWTBearer},
-				"assertion":  {assertion},
-				"resource":   {xrtIDJAGResource},
-				"scope":      {"openid offline_access"},
+				form := url.Values{
+					"grant_type": {oauthproto.GrantTypeJWTBearer},
+					"assertion":  {assertion},
+					"resource":   {xrtIDJAGResource},
+				}
+				if sc.scope != "" {
+					form.Set("scope", sc.scope)
+				}
+				res := postToken(t, as2.srv.URL, as2.client, form)
+				require.Equal(t, http.StatusOK, res.status, res.body)
+				assert.NotContains(t, res.body, "refresh_token")
+				// Redemption grants no scope. Per RFC 6749 section 3.3, an empty
+				// scope value is disallowed, so the provider omits the scope member.
+				assert.NotContains(t, res.body, "scope")
+				assert.Equal(t, "bearer", res.body["token_type"])
+				access := accessTokenClaims(t, as2.embedded, res.str(t, "access_token"))
+				assert.Equal(t, wantSub, access["sub"])
+				assert.Empty(t, access["scp"])
+				assert.NotContains(t, access, "scope")
 			})
-			require.Equal(t, http.StatusOK, res.status, res.body)
-			assert.NotContains(t, res.body, "refresh_token")
-			// Redemption grants no scope. Per RFC 6749 section 3.3, an empty
-			// scope value is disallowed, so the provider omits the scope member.
-			assert.NotContains(t, res.body, "scope")
-			assert.Equal(t, "bearer", res.body["token_type"])
-			access := accessTokenClaims(t, as2.embedded, res.str(t, "access_token"))
-			assert.Equal(t, wantSub, access["sub"])
-			assert.Empty(t, access["scp"])
-			assert.NotContains(t, access, "scope")
-		})
+		}
 	}
 }
 

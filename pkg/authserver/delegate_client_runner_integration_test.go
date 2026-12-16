@@ -49,6 +49,10 @@ func TestConfiguredDelegateClientTokenExchange(t *testing.T) {
 		mutateRequest func(url.Values)
 		wantStatus    int
 		wantError     string
+		// wantChallenge pins the WWW-Authenticate header on error responses:
+		// "basic" requires a Basic challenge, "none" requires the header absent,
+		// and "" leaves it unchecked.
+		wantChallenge string
 	}{
 		{
 			name: "client_secret_basic",
@@ -63,17 +67,33 @@ func TestConfiguredDelegateClientTokenExchange(t *testing.T) {
 			wantStatus:   http.StatusOK,
 		},
 		{
-			// Per RFC 6749 §5.2, a request for a grant requiring client
-			// authentication with no client credentials presented is rejected
-			// with 401 invalid_client.
+			// Per RFC 6749 §5.2 and RFC 9110 §15.5.2, a request with no client
+			// credentials presented returns 400 invalid_client with no
+			// WWW-Authenticate header rather than a bare 401 without challenge.
 			name:         "missing_credentials",
 			authenticate: func(_ *http.Request) {},
 			mutateRequest: func(values url.Values) {
 				values.Del("client_id")
 				values.Del("client_secret")
 			},
-			wantStatus: http.StatusUnauthorized,
-			wantError:  "invalid_client",
+			wantStatus:    http.StatusBadRequest,
+			wantError:     "invalid_client",
+			wantChallenge: "none",
+		},
+		{
+			// A failed HTTP Basic attempt keeps 401 and carries the provider's
+			// Basic challenge.
+			name: "invalid_basic_secret",
+			authenticate: func(req *http.Request) {
+				req.SetBasicAuth(delegateClientID, "wrong-secret")
+			},
+			mutateRequest: func(values url.Values) {
+				values.Del("client_id")
+				values.Del("client_secret")
+			},
+			wantStatus:    http.StatusUnauthorized,
+			wantError:     "invalid_client",
+			wantChallenge: "basic",
 		},
 		{
 			name:         "invalid_secret",
@@ -158,6 +178,14 @@ func TestConfiguredDelegateClientTokenExchange(t *testing.T) {
 			require.Equal(t, tt.wantStatus, response.StatusCode, "token response: %v", body)
 			if tt.wantError != "" {
 				assert.Equal(t, tt.wantError, body["error"])
+				assert.NotContains(t, body, "access_token", "an error response must not carry tokens")
+				switch tt.wantChallenge {
+				case "basic":
+					assert.True(t, strings.HasPrefix(response.Header.Get("WWW-Authenticate"), "Basic "),
+						"WWW-Authenticate: %q", response.Header.Get("WWW-Authenticate"))
+				case "none":
+					assert.Empty(t, response.Header.Get("WWW-Authenticate"))
+				}
 				return
 			}
 

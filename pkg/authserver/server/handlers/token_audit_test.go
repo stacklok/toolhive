@@ -464,6 +464,27 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			},
 		},
 		{
+			// With a client assertion fosite ignores the Basic header, so the
+			// event names the form's client_id, the only id it may have read.
+			name: "client assertion with HTTP Basic credentials",
+			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
+				return postToken(h, url.Values{
+					"grant_type": {"refresh_token"}, "client_id": {"form-client"}, "refresh_token": {"x"},
+					"client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
+					"client_assertion":      {"not-a-jwt"},
+				}, withBasicAuth("basic-client"))
+			},
+			wantType:   audit.EventTypeAuthServerTokenRefresh,
+			wantReason: "invalid_client",
+			wantStatus: http.StatusUnauthorized,
+			wantSubjects: func(*testing.T, *testStorageState) map[string]any {
+				return map[string]any{
+					coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+					coreaudit.SubjectKeyClientID:      "form-client",
+				}
+			},
+		},
+		{
 			// fosite authenticates the Basic client and ignores the form's
 			// client_id, so the event names the Basic client too.
 			name: "HTTP Basic credentials and a form client_id",
@@ -506,6 +527,42 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			assert.Equal(t, tt.wantReason, eventExtra(t, event)[coreaudit.MetadataExtraKeyReason])
 			assert.Equal(t, tt.wantSubjects(t, storState), event["subjects"])
 			assert.Equal(t, map[string]any{"type": "token_endpoint", "id": ""}, event["target"])
+		})
+	}
+}
+
+// TestTokenAudit_AnonymousActor pins which client an anonymous event names:
+// the one fosite authenticated when the access request has one, else the
+// one the request claims.
+func TestTokenAudit_AnonymousActor(t *testing.T) {
+	t.Parallel()
+	withClient := func(id string) fosite.AccessRequester {
+		request := fosite.NewAccessRequest(session.New("", "", "", session.UserClaims{}))
+		if id != "" {
+			request.Client = &fosite.DefaultClient{ID: id}
+		}
+		return request
+	}
+	tests := []struct {
+		name    string
+		request fosite.AccessRequester
+		want    string
+	}{
+		{name: "no access request", want: "claimed-client"},
+		{name: "access request without a client", request: withClient(""), want: "claimed-client"},
+		{name: "client fosite authenticated", request: withClient("authenticated-client"), want: "authenticated-client"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodPost, "/oauth/token",
+				strings.NewReader(url.Values{"client_id": {"claimed-client"}}.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			require.NoError(t, req.ParseForm())
+			trail := tokenAudit{req: req}
+
+			assert.Equal(t, coreaudit.NewAnonymousActor(coreaudit.WithActorClientID(tt.want)),
+				trail.anonymousActor(tt.request))
 		})
 	}
 }

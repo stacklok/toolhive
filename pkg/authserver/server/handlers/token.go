@@ -79,7 +79,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		if errors.Is(err, storage.ErrCIMDRateLimited) {
 			writeCIMDRateLimitedOAuth(w)
-			trail.refused(nil, reasonCIMDRateLimited)
+			trail.refused(reasonCIMDRateLimited)
 			return
 		}
 		// RFC6749Error.Error() returns only the error code, so a bare "error"
@@ -90,10 +90,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 		// failure) still surfaces at Error.
 		logAccessError(ctx, "failed to create access request", err)
 		h.provider.WriteAccessError(ctx, w, accessRequest, err)
-		// fosite may have loaded the stored session into accessRequest before
-		// it refused the request, so the event names no user: nothing has
-		// verified the caller.
-		trail.accessError(nil, err)
+		trail.requestError(accessRequest, err)
 		return
 	}
 
@@ -106,16 +103,11 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 			slog.Warn("DPoP-bound ID-JAGs are not supported; request refused",
 				"client_id", accessRequest.GetClient().GetID(),
 			)
-			dpopErr := &fosite.RFC6749Error{
+			h.provider.WriteAccessError(ctx, w, accessRequest, &fosite.RFC6749Error{
 				ErrorField:       fosite.ErrInvalidRequest.ErrorField,
 				DescriptionField: server.ReasonDPoPNotSupported,
 				CodeField:        http.StatusBadRequest,
-			}
-			h.provider.WriteAccessError(ctx, w, accessRequest, dpopErr)
-			// A no-op today: only token exchange reaches this branch, and
-			// newTokenAudit audits authorization_code and refresh_token only.
-			// It keeps every error path audited for when exchange events land.
-			trail.accessError(accessRequest, dpopErr)
+			})
 			return
 		}
 	} else if err := h.applyResourceAudience(accessRequest); err != nil {
@@ -146,11 +138,8 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 			"issued_token_type", fmt.Sprint(response.GetExtra(oauthproto.ParamIssuedTokenType)),
 			"granted_audience_count", len(accessRequest.GetGrantedAudience()),
 		)
-		defectErr := fosite.ErrServerError.WithHint("The token could not be issued.")
-		h.provider.WriteAccessError(ctx, w, accessRequest, defectErr)
-		// A no-op today, like the DPoP refusal above: only an ID-JAG token
-		// exchange reaches this branch.
-		trail.accessError(accessRequest, defectErr)
+		h.provider.WriteAccessError(ctx, w, accessRequest,
+			fosite.ErrServerError.WithHint("The token could not be issued."))
 		return
 	}
 

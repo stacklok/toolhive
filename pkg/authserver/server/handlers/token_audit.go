@@ -106,49 +106,82 @@ func (t *tokenAudit) issued(request fosite.AccessRequester, response fosite.Acce
 		t.details(request))
 }
 
-// refused writes a refusal with reason. request is the access request the
-// refusal came after, or nil when the server had not tied the request to a
-// session, in which case the actor is anonymous.
-func (t *tokenAudit) refused(request fosite.AccessRequester, reason string) {
+// refused writes a refusal with reason, made before fosite looked up the
+// client, so its actor is anonymous and names the client id the request
+// claims.
+func (t *tokenAudit) refused(reason string) {
 	if t.eventType == "" {
 		return
 	}
-	t.auditor.TokenRefused(t.req, t.eventType, t.actor(request), reason)
+	t.auditor.TokenRefused(t.req, t.eventType, t.anonymousActor(nil), reason)
 }
 
-// accessError writes the event for the error response err produced: a
-// refusal for a 4xx and an error for a 5xx, with the OAuth error code as the
-// reason. request is as for refused.
+// requestError writes the event for the error err that fosite's
+// NewAccessRequest returned with request, which is nil on one fosite branch.
+// fosite may have loaded the stored session into request before it refused,
+// but nothing has verified the user, so the actor is anonymous; it names the
+// client fosite authenticated, when it got that far.
+func (t *tokenAudit) requestError(request fosite.AccessRequester, err error) {
+	if t.eventType == "" {
+		return
+	}
+	t.writeError(t.anonymousActor(request), err)
+}
+
+// accessError writes the event for the error err the server answered the
+// access request request with, after NewAccessRequest accepted it. Its actor
+// is the user the session names.
 func (t *tokenAudit) accessError(request fosite.AccessRequester, err error) {
 	if t.eventType == "" {
 		return
 	}
+	t.writeError(t.actor(request), err)
+}
+
+// writeError writes the event for the error response err produced, by
+// actor: a refusal for a 4xx and an error for a 5xx, with the OAuth error
+// code as the reason. Callers check that the request is audited.
+func (t *tokenAudit) writeError(actor coreaudit.Actor, err error) {
 	rfcErr := fosite.ErrorToRFC6749Error(err)
 	switch {
 	case rfcErr.CodeField >= http.StatusInternalServerError:
-		t.auditor.TokenFailed(t.req, t.eventType, t.actor(request), rfcErr.ErrorField)
+		t.auditor.TokenFailed(t.req, t.eventType, actor, rfcErr.ErrorField)
 	case rfcErr.CodeField >= http.StatusBadRequest:
-		t.refused(request, rfcErr.ErrorField)
+		t.auditor.TokenRefused(t.req, t.eventType, actor, rfcErr.ErrorField)
 	}
 }
 
-// actor returns the actor of an event about request: the user its session
-// names, issued by this server and acting through its client, or, when
-// request is nil or names no user, an anonymous actor carrying the client id
-// the request claims.
+// actor returns the actor of an event about request, which NewAccessRequest
+// accepted: the user its session names, issued by this server and acting
+// through its client, or, when the session names no user, the anonymous
+// actor of anonymousActor.
 func (t *tokenAudit) actor(request fosite.AccessRequester) coreaudit.Actor {
-	if request != nil {
-		if sess, ok := request.GetSession().(*session.Session); ok && sess.JWTSession != nil &&
-			sess.JWTClaims != nil && sess.JWTClaims.Subject != "" {
-			var opts []coreaudit.ActorOption
-			if client := request.GetClient(); client != nil {
-				opts = append(opts, coreaudit.WithActorClientID(client.GetID()))
-			}
-			return coreaudit.NewUserActor(sess.JWTClaims.Subject, t.issuer, opts...)
+	if sess, ok := request.GetSession().(*session.Session); ok && sess.JWTSession != nil &&
+		sess.JWTClaims != nil && sess.JWTClaims.Subject != "" {
+		var opts []coreaudit.ActorOption
+		if client := request.GetClient(); client != nil {
+			opts = append(opts, coreaudit.WithActorClientID(client.GetID()))
 		}
+		return coreaudit.NewUserActor(sess.JWTClaims.Subject, t.issuer, opts...)
 	}
+	return t.anonymousActor(request)
+}
+
+// anonymousActor returns an anonymous actor for an event about request. It
+// names the client fosite authenticated for request (for a public client,
+// only looked up by its id), or, when request is nil or fosite set no client,
+// the client id the request claims.
+func (t *tokenAudit) anonymousActor(request fosite.AccessRequester) coreaudit.Actor {
+	clientID := func() string {
+		if request != nil {
+			if client := request.GetClient(); client != nil && client.GetID() != "" {
+				return client.GetID()
+			}
+		}
+		return claimedClientID(t.req)
+	}()
 	var opts []coreaudit.ActorOption
-	if clientID := claimedClientID(t.req); clientID != "" {
+	if clientID != "" {
 		opts = append(opts, coreaudit.WithActorClientID(clientID))
 	}
 	return coreaudit.NewAnonymousActor(opts...)
@@ -178,11 +211,17 @@ func (t *tokenAudit) details(request fosite.AccessRequester) map[string]string {
 }
 
 // claimedClientID returns the client id an unauthenticated token request
-// names, in the order fosite authenticates the client: the user name of its
-// HTTP Basic credentials, decoded as RFC 6749 section 2.3.1 encodes it, or
-// else its client_id form value. The password is never read. The value is the
-// client's claim, not a verified identity.
+// names, in the order fosite authenticates the client. A request with a
+// client_assertion_type names its client_id form value only: fosite then
+// ignores the Basic header, and the client id in the assertion is not read.
+// Otherwise it is the user name of its HTTP Basic credentials, decoded as RFC
+// 6749 section 2.3.1 encodes it, or else its client_id form value. The
+// password is never read. The value is the client's claim, not a verified
+// identity.
 func claimedClientID(req *http.Request) string {
+	if req.PostForm.Get("client_assertion_type") != "" {
+		return req.PostForm.Get("client_id")
+	}
 	if user, _, ok := req.BasicAuth(); ok {
 		if decoded, err := url.QueryUnescape(user); err == nil {
 			return decoded

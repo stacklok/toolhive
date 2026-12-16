@@ -640,6 +640,9 @@ func (p *HTTPSSEProxy) handleOwnedPostRequest(w http.ResponseWriter, r *http.Req
 		return
 	case *jsonrpc2.Request:
 		switch {
+		case mcp.IsEventsWebhookMethod(m.Method):
+			p.refuseEventsWebhook(w, sessionID, m)
+			return
 		case m.ID.IsValid():
 			routed, err := encodeRoutedID(sessionID, m.ID)
 			if err != nil {
@@ -664,6 +667,29 @@ func (p *HTTPSSEProxy) handleOwnedPostRequest(w http.ResponseWriter, r *http.Req
 	}
 
 	// Return a success response
+	w.WriteHeader(http.StatusAccepted)
+	if _, err := w.Write([]byte("Accepted")); err != nil {
+		slog.Warn("failed to write response", "error", err)
+	}
+}
+
+// refuseEventsWebhook answers an events/subscribe or events/unsubscribe with
+// mcp.EventsWebhookRefusal instead of forwarding it: a stdio server never sees
+// who the caller is. A request gets the refusal on its session's SSE stream,
+// where every response travels on this transport, and the POST gets 202 as if
+// it had been forwarded. The method sent as a notification gets HTTP 400.
+func (p *HTTPSSEProxy) refuseEventsWebhook(w http.ResponseWriter, sessionID string, req *jsonrpc2.Request) {
+	slog.Debug("refused an events webhook request on a stdio workload", "method", req.Method)
+	if !req.ID.IsValid() {
+		_ = mcp.WriteEventsWebhookRefusal(w, req.ID)
+		return
+	}
+	data := mcp.EncodeJSONRPCError(mcp.EventsWebhookRefusal(req.ID))
+	if sess, live := p.liveSession(sessionID); live {
+		if err := sess.SendMessage(ssecommon.NewSSEMessage("message", string(data)).ToSSEString()); err != nil {
+			slog.Debug("failed to deliver events webhook refusal", "session_id", sessionID, "error", err)
+		}
+	}
 	w.WriteHeader(http.StatusAccepted)
 	if _, err := w.Write([]byte("Accepted")); err != nil {
 		slog.Warn("failed to write response", "error", err)

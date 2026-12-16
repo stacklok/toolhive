@@ -90,6 +90,62 @@ func TestWebhookSubscriptionRefusedOnStdio(t *testing.T) {
 	}
 }
 
+// TestWebhookSubscriptionNotificationRefusedOnStdio pins that events/subscribe
+// or events/unsubscribe sent as a notification (no id) on a live session is
+// refused with HTTP 400 and the -32024 body rather than forwarded with no
+// answer. events/poll sent afterwards must be the first and only events
+// message the backend sees, which proves the notification never reached it.
+func TestWebhookSubscriptionNotificationRefusedOnStdio(t *testing.T) {
+	t.Parallel()
+
+	for _, method := range []string{"events/subscribe", "events/unsubscribe"} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+
+			received := make(chan string, 10)
+			port := pickFreePort(t)
+			_, _, cancel := startProxyWithBackend(t, port, func(msg jsonrpc2.Message) {
+				if req, ok := msg.(*jsonrpc2.Request); ok && req.Method != "initialize" {
+					received <- req.Method
+				}
+			})
+			t.Cleanup(cancel)
+			sessID := establishSession(t, port)
+
+			resp, body := postJSON(t, port, sessID, `{"jsonrpc":"2.0","method":"`+method+`",`+
+				`"params":{"name":"clock-tick","delivery":{"mode":"webhook","url":"https://hook.example","secret":"s"}}}`)
+
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+			var response struct {
+				ID    json.RawMessage `json:"id"`
+				Error *struct {
+					Code    int64  `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(body, &response), "body: %s", body)
+			assert.Nil(t, response.ID, "a notification has no id to echo")
+			require.NotNil(t, response.Error)
+			assert.Equal(t, int64(-32024), response.Error.Code)
+			assert.Contains(t, response.Error.Message, "Forbidden")
+
+			resp, body = postJSON(t, port, sessID,
+				`{"jsonrpc":"2.0","id":99,"method":"events/poll","params":{"name":"clock-tick"}}`)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.JSONEq(t, `{"jsonrpc":"2.0","id":99,"result":{"ok":true}}`, string(body))
+
+			select {
+			case got := <-received:
+				assert.Equal(t, "events/poll", got, "the refused notification must never reach the backend")
+			case <-time.After(5 * time.Second):
+				t.Fatal("events/poll was not forwarded to the backend")
+			}
+			assert.Empty(t, received)
+		})
+	}
+}
+
 // postJSONRPC posts body to url without a session and returns the status and body.
 func postJSONRPC(t *testing.T, url, accept, body string) (int, []byte) {
 	t.Helper()

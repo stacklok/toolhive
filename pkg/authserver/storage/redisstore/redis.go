@@ -1070,7 +1070,15 @@ func (s *RedisStorage) reserveLegacyClientAssertionKey(ctx context.Context, jti 
 	// The key already exists: decide whose it is.
 	val, err := s.client.Get(ctx, legacyKey).Result()
 	if errors.Is(err, redis.Nil) {
-		return nil // expired between the two calls; the scoped key still guards us
+		// Expired between SetArgs(NX) and Get: attempt to claim it once so older
+		// pods observe our reservation; if another caller raced us again,
+		// SetClientAssertionJWT's Lua script will ensure the marker is set.
+		_, setErr := s.client.SetArgs(ctx, legacyKey, legacyClientAssertionScopedMarker,
+			redis.SetArgs{TTL: storage.AssertionReservationTTL, Mode: "NX"}).Result()
+		if setErr != nil && !errors.Is(setErr, redis.Nil) {
+			return setErr
+		}
+		return nil
 	}
 	if err != nil {
 		return err
@@ -1121,14 +1129,20 @@ func (s *RedisStorage) SetClientAssertionJWT(ctx context.Context, clientID, jti 
 	return nil
 }
 
-// extendLegacyClientAssertionKeyScript lengthens the legacy unscoped marker's
-// TTL to ARGV[2] ms, atomically and only while its value is still ARGV[1], so a
-// "1" an older pod wrote is left alone. It never shortens the TTL: another
-// client may share the jti with a later deadline, and cutting that marker short
-// would let an older pod accept a replay of its assertion. A marker with no
-// TTL is left as is. KEYS[1] is the legacy key.
+// extendLegacyClientAssertionKeyScript writes or lengthens the legacy unscoped
+// marker's TTL to ARGV[2] ms atomically. If the key is absent (for example,
+// because the short reservation expired between calls), it creates it with
+// ARGV[1] and PX ARGV[2]. If the key holds ARGV[1], it extends the TTL only
+// upward so another client sharing the jti with a longer deadline cannot have
+// its marker shortened. A "1" written by an older pod and a marker with no TTL
+// are left untouched. KEYS[1] is the legacy key.
 var extendLegacyClientAssertionKeyScript = redis.NewScript(`
-if redis.call('GET', KEYS[1]) == ARGV[1] then
+local val = redis.call('GET', KEYS[1])
+if not val then
+	if tonumber(ARGV[2]) > 0 then
+		redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+	end
+elseif val == ARGV[1] then
 	local ttl = redis.call('PTTL', KEYS[1])
 	if ttl >= 0 and ttl < tonumber(ARGV[2]) then
 		redis.call('PEXPIRE', KEYS[1], ARGV[2])

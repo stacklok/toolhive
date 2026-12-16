@@ -1392,6 +1392,22 @@ func TestRedisStorage_ClientAssertionJWT(t *testing.T) {
 		})
 	})
 
+	t.Run("a lapsed legacy reservation is recreated on SetClientAssertionJWT", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			legacyKey := redisKey(s.keyPrefix, storage.KeyTypeJWT, "lapsed-legacy-jti")
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "client-a", "lapsed-legacy-jti"))
+			mr.Del(legacyKey)
+			require.False(t, mr.Exists(legacyKey))
+
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "client-a", "lapsed-legacy-jti", time.Now().Add(2*time.Minute)))
+			assert.True(t, mr.Exists(legacyKey))
+			val, err := mr.Get(legacyKey)
+			require.NoError(t, err)
+			assert.Equal(t, legacyClientAssertionScopedMarker, val)
+			assert.Greater(t, mr.TTL(legacyKey), time.Minute)
+		})
+	})
+
 	t.Run("the same jti from another client is not refused", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
 			require.NoError(t, s.ClientAssertionJWTValid(ctx, "client-a", "shared-jti"))

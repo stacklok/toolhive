@@ -4,6 +4,7 @@
 package authserver
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -65,17 +66,30 @@ func refreshWithScope(t *testing.T, ts *testServer, refreshToken, scope string) 
 	}
 }
 
-// signedScopes verifies the access token signature against the server's
-// signing key and returns its scp claim.
+// signedScopes fetches the server's JWKS, verifies the access token signature
+// against the published key set, and returns its scp claim.
 func signedScopes(t *testing.T, ts *testServer, accessToken string) []string {
 	t.Helper()
 
+	jwksResp, err := http.Get(ts.Server.URL + "/.well-known/jwks.json")
+	require.NoError(t, err)
+	defer jwksResp.Body.Close()
+	require.Equal(t, http.StatusOK, jwksResp.StatusCode)
+
+	var jwks jose.JSONWebKeySet
+	require.NoError(t, json.NewDecoder(jwksResp.Body).Decode(&jwks))
+	require.NotEmpty(t, jwks.Keys, "JWKS endpoint must publish at least one signing key")
+
 	parsed, err := jwt.ParseSigned(accessToken, []jose.SignatureAlgorithm{jose.RS256})
 	require.NoError(t, err)
+	require.NotEmpty(t, parsed.Headers)
+	keys := jwks.Key(parsed.Headers[0].KeyID)
+	require.NotEmpty(t, keys, "JWKS must contain key matching token kid %q", parsed.Headers[0].KeyID)
+
 	var claims struct {
 		Scp []string `json:"scp"`
 	}
-	require.NoError(t, parsed.Claims(ts.PrivateKey.Public(), &claims), "JWT signature should be valid")
+	require.NoError(t, parsed.Claims(keys[0].Key, &claims), "JWT signature should verify against JWKS")
 	return claims.Scp
 }
 
@@ -116,7 +130,9 @@ func TestIntegration_RefreshToken_ScopeNarrowing(t *testing.T) {
 				require.Contains(t, grantedWire, "openid")
 				require.Greater(t, len(grantedWire), 1, "the login must grant more than openid")
 
-				narrowed := refreshWithScope(t, ts, login["refresh_token"].(string), "openid")
+				loginRefresh, ok := login["refresh_token"].(string)
+				require.True(t, ok)
+				narrowed := refreshWithScope(t, ts, loginRefresh, "openid")
 				require.Equal(t, http.StatusOK, narrowed.status, narrowed.body)
 				assert.Equal(t, []string{"openid"}, wireScopes(t, narrowed.body))
 				narrowedAccess, ok := narrowed.body["access_token"].(string)

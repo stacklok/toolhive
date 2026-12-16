@@ -4,6 +4,8 @@
 package streamable
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 
@@ -24,7 +26,12 @@ const (
 	methodLoggingMessage       = "notifications/message"
 	methodResourcesSubscribe   = "resources/subscribe"
 	methodResourcesUnsubscribe = "resources/unsubscribe"
+	methodSubscriptionsListen  = "subscriptions/listen"
 )
+
+// metaKeySubscriptionID is the _meta key that ties a notification to the
+// Modern request whose response stream it belongs to.
+const metaKeySubscriptionID = "io.modelcontextprotocol/subscriptionId"
 
 // listChangedNotificationMethods is the set of server->client notification
 // methods that describe a server-wide capability change (not tied to any
@@ -73,6 +80,10 @@ func (p *HTTPProxy) dispatchResponses() {
 // its correct destination based on m.Method, per the shared-backend routing
 // design (see #5744 and docs/arch/03-transport-architecture.md):
 //
+//   - anything tagged with a subscriptionId (Modern subscriptions/listen):
+//     request-scoped -- delivered ONLY to that request's POST-SSE stream, via
+//     routeSubscription. Checked first, so a tagged list_changed is never
+//     broadcast to Legacy sessions.
 //   - */list_changed (listChangedNotificationMethods): GLOBAL, no
 //     session-specific payload -- broadcast to every connected session's
 //     standalone GET stream.
@@ -90,6 +101,10 @@ func (p *HTTPProxy) dispatchResponses() {
 //     backends (see the vMCP architecture) are in the request path.
 //   - anything else: dropped, logged at Debug.
 func (p *HTTPProxy) routeNotification(m *jsonrpc2.Request) {
+	if subID, ok := subscriptionID(m.Params); ok {
+		p.routeSubscription(m, subID)
+		return
+	}
 	switch {
 	case listChangedNotificationMethods[m.Method]:
 		p.serverStreams.broadcast(m)
@@ -107,6 +122,81 @@ func (p *HTTPProxy) routeNotification(m *jsonrpc2.Request) {
 		//nolint:gosec // G706: method is from parsed JSON-RPC request
 		slog.Debug("dropping unrecognized server->client notification", "method", m.Method)
 	}
+}
+
+// subscriptionID returns the subscriptionId tagged in params._meta, if any. The
+// backend echoes the request ID it received, which is always the proxy's
+// composite key, so a non-string value matches no request: it yields "" with ok
+// true and is dropped rather than treated as untagged.
+func subscriptionID(params json.RawMessage) (id string, ok bool) {
+	// Skips decoding the params of every other notification. Not the full key:
+	// an encoder may escape its slash.
+	if !bytes.Contains(params, []byte("subscriptionId")) {
+		return "", false
+	}
+	var p struct {
+		Meta map[string]json.RawMessage `json:"_meta"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return "", false
+	}
+	raw, ok := p.Meta[metaKeySubscriptionID]
+	if !ok {
+		return "", false
+	}
+	_ = json.Unmarshal(raw, &id)
+	return id, true
+}
+
+// routeSubscription delivers a subscription-tagged notification to the in-flight
+// subscriptions/listen request with composite key ck, restoring the client's own
+// request ID in the tag. With no such request it is dropped: no other client may
+// see it.
+func (p *HTTPProxy) routeSubscription(m *jsonrpc2.Request, ck string) {
+	deliver, ok := p.subscriptions.Load(ck)
+	clientID, hasID := p.idRestore.Load(ck)
+	if !ok || !hasID {
+		//nolint:gosec // G706: method is from parsed JSON-RPC request
+		slog.Debug("dropping notification for unknown subscription", "method", m.Method)
+		return
+	}
+	restored, err := rewriteSubscriptionID(m, clientID.(jsonrpc2.ID))
+	if err != nil {
+		slog.Error("failed to restore client subscriptionId on notification", "error", err)
+		return
+	}
+
+	select {
+	case deliver.(chan jsonrpc2.Message) <- restored:
+	default:
+		//nolint:gosec // G706: method is from parsed JSON-RPC request
+		slog.Warn("subscription delivery channel full; dropping notification", "method", m.Method)
+	}
+}
+
+// rewriteSubscriptionID returns a copy of m with the subscriptionId in its
+// params._meta replaced by id.
+func rewriteSubscriptionID(m *jsonrpc2.Request, id jsonrpc2.ID) (*jsonrpc2.Request, error) {
+	var params, meta map[string]json.RawMessage
+	if err := json.Unmarshal(m.Params, &params); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(params["_meta"], &meta); err != nil {
+		return nil, err
+	}
+	rawID, err := json.Marshal(id.Raw())
+	if err != nil {
+		return nil, err
+	}
+	meta[metaKeySubscriptionID] = rawID
+	if params["_meta"], err = json.Marshal(meta); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(params)
+	if err != nil {
+		return nil, err
+	}
+	return &jsonrpc2.Request{Method: m.Method, Params: data}, nil
 }
 
 // routeProgress delivers a notifications/progress message to the single

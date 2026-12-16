@@ -4,6 +4,7 @@
 package streamable
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -289,4 +291,108 @@ func TestModernClassificationErrorsReturn400(t *testing.T) {
 			assert.Equal(t, tt.wantCode, decoded.Error.Code)
 		})
 	}
+}
+
+// TestModernSubscriptionsListenNotificationsReachOnlyTheirStream covers two
+// clients that both open subscriptions/listen with JSON-RPC id 1. Each stream
+// must carry the acknowledgement and later notifications of its own
+// subscription, tagged with the client's id rather than the proxy's composite
+// key, and must stay open past the proxy request timeout.
+//
+// t.Setenv requires a non-parallel test.
+func TestModernSubscriptionsListenNotificationsReachOnlyTheirStream(t *testing.T) {
+	const requestTimeout = 300 * time.Millisecond
+	t.Setenv(proxyRequestTimeoutEnv, requestTimeout.String())
+
+	port := pickFreePort(t)
+	proxy := NewHTTPProxy("127.0.0.1", port, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	require.NoError(t, proxy.Start(ctx))
+	t.Cleanup(func() { _ = proxy.Stop(ctx) })
+	time.Sleep(50 * time.Millisecond)
+
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, StreamableHTTPEndpoint)
+	notify := func(method string, subID any, owner string) {
+		msg, err := jsonrpc2.NewNotification(method, map[string]any{
+			"_meta": map[string]any{metaKeySubscriptionID: subID, "owner": owner},
+		})
+		require.NoError(t, err)
+		require.NoError(t, proxy.ForwardResponseToClients(ctx, msg))
+	}
+
+	type listenStream struct {
+		owner  string
+		ck     any
+		lines  *bufio.Scanner
+		cancel context.CancelFunc
+	}
+	open := func(owner string) listenStream {
+		reqCtx, cancelReq := context.WithTimeout(ctx, 5*time.Second)
+		t.Cleanup(cancelReq)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url,
+			strings.NewReader(modernBody(1, methodSubscriptionsListen)))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		select {
+		case msg := <-proxy.GetMessageChannel():
+			upstream, ok := msg.(*jsonrpc2.Request)
+			require.True(t, ok)
+			return listenStream{owner, upstream.ID.Raw(), bufio.NewScanner(resp.Body), cancelReq}
+		case <-time.After(2 * time.Second):
+			t.Fatal("listen request never reached the backend")
+			return listenStream{}
+		}
+	}
+	requireNext := func(s listenStream, method string) {
+		t.Helper()
+		for s.lines.Scan() {
+			data, ok := strings.CutPrefix(s.lines.Text(), "data: ")
+			if !ok {
+				continue
+			}
+			require.JSONEq(t, fmt.Sprintf(
+				`{"jsonrpc":"2.0","method":%q,"params":{"_meta":{%q:1,"owner":%q}}}`,
+				method, metaKeySubscriptionID, s.owner), data)
+			return
+		}
+		t.Fatalf("stream %q ended before %s: %v", s.owner, method, s.lines.Err())
+	}
+
+	first, second := open("first"), open("second")
+	require.NotEqual(t, first.ck, second.ck)
+
+	const acknowledged = "notifications/subscriptions/acknowledged"
+	notify(acknowledged, "unknown", "nobody")
+	notify(acknowledged, 1, "nobody")
+	notify(acknowledged, second.ck, second.owner)
+	notify(acknowledged, first.ck, first.owner)
+	requireNext(first, acknowledged)
+	requireNext(second, acknowledged)
+
+	time.Sleep(2 * requestTimeout)
+	const listChanged = "notifications/tools/list_changed"
+	notify(listChanged, first.ck, first.owner)
+	notify(listChanged, second.ck, second.owner)
+	requireNext(first, listChanged)
+	requireNext(second, listChanged)
+
+	// Some JSON encoders escape the slash in the _meta key.
+	escaped := fmt.Sprintf(`{"_meta":{"io.modelcontextprotocol\/subscriptionId":%q,"owner":"first"}}`, first.ck)
+	require.NoError(t, proxy.ForwardResponseToClients(ctx,
+		&jsonrpc2.Request{Method: listChanged, Params: json.RawMessage(escaped)}))
+	requireNext(first, listChanged)
+
+	first.cancel()
+	second.cancel()
+	require.Eventually(t, func() bool {
+		return syncMapLen(&proxy.waiters) == 0 && syncMapLen(&proxy.idRestore) == 0 &&
+			syncMapLen(&proxy.subscriptions) == 0
+	}, 2*time.Second, 10*time.Millisecond, "a closed stream must leave no routing state")
 }

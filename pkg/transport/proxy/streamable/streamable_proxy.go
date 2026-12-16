@@ -98,6 +98,9 @@ type HTTPProxy struct {
 	// Keyed by the same composite key; stores the original client JSON-RPC ID
 	// to restore before replying. Same uniqueness requirement as `waiters`.
 	idRestore sync.Map // map[string]jsonrpc2.ID
+	// Keyed by the same composite key, for in-flight subscriptions/listen
+	// requests only: where routeSubscription delivers their notifications.
+	subscriptions sync.Map // map[string]chan jsonrpc2.Message
 
 	// serverStreams delivers server->client notifications to connected
 	// sessions' SSE streams (the standalone GET stream for global
@@ -796,8 +799,18 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 	req *jsonrpc2.Request,
 	setSessionHeader bool,
 ) {
-	ctx, cancel := context.WithTimeout(ctx, p.requestTimeout)
-	defer cancel()
+	// A subscriptions/listen stream stays open until the client leaves, so it
+	// gets keep-alives, which also detect a vanished client, instead of a deadline.
+	var keepAlive <-chan time.Time
+	if req.Method == methodSubscriptionsListen {
+		ticker := time.NewTicker(p.streamKeepAliveInterval())
+		defer ticker.Stop()
+		keepAlive = ticker.C
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, p.requestTimeout)
+		defer cancel()
+	}
 
 	// Prepare SSE response headers
 	var setMcpSessionID func()
@@ -820,13 +833,21 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 		return
 	}
 	defer cleanup()
+	if sub, ok := p.subscriptions.Load(ck); ok {
+		deliverCh = sub.(chan jsonrpc2.Message)
+	}
 
 	for {
 		select {
+		case <-keepAlive:
+			if err := writeSSEKeepAlive(w, flusher); err != nil {
+				slog.Debug("failed to write keep-alive to SSE stream", "error", err)
+				return
+			}
 		case progressMsg := <-deliverCh:
 			// deliverCh is nil when req carried no progressToken (see
-			// setupProgressRouting); a nil channel's case is never selected,
-			// so this arm only fires when progress routing is active.
+			// setupProgressRouting) and is not a subscription; a nil channel's
+			// case is never selected, so this arm only fires when routing is active.
 			if !writeSSEProgressMessage(w, flusher, progressMsg) {
 				return
 			}
@@ -1103,6 +1124,12 @@ func (p *HTTPProxy) sendCorrelatedRequest(
 	waitCh, ck, cleanup, err = p.createWaiter(sessID, req.ID)
 	if err != nil {
 		return nil, "", nil, err
+	}
+
+	if req.Method == methodSubscriptionsListen {
+		// Registered before sending, so the acknowledgement cannot overtake it.
+		// Removed by createWaiter's cleanup.
+		p.subscriptions.Store(ck, make(chan jsonrpc2.Message, progressDeliverBufferSize))
 	}
 
 	proxiedMsg, err := encodeRequestWithID(req, ck)
@@ -1763,6 +1790,7 @@ func (p *HTTPProxy) createWaiter(sessID string, id jsonrpc2.ID) (chan jsonrpc2.M
 	cleanup := func() {
 		p.waiters.Delete(ck)
 		p.idRestore.Delete(ck)
+		p.subscriptions.Delete(ck)
 	}
 	return ch, ck, cleanup, nil
 }

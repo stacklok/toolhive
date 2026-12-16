@@ -2,6 +2,9 @@ operator:
   image: ko.local/thv-operator:ci-test
   toolhiveRunnerImage: ko.local/thv-proxyrunner:ci-test
   vmcpImage: ko.local/vmcp:ci-test
+  env:
+  - name: TOOLHIVE_SKIP_UPDATE_CHECK
+    value: "true"
   autoscaling:
     enabled: true
     minReplicas: 5

@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -48,10 +48,10 @@ func guardTestRow(expiresAt time.Time, refreshToken string) *storage.UpstreamTok
 	}
 }
 
-func guardTestRequest(tsid string, grantTypes ...string) *fosite.AccessRequest {
-	req := fosite.NewAccessRequest(session.New("user", tsid, testClientID, session.UserClaims{}))
+func guardTestRequest(tsid string, grantTypes ...string) *oauth2.AccessRequest {
+	req := oauth2.NewAccessRequest(session.New("user", tsid, testClientID, session.UserClaims{}))
 	req.GrantTypes = grantTypes
-	req.Client = &fosite.DefaultClient{ID: testClientID}
+	req.Client = &oauth2.DefaultClient{ID: testClientID}
 	req.SetID(guardTestRequestID)
 	return req
 }
@@ -427,8 +427,8 @@ func runGuardCase(t *testing.T, tt guardCase) {
 	_, refreshErr := stor.GetRefreshTokenSession(ctx, "rt-sig", nil)
 	_, accessErr := stor.GetAccessTokenSession(ctx, "at-sig", nil)
 	if tt.wantRefuse {
-		require.ErrorIs(t, err, fosite.ErrInvalidGrant)
-		var rfcErr *fosite.RFC6749Error
+		require.ErrorIs(t, err, oauth2.ErrInvalidGrant)
+		var rfcErr *oauth2.RFC6749Error
 		require.ErrorAs(t, err, &rfcErr)
 		assert.Equal(t, http.StatusBadRequest, rfcErr.CodeField)
 	} else {
@@ -440,7 +440,7 @@ func runGuardCase(t *testing.T, tt guardCase) {
 		assert.Empty(t, rows, "a confirmed rejection must drop every upstream row of the session")
 		// The refresher mock allows no further call, so a replay that
 		// reached the IdP again fails the test.
-		require.ErrorIs(t, guard.HandleTokenEndpointRequest(ctx, req), fosite.ErrInvalidGrant)
+		require.ErrorIs(t, guard.HandleTokenEndpointRequest(ctx, req), oauth2.ErrInvalidGrant)
 	} else if len(tt.rows) > 0 && !tt.deleteOnRefresh {
 		assert.NotEmpty(t, rows, "only a confirmed rejection drops the upstream rows")
 	}
@@ -482,9 +482,9 @@ func TestUpstreamRefreshGuard_Gates(t *testing.T) {
 
 		req := guardTestRequest(guardTestTSID, "authorization_code")
 		assert.False(t, guard.CanHandleTokenEndpointRequest(ctx, req))
-		require.ErrorIs(t, guard.HandleTokenEndpointRequest(ctx, req), fosite.ErrUnknownRequest)
+		require.ErrorIs(t, guard.HandleTokenEndpointRequest(ctx, req), oauth2.ErrUnknownRequest)
 		assert.False(t, guard.CanSkipClientAuth(ctx, req))
-		require.ErrorIs(t, guard.PopulateTokenEndpointResponse(ctx, req, fosite.NewAccessResponse()), fosite.ErrUnknownRequest)
+		require.ErrorIs(t, guard.PopulateTokenEndpointResponse(ctx, req, oauth2.NewAccessResponse()), oauth2.ErrUnknownRequest)
 		assert.True(t, guard.CanHandleTokenEndpointRequest(ctx, guardTestRequest(guardTestTSID, "refresh_token")))
 	})
 }
@@ -522,7 +522,7 @@ func TestRefreshGrantValidatorChain(t *testing.T) {
 			first, second := &recordingRefreshHandler{}, &recordingRefreshHandler{}
 			// Spare capacity, so appending to the embedder's slice would write
 			// into its backing array.
-			embedders := make([]fosite.TokenEndpointHandler, 2, 4)
+			embedders := make([]oauth2.TokenEndpointHandler, 2, 4)
 			embedders[0], embedders[1] = first, second
 			cfg := Config{RefreshGrantHandlers: embedders, DisableUpstreamRefreshGuard: tt.disabled}
 			var chainStor storage.Storage = stor
@@ -536,7 +536,7 @@ func TestRefreshGrantValidatorChain(t *testing.T) {
 			assert.Len(t, cfg.RefreshGrantHandlers, 2)
 			assert.Nil(t, embedders[:3][2], "the embedder's slice must not be written")
 			if !tt.wantGuard {
-				assert.Equal(t, []fosite.TokenEndpointHandler{first, second}, chain)
+				assert.Equal(t, []oauth2.TokenEndpointHandler{first, second}, chain)
 				return
 			}
 			require.Len(t, chain, 3)
@@ -650,7 +650,7 @@ func TestUpstreamRefreshGuard_StorageFailures(t *testing.T) {
 			}
 			err = guard.HandleTokenEndpointRequest(ctx, guardTestRequest(guardTestTSID, "refresh_token"))
 			if tt.wantRefuse {
-				require.ErrorIs(t, err, fosite.ErrInvalidGrant)
+				require.ErrorIs(t, err, oauth2.ErrInvalidGrant)
 				return
 			}
 			require.NoError(t, err)
@@ -707,7 +707,7 @@ func TestUpstreamRefreshGuard_RealIdPRejection(t *testing.T) {
 
 			err = guard.HandleTokenEndpointRequest(ctx, guardTestRequest(guardTestTSID, "refresh_token"))
 			if tt.wantRefuse {
-				require.ErrorIs(t, err, fosite.ErrInvalidGrant)
+				require.ErrorIs(t, err, oauth2.ErrInvalidGrant)
 				return
 			}
 			require.NoError(t, err)

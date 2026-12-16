@@ -18,8 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
@@ -2063,12 +2063,12 @@ type Config struct {
 	//
 	// Returning an error from HandleTokenEndpointRequest refuses the grant
 	// before any tokens are issued and before the refresh token is rotated;
-	// later handlers do not run. Return a fosite RFC 6749 error:
-	// fosite.ErrInvalidGrant answers HTTP 400 invalid_grant, which sends the
+	// later handlers do not run. Return an oauth2 RFC 6749 error:
+	// oauth2.ErrInvalidGrant answers HTTP 400 invalid_grant, which sends the
 	// client to a full authorization instead of looping on refresh. Another
-	// fosite error answers with its own status and code. A plain Go error
-	// answers HTTP 500 with fosite's generic "error" code, which clients treat
-	// as a server failure and may retry. fosite.ErrUnknownRequest is treated as no objection,
+	// oauth2 error answers with its own status and code. A plain Go error
+	// answers HTTP 500 with oauth2's generic "error" code, which clients treat
+	// as a server failure and may retry. oauth2.ErrUnknownRequest is treated as no objection,
 	// not a refusal, so returning it lets the grant through. The built-in
 	// upstream refresh guard already refuses a refresh whose upstream
 	// credential is dead; use the seam for checks of your own. When deciding
@@ -2093,7 +2093,7 @@ type Config struct {
 	//
 	// These handlers run after the built-in upstream refresh guard (see
 	// DisableUpstreamRefreshGuard), so they see only grants it accepted.
-	RefreshGrantHandlers []fosite.TokenEndpointHandler
+	RefreshGrantHandlers []oauth2.TokenEndpointHandler
 
 	// ActorTokenValidators are the validators an embedder registers for ID-JAG
 	// issuance, keyed by name. Each entry also carries the issuer ToolHive
@@ -3906,7 +3906,7 @@ func validateIDJAGTargetResources(resources []string) error {
 			// The RFC 6749 error's Error() is only the error code; the hint
 			// says what is wrong with the URI.
 			reason := err.Error()
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			if errors.As(err, &rfcErr) && rfcErr.HintField != "" {
 				reason = rfcErr.HintField
 			}

@@ -4,8 +4,8 @@
 package server
 
 import (
-	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -17,33 +17,15 @@ import (
 	"testing"
 	"time"
 
-	josev3 "github.com/go-jose/go-jose/v3"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
+	"authelia.com/provider/oauth2/token/jwt"
 	josev4 "github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
-	"github.com/ory/fosite/token/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
-
-func newTestJWTSigner(t *testing.T) *jwt.DefaultSigner {
-	t.Helper()
-
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
-
-	jwk := &josev3.JSONWebKey{
-		Key:       key,
-		KeyID:     "test-kid",
-		Algorithm: string(josev3.RS256),
-		Use:       "sig",
-	}
-	return &jwt.DefaultSigner{
-		GetPrivateKey: func(_ context.Context) (interface{}, error) { return jwk, nil },
-	}
-}
 
 func decodeJOSEHeader(t *testing.T, token string) map[string]any {
 	t.Helper()
@@ -59,18 +41,18 @@ func decodeJOSEHeader(t *testing.T, token string) map[string]any {
 	return header
 }
 
-func TestATJWTAccessTokenSigner_Generate(t *testing.T) {
+func TestATJWTAccessTokenStrategy_Headers(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name      string
-		header    jwt.Mapper
+		header    *jwt.Headers
 		wantTyp   string
 		wantExtra map[string]any
 	}{
 		{
 			name:    "empty headers",
-			header:  jwt.NewHeaders(),
+			header:  &jwt.Headers{},
 			wantTyp: AccessTokenTypeATJWT,
 		},
 		{
@@ -85,7 +67,7 @@ func TestATJWTAccessTokenSigner_Generate(t *testing.T) {
 			wantTyp: oauthproto.JWTTypeIDJAG,
 		},
 		{
-			name:    "untyped nil mapper",
+			name:    "nil header",
 			header:  nil,
 			wantTyp: AccessTokenTypeATJWT,
 		},
@@ -96,32 +78,38 @@ func TestATJWTAccessTokenSigner_Generate(t *testing.T) {
 			t.Parallel()
 
 			var snapshot map[string]any
-			if h, ok := tt.header.(*jwt.Headers); ok {
-				snapshot = maps.Clone(h.Extra)
+			if tt.header != nil {
+				snapshot = maps.Clone(tt.header.Extra)
 			}
 
-			signer := NewATJWTAccessTokenSigner(newTestJWTSigner(t))
-			claims := jwt.MapClaims{
-				"sub": "user-1",
-				"exp": time.Now().Add(time.Hour).Unix(),
-			}
+			signer := NewSigner(newTestSigningKey(t))
+			config := &oauth2.Config{Issuer: "https://issuer.example.com", AccessTokenLifespan: time.Hour}
+			strategy, err := signer.AccessTokenStrategy(config, true)
+			require.NoError(t, err)
 
-			token, _, err := signer.Generate(context.Background(), claims, tt.header)
+			sess := &hoauth2.JWTSession{
+				JWTClaims: &jwt.JWTClaims{Subject: "user-1"},
+				JWTHeader: tt.header,
+				ExpiresAt: map[oauth2.TokenType]time.Time{oauth2.AccessToken: time.Now().Add(time.Hour)},
+			}
+			requester := oauth2.NewAccessRequest(sess)
+			requester.Client = &oauth2.DefaultClient{ID: "client"}
+
+			token, _, err := strategy.GenerateAccessToken(t.Context(), requester)
 			require.NoError(t, err)
 
 			decoded := decodeJOSEHeader(t, token)
 			assert.Equal(t, tt.wantTyp, decoded["typ"])
-			assert.Equal(t, "test-kid", decoded["kid"])
+			assert.Equal(t, "signer-test-key", decoded["kid"])
 			for k, v := range tt.wantExtra {
 				assert.Equal(t, v, decoded[k], "header entry %q", k)
 			}
 
-			if h, ok := tt.header.(*jwt.Headers); ok {
-				assert.Equal(t, snapshot, h.Extra, "caller's header must not change")
+			if tt.header != nil {
+				assert.Equal(t, snapshot, tt.header.Extra, "caller's header must not change")
 			}
 
-			_, err = signer.Validate(context.Background(), token)
-			assert.NoError(t, err)
+			assert.NoError(t, strategy.ValidateAccessToken(t.Context(), requester, token))
 		})
 	}
 }
@@ -139,7 +127,7 @@ func newTestSignerConfig(t *testing.T) *AuthorizationServerConfig {
 
 	jwk := newTestSigningKey(t)
 	return &AuthorizationServerConfig{
-		Config:      &fosite.Config{},
+		Config:      &oauth2.Config{},
 		SigningKey:  jwk,
 		SigningJWKS: &josev4.JSONWebKeySet{Keys: []josev4.JSONWebKey{*jwk}},
 	}
@@ -208,24 +196,24 @@ func TestSigner_AccessTokenStrategy(t *testing.T) {
 		atJWT   bool
 		wantTyp string
 	}{
-		{name: "at+jwt wrapper sets typ", atJWT: true, wantTyp: AccessTokenTypeATJWT},
-		{name: "raw signer uses fosite's JWT typ", atJWT: false, wantTyp: "JWT"},
+		{name: "at+jwt sets typ", atJWT: true, wantTyp: AccessTokenTypeATJWT},
+		{name: "default uses JWT typ", atJWT: false, wantTyp: "JWT"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			config := &fosite.Config{AccessTokenIssuer: "https://issuer.example.com", AccessTokenLifespan: time.Hour}
+			config := &oauth2.Config{Issuer: "https://issuer.example.com", AccessTokenLifespan: time.Hour}
 			strategy, err := signer.AccessTokenStrategy(config, tt.atJWT)
 			require.NoError(t, err)
 
-			session := &oauth2.JWTSession{
+			sess := &hoauth2.JWTSession{
 				JWTClaims: &jwt.JWTClaims{Subject: "user"},
 				JWTHeader: &jwt.Headers{},
-				ExpiresAt: map[fosite.TokenType]time.Time{fosite.AccessToken: time.Now().Add(time.Hour)},
+				ExpiresAt: map[oauth2.TokenType]time.Time{oauth2.AccessToken: time.Now().Add(time.Hour)},
 			}
-			requester := fosite.NewAccessRequest(session)
-			requester.Client = &fosite.DefaultClient{ID: "client"}
+			requester := oauth2.NewAccessRequest(sess)
+			requester.Client = &oauth2.DefaultClient{ID: "client"}
 
 			token, _, err := strategy.GenerateAccessToken(t.Context(), requester)
 			require.NoError(t, err)
@@ -246,9 +234,104 @@ func TestSigner_UnusableSigner(t *testing.T) {
 			_, err := signer.SignIDJAG(t.Context(), map[string]any{"sub": "user"})
 			require.ErrorIs(t, err, errNoSigner)
 
-			strategy, err := signer.AccessTokenStrategy(&fosite.Config{}, true)
+			strategy, err := signer.AccessTokenStrategy(&oauth2.Config{}, true)
 			require.Error(t, err)
 			assert.Nil(t, strategy)
 		})
 	}
+}
+
+func TestInferSigningAlg(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	p521Key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	require.NoError(t, err)
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		key  any
+		want string
+	}{
+		{name: "RSA", key: rsaKey, want: "RS256"},
+		{name: "EC P-256", key: p256Key, want: "ES256"},
+		{name: "EC P-384", key: p384Key, want: "ES384"},
+		{name: "EC P-521", key: p521Key, want: "ES512"},
+		{name: "Ed25519", key: edKey, want: "EdDSA"},
+		{name: "unknown falls back to RS256", key: "not-a-key", want: "RS256"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, inferSigningAlg(tt.key))
+		})
+	}
+}
+
+func TestJWTAccessTokenCoreStrategy_HelpersAndErrors(t *testing.T) {
+	t.Parallel()
+
+	key := newTestSigningKey(t)
+	key.Algorithm = ""
+	key.Use = ""
+	signer := NewSigner(key)
+	config := &oauth2.Config{Issuer: "https://issuer.example.com", AccessTokenLifespan: time.Hour}
+	strategy, err := signer.AccessTokenStrategy(config, false)
+	require.NoError(t, err)
+
+	jwtStrat := strategy.(*jwtAccessTokenCoreStrategy)
+	assert.False(t, jwtStrat.IsOpaqueAccessToken(t.Context(), "anything"))
+	assert.Equal(t, "sig", jwtStrat.AccessTokenSignature(t.Context(), "hdr.pay.sig"))
+	assert.Empty(t, jwtStrat.AccessTokenSignature(t.Context(), "not-a-jwt"))
+
+	t.Run("non-JWTSessionContainer session fails", func(t *testing.T) {
+		t.Parallel()
+		req := oauth2.NewAccessRequest(&oauth2.DefaultSession{})
+		_, _, err := strategy.GenerateAccessToken(t.Context(), req)
+		require.ErrorContains(t, err, "JWTSessionContainer")
+	})
+
+	t.Run("nil JWTClaims fails", func(t *testing.T) {
+		t.Parallel()
+		req := oauth2.NewAccessRequest(&nilClaimsJWTSession{JWTSession: &hoauth2.JWTSession{}})
+		_, _, err := strategy.GenerateAccessToken(t.Context(), req)
+		require.ErrorContains(t, err, "JWT claims must not be nil")
+	})
+
+	t.Run("ValidateAccessToken rejects expired and malformed tokens", func(t *testing.T) {
+		t.Parallel()
+		expiredSess := &hoauth2.JWTSession{
+			JWTClaims: &jwt.JWTClaims{Subject: "user-1"},
+			ExpiresAt: map[oauth2.TokenType]time.Time{oauth2.AccessToken: time.Now().Add(-time.Minute)},
+		}
+		req := oauth2.NewAccessRequest(expiredSess)
+		req.Client = &oauth2.DefaultClient{ID: "client"}
+		token, sig, err := strategy.GenerateAccessToken(t.Context(), req)
+		require.NoError(t, err)
+		assert.Equal(t, sig, jwtStrat.AccessTokenSignature(t.Context(), token))
+
+		err = strategy.ValidateAccessToken(t.Context(), req, token)
+		require.ErrorIs(t, err, oauth2.ErrTokenExpired)
+
+		err = strategy.ValidateAccessToken(t.Context(), req, "not.a.valid-jwt")
+		var valErr *jwt.ValidationError
+		require.ErrorAs(t, err, &valErr)
+		assert.True(t, valErr.Has(jwt.ValidationErrorMalformed))
+		assert.NotErrorIs(t, err, oauth2.ErrTokenExpired)
+	})
+}
+
+type nilClaimsJWTSession struct {
+	*hoauth2.JWTSession
+}
+
+func (*nilClaimsJWTSession) GetJWTClaims() jwt.JWTClaimsContainer {
+	return nil
 }

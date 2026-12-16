@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -50,14 +50,14 @@ func (v *testJWTBearerAssertionValidator) ValidateJWTBearerAssertion(
 	return &ValidatedClaims{}, nil
 }
 
-func newJWTBearerRequest(form map[string][]string) *fosite.AccessRequest {
-	req := fosite.NewAccessRequest(&session.Session{})
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeJWTBearer}
+func newJWTBearerRequest(form map[string][]string) *oauth2.AccessRequest {
+	req := oauth2.NewAccessRequest(&session.Session{})
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 	req.Form = form
 	return req
 }
 
-// contextWithHTTPRequest mirrors what fosite.NewAccessRequest stashes into
+// contextWithHTTPRequest mirrors what oauth2.NewAccessRequest stashes into
 // context (see access_request_handler.go) so CanSkipClientAuth can inspect
 // HTTP Basic auth the way it does at runtime.
 func contextWithHTTPRequest(t *testing.T, basicUser, basicPass string) context.Context {
@@ -66,7 +66,7 @@ func contextWithHTTPRequest(t *testing.T, basicUser, basicPass string) context.C
 	if basicUser != "" || basicPass != "" {
 		httpReq.SetBasicAuth(basicUser, basicPass)
 	}
-	return context.WithValue(context.Background(), fosite.RequestContextKey, httpReq)
+	return context.WithValue(context.Background(), oauth2.RequestContextKey, httpReq)
 }
 
 func signAssertionWithType(t *testing.T, tj *testJWKS, typ any) string {
@@ -92,21 +92,21 @@ func TestJWTBearerHandler_MatchingAndClientAuth(t *testing.T) {
 
 	tests := []struct {
 		name         string
-		grantTypes   fosite.Arguments
+		grantTypes   oauth2.Arguments
 		assertion    string
 		wantHandles  bool
 		wantSkipAuth bool
 	}{
 		{
 			name:         "plain assertion matches and skips client authentication",
-			grantTypes:   fosite.Arguments{oauthproto.GrantTypeJWTBearer},
+			grantTypes:   oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
 			assertion:    signAssertionWithType(t, tj, nil),
 			wantHandles:  true,
 			wantSkipAuth: true,
 		},
 		{
 			name:         "ID-JAG assertion is left for its bound handler",
-			grantTypes:   fosite.Arguments{oauthproto.GrantTypeJWTBearer},
+			grantTypes:   oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
 			assertion:    signAssertionWithType(t, tj, oauthproto.JWTTypeIDJAG),
 			wantHandles:  false,
 			wantSkipAuth: false,
@@ -118,21 +118,21 @@ func TestJWTBearerHandler_MatchingAndClientAuth(t *testing.T) {
 			// TestIDJAGHandler_MatchingAndClientAuth this keeps the two
 			// matchers exact complements.
 			name:         "media-type ID-JAG assertion stays with the plain handler",
-			grantTypes:   fosite.Arguments{oauthproto.GrantTypeJWTBearer},
+			grantTypes:   oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
 			assertion:    signAssertionWithType(t, tj, "application/"+oauthproto.JWTTypeIDJAG),
 			wantHandles:  true,
 			wantSkipAuth: true,
 		},
 		{
 			name:         "WAG assertion matches and skips client authentication",
-			grantTypes:   fosite.Arguments{oauthproto.GrantTypeJWTBearer},
+			grantTypes:   oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
 			assertion:    signAssertionWithType(t, tj, oauthproto.JWTTypeWAG),
 			wantHandles:  true,
 			wantSkipAuth: true,
 		},
 		{
 			name:         "other grant does not match",
-			grantTypes:   fosite.Arguments{"client_credentials"},
+			grantTypes:   oauth2.Arguments{"client_credentials"},
 			assertion:    signAssertionWithType(t, tj, nil),
 			wantHandles:  false,
 			wantSkipAuth: true,
@@ -212,24 +212,24 @@ func TestJWTBearerHandler_AssertionFormAndType(t *testing.T) {
 			assertions: []string{signAssertionWithType(t, tj, nil)},
 			wantCalls:  1,
 			wantDesc:   "invalid_assertion: The JWT bearer assertion issuer is not enabled for this grant.",
-			wantErrIs:  fosite.ErrInvalidGrant,
+			wantErrIs:  oauth2.ErrInvalidGrant,
 		},
 		{
 			name:           "missing assertion is rejected",
 			wantErrContain: "required exactly once",
-			wantErrIs:      fosite.ErrInvalidRequest,
+			wantErrIs:      oauth2.ErrInvalidRequest,
 		},
 		{
 			name:           "empty assertion is rejected",
 			assertions:     []string{""},
 			wantErrContain: "required exactly once",
-			wantErrIs:      fosite.ErrInvalidRequest,
+			wantErrIs:      oauth2.ErrInvalidRequest,
 		},
 		{
 			name:           "repeated assertion is rejected",
 			assertions:     []string{"first", "second"},
 			wantErrContain: "required exactly once",
-			wantErrIs:      fosite.ErrInvalidRequest,
+			wantErrIs:      oauth2.ErrInvalidRequest,
 		},
 		{
 			// RFC 7523: JWT-validity failures (malformed, unsupported
@@ -238,19 +238,19 @@ func TestJWTBearerHandler_AssertionFormAndType(t *testing.T) {
 			name:       "malformed assertion is rejected",
 			assertions: []string{"not-a-jwt"},
 			wantDesc:   "invalid_assertion: The assertion is not a valid signed JWT.",
-			wantErrIs:  fosite.ErrInvalidGrant,
+			wantErrIs:  oauth2.ErrInvalidGrant,
 		},
 		{
 			name:       "non string typ is rejected",
 			assertions: []string{signAssertionWithType(t, tj, 1)},
 			wantDesc:   "invalid_assertion: The assertion JOSE typ header must be a string.",
-			wantErrIs:  fosite.ErrInvalidGrant,
+			wantErrIs:  oauth2.ErrInvalidGrant,
 		},
 		{
 			name:       "unknown typ is rejected",
 			assertions: []string{signAssertionWithType(t, tj, "application/example+jwt")},
 			wantDesc:   "invalid_assertion: The assertion JOSE typ header is not supported.",
-			wantErrIs:  fosite.ErrInvalidGrant,
+			wantErrIs:  oauth2.ErrInvalidGrant,
 		},
 	}
 
@@ -271,7 +271,7 @@ func TestJWTBearerHandler_AssertionFormAndType(t *testing.T) {
 				requireRefusal(t, err, "invalid_grant", tt.wantDesc)
 			}
 			if tt.wantErrContain != "" {
-				var rfcErr *fosite.RFC6749Error
+				var rfcErr *oauth2.RFC6749Error
 				require.True(t, errors.As(err, &rfcErr), "expected fosite RFC6749Error")
 				assert.Contains(t, rfcErr.Reason(), tt.wantErrContain)
 			}
@@ -391,18 +391,18 @@ func TestJWTBearerPolicyChecks_ResourceAndPolicyErrors(t *testing.T) {
 		wantDesc string
 		wantHint string
 	}{
-		{name: "missing resource", form: url.Values{}, claims: claims, want: fosite.ErrInvalidRequest},
-		{name: "repeated resource", form: url.Values{"resource": {"https://mcp.example.com", "https://mcp.example.com"}}, claims: claims, want: fosite.ErrInvalidRequest},
+		{name: "missing resource", form: url.Values{}, claims: claims, want: oauth2.ErrInvalidRequest},
+		{name: "repeated resource", form: url.Values{"resource": {"https://mcp.example.com", "https://mcp.example.com"}}, claims: claims, want: oauth2.ErrInvalidRequest},
 		{
 			name:     "unauthorized resource",
 			form:     url.Values{"resource": {"https://other.example.com"}},
 			claims:   claims,
 			wantCode: "invalid_target",
 		},
-		{name: "unbound subject", form: url.Values{"resource": {"https://mcp.example.com"}}, claims: &ValidatedClaims{Subject: "other", IssuedAt: now, Expiry: now.Add(time.Minute)}, want: fosite.ErrInvalidGrant,
+		{name: "unbound subject", form: url.Values{"resource": {"https://mcp.example.com"}}, claims: &ValidatedClaims{Subject: "other", IssuedAt: now, Expiry: now.Add(time.Minute)}, want: oauth2.ErrInvalidGrant,
 			// The plain grant keeps fosite's invalid_grant text: no reason code.
 			wantHint: "The JWT bearer assertion subject is not configured for this grant."},
-		{name: "assertion too old", form: url.Values{"resource": {"https://mcp.example.com"}}, claims: &ValidatedClaims{Subject: "subject", IssuedAt: now.Add(-2 * time.Hour), Expiry: now}, want: fosite.ErrInvalidGrant,
+		{name: "assertion too old", form: url.Values{"resource": {"https://mcp.example.com"}}, claims: &ValidatedClaims{Subject: "subject", IssuedAt: now.Add(-2 * time.Hour), Expiry: now}, want: oauth2.ErrInvalidGrant,
 			wantDesc: "invalid_assertion: The JWT bearer assertion exceeds the configured maximum age."},
 	}
 	for _, tt := range tests {
@@ -411,7 +411,7 @@ func TestJWTBearerPolicyChecks_ResourceAndPolicyErrors(t *testing.T) {
 			err := runJWTBearerPolicy(tt.form, tt.claims, policy)
 			require.Error(t, err)
 			if tt.wantCode != "" {
-				var oauthErr *fosite.RFC6749Error
+				var oauthErr *oauth2.RFC6749Error
 				require.True(t, errors.As(err, &oauthErr))
 				assert.Equal(t, tt.wantCode, oauthErr.ErrorField)
 				return
@@ -421,7 +421,7 @@ func TestJWTBearerPolicyChecks_ResourceAndPolicyErrors(t *testing.T) {
 				requireRefusal(t, err, "invalid_grant", tt.wantDesc)
 			}
 			if tt.wantHint != "" {
-				var oauthErr *fosite.RFC6749Error
+				var oauthErr *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &oauthErr)
 				assert.Equal(t, tt.wantHint, oauthErr.HintField)
 			}
@@ -517,17 +517,17 @@ func TestAssertionJWTConsumer(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		build   func(t *testing.T) fosite.Storage
+		build   func(t *testing.T) oauth2.Storage
 		wantErr string
 	}{
 		{
 			name:    "bare storage without the capability fails",
-			build:   func(*testing.T) fosite.Storage { return storageWithoutAssertionConsumer{} },
+			build:   func(*testing.T) oauth2.Storage { return storageWithoutAssertionConsumer{} },
 			wantErr: "does not implement",
 		},
 		{
 			name:  "storage implementing the capability directly succeeds",
-			build: func(*testing.T) fosite.Storage { return assertionConsumerStorage{} },
+			build: func(*testing.T) oauth2.Storage { return assertionConsumerStorage{} },
 		},
 		{
 			// CIMDStorageDecorator itself always implements
@@ -539,7 +539,7 @@ func TestAssertionJWTConsumer(t *testing.T) {
 			// TestCIMDStorageDecorator_ConsumeAssertionJWTFailsClosedWithoutBackendCapability
 			// in the storage package).
 			name: "CIMD decorator satisfies the interface via its own forwarding method",
-			build: func(t *testing.T) fosite.Storage {
+			build: func(t *testing.T) oauth2.Storage {
 				t.Helper()
 				decorated, err := storage.NewCIMDStorageDecorator(storageWithoutAssertionConsumer{},
 					storage.CIMDDecoratorConfig{Enabled: true, CacheMaxSize: 1, FallbackTTL: time.Minute})
@@ -589,7 +589,7 @@ func TestAssertionJWTConsumer_ForwardsThroughFullSPIFFEDecoratorChain(t *testing
 
 	spiffeClient := spiffetest.Client(t)
 	chain, err := storage.NewSPIFFEStorageDecorator(
-		ctx, cimdDecorated, map[string]fosite.Client{spiffeClient.GetID(): spiffeClient})
+		ctx, cimdDecorated, map[string]oauth2.Client{spiffeClient.GetID(): spiffeClient})
 	require.NoError(t, err)
 
 	consumer, err := assertionJWTConsumer(chain)
@@ -599,7 +599,7 @@ func TestAssertionJWTConsumer_ForwardsThroughFullSPIFFEDecoratorChain(t *testing
 	require.NoError(t, consumer.ConsumeAssertionJWT(ctx, "jwt-bearer", "https://issuer.example", "chain-jti", exp))
 	require.ErrorIs(t,
 		consumer.ConsumeAssertionJWT(ctx, "jwt-bearer", "https://issuer.example", "chain-jti", exp),
-		fosite.ErrJTIKnown)
+		oauth2.ErrJTIKnown)
 }
 
 type storageWithoutAssertionConsumer struct{ storage.Storage }
@@ -782,13 +782,13 @@ func TestJWTBearerHandler_MaxAgeIsCheckedBeforeResource(t *testing.T) {
 	deps.consumer = &recordingAssertionConsumer{}
 	handler := newTestJWTBearerHandler(t, deps)
 
-	req := fosite.NewAccessRequest(&session.Session{})
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeJWTBearer}
+	req := oauth2.NewAccessRequest(&session.Session{})
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 	req.Form = map[string][]string{"assertion": {signAssertionWithType(t, newTestJWKS(t), nil)}}
 
 	err = handler.HandleTokenEndpointRequest(context.Background(), req)
 	requireRefusal(t, err, "invalid_grant", "invalid_assertion: The JWT bearer assertion exceeds the configured maximum age.")
-	assert.NotErrorIs(t, err, fosite.ErrInvalidRequest)
+	assert.NotErrorIs(t, err, oauth2.ErrInvalidRequest)
 }
 
 // TestJWTBearerHandler_ResourceClaimIsNotADefault pins plain RFC 7523: only the
@@ -826,14 +826,14 @@ func TestJWTBearerHandler_ResourceClaimIsNotADefault(t *testing.T) {
 	deps.consumer = &recordingAssertionConsumer{}
 	handler := newTestJWTBearerHandler(t, deps)
 
-	req := fosite.NewAccessRequest(&session.Session{})
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeJWTBearer}
+	req := oauth2.NewAccessRequest(&session.Session{})
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 	req.Form = map[string][]string{"assertion": {signAssertionWithType(t, newTestJWKS(t), nil)}}
 
 	err = handler.HandleTokenEndpointRequest(context.Background(), req)
 	require.Error(t, err)
-	assert.ErrorIs(t, err, fosite.ErrInvalidRequest)
-	var oauthErr *fosite.RFC6749Error
+	assert.ErrorIs(t, err, oauth2.ErrInvalidRequest)
+	var oauthErr *oauth2.RFC6749Error
 	require.True(t, errors.As(err, &oauthErr))
 	assert.Equal(t, requestedResourceHint, oauthErr.HintField)
 }

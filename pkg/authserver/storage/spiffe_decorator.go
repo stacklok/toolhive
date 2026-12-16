@@ -10,7 +10,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 )
@@ -20,13 +20,13 @@ import (
 // overlay; they are never persisted or eligible for registration.
 type SPIFFEStorageDecorator struct {
 	Storage
-	clients map[string]fosite.Client
+	clients map[string]oauth2.Client
 }
 
 // NewSPIFFEStorageDecorator overlays static SPIFFE clients over base. It
 // durably claims each configured client ID in base's durable backend (see
 // preflightDurableCollisions) before creating the overlay.
-func NewSPIFFEStorageDecorator(ctx context.Context, base Storage, clients map[string]fosite.Client) (Storage, error) {
+func NewSPIFFEStorageDecorator(ctx context.Context, base Storage, clients map[string]oauth2.Client) (Storage, error) {
 	if base == nil {
 		return nil, fmt.Errorf("storage is required")
 	}
@@ -51,7 +51,7 @@ func NewSPIFFEStorageDecorator(ctx context.Context, base Storage, clients map[st
 // PreflightSPIFFEStaticClientCollisions durably claims each configured static
 // client ID in base's durable backend before the caller starts serving static
 // SPIFFE clients from an in-process overlay. See preflightDurableCollisions.
-func PreflightSPIFFEStaticClientCollisions(ctx context.Context, base Storage, clients map[string]fosite.Client) error {
+func PreflightSPIFFEStaticClientCollisions(ctx context.Context, base Storage, clients map[string]oauth2.Client) error {
 	if base == nil {
 		return fmt.Errorf("storage is required")
 	}
@@ -73,7 +73,7 @@ func PreflightSPIFFEStaticClientCollisions(ctx context.Context, base Storage, cl
 // resolving different clients for the same ID. Durably claiming the ID here
 // makes the reservation visible to every replica's ReconcileConfiguredClient
 // and RegisterClient calls immediately.
-func preflightDurableCollisions(ctx context.Context, base Storage, clients map[string]fosite.Client) error {
+func preflightDurableCollisions(ctx context.Context, base Storage, clients map[string]oauth2.Client) error {
 	underlying := Unwrap(base)
 	for clientID, client := range clients {
 		placeholder := staticClientPlaceholder(client)
@@ -125,7 +125,7 @@ type SPIFFEIdentityClient interface {
 // See buildStoredClient and clientFromStored in redis.go.
 type inertPlaceholderClient struct {
 	registration.BackChannelOnlyMarker
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 	resources           []string
 	identityFingerprint string
 }
@@ -133,15 +133,15 @@ type inertPlaceholderClient struct {
 // NewInertPlaceholderClient wraps client as the inert placeholder that
 // IsReservedPlaceholder detects.
 func NewInertPlaceholderClient(
-	client *fosite.DefaultClient,
+	client *oauth2.DefaultClient,
 	resources []string,
 	identityFingerprint string,
-) fosite.Client {
+) oauth2.Client {
 	return inertPlaceholderClient{DefaultClient: client, resources: resources, identityFingerprint: identityFingerprint}
 }
 
-func (inertPlaceholderClient) GetGrantTypes() fosite.Arguments    { return nil }
-func (inertPlaceholderClient) GetResponseTypes() fosite.Arguments { return nil }
+func (inertPlaceholderClient) GetGrantTypes() oauth2.Arguments    { return nil }
+func (inertPlaceholderClient) GetResponseTypes() oauth2.Arguments { return nil }
 
 // Resources returns the placeholder's RFC 8707 resource allowlist, satisfying
 // ResourceScopedClient so the fingerprint comparison (see ClientFingerprint)
@@ -156,7 +156,7 @@ func (c inertPlaceholderClient) IdentityFingerprint() string { return c.identity
 // value, letting buildStoredClient (redis.go) mark the persisted row so
 // clientFromStored can restore the same inert wrapper on read-back. Mirrors
 // registration.DCRIssued's marker-detection pattern.
-func IsReservedPlaceholder(client fosite.Client) bool {
+func IsReservedPlaceholder(client oauth2.Client) bool {
 	_, ok := client.(inertPlaceholderClient)
 	return ok
 }
@@ -182,7 +182,7 @@ func IsReservedPlaceholder(client fosite.Client) bool {
 // of its scopes and nil audience (see its doc comments), so there is no live
 // backing array to alias. The same applies to Resources() when actual implements
 // ResourceScopedClient; a client that doesn't (falls back to nil).
-func staticClientPlaceholder(actual fosite.Client) fosite.Client {
+func staticClientPlaceholder(actual oauth2.Client) oauth2.Client {
 	var resources []string
 	var identityFingerprint string
 	if rc, ok := actual.(ResourceScopedClient); ok {
@@ -192,7 +192,7 @@ func staticClientPlaceholder(actual fosite.Client) fosite.Client {
 		identityFingerprint = identity.IdentityFingerprint()
 	}
 	return inertPlaceholderClient{
-		DefaultClient: &fosite.DefaultClient{
+		DefaultClient: &oauth2.DefaultClient{
 			ID:       actual.GetID(),
 			Scopes:   actual.GetScopes(),
 			Audience: actual.GetAudience(),
@@ -218,7 +218,7 @@ func (d *SPIFFEStorageDecorator) ConsumeAssertionJWT(
 }
 
 // GetClient returns a configured SPIFFE client before consulting the dynamic backend.
-func (d *SPIFFEStorageDecorator) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (d *SPIFFEStorageDecorator) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	if client, ok := d.clients[id]; ok {
 		return client, nil
 	}
@@ -226,7 +226,7 @@ func (d *SPIFFEStorageDecorator) GetClient(ctx context.Context, id string) (fosi
 }
 
 // RegisterClient rejects reserved static SPIFFE IDs and delegates other registrations.
-func (d *SPIFFEStorageDecorator) RegisterClient(ctx context.Context, client fosite.Client) error {
+func (d *SPIFFEStorageDecorator) RegisterClient(ctx context.Context, client oauth2.Client) error {
 	if client == nil {
 		return fmt.Errorf("register client: client is required")
 	}
@@ -238,7 +238,7 @@ func (d *SPIFFEStorageDecorator) RegisterClient(ctx context.Context, client fosi
 
 // ReconcileConfiguredClient rejects reserved static SPIFFE IDs and delegates
 // other configured-client reconciliation to the base backend.
-func (d *SPIFFEStorageDecorator) ReconcileConfiguredClient(ctx context.Context, client fosite.Client) error {
+func (d *SPIFFEStorageDecorator) ReconcileConfiguredClient(ctx context.Context, client oauth2.Client) error {
 	if client == nil {
 		return fmt.Errorf("reconcile configured client: client is required")
 	}
@@ -254,7 +254,7 @@ func (d *SPIFFEStorageDecorator) ReconcileConfiguredClient(ctx context.Context, 
 // the durable SPIFFE placeholder row is absent (reconciliation hasn't run
 // yet, or persistence failed), letting a DCR row get created at a reserved
 // SPIFFE ID.
-func (d *SPIFFEStorageDecorator) UpsertDCRIssuedClient(ctx context.Context, client fosite.Client) error {
+func (d *SPIFFEStorageDecorator) UpsertDCRIssuedClient(ctx context.Context, client oauth2.Client) error {
 	if client == nil {
 		return fmt.Errorf("upsert DCR-issued client: client is required")
 	}

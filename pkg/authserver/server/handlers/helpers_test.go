@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/compose"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/compose"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -106,12 +106,12 @@ func (m *mockIDPProvider) RefreshTokens(_ context.Context, _, _ string) (*upstre
 type testStorageState struct {
 	pendingAuths       map[string]*storage.PendingAuthorization
 	upstreamTokens     map[string]*storage.UpstreamTokens
-	clients            map[string]fosite.Client
+	clients            map[string]oauth2.Client
 	users              map[string]*storage.User
 	providerIdentities map[string]*storage.ProviderIdentity // key: providerID:providerSubject
-	authCodeSessions   map[string]fosite.Requester          // authorize code sessions for token exchange
-	refreshSessions    map[string]fosite.Requester          // refresh token sessions for token exchange
-	pkceSessions       map[string]fosite.Requester          // PKCE sessions for token exchange
+	authCodeSessions   map[string]oauth2.Requester          // authorize code sessions for token exchange
+	refreshSessions    map[string]oauth2.Requester          // refresh token sessions for token exchange
+	pkceSessions       map[string]oauth2.Requester          // PKCE sessions for token exchange
 	idpTokenCount      int
 	renewedClients     []string // client IDs passed to RenewClientTTL
 	// getClientCalls records storage client lookups so route-boundary tests can
@@ -237,7 +237,7 @@ func withCreateUserError(err error) baseTestSetupOption {
 
 // baseTestSetup creates the shared test infrastructure (RSA keys, fosite provider, mock storage
 // with all expectations wired, including upstream token mocks). Callers create the Handler.
-func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Provider, *server.AuthorizationServerConfig, *mocks.MockStorage, *testStorageState) {
+func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (oauth2.Provider, *server.AuthorizationServerConfig, *mocks.MockStorage, *testStorageState) {
 	t.Helper()
 
 	var setupCfg baseTestSetupConfig
@@ -277,20 +277,19 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 	storState := &testStorageState{
 		pendingAuths:       make(map[string]*storage.PendingAuthorization),
 		upstreamTokens:     make(map[string]*storage.UpstreamTokens),
-		clients:            make(map[string]fosite.Client),
+		clients:            make(map[string]oauth2.Client),
 		users:              make(map[string]*storage.User),
 		providerIdentities: make(map[string]*storage.ProviderIdentity),
-		authCodeSessions:   make(map[string]fosite.Requester),
-		refreshSessions:    make(map[string]fosite.Requester),
-		pkceSessions:       make(map[string]fosite.Requester),
+		authCodeSessions:   make(map[string]oauth2.Requester),
+		refreshSessions:    make(map[string]oauth2.Requester),
+		pkceSessions:       make(map[string]oauth2.Requester),
 	}
 
 	stor := mocks.NewMockStorage(ctrl)
 
 	// Register a test client (public client for PKCE)
-	testClient := &fosite.DefaultClient{
+	testClient := &oauth2.DefaultClient{
 		ID:            testAuthClientID,
-		Secret:        nil, // public client
 		RedirectURIs:  []string{testAuthRedirectURI},
 		ResponseTypes: []string{"code"},
 		GrantTypes:    []string{"authorization_code", "refresh_token"},
@@ -303,7 +302,7 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 	// Setup mock expectations for GetClient. Looks up storState.clients so tests
 	// can register additional clients (e.g. a loopback client under its own ID)
 	// after baseTestSetup returns.
-	stor.EXPECT().GetClient(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, id string) (fosite.Client, error) {
+	stor.EXPECT().GetClient(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, id string) (oauth2.Client, error) {
 		storState.getClientCalls++
 		if storState.clientErr != nil {
 			return nil, storState.clientErr
@@ -314,13 +313,13 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 		if c, ok := storState.clients[id]; ok {
 			return c, nil
 		}
-		return nil, fosite.ErrNotFound
+		return nil, oauth2.ErrNotFound
 	}).AnyTimes()
 
 	// Token issuance renews the public client's registration TTL (best-effort).
 	// Record the calls so tests can assert the renewal fired on success.
 	stor.EXPECT().RenewClientTTL(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, c fosite.Client) error {
+		func(_ context.Context, c oauth2.Client) error {
 			storState.renewedClients = append(storState.renewedClients, c.GetID())
 			return nil
 		}).AnyTimes()
@@ -373,16 +372,16 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 
 	// Setup mock expectations for authorization code storage (needed by fosite)
 	stor.EXPECT().CreateAuthorizeCodeSession(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, code string, req fosite.Requester) error {
+		func(_ context.Context, code string, req oauth2.Requester) error {
 			storState.authCodeSessions[code] = req
 			return nil
 		}).AnyTimes()
 	stor.EXPECT().GetAuthorizeCodeSession(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, code string, _ fosite.Session) (fosite.Requester, error) {
+		func(_ context.Context, code string, _ oauth2.Session) (oauth2.Requester, error) {
 			if req, ok := storState.authCodeSessions[code]; ok {
 				return req, nil
 			}
-			return nil, fosite.ErrNotFound
+			return nil, oauth2.ErrNotFound
 		}).AnyTimes()
 	stor.EXPECT().InvalidateAuthorizeCodeSession(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, code string) error {
@@ -390,18 +389,19 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 			return nil
 		}).AnyTimes()
 
-	// Setup mock expectations for PKCE storage (needed by fosite)
+	// Setup mock expectations for PKCE storage
 	stor.EXPECT().CreatePKCERequestSession(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, code string, req fosite.Requester) error {
+		func(_ context.Context, code string, req oauth2.Requester) error {
 			storState.pkceSessions[code] = req
 			return nil
 		}).AnyTimes()
+	stor.EXPECT().SetPKCEChallengeUsed(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	stor.EXPECT().GetPKCERequestSession(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, code string, _ fosite.Session) (fosite.Requester, error) {
+		func(_ context.Context, code string, _ oauth2.Session) (oauth2.Requester, error) {
 			if req, ok := storState.pkceSessions[code]; ok {
 				return req, nil
 			}
-			return nil, fosite.ErrNotFound
+			return nil, oauth2.ErrNotFound
 		}).AnyTimes()
 	stor.EXPECT().DeletePKCERequestSession(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, code string) error {
@@ -411,22 +411,22 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 
 	// Setup mock expectations for access token storage (needed by fosite for token generation)
 	stor.EXPECT().CreateAccessTokenSession(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	stor.EXPECT().GetAccessTokenSession(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, fosite.ErrNotFound).AnyTimes()
+	stor.EXPECT().GetAccessTokenSession(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, oauth2.ErrNotFound).AnyTimes()
 	stor.EXPECT().DeleteAccessTokenSession(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	stor.EXPECT().RevokeAccessToken(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
 	// Setup mock expectations for refresh token storage (needed by fosite for token generation)
 	stor.EXPECT().CreateRefreshTokenSession(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, signature, _ string, req fosite.Requester) error {
+		func(_ context.Context, signature, _ string, req oauth2.Requester) error {
 			storState.refreshSessions[signature] = req
 			return nil
 		}).AnyTimes()
 	stor.EXPECT().GetRefreshTokenSession(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
+		func(_ context.Context, signature string, _ oauth2.Session) (oauth2.Requester, error) {
 			if req, ok := storState.refreshSessions[signature]; ok {
 				return req, nil
 			}
-			return nil, fosite.ErrNotFound
+			return nil, oauth2.ErrNotFound
 		}).AnyTimes()
 	stor.EXPECT().DeleteRefreshTokenSession(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, signature string) error {
@@ -579,7 +579,7 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 			// than deleting; cleanupUpstreamTokens filters empty names, so this only
 			// fires if a future caller bug lets one through.
 			if sessionID == "" || providerName == "" {
-				return fosite.ErrInvalidRequest
+				return oauth2.ErrInvalidRequest
 			}
 			if err := setupCfg.deleteForProviderErrs[providerName]; err != nil {
 				return err
@@ -634,14 +634,9 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 		}).
 		AnyTimes()
 
-	// Create fosite provider with authorization code support
-	jwtStrategy := compose.NewOAuth2JWTStrategy(
-		func(_ context.Context) (any, error) {
-			return rsaKey, nil
-		},
-		compose.NewOAuth2HMACStrategy(oauth2Config.Config),
-		oauth2Config.Config,
-	)
+	// Create OAuth2 provider with authorization code support
+	jwtStrategy, err := server.NewSigner(oauth2Config.SigningKey).AccessTokenStrategy(oauth2Config.Config, false)
+	require.NoError(t, err)
 
 	provider := compose.Compose(
 		oauth2Config.Config,

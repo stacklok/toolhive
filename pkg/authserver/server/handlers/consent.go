@@ -18,7 +18,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"golang.org/x/net/idna"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
@@ -164,7 +164,7 @@ func (h *Handler) upstreamDisplayName(name string) string {
 }
 
 func (h *Handler) renderConsent(
-	w http.ResponseWriter, handle string, pending *storage.PendingAuthorization, client fosite.Client,
+	w http.ResponseWriter, handle string, pending *storage.PendingAuthorization, client oauth2.Client,
 ) {
 	destination, summary := classifyRedirect(pending.RedirectURI)
 	clientName := displayClientName(registration.ClientName(client))
@@ -235,7 +235,7 @@ func (h *Handler) ConsentHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if values.Get("decision") == "deny" {
-		h.provider.WriteAuthorizeError(req.Context(), w, ar, fosite.ErrAccessDenied)
+		h.provider.WriteAuthorizeError(req.Context(), w, ar, oauth2.ErrAccessDenied)
 		return
 	}
 	approved := *pending

@@ -4,7 +4,7 @@
 services that sit between AI agents (or MCP clients) and the systems they act
 on. Workload identity systems such as SPIFFE answer *who is this agent?*;
 `pkg/authserver` answers *what may it do, and for whom?* Based on
-[Ory Fosite](https://github.com/ory/fosite), it provides the ready-to-use
+[Authelia OAuth2 Provider](https://github.com/authelia/oauth2-provider), it provides the ready-to-use
 server that ToolHive's MCP proxy and vMCP run in production, along with the
 handlers, grant factories, upstream clients, and storage backends to compose
 your own. It also works as a general-purpose embedded OAuth 2.0 server for any
@@ -87,7 +87,7 @@ registration storage, and an OIDC relying party for your IdP.
 ## Capabilities at a glance
 
 - **Ready-to-use server with composable building blocks.** Out of the box you
-  get the OAuth and discovery HTTP endpoints, Fosite grant wiring, upstream
+  get the OAuth and discovery HTTP endpoints, OAuth2 grant wiring, upstream
   OAuth/OIDC clients, consent UI (with optional remembered consent and
   consent-exempt clients), and storage backends. Mount the complete server on an
   existing HTTP router, or wire individual subpackages and extension hooks when
@@ -242,9 +242,9 @@ rotation.
 
 Supporting packages (`storage`, `upstream`, `upstreamfilter`,
 `authorizationdetails`) can be imported independently. The grant packages under
-`server/` are Fosite grant factories wired through `pkg/authserver/server`, so
-you can compose a custom subset of grants on top of Fosite, though they are not
-framework-agnostic standalone handlers.
+`server/` are Authelia OAuth2 grant factories wired through `pkg/authserver/server`, so
+you can compose a custom subset of grants on top of `authelia.com/provider/oauth2`,
+though they are not framework-agnostic standalone handlers.
 
 | Package | Role |
 | --- | --- |
@@ -254,10 +254,10 @@ framework-agnostic standalone handlers.
 | `pkg/authserver/upstream` | OIDC and OAuth 2.0 upstream provider clients and token refresh. |
 | `pkg/authserver/upstreamfilter` | `UpstreamFilter` interface and group-based multi-upstream chain filter. |
 | `pkg/authserver/authorizationdetails` | RFC 9396 `authorization_details` parser and policy hook registry. |
-| `pkg/authserver/server` | Fosite provider wiring, JWT signing (`server/keys`, `server/crypto`), client registration (`server/registration`), and HTTP handlers (`server/handlers`). |
-| `pkg/authserver/server/tokenexchange` | Fosite grant factories for RFC 8693 token exchange, RFC 7523 JWT-bearer, and ID-JAG issuance/redemption. |
-| `pkg/authserver/server/clientcredentials` | Fosite grant factory for SPIFFE `client_credentials`. |
-| `pkg/authserver/server/deviceflow` | Fosite grant factory for RFC 8628 device authorization. |
+| `pkg/authserver/server` | OAuth2 provider wiring, JWT signing (`server/keys`, `server/crypto`), client registration (`server/registration`), and HTTP handlers (`server/handlers`). |
+| `pkg/authserver/server/tokenexchange` | OAuth2 grant factories for RFC 8693 token exchange, RFC 7523 JWT-bearer, and ID-JAG issuance/redemption. |
+| `pkg/authserver/server/clientcredentials` | OAuth2 grant factory for SPIFFE `client_credentials`. |
+| `pkg/authserver/server/deviceflow` | OAuth2 grant factory for RFC 8628 device authorization. |
 
 ## How applications use it
 

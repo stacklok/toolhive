@@ -14,7 +14,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -32,7 +32,7 @@ func consentDigest(secret string) string {
 
 // coveringConsent returns only approvals matching the exact client request envelope.
 // A storage failure is never treated as a missing approval.
-func (h *Handler) coveringConsent(ctx context.Context, req *http.Request, client fosite.Client,
+func (h *Handler) coveringConsent(ctx context.Context, req *http.Request, client oauth2.Client,
 	redirectURI string, scopes []string, resource string) (*storage.ConsentSession, string, error) {
 	session, digest, err := h.rememberedSession(ctx, req)
 	if session == nil || err != nil {
@@ -106,7 +106,7 @@ func (h *Handler) rememberedApproval(ctx context.Context, userID, clientID strin
 
 // approvalCovers reports whether approval spans the requested redirect URI
 // (including the registered loopback-port rule), resource and scopes.
-func approvalCovers(client fosite.Client, approval *storage.ClientApproval,
+func approvalCovers(client oauth2.Client, approval *storage.ClientApproval,
 	redirectURI string, scopes []string, resource string) bool {
 	redirectMatches := approval.RedirectURI == redirectURI
 	if !redirectMatches {

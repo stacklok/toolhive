@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -58,7 +58,7 @@ func fixedClock() time.Time { return callTestNow }
 // generic hint only, and returns the cause text behind it.
 func serverCause(t *testing.T, err error) string {
 	t.Helper()
-	var rfc *fosite.RFC6749Error
+	var rfc *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &rfc)
 	assert.Equal(t, "server_error", rfc.ErrorField)
 	assert.Equal(t, http.StatusInternalServerError, rfc.CodeField)
@@ -410,7 +410,7 @@ func TestValidateActorExpirySkew(t *testing.T) {
 				assert.Equal(t, tt.wantCause, serverCause(t, err))
 				return
 			}
-			var rfc *fosite.RFC6749Error
+			var rfc *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfc)
 			assert.Equal(t, "invalid_request", rfc.ErrorField)
 			assert.Equal(t, http.StatusBadRequest, rfc.CodeField)
@@ -472,7 +472,7 @@ func TestValidateActorErrorShapes(t *testing.T) {
 				assert.Equal(t, tt.wantCause, serverCause(t, err))
 				return
 			}
-			var rfc *fosite.RFC6749Error
+			var rfc *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfc)
 			assert.Equal(t, "invalid_request", rfc.ErrorField)
 			assert.Equal(t, http.StatusBadRequest, rfc.CodeField)

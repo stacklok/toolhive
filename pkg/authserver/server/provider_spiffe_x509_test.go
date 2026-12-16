@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
@@ -45,12 +45,12 @@ func TestNewAuthorizationServerSPIFFEX509ClientAuthentication(t *testing.T) {
 	otherCALeaf, _ := newTestX509SVID(t, spiffeID, withUsages)
 	signingKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	resolvedClient := &fosite.DefaultClient{ID: "spiffe-client"}
+	resolvedClient := &oauth2.DefaultClient{ID: "spiffe-client"}
 
 	tests := []struct {
 		name        string
 		certificate *x509.Certificate
-		wantClient  fosite.Client
+		wantClient  oauth2.Client
 		wantErrIs   error
 	}{
 		{
@@ -61,7 +61,7 @@ func TestNewAuthorizationServerSPIFFEX509ClientAuthentication(t *testing.T) {
 		{
 			name:        "leaf signed by CA outside configured bundle fails closed",
 			certificate: otherCALeaf,
-			wantErrIs:   fosite.ErrInvalidClient,
+			wantErrIs:   oauth2.ErrInvalidClient,
 		},
 	}
 
@@ -70,7 +70,7 @@ func TestNewAuthorizationServerSPIFFEX509ClientAuthentication(t *testing.T) {
 			t.Parallel()
 
 			resolverCalls := 0
-			resolver := func(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (fosite.Client, error) {
+			resolver := func(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (oauth2.Client, error) {
 				resolverCalls++
 				return resolvedClient, nil
 			}
@@ -80,10 +80,10 @@ func TestNewAuthorizationServerSPIFFEX509ClientAuthentication(t *testing.T) {
 			req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{tt.certificate}}
 
 			authenticator, ok := provider.(interface {
-				AuthenticateClient(context.Context, *http.Request, url.Values) (fosite.Client, error)
+				AuthenticateClient(context.Context, *http.Request, url.Values) (oauth2.Client, string, error)
 			})
 			require.True(t, ok, "provider must expose AuthenticateClient")
-			client, err := authenticator.AuthenticateClient(
+			client, _, err := authenticator.AuthenticateClient(
 				req.Context(), req, url.Values{"client_id": {"spiffe-client"}},
 			)
 
@@ -125,7 +125,7 @@ func buildSPIFFEX509TestProvider(
 	store *mockStorage,
 	resolver SPIFFEClientResolver,
 	opts ...func(*AuthorizationServerConfig),
-) fosite.OAuth2Provider {
+) oauth2.Provider {
 	t.Helper()
 
 	config := newSPIFFEX509TestConfig(t, signingKey)
@@ -169,15 +169,16 @@ func TestStaticSPIFFEClientCannotAuthenticateByDefaultStrategy(t *testing.T) {
 	signingKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 	spiffeClient := spiffetest.Client(t)
-	hashed, err := registration.SHA256Hasher.Hash(context.Background(), []byte("control-secret"))
-	require.NoError(t, err)
-	control := &fosite.DefaultClient{ID: "control-client", Secret: hashed}
-	store := &mockStorage{clients: map[string]fosite.Client{"spiffe-client": spiffeClient, "control-client": control}}
+	control := &oauth2.DefaultClient{
+		ID:           "control-client",
+		ClientSecret: registration.NewSHA256ClientSecretFromPlaintext([]byte("control-secret")),
+	}
+	store := &mockStorage{clients: map[string]oauth2.Client{"spiffe-client": spiffeClient, "control-client": control}}
 	// The matcher is false so every request below reaches the default strategy.
 	provider := buildSPIFFEX509TestProvider(t, signingKey, x509bundle.NewSet(), store, stubResolver,
 		func(c *AuthorizationServerConfig) { c.SPIFFEX509ClientMatcher = matchClientID() })
 	authenticator, ok := provider.(interface {
-		AuthenticateClient(context.Context, *http.Request, url.Values) (fosite.Client, error)
+		AuthenticateClient(context.Context, *http.Request, url.Values) (oauth2.Client, string, error)
 	})
 	require.True(t, ok, "provider must expose AuthenticateClient")
 
@@ -227,13 +228,13 @@ func TestStaticSPIFFEClientCannotAuthenticateByDefaultStrategy(t *testing.T) {
 			if tt.authorize != "" {
 				req.Header.Set("Authorization", tt.authorize)
 			}
-			client, err := authenticator.AuthenticateClient(req.Context(), req, tt.form)
+			client, _, err := authenticator.AuthenticateClient(req.Context(), req, tt.form)
 			if tt.wantOK {
 				require.NoError(t, err)
 				assert.Equal(t, "control-client", client.GetID())
 				return
 			}
-			require.ErrorIs(t, err, fosite.ErrInvalidClient)
+			require.ErrorIs(t, err, oauth2.ErrInvalidClient)
 			assert.Nil(t, client)
 		})
 	}

@@ -9,7 +9,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -25,7 +25,7 @@ type consentLookupContextKey struct{}
 
 type consentLookupStorage struct {
 	storage.Storage
-	client    fosite.Client
+	client    oauth2.Client
 	lookupErr error
 	lookups   []string
 	ctxValue  any
@@ -35,29 +35,29 @@ func (s *consentLookupStorage) Unwrap() storage.Storage {
 	return s.Storage
 }
 
-func (s *consentLookupStorage) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (s *consentLookupStorage) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	s.lookups = append(s.lookups, id)
 	s.ctxValue = ctx.Value(consentLookupContextKey{})
 	return s.client, s.lookupErr
 }
 
 type markedBackChannelConsentClient struct {
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 	registration.BackChannelOnlyMarker
 }
 
 type noResponseConsentClient struct {
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 }
 
-func (noResponseConsentClient) GetResponseTypes() fosite.Arguments { return nil }
+func (noResponseConsentClient) GetResponseTypes() oauth2.Arguments { return nil }
 
-func eligibleConsentClient() *fosite.DefaultClient {
-	return &fosite.DefaultClient{
+func eligibleConsentClient() *oauth2.DefaultClient {
+	return &oauth2.DefaultClient{
 		ID:            "exempt-client",
-		Secret:        []byte("secret"),
-		GrantTypes:    fosite.Arguments{oauthproto.GrantTypeAuthorizationCode},
-		ResponseTypes: fosite.Arguments{oauthproto.ResponseTypeCode},
+		ClientSecret:  oauth2.NewPlainTextClientSecret("secret"),
+		GrantTypes:    oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode},
+		ResponseTypes: oauth2.Arguments{oauthproto.ResponseTypeCode},
 		RedirectURIs:  []string{"https://client.example.com/callback"},
 	}
 }
@@ -75,34 +75,34 @@ func TestNewValidatesConsentExemptClientRegistrations(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		client    fosite.Client
+		client    oauth2.Client
 		lookupErr error
 		// wantErr defaults to "missing or ineligible".
 		wantErr string
 	}{
 		{name: "missing registration", lookupErr: storage.ErrNotFound},
-		{name: "public client", client: func() fosite.Client { c := eligibleConsentClient(); c.Public = true; return c }()},
+		{name: "public client", client: func() oauth2.Client { c := eligibleConsentClient(); c.Public = true; return c }()},
 		{name: "explicit back-channel marker", client: &markedBackChannelConsentClient{DefaultClient: eligibleConsentClient()}},
 		{name: "empty response types", client: &noResponseConsentClient{DefaultClient: eligibleConsentClient()}},
 		// A confidential token-exchange-only row has the legacy delegate shape, so
 		// admission hides it as an undeclared configured client before eligibility
 		// is checked.
-		{name: "legacy delegate shape is hidden by admission", wantErr: "not_found", client: func() fosite.Client {
+		{name: "legacy delegate shape is hidden by admission", wantErr: "not_found", client: func() oauth2.Client {
 			c := eligibleConsentClient()
-			c.GrantTypes = fosite.Arguments{oauthproto.GrantTypeTokenExchange}
+			c.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeTokenExchange}
 			return c
 		}()},
-		{name: "authorization-code grant missing", client: func() fosite.Client {
+		{name: "authorization-code grant missing", client: func() oauth2.Client {
 			c := eligibleConsentClient()
-			c.GrantTypes = fosite.Arguments{"client_credentials"}
+			c.GrantTypes = oauth2.Arguments{"client_credentials"}
 			return c
 		}()},
-		{name: "code response type missing", client: func() fosite.Client {
+		{name: "code response type missing", client: func() oauth2.Client {
 			c := eligibleConsentClient()
-			c.ResponseTypes = fosite.Arguments{"token"}
+			c.ResponseTypes = oauth2.Arguments{"token"}
 			return c
 		}()},
-		{name: "redirect URI missing", client: func() fosite.Client {
+		{name: "redirect URI missing", client: func() oauth2.Client {
 			c := eligibleConsentClient()
 			c.RedirectURIs = nil
 			return c

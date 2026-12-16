@@ -174,7 +174,7 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 		})
 		assert.Equal(t, http.StatusBadRequest, repeated.status, repeated.body)
 		assert.Equal(t, "invalid_request", repeated.body["error"])
-		assert.Contains(t, repeated.body["error_description"], "must not be repeated")
+		assert.Contains(t, repeated.body["error_description"], "must not be included more than once")
 
 		malformed := redeem(t, platformWAG("scoped-jti-malformed", map[string]any{"scope": []string{"tickets:read"}}))
 		assert.Equal(t, http.StatusBadRequest, malformed.status, malformed.body)

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -36,14 +36,21 @@ type mockClient struct {
 	public        bool
 }
 
-func (c *mockClient) GetID() string                      { return c.id }
-func (c *mockClient) GetHashedSecret() []byte            { return c.secret }
-func (c *mockClient) GetRedirectURIs() []string          { return c.redirectURIs }
-func (c *mockClient) GetGrantTypes() fosite.Arguments    { return c.grantTypes }
-func (c *mockClient) GetResponseTypes() fosite.Arguments { return c.responseTypes }
-func (c *mockClient) GetScopes() fosite.Arguments        { return c.scopes }
-func (c *mockClient) IsPublic() bool                     { return c.public }
-func (*mockClient) GetAudience() fosite.Arguments        { return nil }
+func (c *mockClient) GetID() string { return c.id }
+func (c *mockClient) GetClientSecret() oauth2.ClientSecret {
+	if len(c.secret) == 0 {
+		return nil
+	}
+	return registration.NewSHA256ClientSecret(c.secret)
+}
+func (*mockClient) GetClientSecretPlainText() ([]byte, bool, error) { return nil, false, nil }
+func (c *mockClient) GetRedirectURIs() []string                     { return c.redirectURIs }
+func (c *mockClient) GetGrantTypes() oauth2.Arguments               { return c.grantTypes }
+func (c *mockClient) GetResponseTypes() oauth2.Arguments            { return c.responseTypes }
+func (c *mockClient) GetScopes() oauth2.Arguments                   { return c.scopes }
+func (c *mockClient) IsPublic() bool                                { return c.public }
+func (*mockClient) GetAudience() oauth2.Arguments                   { return nil }
+func (*mockClient) GetResource() oauth2.Arguments                   { return nil }
 
 func testClient() *mockClient { return &mockClient{id: "test-client"} }
 
@@ -58,12 +65,12 @@ func requireNotFoundError(t *testing.T, err error) {
 	t.Helper()
 	require.Error(t, err)
 	assert.ErrorIs(t, err, storage.ErrNotFound, "should match storage.ErrNotFound")
-	assert.ErrorIs(t, err, fosite.ErrNotFound, "should match fosite.ErrNotFound")
+	assert.ErrorIs(t, err, oauth2.ErrNotFound, "should match oauth2.ErrNotFound")
 }
 
 const reconcileTestClientID = "client-1"
 
-func testDelegateClient(t *testing.T, id string, scopes, audience []string) fosite.Client {
+func testDelegateClient(t *testing.T, id string, scopes, audience []string) oauth2.Client {
 	t.Helper()
 	client, err := registration.NewStaticDelegateClient(registration.Config{
 		ID: id, Secret: "s", GrantTypes: []string{oauthproto.GrantTypeTokenExchange},
@@ -73,14 +80,14 @@ func testDelegateClient(t *testing.T, id string, scopes, audience []string) fosi
 	return client
 }
 
-func testPlaceholder(t *testing.T, id, identity string, scopes, resources []string) fosite.Client {
+func testPlaceholder(t *testing.T, id, identity string, scopes, resources []string) oauth2.Client {
 	t.Helper()
 	spiffe := spiffetest.Client(t,
 		spiffetest.WithID(id),
 		spiffetest.WithScopes(scopes...),
 		spiffetest.WithResources(resources...),
 	)
-	return storage.NewInertPlaceholderClient(&fosite.DefaultClient{
+	return storage.NewInertPlaceholderClient(&oauth2.DefaultClient{
 		ID:       spiffe.GetID(),
 		Scopes:   spiffe.GetScopes(),
 		Audience: spiffe.GetAudience(),

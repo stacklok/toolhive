@@ -25,10 +25,13 @@ func (r *Runner) newEmbeddedAuthServer(ctx context.Context) error {
 		r.authServerAuditor = auditor
 	}
 
-	server, err := authserverrunner.NewEmbeddedAuthServer(ctx, r.Config.EmbeddedAuthServerConfig,
-		authserverrunner.WithListenerHost(r.bindHost()),
-		authserverrunner.WithAuditor(r.authServerAuditor),
-	)
+	opts := []authserverrunner.EmbeddedAuthServerOption{authserverrunner.WithListenerHost(r.bindHost())}
+	// Passed only when set: a nil *AuthServerAuditor in the auditor interface
+	// would not compare equal to nil.
+	if r.authServerAuditor != nil {
+		opts = append(opts, authserverrunner.WithAuditor(r.authServerAuditor))
+	}
+	server, err := authserverrunner.NewEmbeddedAuthServer(ctx, r.Config.EmbeddedAuthServerConfig, opts...)
 	if err != nil {
 		r.closeAuthServerAuditor()
 		return fmt.Errorf("failed to create embedded auth server: %w", err)

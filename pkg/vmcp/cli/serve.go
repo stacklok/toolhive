@@ -771,10 +771,13 @@ func newEmbeddedAuthServer(
 			return nil, nil, fmt.Errorf("failed to create embedded auth server auditor: %w", err)
 		}
 	}
-	server, err := authserverrunner.NewEmbeddedAuthServer(ctx, rc,
-		authserverrunner.WithListenerHost(listenerHost),
-		authserverrunner.WithAuditor(auditor),
-	)
+	opts := []authserverrunner.EmbeddedAuthServerOption{authserverrunner.WithListenerHost(listenerHost)}
+	// Passed only when set: a nil *AuthServerAuditor in the auditor interface
+	// would not compare equal to nil.
+	if auditor != nil {
+		opts = append(opts, authserverrunner.WithAuditor(auditor))
+	}
+	server, err := authserverrunner.NewEmbeddedAuthServer(ctx, rc, opts...)
 	if err != nil {
 		if closeErr := auditor.Close(); closeErr != nil {
 			slog.Warn("failed to close embedded auth server auditor", "error", closeErr)

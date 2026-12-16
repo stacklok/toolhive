@@ -13,7 +13,11 @@ import (
 	"sync"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 )
+
+// AuthServerAuditor is the embedded authorization server's token auditor.
+var _ authaudit.TokenAuditor = (*AuthServerAuditor)(nil)
 
 // AuthServerAuditor writes the audit events of ToolHive's embedded
 // authorization server. Unlike the Auditor it is not HTTP middleware: the

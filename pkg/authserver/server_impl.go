@@ -29,7 +29,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"golang.org/x/time/rate"
 
-	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/clientcredentials"
@@ -1361,7 +1361,7 @@ func buildHandlerOptions(
 	consentExemptClientIDs []string,
 	connectEntryPoint bool,
 	connectReturnURL string,
-	auditor *audit.AuthServerAuditor,
+	auditor authaudit.TokenAuditor,
 ) []handlers.Option {
 	opts := []handlers.Option{handlers.WithUpstreamRefresher(refresher)}
 	if filter != nil {

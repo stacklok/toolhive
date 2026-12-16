@@ -12,7 +12,7 @@ import (
 	"github.com/ory/fosite"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
-	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -34,7 +34,7 @@ const (
 // authorization_code and refresh_token grants only; for any other grant, or
 // when the handler has no auditor, every method does nothing.
 type tokenAudit struct {
-	auditor   *audit.AuthServerAuditor
+	auditor   authaudit.TokenAuditor
 	req       *http.Request
 	eventType string
 	grantType string
@@ -60,9 +60,9 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 	eventType := func() string {
 		switch grantType {
 		case oauthproto.GrantTypeAuthorizationCode:
-			return audit.EventTypeAuthServerTokenIssue
+			return authaudit.EventTypeTokenIssue
 		case oauthproto.GrantTypeRefreshToken:
-			return audit.EventTypeAuthServerTokenRefresh
+			return authaudit.EventTypeTokenRefresh
 		default:
 			return ""
 		}

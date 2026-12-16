@@ -3,19 +3,16 @@
 
 package audit
 
+import "github.com/stacklok/toolhive/pkg/authserver/authaudit"
+
 // Event types the embedded authorization server writes through an
-// AuthServerAuditor. They follow the auth_server.<resource>.<verb> shape: a
-// refused or failed action keeps its type and carries another outcome, so a
-// rule that selects a type sees every outcome of that action.
+// AuthServerAuditor, defined in pkg/authserver/authaudit and repeated here so
+// audit configs and their readers find them next to the other event types.
 const (
-	// EventTypeAuthServerTokenIssue is written when the token endpoint
-	// redeems an authorization code: outcome success when it issues an access
-	// token, denied when it refuses the request, and error when it fails.
-	EventTypeAuthServerTokenIssue = "auth_server.token.issue" //nolint:gosec // G101: an event type name, not a credential.
-	// EventTypeAuthServerTokenRefresh is written when the token endpoint
-	// handles a refresh_token grant, with the same outcomes as
-	// EventTypeAuthServerTokenIssue.
-	EventTypeAuthServerTokenRefresh = "auth_server.token.refresh" //nolint:gosec // G101: an event type name, not a credential.
+	// EventTypeAuthServerTokenIssue is authaudit.EventTypeTokenIssue.
+	EventTypeAuthServerTokenIssue = authaudit.EventTypeTokenIssue
+	// EventTypeAuthServerTokenRefresh is authaudit.EventTypeTokenRefresh.
+	EventTypeAuthServerTokenRefresh = authaudit.EventTypeTokenRefresh
 )
 
 // ComponentAuthServer is the component an AuthServerAuditor names on its

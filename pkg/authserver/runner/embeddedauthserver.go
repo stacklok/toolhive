@@ -21,9 +21,9 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
-	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
@@ -67,7 +67,7 @@ type embeddedAuthServerOptions struct {
 	nonFatalSecondaryLegs        bool
 	connectEntryPoint            bool
 	connectReturnURL             string
-	auditor                      *audit.AuthServerAuditor
+	auditor                      authaudit.TokenAuditor
 }
 
 // WithUserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
@@ -249,14 +249,15 @@ func WithNonFatalSecondaryLegs() EmbeddedAuthServerOption {
 }
 
 // WithAuditor makes the embedded server write its audit events through
-// auditor (see authserver.Config.Auditor). Without it, or with a nil auditor,
-// the server writes none. The server does not close the auditor: the caller
-// owns it, closes it after closing the server, and should keep one per
-// process across rebuilds of the server so its refusal limiter holds one
-// anonymous budget. It is deliberately not a RunConfig field; the runner and
-// thv vmcp serve build one from their audit config. Repeated options replace
-// the auditor.
-func WithAuditor(auditor *audit.AuthServerAuditor) EmbeddedAuthServerOption {
+// auditor (see authserver.Config.Auditor). Without it the server writes none;
+// pass only a non-nil auditor, since a nil pointer held in the interface is
+// not nil. The server does not close the auditor: the caller owns it, closes
+// it after closing the server, and, for pkg/audit's AuthServerAuditor, keeps
+// one per process across rebuilds of the server so its refusal limiter holds
+// one anonymous budget. It is deliberately not a RunConfig field; the runner
+// and thv vmcp serve build one from their audit config. Repeated options
+// replace the auditor.
+func WithAuditor(auditor authaudit.TokenAuditor) EmbeddedAuthServerOption {
 	return func(options *embeddedAuthServerOptions) { options.auditor = auditor }
 }
 

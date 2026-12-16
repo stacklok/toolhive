@@ -2962,7 +2962,8 @@ func validateTrustedIssuers(
 	return nil
 }
 
-// warnTrustedIssuerAudiences logs a warning for each TrustedIssuer whose
+// warnTrustedIssuerAudiences logs a warning for each TrustedIssuer with an
+// RFC 8693 delegation policy (non-empty ExpectedAudience) whose
 // ExpectedAudience is absent from AllowedAudiences. This is not a hard
 // error: a subject token may carry additional audiences beyond
 // ExpectedAudience, so the mismatch is sufficient-but-not-necessary for
@@ -2971,8 +2972,18 @@ func validateTrustedIssuers(
 // itself is not in AllowedAudiences. But when it's not intentional, this is
 // the invalid_target footgun documented on the TrustedIssuers field: warn so
 // it surfaces at startup instead of at the first exchange attempt.
+//
+// When RFC 8693 token exchange is disabled or an issuer has no delegation
+// policy (JWT-bearer / ID-JAG / WAG only, where ExpectedAudience is empty),
+// the warning is skipped.
 func (c *Config) warnTrustedIssuerAudiences() {
+	if c.DisableTokenExchange {
+		return
+	}
 	for _, ti := range c.TrustedIssuers {
+		if ti.ExpectedAudience == "" {
+			continue
+		}
 		if !slices.Contains(c.AllowedAudiences, ti.ExpectedAudience) {
 			slog.Warn("trusted issuer's expected_audience is not in allowed_audiences; "+
 				"token exchange will fail with invalid_target unless subject tokens from it "+

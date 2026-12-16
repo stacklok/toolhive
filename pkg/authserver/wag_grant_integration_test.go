@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
@@ -93,8 +94,13 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 		first := redeem(t, wag)
 		require.Equal(t, http.StatusOK, first.status, first.body)
 		assert.NotContains(t, first.body, "refresh_token")
+		assert.InDelta(t, float64((5 * time.Minute).Seconds()), first.body["expires_in"], 15,
+			"a WAG token lives for five minutes, not the 2m WAG exp or the 1h default access_token_lifespan")
 		claims := accessTokenClaims(t, embedded, first.str(t, "access_token"))
 		assert.Equal(t, cfgIDJAGIssuer+"#"+cfgSubject, claims["sub"])
+		expFloat, ok := claims["exp"].(float64)
+		require.True(t, ok, "access token must carry numeric exp claim")
+		assert.WithinDuration(t, time.Now().Add(5*time.Minute), time.Unix(int64(expFloat), 0), 15*time.Second)
 		clientID, _ := claims["client_id"].(string)
 		assert.True(t, strings.HasPrefix(clientID, storage.SyntheticClientIDPrefix+"jwt-bearer-"), clientID)
 

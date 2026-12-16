@@ -155,9 +155,9 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig WAG grant", ginkgo.Label("wag"), 
 		mcpURL := endpoint + "/mcp"
 		rawClient, err := e2e.NewRawMCPClient(30 * time.Second)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		// Each attempt mints and redeems a fresh WAG, because the issued token
-		// expires with its 30 s assertion. A failed mint or redemption returns an
-		// error so the attempt retries instead of failing the spec.
+		// Each attempt mints and redeems a fresh WAG, because a WAG is
+		// single-use and expires after 30 s. A failed mint or redemption returns
+		// an error so the attempt retries instead of failing the spec.
 		var sessionID string
 		attempt := 0
 		gomega.Eventually(func() error {
@@ -174,7 +174,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig WAG grant", ginkgo.Label("wag"), 
 			return initErr
 		}, timeout, pollInterval).Should(gomega.Succeed())
 
-		// Tokens live only as long as their assertion; the session binds issuer and subject, not the token.
+		// Redeem a fresh WAG to verify that the session binds issuer and subject rather than a specific token.
 		token := redeemWAGForToken(oidcLocalPort, endpoint, resource, agentB, serverIssuer,
 			"jti-"+suffix+"-b-call-fresh", map[string]any{"roles": "databases-team"})
 		toolResp, err := legacySessionCallTool(rawClient, mcpURL, sessionID, "echo",
@@ -349,9 +349,9 @@ func requireWAGSuccessToken(token, agentSub, oidcIssuer, resource string) map[st
 }
 
 // tryRedeemWAG mints a WAG for subject and redeems it at endpoint for
-// resource, returning the issued access token or the first error. The issued
-// token expires with the 30 s assertion, so callers that retry over minutes
-// call this once per attempt with a fresh jti.
+// resource, returning the issued access token or the first error. Each WAG is
+// single-use and expires after 30 s, so callers that retry over minutes call
+// this once per attempt with a fresh jti.
 func tryRedeemWAG(
 	oidcLocalPort int, endpoint, resource, subject, audience, jti string, claims map[string]any,
 ) (string, error) {

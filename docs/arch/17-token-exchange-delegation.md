@@ -1785,18 +1785,24 @@ unless the issuer is also a resource audience. An issuer that lists both
 configuration](#jwt-bearer-configuration)). The assertion's lifetime is bounded by
 `max_assertion_age` and the `resource` request parameter selects the target,
 as for the plain grant. Unlike an ID-JAG, which requires client
-authentication, a WAG needs none. A stolen WAG is limited by the `cnf`
-refusal, the single-use `jti`, and the issuer's bindings, which allow only the
-listed resources.
+authentication, a WAG needs none. A stolen WAG is limited by its single-use
+`jti`, its short validity and the issuer's bindings, which allow only the
+listed resources. Refusing `cnf` means the issued token cannot be bound to a
+key, so it does not limit a stolen WAG. Whoever redeems a stolen WAG first
+receives a token valid for up to five minutes.
 
 **The issued token.** The subject is `<assertion issuer>#<assertion subject>`,
 the same form as every assertion-derived token. The `client_id` is a
 server-minted client whose id starts with `synthetic:jwt-bearer-`. The token
 carries the `https://toolhive.dev/no_upstream_session` claim set to `true`, carries no refresh token, and copies none of the
-platform's claims (neither `roles`, `nickname` nor `act`). Its lifetime is
-capped by the assertion's remaining validity, as for the other forms. The
-server stores no per-agent state, only the replay entry and the token row, and
-both expire.
+platform's claims (neither `roles`, `nickname` nor `act`). Unlike plain
+JWT-bearer and ID-JAG assertions, the issued token does not expire with the
+WAG. It lives for the shorter of the server's `access_token_lifespan` and five
+minutes, a deliberate deviation from the WAG draft explained in [Lifetime of a
+redeemed token](#lifetime-of-a-redeemed-token). Expired WAGs are still
+rejected, and the server stores no per-agent
+state — only the replay entry (expiring at the WAG's `exp`) and the token row,
+and both expire.
 
 **Refusals.** A WAG whose claims match no binding, or whose bindings do not
 list the requested resource, is refused with `400 invalid_target` and reason
@@ -1832,13 +1838,19 @@ too:
 - **Trust moves to the platform.** With subject bindings, trust sits with each
   agent the operator lists. With a WAG, it sits with the platform and the
   claims it asserts. A compromised platform signing key yields every resource
-  its claims match, and there is no per-agent entry to revoke. Choose claim
-  names and values the platform controls, and keep the resource lists narrow.
+  its claims match, and there is no per-agent entry to revoke. Removing a
+  binding or rotating the platform's key does not shorten tokens already
+  issued; they stay valid for up to five minutes. Choose claim names and values
+  the platform controls, and keep the resource lists narrow.
 - **Single use depends on storage.** Each WAG redeems once, by `jti`. With
   in-memory storage the replay record is per pod, so with more than one replica
-  one WAG can redeem once on each pod. Use Redis storage when running more
-  than one replica. Keep `max_assertion_age` short (5 minutes or less is
-  recommended) so a stolen WAG is useful only briefly.
+  one WAG can redeem once on each pod, and each extra redemption yields a token
+  valid for up to five minutes. Use Redis storage when running more than one
+  replica. Keep `max_assertion_age` short (5 minutes or less is recommended) so
+  a stolen WAG has only a brief window and replay entries (stored until the
+  WAG's `exp`) stay small. It does not set the token's lifetime: that is fixed
+  at five minutes, or the server's `access_token_lifespan` if that is shorter,
+  and `access_token_lifespan` is server-wide, so it affects every grant.
 - **One issuer URL per authorization server.** If two servers share an issuer
   URL, both accept the same WAG, once each. Give each its own.
 - **A WAG is not an access token.** Token validation and RFC 8693 subject-token
@@ -2171,7 +2183,7 @@ acceptable.
 
 ### Lifetime of a redeemed token
 
-A JWT-bearer or ID-JAG access token lives for the shortest of:
+A plain JWT-bearer or ID-JAG access token lives for the shortest of:
 
 1. the redeeming client's `access_token_lifespan` (see
    [Configured client metadata](#configured-client-metadata)), or the server's
@@ -2185,11 +2197,25 @@ A JWT-bearer or ID-JAG access token lives for the shortest of:
 The token's `exp` and the response's `expires_in` use that one value. It is
 computed once, from a single clock reading, as the earliest of now plus the
 lifespan, the assertion's own `exp`, and (for a marked token) now plus the cap,
-so a token never outlives its assertion. The
+so a plain JWT-bearer or ID-JAG token never outlives its assertion. The
 per-client lifespan applies to ID-JAG redemption only, where the client is
 authenticated. A plain JWT-bearer assertion has no client and uses the server
 lifespan. Other grants are not affected. A client lifespan may be longer than
 the server lifespan; it replaces it, it is not capped by it.
+
+A WAG (`oauth-wag+jwt`) is an exception to rule 2. Its token lives for the
+shorter of the server's `access_token_lifespan` and five minutes, not until the
+WAG's `exp`. This is a deliberate deviation from draft-carleton-workload-authz-grant
+section 5 and RFC 7521 section 4.1, which say the token SHOULD NOT outlive the
+assertion by a significant period. Some WAG issuers sign assertions valid for
+well under a minute (one issuer signs them for 45 seconds or less), and a token
+that died with its WAG would force a new WAG for every tool call. The five
+minutes is fixed, not configurable. Expired WAGs (`exp <= now`) are still
+rejected, and the `jti` replay entry still expires at the WAG's `exp`.
+
+ID-JAG tokens keep rule 2 on purpose. The ID-JAG draft does not require the
+token to expire with the ID-JAG; capping it there is ToolHive's own, stricter
+choice, and this exception for WAGs does not change it.
 
 The client lifespan is an upper bound, not a guarantee. A longer lifespan is
 shortened silently, with no error, when the ID-JAG has less time left. AS-2
@@ -2343,8 +2369,8 @@ Where the two differ is the trust model — the ID-JAG handler is **bound**:
   the shared `MultiIssuerTokenValidator`, `NoUpstreamSessionClaimKey` stamping
   (an ID-JAG conveys no upstream vendor session at this server),
   consume-before-issue, and the issued token's lifetime being capped by the
-  assertion's remaining validity (see "Lifetime of a redeemed token"; only the
-  ID-JAG handler applies a client's own lifespan).
+  assertion's remaining validity (a WAG is the exception; see "Lifetime of a
+  redeemed token"; only the ID-JAG handler applies a client's own lifespan).
 - **The `resource` claim.** Draft §4.4.1 restricts the access token to the
   resources in the `resource` claim, so the handler checks it. A claim that is
   not a non-empty string or a non-empty array of distinct non-empty strings

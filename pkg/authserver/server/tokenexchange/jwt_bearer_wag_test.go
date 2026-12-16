@@ -126,10 +126,14 @@ func TestJWTBearerHandler_WAGIssuesToken(t *testing.T) {
 			assert.Equal(t, jwtBearerReplayPurpose, f.consumer.purpose)
 			assert.Equal(t, idJAGTestIssuer, f.consumer.issuer)
 			assert.Equal(t, wagTestJTI, f.consumer.key)
+			assert.True(t, f.consumer.expiry.Equal(claims.Expiry),
+				"replay storage must stay bounded by the WAG assertion expiry")
 
 			issued, ok := req.GetSession().(*session.Session)
 			require.True(t, ok)
 			assert.Equal(t, idJAGTestIssuer+"#"+subject, issued.GetSubject())
+			assert.WithinDuration(t, time.Now().Add(wagAccessTokenLifetime), issued.GetExpiresAt(oauth2.AccessToken), 10*time.Second,
+				"the token lives for the fixed WAG lifetime, not the 1m WAG exp or the 1h server lifespan")
 			clientID := req.GetClient().GetID()
 			assert.Equal(t, jwtBearerClientID(idJAGTestIssuer, subject), clientID)
 			assert.True(t, strings.HasPrefix(clientID, storage.SyntheticClientIDPrefix+"jwt-bearer-"))
@@ -143,6 +147,8 @@ func TestJWTBearerHandler_WAGIssuesToken(t *testing.T) {
 			resp := oauth2.NewAccessResponse()
 			require.NoError(t, f.handler.PopulateTokenEndpointResponse(context.Background(), req, resp))
 			assert.NotEmpty(t, resp.GetAccessToken())
+			assert.InDelta(t, int64(wagAccessTokenLifetime.Seconds()), resp.GetExtra("expires_in"), 10,
+				"expires_in reports the fixed WAG lifetime")
 			assert.Nil(t, resp.GetExtra("refresh_token"), "a WAG redemption issues no refresh token")
 		})
 	}

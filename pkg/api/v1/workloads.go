@@ -17,6 +17,7 @@ import (
 	groupval "github.com/stacklok/toolhive-core/validation/group"
 	apierrors "github.com/stacklok/toolhive/pkg/api/errors"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/groups"
 	"github.com/stacklok/toolhive/pkg/registry"
@@ -708,7 +709,7 @@ func (*WorkloadRoutes) exportWorkload(w http.ResponseWriter, r *http.Request) er
 		return err // ErrRunConfigNotFound (404) already has status code
 	}
 
-	redactedRunConfig, err := redactRunConfigOIDCClientSecrets(runConfig)
+	redactedRunConfig, err := redactRunConfigClientSecrets(runConfig)
 	if err != nil {
 		return fmt.Errorf("failed to redact workload configuration: %w", err)
 	}
@@ -721,21 +722,26 @@ func (*WorkloadRoutes) exportWorkload(w http.ResponseWriter, r *http.Request) er
 	return nil
 }
 
-// redactRunConfigOIDCClientSecrets returns a copy suitable for export without
-// OIDC client secrets. It leaves the loaded configuration untouched.
-func redactRunConfigOIDCClientSecrets(runConfig *runner.RunConfig) (*runner.RunConfig, error) {
+// redactRunConfigClientSecrets returns a copy suitable for export without
+// OAuth client secrets. It leaves the loaded configuration untouched.
+func redactRunConfigClientSecrets(runConfig *runner.RunConfig) (*runner.RunConfig, error) {
 	redacted := *runConfig
 	if runConfig.OIDCConfig != nil {
 		oidcConfig := *runConfig.OIDCConfig
 		oidcConfig.ClientSecret = ""
 		redacted.OIDCConfig = &oidcConfig
 	}
+	if runConfig.TokenExchangeConfig != nil {
+		tokenExchangeConfig := *runConfig.TokenExchangeConfig
+		tokenExchangeConfig.ClientSecret = ""
+		redacted.TokenExchangeConfig = &tokenExchangeConfig
+	}
 
-	middlewareConfigs, err := redactAuthMiddlewareConfigs(runConfig.MiddlewareConfigs)
+	middlewareConfigs, err := redactMiddlewareClientSecrets(runConfig.MiddlewareConfigs)
 	if err != nil {
 		return nil, err
 	}
-	additionalMiddlewareConfigs, err := redactAuthMiddlewareConfigs(runConfig.AdditionalMiddlewareConfigs)
+	additionalMiddlewareConfigs, err := redactMiddlewareClientSecrets(runConfig.AdditionalMiddlewareConfigs)
 	if err != nil {
 		return nil, err
 	}
@@ -745,30 +751,45 @@ func redactRunConfigOIDCClientSecrets(runConfig *runner.RunConfig) (*runner.RunC
 	return &redacted, nil
 }
 
-func redactAuthMiddlewareConfigs(configs []transporttypes.MiddlewareConfig) ([]transporttypes.MiddlewareConfig, error) {
+func redactMiddlewareClientSecrets(configs []transporttypes.MiddlewareConfig) ([]transporttypes.MiddlewareConfig, error) {
 	redacted := make([]transporttypes.MiddlewareConfig, len(configs))
 	copy(redacted, configs)
 
 	for i := range redacted {
-		if redacted[i].Type != auth.MiddlewareType {
-			continue
-		}
+		switch redacted[i].Type {
+		case auth.MiddlewareType:
+			var params auth.MiddlewareParams
+			if err := json.Unmarshal(configs[i].Parameters, &params); err != nil {
+				return nil, fmt.Errorf("failed to decode auth middleware configuration: %w", err)
+			}
+			if params.OIDCConfig != nil {
+				oidcConfig := *params.OIDCConfig
+				oidcConfig.ClientSecret = ""
+				params.OIDCConfig = &oidcConfig
+			}
 
-		var params auth.MiddlewareParams
-		if err := json.Unmarshal(configs[i].Parameters, &params); err != nil {
-			return nil, fmt.Errorf("failed to decode auth middleware configuration: %w", err)
-		}
-		if params.OIDCConfig != nil {
-			oidcConfig := *params.OIDCConfig
-			oidcConfig.ClientSecret = ""
-			params.OIDCConfig = &oidcConfig
-		}
+			parameters, err := json.Marshal(params)
+			if err != nil {
+				return nil, fmt.Errorf("failed to encode auth middleware configuration: %w", err)
+			}
+			redacted[i].Parameters = parameters
+		case tokenexchange.MiddlewareType:
+			var params tokenexchange.MiddlewareParams
+			if err := json.Unmarshal(configs[i].Parameters, &params); err != nil {
+				return nil, fmt.Errorf("failed to decode token exchange middleware configuration: %w", err)
+			}
+			if params.TokenExchangeConfig != nil {
+				tokenExchangeConfig := *params.TokenExchangeConfig
+				tokenExchangeConfig.ClientSecret = ""
+				params.TokenExchangeConfig = &tokenExchangeConfig
+			}
 
-		parameters, err := json.Marshal(params)
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode auth middleware configuration: %w", err)
+			parameters, err := json.Marshal(params)
+			if err != nil {
+				return nil, fmt.Errorf("failed to encode token exchange middleware configuration: %w", err)
+			}
+			redacted[i].Parameters = parameters
 		}
-		redacted[i].Parameters = parameters
 	}
 
 	return redacted, nil

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
@@ -49,13 +50,14 @@ func (h *Handler) ConnectHandler(w http.ResponseWriter, req *http.Request) {
 	if h.connectLimiter != nil && !h.connectLimiter.Allow() {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "Too many requests, retry later.", http.StatusTooManyRequests)
+		h.auditConnectRefused(req, name, coreaudit.OutcomeDenied, reasonRateLimited)
 		return
 	}
 
 	identity := h.upstreams[0]
 	// The SessionID is only there because storage rejects an empty one; the
 	// user-keyed wrapper ignores it. It still names this connect start on its
-	// audit event.
+	// audit event, though no token ever carries it.
 	pending := &storage.PendingAuthorization{
 		UpstreamProviderName: identity.Name,
 		SessionID:            rand.Text(),
@@ -66,6 +68,7 @@ func (h *Handler) ConnectHandler(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		// startUpstreamLeg has already logged the cause.
 		h.endConnectFailure(w, req)
+		h.auditConnectRefused(req, name, coreaudit.OutcomeError, reasonServerError)
 		return
 	}
 	setConnectHeaders(w)

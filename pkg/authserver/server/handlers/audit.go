@@ -102,6 +102,9 @@ const (
 	// reasonRegistrationCapReached is the reason of a registration refused
 	// because the server holds as many registered clients as it allows.
 	reasonRegistrationCapReached = "registration_cap_reached"
+	// reasonServerError is the reason of an open-endpoint request the server
+	// failed to serve after it passed validation.
+	reasonServerError = "server_error"
 )
 
 // record writes event for req through the handler's auditor, if it has one.
@@ -152,13 +155,17 @@ func refusalOutcome(status int) string {
 // auditClientRegistered writes the event for the client clientID that
 // /oauth/register registered with the effective metadata validated and
 // authMethod. Nothing authenticated the caller, so the actor is anonymous. The
-// target records public client metadata only, never the issued client secret.
+// target records public client metadata only, never the issued client secret,
+// and the client name only as the consent page would display it.
 func (h *Handler) auditClientRegistered(
 	req *http.Request, clientID string, validated *oauthproto.DynamicClientRegistrationRequest, authMethod string,
 ) {
 	extra := map[string]string{auditKeyTokenEndpointAuthMethod: authMethod}
-	if validated.ClientName != "" {
-		extra[auditKeyClientName] = validated.ClientName
+	// The name is free text from an unauthenticated caller: strip control and
+	// format runes (bidi overrides, zero-width characters) and cut it, as the
+	// consent page does before showing it.
+	if name := truncateConsentText(displayClientName(validated.ClientName)); name != "" {
+		extra[auditKeyClientName] = name
 	}
 	if grantTypes := strings.Join(validated.GrantTypes, " "); grantTypes != "" {
 		extra[auditKeyGrantTypes] = grantTypes
@@ -193,6 +200,24 @@ func (h *Handler) auditAuthorizationStarted(req *http.Request, pending *storage.
 		Outcome: coreaudit.OutcomeSuccess,
 		Actor:   claimedClientActor(pending.ClientID),
 		Target:  pendingAuthorizationTarget(pending),
+	})
+}
+
+// auditConnectRefused writes the event for a connect start of provider that
+// the connect entry point answered with outcome and reason instead of
+// redirecting the browser: rate_limited for its limiter's 429, and
+// server_error for a failure to store the authorization or build the
+// upstream URL. Nothing was stored, so the target names no authorization.
+func (h *Handler) auditConnectRefused(req *http.Request, provider, outcome, reason string) {
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeAuthorizationRequest,
+		Outcome: outcome,
+		Actor:   coreaudit.NewAnonymousActor(),
+		Target: coreaudit.Target{Type: targetTypePendingAuthorization, Extra: map[string]string{
+			auditKeyConnect:         "true",
+			auditKeyConnectProvider: provider,
+		}},
+		Reason: reason,
 	})
 }
 

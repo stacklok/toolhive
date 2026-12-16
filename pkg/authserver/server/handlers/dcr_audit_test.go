@@ -24,8 +24,9 @@ import (
 )
 
 // runAuditedDCR sends one registration with body and contentType to a handler
-// for cfg whose storage answers RegisterClient with registerErr, and returns
-// the response and the audit log.
+// that accepts confidential clients when allowConfidential is true and whose
+// storage answers RegisterClient with registerErr, and returns the response
+// and the audit log.
 func runAuditedDCR(t *testing.T, allowConfidential bool, body, contentType string, registerErr error) (
 	*httptest.ResponseRecorder, *auditLog,
 ) {
@@ -45,6 +46,9 @@ func runAuditedDCR(t *testing.T, allowConfidential bool, body, contentType strin
 	return rec, log
 }
 
+// TestRegisterClientHandler_Audit checks the register event of a successful
+// registration, an anonymous success on an open endpoint naming the issued
+// client and its public metadata, and of each kind of refused or failed one.
 func TestRegisterClientHandler_Audit(t *testing.T) {
 	t.Parallel()
 
@@ -159,4 +163,21 @@ func TestRegisterClientHandler_Audit_NoSecret(t *testing.T) {
 	assert.Equal(t, "client_secret_basic", target["token_endpoint_auth_method"])
 	assert.NotContains(t, log.String(), secret, "the audit log must not contain the client secret")
 	audittest.NewChecker(audittest.WithSecrets(secret)).AssertConforms(t, []byte(log.String()))
+}
+
+// TestRegisterClientHandler_Audit_ClientNameSanitized registers a client whose
+// name carries a control character, a bidi override and a zero-width space,
+// and checks that the register event records the name as the consent page
+// would display it.
+func TestRegisterClientHandler_Audit_ClientNameSanitized(t *testing.T) {
+	t.Parallel()
+
+	rec, log := runAuditedDCR(t, false,
+		`{"redirect_uris":["http://127.0.0.1:8080/callback"],"client_name":"Good\u0007 App\u202eexe.\u200bevil"}`,
+		"application/json", nil)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	events := log.events(t)
+	require.Len(t, events, 1, log.String())
+	assert.Equal(t, "Good Appexe.evil", eventObject(t, events[0], "target")["client_name"])
 }

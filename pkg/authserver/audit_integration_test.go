@@ -546,16 +546,16 @@ func TestAuthServerAudit_Register(t *testing.T) {
 	events := readAuditLog(t, logFile)
 	registrations := eventsOfType(events, audit.EventTypeAuthServerClientRegister)
 	require.Len(t, registrations, 1)
-	registration := registrations[0]
-	assert.Equal(t, audit.OutcomeSuccess, registration["outcome"])
+	registered := registrations[0]
+	assert.Equal(t, audit.OutcomeSuccess, registered["outcome"])
 	assert.Equal(t, map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)},
-		registration["subjects"])
-	target := eventMap(t, registration, "target")
+		registered["subjects"])
+	target := eventMap(t, registered, "target")
 	assert.Equal(t, "client", target["type"])
 	assert.Equal(t, clientID, target["id"], "the event names the issued client id")
 	assert.Equal(t, "Audit Test App", target["client_name"])
 	assert.Equal(t, "none", target["token_endpoint_auth_method"])
-	extra := eventMap(t, eventMap(t, registration, "metadata"), "extra")
+	extra := eventMap(t, eventMap(t, registered, "metadata"), "extra")
 	assert.Equal(t, true, extra[coreaudit.MetadataExtraKeyOpenEndpoint])
 
 	authorizations := eventsOfType(events, audit.EventTypeAuthServerAuthorizationRequest)

@@ -187,6 +187,13 @@ func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, reque
 		return err
 	}
 	isWAG := form == JWTBearerAssertionTypeWAG
+	// A WAG token gets a short fixed lifetime; see redemption.lifetimeCap.
+	lifetimeCap := func() time.Duration {
+		if isWAG {
+			return wagAccessTokenLifetime
+		}
+		return 0
+	}()
 	granted, err := bindAndGrantScopes(requester, claims, policy, resource, isWAG)
 	if err != nil {
 		return err
@@ -208,6 +215,7 @@ func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, reque
 		replayKey:         assertionReplayKey(segments, claims.JWTID),
 		syntheticClientID: clientID,
 		scopes:            granted,
+		lifetimeCap:       lifetimeCap,
 	}); err != nil {
 		return err
 	}

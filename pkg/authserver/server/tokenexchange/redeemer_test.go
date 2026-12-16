@@ -380,6 +380,15 @@ func TestRedeemer_ClientAccessTokenLifespan(t *testing.T) {
 			},
 			want: 2 * time.Minute,
 		},
+		{
+			// The WAG lifetime cap must not reach plain assertions: with the
+			// default one-hour lifespan the token still ends at the
+			// assertion's exp, well short of the five-minute WAG lifetime.
+			name:          "plain grant expires with a short assertion",
+			plain:         true,
+			assertionLeft: 30 * time.Second,
+			want:          30 * time.Second,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -411,7 +420,7 @@ func TestRedeemer_ClientAccessTokenLifespan(t *testing.T) {
 	}
 }
 
-func TestRedeemer_DelegatedAccessLifetime(t *testing.T) {
+func TestRedeemer_AssertionBoundedExpiry(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -420,6 +429,7 @@ func TestRedeemer_DelegatedAccessLifetime(t *testing.T) {
 		clientLifespan time.Duration
 		remaining      time.Duration
 		marked         bool
+		lifetimeCap    time.Duration
 		want           time.Duration
 		wantErr        bool
 	}{
@@ -436,6 +446,12 @@ func TestRedeemer_DelegatedAccessLifetime(t *testing.T) {
 			remaining: 10 * time.Minute, marked: true, want: 30 * time.Second},
 		{name: "marked, validity shorter than the client lifespan", lifespan: time.Hour, clientLifespan: 4 * time.Minute,
 			remaining: time.Minute, marked: true, want: time.Minute},
+		{name: "lifetime cap replaces a short assertion exp", lifespan: time.Hour, remaining: 30 * time.Second,
+			lifetimeCap: 5 * time.Minute, want: 5 * time.Minute},
+		{name: "lifespan shorter than the lifetime cap wins", lifespan: 2 * time.Minute, remaining: 30 * time.Second,
+			lifetimeCap: 5 * time.Minute, want: 2 * time.Minute},
+		{name: "lifetime cap does not accept an expired assertion", lifespan: time.Hour, remaining: -time.Second,
+			lifetimeCap: 5 * time.Minute, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -447,6 +463,7 @@ func TestRedeemer_DelegatedAccessLifetime(t *testing.T) {
 				claims:          &ValidatedClaims{Expiry: time.Now().Add(tt.remaining)},
 				delegatedAccess: tt.marked,
 				clientLifespan:  tt.clientLifespan,
+				lifetimeCap:     tt.lifetimeCap,
 			}
 
 			got, err := r.assertionBoundedExpiry(context.Background(), d)
@@ -457,7 +474,9 @@ func TestRedeemer_DelegatedAccessLifetime(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.InDelta(t, tt.want.Seconds(), time.Until(got).Seconds(), 5)
-			assert.False(t, got.After(d.claims.Expiry), "the token must not outlive the assertion")
+			if tt.lifetimeCap == 0 {
+				assert.False(t, got.After(d.claims.Expiry), "the token must not outlive the assertion")
+			}
 		})
 	}
 }

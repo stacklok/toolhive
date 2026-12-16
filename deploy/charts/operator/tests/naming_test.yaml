@@ -4,6 +4,8 @@ suite: name overrides
 # silently rename resources (which orphans RBAC) or change label values.
 templates:
   - deployment.yaml
+  - clusterrole/role.yaml
+  - clusterrole/rolebinding.yaml
 tests:
   - it: uses fullnameOverride verbatim for resource names
     template: deployment.yaml
@@ -30,3 +32,34 @@ tests:
       fullnameOverride: ""
     asserts:
       - equal: { path: metadata.name, value: prod-toolhive-operator }
+
+  # RBAC names must follow the fullname helper too, so that releases with
+  # distinct names do not collide on cluster-scoped objects or on bindings in a
+  # shared allowed namespace.
+  - it: names the ClusterRole from the fullname helper
+    template: clusterrole/role.yaml
+    set:
+      fullnameOverride: custom-operator
+    asserts:
+      - equal: { path: metadata.name, value: custom-operator-manager-role }
+
+  - it: names the ClusterRoleBinding and its roleRef from the fullname helper
+    template: clusterrole/rolebinding.yaml
+    set:
+      fullnameOverride: custom-operator
+    asserts:
+      - isKind: { of: ClusterRoleBinding }
+      - equal: { path: metadata.name, value: custom-operator-manager-rolebinding }
+      - equal: { path: roleRef.name, value: custom-operator-manager-role }
+
+  - it: names namespace-scoped RoleBindings and their roleRef from the fullname helper
+    template: clusterrole/rolebinding.yaml
+    set:
+      fullnameOverride: custom-operator
+      operator.rbac.scope: namespace
+      operator.rbac.allowedNamespaces: [team-a]
+      operator.features.storageVersionMigrator: false
+    asserts:
+      - isKind: { of: RoleBinding }
+      - equal: { path: metadata.name, value: custom-operator-manager-rolebinding }
+      - equal: { path: roleRef.name, value: custom-operator-manager-role }

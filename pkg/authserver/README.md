@@ -170,16 +170,21 @@ variables, use `runner.NewEmbeddedAuthServer` (or
 ### Audit events
 
 Set `Config.Auditor` (or pass `runner.WithAuditor` to the embedded server) to
-an `authaudit.TokenAuditor`, such as `audit.AuthServerAuditor`, and the token
-endpoint writes an
-`auth_server.token.issue` event for each `authorization_code` request and an
-`auth_server.token.refresh` event for each `refresh_token` request: outcome
-`success` when it issues a token, `denied` when it refuses the request, and
-`error` when it fails. A nil `Auditor`, the default, writes no events; set it
-only to a non-nil value, since a nil pointer held in the interface is not nil.
-Other grants and endpoints write none yet. The interface and the event types
-live in `pkg/authserver/authaudit`, which imports only toolhive-core and
-`net/http`, so an embedder can supply its own implementation.
+an `authaudit.Auditor`, such as `audit.AuthServerAuditor`, and the server
+writes the `auth_server.*` events: the token endpoint's grants
+(`auth_server.token.issue`, `.refresh` and `.exchange`, with outcome `success`
+when it issues a token, `denied` when it refuses the request, and `error` when
+it fails), logins (`auth_server.user.create`,
+`auth_server.upstream_login.complete`, `auth_server.auth_code.issue`),
+`/oauth/authorize` refusals (`auth_server.authorization.request`), device-flow
+approval (`auth_server.device_authorization.approve`), upstream token refresh
+(`auth_server.upstream_token.refresh`) and the refresh guard's revocations
+(`auth_server.grant.revoke`). `docs/middleware.md` describes each. A nil
+`Auditor`, the default, writes no events; set it only to a non-nil value,
+since a nil pointer held in the interface is not nil. The interface and the
+event types live in `pkg/authserver/authaudit`, which imports only
+toolhive-core and the standard library, so an embedder can supply its own
+implementation.
 
 ```go
 auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: "/var/log/audit.log"})

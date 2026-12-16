@@ -2432,6 +2432,19 @@ the plain path for it.
 
 ## Operational notes
 
+- **Audit.** With audit enabled, an RFC 8693 token exchange that issues an
+  access token writes `auth_server.token.exchange`: the actor is the issued
+  token's `sub`, the event's `delegation` chain is parsed from the issued
+  token's `act` claim, and the target is the access token's `jti` with the
+  `grant_type`, `requested_token_type`, `scope` and `audience`. A plain RFC 7523
+  JWT-bearer grant (and a WAG) writes `auth_server.token.issue` with the issued
+  token's `sub` as the actor. Refusals and errors carry the OAuth error code.
+  Neither event records the subject token, the actor token or the assertion.
+  Requests the exchange-grant and ID-JAG events own write none of these: an
+  ID-JAG redemption, a token exchange asking for an ID-JAG, and a token
+  exchange that issues or redeems an exchange grant (see "Logging" under
+  "Minting ID-JAGs from a grant"). See `docs/middleware.md` for the event
+  shape.
 - **Audience.** The requested audience is bounded by the subject token's own
   `aud` claim (`ensureAudienceSubsetOfSubject`); a request for an audience the
   subject token doesn't carry fails with `invalid_target`. An external IdP's
@@ -3477,9 +3490,11 @@ JWT-bearer assertion (see "Keeping AS-2 ID-JAG-only").
 
 ### Logging
 
-The auth server's audit events cover only the `authorization_code` and
-`refresh_token` grants so far; the exchange grant writes no audit record yet, so
-the Debug line below is the only record of a mint. A refusal logs "Exchange
+The auth server's audit events cover logins, the user grants, and the plain
+token exchange and JWT-bearer grants (`auth_server.token.exchange` and
+`auth_server.token.issue`), but the exchange grant and ID-JAG issuance and
+redemption write no audit record yet, so the Debug line below is the only
+record of a mint. A refusal logs "Exchange
 grant refused" at Warn with the reason and without `sub_id`. The Warn line's
 `error` field, when present, is the validator's own text with the literal actor
 token replaced by `[redacted]`, or ToolHive's own description of a timeout, a

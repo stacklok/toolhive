@@ -637,31 +637,54 @@ request fails with 403 and the decision is audited.
 - `sse_connection` - SSE connection events (for SSE transport)
 - `http_request` - General HTTP request events (fallback)
 - `obo_token_exchange` - On-Behalf-Of token exchange denials (written by the OBO middleware and strategy, not by the audit middleware)
-- `auth_server.token.issue` - The embedded auth server redeemed, refused, or failed to redeem an authorization code (written by the auth server, not by the audit middleware; see [Embedded auth server events](#embedded-auth-server-events))
+- `auth_server.token.issue` - The embedded auth server issued, refused, or failed to issue a token for the `authorization_code`, `device_code`, `client_credentials` or JWT-bearer grant (written by the auth server, not by the audit middleware; see [Embedded auth server events](#embedded-auth-server-events))
 - `auth_server.token.refresh` - The embedded auth server handled a `refresh_token` grant, with the same outcomes
+- `auth_server.token.exchange` - The embedded auth server handled an RFC 8693 token exchange, with the same outcomes
+- `auth_server.user.create` - A login created a ToolHive user for an upstream identity seen for the first time
+- `auth_server.upstream_login.complete` - An upstream login leg completed or failed
+- `auth_server.auth_code.issue` - The embedded auth server issued an authorization code
+- `auth_server.authorization.request` - `/oauth/authorize` refused a request or failed to serve it
+- `auth_server.device_authorization.approve` - A user approved or declined a device request, or submitted an unknown user code
+- `auth_server.upstream_token.refresh` - The embedded auth server refreshed a session's upstream tokens at the upstream IdP
+- `auth_server.grant.revoke` - The refresh guard revoked a grant whose upstream credential can no longer be used
 
 #### Embedded auth server events
 
 When audit is enabled for a server that runs ToolHive's embedded authorization server (`thv run` and the proxy runner with an `embedded_auth_server_config`, which includes operator-managed `MCPServer`s and `MCPRemoteProxy`s, and `thv vmcp serve` with an auth server config, which includes operator-managed `VirtualMCPServer`s), the auth server writes its own events to the same audit log as the MCP events, under the same `eventTypes` and `excludeEventTypes` filter. Without audit enabled it writes none.
 
-Today only the token endpoint writes events, and only for two grants:
+The token endpoint writes one event per request for these grants:
 
-| Type | Grant | Outcomes |
-|------|-------|----------|
-| `auth_server.token.issue` | `authorization_code` | `success` (a token was issued), `denied` (the request was refused), `error` (the server failed) |
-| `auth_server.token.refresh` | `refresh_token` | the same |
+| Type | Grant | Actor of a `success` | Outcomes |
+|------|-------|----------------------|----------|
+| `auth_server.token.issue` | `authorization_code`, `device_code` | the user | `success` (a token was issued), `denied` (the request was refused), `error` (the server failed) |
+| `auth_server.token.issue` | `client_credentials` | the client, `principal_kind` `service_account` with `user_id` the client id | the same |
+| `auth_server.token.issue` | JWT-bearer (plain or WAG) | the user the issued token's `sub` names | the same |
+| `auth_server.token.refresh` | `refresh_token` | the user | the same |
+| `auth_server.token.exchange` | RFC 8693 token exchange | the user the issued token's `sub` names, with the issued token's `act` chain as `delegation` | the same |
 
-Other grants (`device_code`, `client_credentials`, token exchange, JWT bearer) and other endpoints write no event yet.
+A `device_code` poll answered `authorization_pending` or `slow_down` writes no event: it is how the device waits, not a refusal. Requests the exchange-grant and ID-JAG events will own write no token event yet: an ID-JAG redemption (JWT-bearer with an ID-JAG assertion), a token exchange asking for an ID-JAG, and a token exchange that issues or redeems an exchange grant (a refresh-token requested or subject token type).
+
+The rest of the server writes these events:
+
+| Type | Written when | Actor | Target | Outcomes and reasons |
+|------|--------------|-------|--------|----------------------|
+| `auth_server.user.create` | a login (browser or device flow) creates a ToolHive user for an upstream identity seen for the first time | the new user | `{"type": "user", "id": <user id>, "upstream_provider": <name>}` | `success` |
+| `auth_server.upstream_login.complete` | once per upstream login leg: the first leg of a login (`leg` `sign_in`), or a later leg that connects a further upstream for the signed-in user (`leg` `connect`), also through the connect entry point | the user | `{"type": "upstream_login", "upstream_provider": <name>, "leg": ...}` | `success`; `failure` with `upstream_error` or `exchange_failed` when the leg's user is known (a later leg); otherwise an anonymous refusal (`denied`) with `upstream_error`, `exchange_failed` or `state_mismatch` (an unknown state, or a callback from a browser that did not start the flow) |
+| `auth_server.auth_code.issue` | the server issues an authorization code at the end of a login | the user | `{"type": "authorize_request", "id": <request id>, "scope": ..., "audience": ...}`; the request id is the grant's, so a later `auth_server.grant.revoke` names the same id | `success` |
+| `auth_server.authorization.request` | `/oauth/authorize` refuses a request (unknown client, mismatched redirect URI, invalid request, unsupported response type, refused resource) before anything is stored | anonymous, with the claimed `client_id` | `{"type": "authorization_endpoint"}` | `denied` with the OAuth error code or `cimd_rate_limited`; `error` for a 5xx. A request that proceeds writes nothing yet |
+| `auth_server.device_authorization.approve` | the signed-in user approves or declines a pending device request; a submitted user code matches nothing | the user; anonymous for an unknown code | `{"type": "device_request", "id": <digest>}`, where the id is the first 128 bits of the hex SHA-256 digest of the device code, never the device or user code | `success`; `denied` with `access_denied` when declined; an anonymous `denied` with `invalid_user_code` |
+| `auth_server.upstream_token.refresh` | a refresh of a session's upstream tokens reaches the upstream IdP: once per real refresh, not once per caller waiting on it | the user the tokens belong to | `{"type": "upstream_session", "id": <tsid>, "upstream_provider": <name>}`; the id is empty with user-keyed upstream storage, whose rows belong to the user | `success`; `failure` with `invalid_grant` (the IdP rejected the refresh token) or `upstream_unavailable` |
+| `auth_server.grant.revoke` | the refresh guard revokes a grant whose upstream credential can no longer be used | the user | `{"type": "grant", "id": <request id>, "upstream_provider": <name>}` | `success`, or `error` when the revocation failed; reason `upstream_refresh_rejected` |
 
 - **Component**: `toolhive-authserver`, unless the audit config sets `component`, which then names these events too. `thv vmcp serve --enable-audit` sets `vmcp-server`, and for a `VirtualMCPServer` the operator sets the resource's name, so a filter on `toolhive-authserver` does not see those events.
 - **Actor**: `subjects` holds `principal_kind`, and for a user `user_id`, `issuer` and `client_id`. `user_id` is the `sub` of the tokens the server issues, which is also the `user_id` the audit middleware records for MCP calls made with those tokens, so the two join on it. `issuer` is the auth server's issuer.
 - **Anonymous refusals**: a request refused before the server tied it to a session (a bad code or PKCE verifier, an unknown or unauthenticated client, a replayed or rejected refresh token) has `principal_kind` `anonymous`. Its `subjects.client_id` names the client the server authenticated before it refused the request (for a public client, that only means it looked the client up by its id), as for a bad code or PKCE verifier or a rejected refresh token. When the server refused the request before authenticating a client, it is the client id the request *claims*: its `client_id` form value, else the user name of its HTTP Basic credentials, the order in which the server reads them (it refuses a request whose two ids differ, and does not read the id inside a client assertion).
-- **Target**: a `success` event targets `{"type": "access_token", "id": <the token's jti>}`, with `grant_type`, plus `scope`, `audience` and `tsid` (the upstream session id) when set, and `upstream_issuer` when the session records a verified upstream login. A `denied` or `error` event targets `{"type": "token_endpoint"}`.
-- **Reason**: `denied` and `error` events carry the OAuth error code (`invalid_grant`, `invalid_client`, `invalid_request`, `unauthorized_client`, `invalid_scope`, `invalid_target`, `server_error`, ...) or `cimd_rate_limited` in `metadata.extra.reason`.
-- **Source**: `success` events, and `error` events for a known user, record the connection address (`RemoteAddr`); `X-Forwarded-For` is kept only as the client's claim in `source.extra.forwarded_for`. Refusals, and `error` events for an anonymous actor, go through the refusal limiter and record the server's local source.
-- **Request id**: `metadata.extra.request_id` is the id the auth server mints for each request.
+- **Target**: a token endpoint `success` event targets `{"type": "access_token", "id": <the token's jti>}`, with `grant_type`, plus `requested_token_type` for a token exchange, `scope`, `audience` and `tsid` (the upstream session id) when set, and `upstream_issuer` when the session records a verified upstream login. A token endpoint `denied` or `error` event targets `{"type": "token_endpoint"}`.
+- **Reason**: token endpoint `denied` and `error` events carry the OAuth error code (`invalid_grant`, `invalid_client`, `invalid_request`, `unauthorized_client`, `invalid_scope`, `invalid_target`, `server_error`, ...) or `cimd_rate_limited` in `metadata.extra.reason`.
+- **Source**: `success` events, and `failure` and `error` events for a known user, record the connection address (`RemoteAddr`); `X-Forwarded-For` is kept only as the client's claim in `source.extra.forwarded_for`. Refusals, and `error` events for an anonymous actor, go through the refusal limiter and record the server's local source. `auth_server.upstream_token.refresh` records the server's local source, since the refresh outlives, and may be shared by, the requests that started it.
+- **Request id**: `metadata.extra.request_id` is the id the auth server mints for each request. An upstream refresh carries the id of the request that started it.
 - **Bounded refusals**: refusals and anonymous events go through a refusal limiter. Every anonymous auth server event in the process shares one budget of 100 lines a minute; past it they are counted in one `audit.anonymous_refusal.overflow` summary. Repeated refusals of one user for one reason are written once a minute and then summarized.
-- Events never contain a token, an authorization code, a PKCE verifier, or a client secret.
+- Events never contain a token, an authorization code, a device or user code, a PKCE verifier, an assertion, or a client secret.
 
 #### Configuration
 

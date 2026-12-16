@@ -77,7 +77,9 @@ func setupDeviceVerificationHandler(t *testing.T) (*Handler, *mockIDPProvider) {
 // issueDeviceCode drives POST /oauth/device_authorization for the
 // "device-client" client registered by setupDeviceVerificationHandler (and
 // the equivalent client every test in this file registers directly) and
-// returns the device_code/user_code pair.
+// returns the device_code/user_code pair. With an auditor attached it writes
+// an auth_server.device_authorization.request event, so a test that asserts
+// on the events of a later step attaches its auditor after this call.
 func issueDeviceCode(t *testing.T, h *Handler) (deviceCode, userCode string) {
 	t.Helper()
 

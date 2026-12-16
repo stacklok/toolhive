@@ -6,6 +6,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -65,10 +66,25 @@ func newAuditedDeviceAuthorizationHandler(t *testing.T) (*Handler, *auditLog) {
 	return h, withTestAuditor(t, h, &audit.Config{})
 }
 
+// failingDeviceStorage is device code storage whose every store fails.
+type failingDeviceStorage struct {
+	*storage.MemoryStorage
+}
+
+func (failingDeviceStorage) StoreDeviceRequest(context.Context, *storage.DeviceRequest) error {
+	return errors.New("storage unavailable")
+}
+
 // postDeviceAuthorization sends form to h's device authorization endpoint
 // with a request id on the context and returns the response.
 func postDeviceAuthorization(h *Handler, form url.Values) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/oauth/device_authorization", strings.NewReader(form.Encode()))
+	return postDeviceAuthorizationBody(h, form.Encode())
+}
+
+// postDeviceAuthorizationBody is postDeviceAuthorization with a raw
+// form-encoded body.
+func postDeviceAuthorizationBody(h *Handler, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/oauth/device_authorization", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))
 	rec := httptest.NewRecorder()
@@ -96,7 +112,11 @@ func TestDeviceAuthorization_Audit(t *testing.T) {
 		name string
 		form url.Values
 		// limited empties the device authorization limiter first.
-		limited      bool
+		limited bool
+		// rawBody, when set, is sent instead of form.
+		rawBody string
+		// prepare changes the handler before the request.
+		prepare      func(t *testing.T, h *Handler)
 		wantCode     int
 		wantOutcome  string
 		wantReason   any
@@ -152,6 +172,43 @@ func TestDeviceAuthorization_Audit(t *testing.T) {
 			wantSubjects: anonymous(auditDevicePublicClient),
 		},
 		{
+			name:         "malformed body",
+			rawBody:      "client_id=%zz",
+			wantCode:     http.StatusBadRequest,
+			wantOutcome:  audit.OutcomeDenied,
+			wantReason:   "invalid_request",
+			wantSubjects: anonymous(""),
+		},
+		{
+			name: "CIMD fetch limiter refuses the client lookup",
+			form: url.Values{"client_id": {auditTestCIMDClientID}, "scope": {"openid"}},
+			prepare: func(t *testing.T, h *Handler) {
+				t.Helper()
+				mem := storage.NewMemoryStorage()
+				t.Cleanup(func() { _ = mem.Close() })
+				h.provider = oauth2.New(cimdRateLimitedStorage{MemoryStorage: mem}, &oauth2.Config{})
+			},
+			wantCode:     http.StatusTooManyRequests,
+			wantOutcome:  audit.OutcomeDenied,
+			wantReason:   "cimd_rate_limited",
+			wantSubjects: anonymous(auditTestCIMDClientID),
+		},
+		{
+			name: "storing the device request fails",
+			form: url.Values{"client_id": {auditDeviceConfidentialClient}, "client_secret": {auditDeviceSecret},
+				"scope": {"openid"}},
+			prepare: func(t *testing.T, h *Handler) {
+				t.Helper()
+				mem := storage.NewMemoryStorage()
+				t.Cleanup(func() { _ = mem.Close() })
+				h.deviceStorage = failingDeviceStorage{MemoryStorage: mem}
+			},
+			wantCode:     http.StatusInternalServerError,
+			wantOutcome:  audit.OutcomeError,
+			wantReason:   "server_error",
+			wantSubjects: serviceAccount(auditDeviceConfidentialClient),
+		},
+		{
 			name:         "rate limited",
 			form:         url.Values{"client_id": {auditDevicePublicClient}, "scope": {"openid"}},
 			limited:      true,
@@ -168,8 +225,15 @@ func TestDeviceAuthorization_Audit(t *testing.T) {
 			if tt.limited {
 				h.deviceAuthorizationLimiter = rate.NewLimiter(0, 0)
 			}
+			if tt.prepare != nil {
+				tt.prepare(t, h)
+			}
 
-			rec := postDeviceAuthorization(h, tt.form)
+			body := tt.form.Encode()
+			if tt.rawBody != "" {
+				body = tt.rawBody
+			}
+			rec := postDeviceAuthorizationBody(h, body)
 			require.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
 
 			events := log.events(t)

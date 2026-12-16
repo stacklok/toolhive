@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -159,6 +160,42 @@ func TestSecurityHeaders(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, rec.Code)
 	assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
 	assert.Equal(t, "same-origin", rec.Header().Get("Cross-Origin-Resource-Policy"))
+}
+
+func TestStudioClientMiddleware(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		clientTypes []string // X-Client-Type of each request, in order
+		wantSeen    bool
+	}{
+		{name: "no client type", clientTypes: []string{""}},
+		{name: "other client type", clientTypes: []string{"vscode-extension"}},
+		{name: "studio request", clientTypes: []string{studioClientType}, wantSeen: true},
+		{name: "stays set after a later non-studio request", clientTypes: []string{studioClientType, ""}, wantSeen: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var seen atomic.Bool
+			nextCalls := 0
+			handler := studioClientMiddleware(&seen)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				nextCalls++
+			}))
+			for _, clientType := range tt.clientTypes {
+				req := httptest.NewRequest(http.MethodGet, "/health", nil)
+				if clientType != "" {
+					req.Header.Set("X-Client-Type", clientType)
+				}
+				handler.ServeHTTP(httptest.NewRecorder(), req)
+			}
+
+			assert.Equal(t, tt.wantSeen, seen.Load())
+			assert.Equal(t, len(tt.clientTypes), nextCalls, "every request must reach the next handler")
+		})
+	}
 }
 
 // TestServerBuilderExtensionPoints exercises WithMiddleware and WithRoute so

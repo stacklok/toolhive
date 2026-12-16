@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -83,6 +84,9 @@ const (
 	randomTokenBytes   = 16
 	socketPermissions  = 0660    // Socket file permissions (owner/group read-write)
 	maxRequestBodySize = 1 << 20 // 1MB - Maximum request body size
+
+	// studioClientType is the X-Client-Type header value ToolHive Studio sends.
+	studioClientType = "toolhive-studio"
 )
 
 // ServerBuilder provides a fluent interface for building and configuring the API server
@@ -107,6 +111,10 @@ type ServerBuilder struct {
 	skillStoreCloser     io.Closer
 	pluginManager        plugins.PluginService
 	pluginStoreCloser    io.Closer
+
+	// studioClientSeen is set once a ToolHive Studio request reaches the
+	// handlers; the usage inventory report then counts this server as Studio's.
+	studioClientSeen atomic.Bool
 }
 
 // NewServerBuilder creates a new ServerBuilder with default configuration
@@ -195,8 +203,8 @@ func (b *ServerBuilder) WithUsageInventory(enabled bool) *ServerBuilder {
 
 // WithMiddleware appends HTTP middleware that runs after the default middleware
 // stack (request-ID, body-size limit, headers, update-check, Origin validation,
-// JSON content-type enforcement, auth) and before route handlers. Part of the
-// route handlers. Part of the ApplyServerExtensions extension point — used by
+// JSON content-type enforcement, auth, Studio client tracking) and before route
+// handlers. Part of the ApplyServerExtensions extension point — used by
 // downstream consumers to inject custom authentication or request-scoping
 // middleware into the API server.
 //
@@ -318,6 +326,11 @@ func (b *ServerBuilder) Build(ctx context.Context) (*chi.Mux, error) {
 		return nil, fmt.Errorf("failed to create authentication middleware: %w", err)
 	}
 	r.Use(authMiddleware)
+
+	// Record whether ToolHive Studio uses this server, for the usage inventory.
+	// It runs after the browser guards and authentication, so a request they
+	// reject cannot set it.
+	r.Use(studioClientMiddleware(&b.studioClientSeen))
 
 	// Apply custom middleware
 	for _, mw := range b.middlewares {
@@ -619,11 +632,29 @@ func updateCheckMiddleware() func(next http.Handler) http.Handler {
 	}
 }
 
+// studioClientMiddleware sets seen once a request from ToolHive Studio arrives.
+// The flag only labels the anonymous usage inventory report: like the update
+// check, it trusts the X-Client-Type header, and a caller that sends it can do
+// no more than mislabel that report.
+func studioClientMiddleware(seen *atomic.Bool) func(next http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isStudioRequest(r) {
+				seen.Store(true)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// isStudioRequest reports whether the request comes from ToolHive Studio.
+func isStudioRequest(r *http.Request) bool {
+	return r.Header.Get("X-Client-Type") == studioClientType
+}
+
 // getComponentAndVersionFromRequest determines the component name, version, and ui release build from the request
 func getComponentAndVersionFromRequest(r *http.Request) (string, string, bool) {
-	clientType := r.Header.Get("X-Client-Type")
-
-	if clientType == "toolhive-studio" {
+	if isStudioRequest(r) {
 		version := r.Header.Get("X-Client-Version")
 		// Checks if the UI is calling from an official release
 		uiReleaseBuild := r.Header.Get("X-Client-Release-Build") == "true"
@@ -660,6 +691,7 @@ func NewServer(ctx context.Context, builder *ServerBuilder) (*Server, error) {
 		inventoryReporter, err = usagemetrics.NewInventoryReporter(
 			inventorySnapshot(builder.skillManager, builder.pluginManager),
 			usageMetricsEnabled,
+			builder.studioClientSeen.Load,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create usage inventory reporter: %w", err)

@@ -48,11 +48,15 @@ type tokenAudit struct {
 	// issuer is the issuer of the tokens the server issues, and of the user
 	// actors of its events.
 	issuer string
+	// replacedClient records the client the provider authenticated when a
+	// grant handler replaced the request's client, or is nil.
+	replacedClient *server.ReplacedClient
 }
 
-// newTokenAudit returns the audit of the token request req. Call it after
-// the provider's NewAccessRequest, which parses the form it reads.
-func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
+// newTokenAudit returns the audit of the token request req, whose
+// NewAccessRequest ran with replacedClient on its context. Call it after the
+// provider's NewAccessRequest, which parses the form it reads.
+func (h *Handler) newTokenAudit(req *http.Request, replacedClient *server.ReplacedClient) tokenAudit {
 	if h.auditor == nil {
 		return tokenAudit{}
 	}
@@ -72,7 +76,27 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 		eventType: eventType,
 		grantType: grantType,
 		issuer:    h.config.GetAccessTokenIssuer(),
+
+		replacedClient: replacedClient,
 	}
+}
+
+// clientID returns the id of the client request was made through: the client
+// the provider authenticated, which is "" when it authenticated none. A grant
+// handler that replaced the request's client with a server-minted one (the
+// plain JWT-bearer grant) recorded the authenticated client on replacedClient,
+// so the event names that client, never the minted one.
+func (t *tokenAudit) clientID(request oauth2.AccessRequester) string {
+	if id, replaced := t.replacedClient.AuthenticatedID(); replaced {
+		return id
+	}
+	if request == nil {
+		return ""
+	}
+	if client := request.GetClient(); client != nil {
+		return client.GetID()
+	}
+	return ""
 }
 
 // tokenEventType returns the event type of a token request for grantType
@@ -166,17 +190,14 @@ func (t *tokenAudit) issued(request oauth2.AccessRequester, response oauth2.Acce
 // issuedActor returns the actor of the success event for request, which
 // issued a token with claims: the client itself, as a service account, for
 // client_credentials; the user the issued token's sub names for jwt-bearer and
-// token exchange, whose session the grant's handler built; and otherwise the
-// actor of actor.
+// token exchange, whose session the grant's handler built, acting through the
+// client the provider authenticated (see clientID); and otherwise the actor
+// of actor.
 func (t *tokenAudit) issuedActor(request oauth2.AccessRequester, claims jwt.MapClaims) coreaudit.Actor {
 	switch t.grantType {
 	case oauthproto.GrantTypeJWTBearer, oauthproto.GrantTypeTokenExchange:
 		if sub, _ := claims["sub"].(string); sub != "" {
-			clientID := ""
-			if client := request.GetClient(); client != nil {
-				clientID = client.GetID()
-			}
-			return authaudit.UserActor(sub, t.issuer, clientID)
+			return authaudit.UserActor(sub, t.issuer, t.clientID(request))
 		}
 	}
 	return t.actor(request)
@@ -254,11 +275,7 @@ func (t *tokenAudit) actor(request oauth2.AccessRequester) coreaudit.Actor {
 	}
 	if sess, ok := request.GetSession().(*session.Session); ok && sess.JWTSession != nil &&
 		sess.JWTClaims != nil && sess.JWTClaims.Subject != "" {
-		clientID := ""
-		if client := request.GetClient(); client != nil {
-			clientID = client.GetID()
-		}
-		return authaudit.UserActor(sess.JWTClaims.Subject, t.issuer, clientID)
+		return authaudit.UserActor(sess.JWTClaims.Subject, t.issuer, t.clientID(request))
 	}
 	return t.anonymousActor(request)
 }
@@ -269,10 +286,8 @@ func (t *tokenAudit) actor(request oauth2.AccessRequester) coreaudit.Actor {
 // the client id the request claims.
 func (t *tokenAudit) anonymousActor(request oauth2.AccessRequester) coreaudit.Actor {
 	clientID := func() string {
-		if request != nil {
-			if client := request.GetClient(); client != nil && client.GetID() != "" {
-				return client.GetID()
-			}
+		if id := t.clientID(request); id != "" {
+			return id
 		}
 		return claimedClientID(t.req)
 	}()

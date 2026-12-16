@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -398,43 +399,75 @@ func TestAuthServerAudit_UpstreamRefresh(t *testing.T) {
 // assertion is never recorded.
 func TestAuthServerAudit_JWTBearer(t *testing.T) {
 	t.Parallel()
-	logFile := filepath.Join(t.TempDir(), "audit.log")
-	auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: logFile})
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, auditor.Close()) })
-	ts, signAssertion := setupJWTBearerGrantTestServer(t, withAuditor(auditor))
-	now := time.Now()
-	assertion := signAssertion("external-subject", now, now.Add(2*time.Minute), "audit-assertion")
 
-	resp := makeTokenRequest(t, ts.Server.URL, url.Values{
-		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
-		"assertion":  {assertion},
-		"resource":   {testAudience},
-	})
-	defer resp.Body.Close()
-	body := parseTokenResponse(t, resp)
-	require.Equal(t, http.StatusOK, resp.StatusCode, body)
-	accessToken, _ := body["access_token"].(string)
-	claims := unverifiedClaims(t, accessToken)
-	require.NotEmpty(t, claims["client_id"], "the issued token names the client, which the event must record")
+	tests := []struct {
+		name string
+		// clientID and clientSecret authenticate a client, when set.
+		clientID, clientSecret string
+	}{
+		{name: "credential-free assertion names no client"},
+		{
+			name:     "assertion with client credentials names the authenticated client",
+			clientID: idJAGClientID, clientSecret: idJAGClientSecret,
+		},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: logFile})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, auditor.Close()) })
+			ts, signAssertion := setupJWTBearerGrantTestServer(t, withAuditor(auditor))
+			now := time.Now()
+			assertion := signAssertion("external-subject", now, now.Add(2*time.Minute), fmt.Sprintf("audit-assertion-%d", i))
 
-	events := eventsOfType(readAuditLog(t, logFile), audit.EventTypeAuthServerTokenIssue)
-	require.Len(t, events, 1)
-	event := events[0]
-	assert.Equal(t, audit.OutcomeSuccess, event["outcome"])
-	assert.Equal(t, map[string]any{
-		coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
-		coreaudit.SubjectKeyUserID:        claims["sub"],
-		coreaudit.SubjectKeyIssuer:        testIssuer,
-		coreaudit.SubjectKeyClientID:      claims["client_id"],
-	}, event["subjects"])
-	target, ok := event["target"].(map[string]any)
-	require.True(t, ok)
-	assert.Equal(t, claims["jti"], target["id"])
-	assert.Equal(t, "urn:ietf:params:oauth:grant-type:jwt-bearer", target["grant_type"])
+			form := url.Values{
+				"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
+				"assertion":  {assertion},
+				"resource":   {testAudience},
+			}
+			if tt.clientID != "" {
+				form.Set("client_id", tt.clientID)
+				form.Set("client_secret", tt.clientSecret)
+			}
+			resp := makeTokenRequest(t, ts.Server.URL, form)
+			defer resp.Body.Close()
+			body := parseTokenResponse(t, resp)
+			require.Equal(t, http.StatusOK, resp.StatusCode, body)
+			accessToken, _ := body["access_token"].(string)
+			claims := unverifiedClaims(t, accessToken)
+			// The issued token still names the server-minted client, whichever
+			// client authenticated; the event must not take its client from it.
+			tokenClientID, _ := claims["client_id"].(string)
+			require.True(t, strings.HasPrefix(tokenClientID, "synthetic:"), tokenClientID)
 
-	raw, err := os.ReadFile(logFile)
-	require.NoError(t, err)
-	assert.NotContains(t, string(raw), assertion)
-	assert.NotContains(t, string(raw), strings.Split(assertion, ".")[1])
+			events := eventsOfType(readAuditLog(t, logFile), audit.EventTypeAuthServerTokenIssue)
+			require.Len(t, events, 1)
+			event := events[0]
+			assert.Equal(t, audit.OutcomeSuccess, event["outcome"])
+			wantSubjects := map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+				coreaudit.SubjectKeyUserID:        claims["sub"],
+				coreaudit.SubjectKeyIssuer:        testIssuer,
+			}
+			if tt.clientID != "" {
+				wantSubjects[coreaudit.SubjectKeyClientID] = tt.clientID
+			}
+			assert.Equal(t, wantSubjects, event["subjects"])
+			target, ok := event["target"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, claims["jti"], target["id"])
+			assert.Equal(t, "urn:ietf:params:oauth:grant-type:jwt-bearer", target["grant_type"])
+
+			raw, err := os.ReadFile(logFile)
+			require.NoError(t, err)
+			assert.NotContains(t, string(raw), assertion)
+			assert.NotContains(t, string(raw), strings.Split(assertion, ".")[1])
+			assert.NotContains(t, string(raw), tokenClientID, "the event never names the minted client")
+			if tt.clientSecret != "" {
+				assert.NotContains(t, string(raw), tt.clientSecret)
+			}
+		})
+	}
 }

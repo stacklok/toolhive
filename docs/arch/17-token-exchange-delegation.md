@@ -2468,7 +2468,9 @@ the plain path for it.
   credentials, but none does: a delegated token links no upstream session. A
   plain RFC 7523 JWT-bearer grant (and a WAG) writes `auth_server.token.issue`
   with the issued token's `sub` as the actor, acting through the client the
-  request authenticated. Refusals and errors carry the OAuth error code, with
+  request authenticated (none for a credential-free assertion), not the
+  synthetic client the issued token names: the redemption records the
+  authenticated client before it installs the synthetic one. Refusals and errors carry the OAuth error code, with
   the anonymous actor naming the authenticated client, or the claimed client
   id before one was authenticated.
   Neither event records the subject token, the actor token or the assertion.

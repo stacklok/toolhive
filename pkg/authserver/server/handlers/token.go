@@ -69,6 +69,9 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 	// Token endpoint only: lets the CIMD decorator use the persisted client
 	// row when its fetch limiter refuses.
 	ctx = storage.WithPersistedClientFallback(ctx)
+	// Lets the audit name the client the provider authenticated when a grant
+	// handler replaces the request's client (the plain JWT-bearer grant).
+	ctx, replacedClient := server.ContextWithReplacedClient(ctx)
 
 	restoreResource := stashLegacyResourceParam(req)
 
@@ -78,7 +81,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 	// Built after NewAccessRequest, which parses the form the audit reads the
 	// grant type and the claimed client id from. Every event is written after
 	// the response, so auditing cannot change it.
-	trail := h.newTokenAudit(req)
+	trail := h.newTokenAudit(req, replacedClient)
 	if err != nil {
 		err = normalizeMissingCredentialsError(req, err)
 		if errors.Is(err, storage.ErrCIMDRateLimited) {

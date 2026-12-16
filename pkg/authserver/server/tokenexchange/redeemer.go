@@ -17,6 +17,7 @@ import (
 	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 )
@@ -158,7 +159,14 @@ func (r *redeemer) complete(ctx context.Context, req oauth2.AccessRequester, d r
 		}
 		// Always replace any resolved caller client. The provider accepts a supplied
 		// public client_id without a secret; retaining it could renew a DCR client
-		// registration TTL after a clientless grant succeeds.
+		// registration TTL after a clientless grant succeeds. Record the client
+		// the provider authenticated first, so the token endpoint's audit can
+		// still name it.
+		authenticatedID := ""
+		if accessRequest.Client != nil {
+			authenticatedID = accessRequest.Client.GetID()
+		}
+		server.RecordReplacedClient(ctx, authenticatedID)
 		accessRequest.Client = storage.NewSyntheticClient(clientID)
 	} else {
 		clientID = req.GetClient().GetID()

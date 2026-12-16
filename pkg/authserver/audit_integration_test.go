@@ -558,8 +558,48 @@ func TestAuthServerAudit_Register(t *testing.T) {
 	extra := eventMap(t, eventMap(t, registration, "metadata"), "extra")
 	assert.Equal(t, true, extra[coreaudit.MetadataExtraKeyOpenEndpoint])
 
+	authorizations := eventsOfType(events, audit.EventTypeAuthServerAuthorizationRequest)
+	require.Len(t, authorizations, 1)
+	assert.Equal(t, audit.OutcomeSuccess, authorizations[0]["outcome"])
+	assert.Equal(t, clientID, eventMap(t, authorizations[0], "subjects")[coreaudit.SubjectKeyClientID])
 	issued := eventsOfType(events, audit.EventTypeAuthServerTokenIssue)
 	require.Len(t, issued, 1)
 	assert.Equal(t, clientID, eventMap(t, issued[0], "subjects")[coreaudit.SubjectKeyClientID],
 		"the registered client id is the one the token event names")
+}
+
+// TestAuthServerAudit_AuthorizeSuccess logs in through a server built by New
+// and checks that the authorize and consent events are anonymous successes on
+// an open endpoint that name the authorization by the session id the issued
+// token carries as its tsid claim.
+func TestAuthServerAudit_AuthorizeSuccess(t *testing.T) {
+	t.Parallel()
+	ts, logFile := startAuditedServer(t)
+
+	accessToken, _ := loginTokens(t, ts)
+	tsid, _ := unverifiedClaims(t, accessToken)["tsid"].(string)
+	require.NotEmpty(t, tsid)
+
+	events := readAuditLog(t, logFile)
+	authorizations := eventsOfType(events, audit.EventTypeAuthServerAuthorizationRequest)
+	consents := eventsOfType(events, audit.EventTypeAuthServerConsentDecide)
+	require.Len(t, authorizations, 1)
+	require.Len(t, consents, 1)
+	for _, event := range []map[string]any{authorizations[0], consents[0]} {
+		assert.Equal(t, audit.OutcomeSuccess, event["outcome"], "%s", event["type"])
+		assert.Equal(t, map[string]any{
+			coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+			coreaudit.SubjectKeyClientID:      testClientID,
+		}, event["subjects"], "%s", event["type"])
+		target := eventMap(t, event, "target")
+		assert.Equal(t, "pending_authorization", target["type"], "%s", event["type"])
+		assert.Equal(t, tsid, target["id"], "%s names the session the issued token carries", event["type"])
+		assert.Equal(t, "false", target["connect"])
+		extra := eventMap(t, eventMap(t, event, "metadata"), "extra")
+		assert.Equal(t, true, extra[coreaudit.MetadataExtraKeyOpenEndpoint])
+	}
+	issued := eventsOfType(events, audit.EventTypeAuthServerTokenIssue)
+	require.Len(t, issued, 1)
+	assert.Equal(t, tsid, eventMap(t, issued[0], "target")["tsid"],
+		"the token event's tsid joins it to the authorization")
 }

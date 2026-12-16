@@ -54,7 +54,8 @@ func (h *Handler) ConnectHandler(w http.ResponseWriter, req *http.Request) {
 
 	identity := h.upstreams[0]
 	// The SessionID is only there because storage rejects an empty one; the
-	// user-keyed wrapper ignores it.
+	// user-keyed wrapper ignores it. It still names this connect start on its
+	// audit event.
 	pending := &storage.PendingAuthorization{
 		UpstreamProviderName: identity.Name,
 		SessionID:            rand.Text(),
@@ -70,6 +71,7 @@ func (h *Handler) ConnectHandler(w http.ResponseWriter, req *http.Request) {
 	setConnectHeaders(w)
 	h.setBrowserBindingCookie(w, leg.state, leg.bindingValue)
 	http.Redirect(w, req, leg.redirectURL, http.StatusSeeOther)
+	h.auditAuthorizationStarted(req, pending)
 }
 
 // connectCallback handles /oauth/callback for a connect record the caller has

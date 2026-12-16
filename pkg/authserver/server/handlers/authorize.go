@@ -155,7 +155,9 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	if !promptConsent {
 		if exempt {
 			pending.ConsentStage = storage.ConsentStageApproved
-			h.beginUpstream(ctx, w, req, errAr, pending)
+			if h.beginUpstream(ctx, w, req, errAr, pending) {
+				h.auditAuthorizationStarted(req, pending)
+			}
 			return
 		}
 		if h.beginIfRemembered(ctx, w, req, errAr, pending, redirectURI, scopes, resource) {
@@ -171,6 +173,7 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	}
 	h.setBrowserBindingCookie(w, handle, binding.value)
 	h.renderConsent(w, handle, pending, ar.GetClient())
+	h.auditAuthorizationStarted(req, pending)
 }
 
 // admitAuthorization runs the last checks before a validated request stores a
@@ -251,7 +254,9 @@ func (h *Handler) beginIfRemembered(ctx context.Context, w http.ResponseWriter, 
 	pending.ExpectedUserID = remembered.UserID
 	pending.ExpectedProviderSubject = remembered.ProviderSubject
 	pending.ConsentSessionDigest = digest
-	h.beginUpstream(ctx, w, req, errAr, pending)
+	if h.beginUpstream(ctx, w, req, errAr, pending) {
+		h.auditAuthorizationStarted(req, pending)
+	}
 	return true
 }
 
@@ -289,22 +294,25 @@ func (h *Handler) consentExempt(
 		ar.GetRedirectURI().String() == redirectURIs[0]
 }
 
-// beginUpstream starts an approved request using fresh per-leg secrets.
+// beginUpstream starts an approved request using fresh per-leg secrets. It
+// reports whether it redirected the browser upstream; when it did not, it has
+// already answered with the error.
 func (h *Handler) beginUpstream(ctx context.Context, w http.ResponseWriter, req *http.Request,
 	ar oauth2.AuthorizeRequester, pending *storage.PendingAuthorization,
-) {
+) bool {
 	provider, ok := h.upstreamByName(pending.UpstreamProviderName)
 	if !ok {
 		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("upstream provider not configured"))
-		return
+		return false
 	}
 	leg, rfcErr, err := h.startUpstreamLeg(ctx, provider, pending)
 	if err != nil {
 		h.provider.WriteAuthorizeError(ctx, w, ar, rfcErr)
-		return
+		return false
 	}
 	h.setBrowserBindingCookie(w, leg.state, leg.bindingValue)
 	http.Redirect(w, req, leg.redirectURL, http.StatusSeeOther)
+	return true
 }
 
 // upstreamLegStart is a stored pending authorization and the browser redirect

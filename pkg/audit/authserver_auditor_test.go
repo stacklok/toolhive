@@ -431,6 +431,7 @@ var authServerRecordedEventTypes = []string{
 	EventTypeAuthServerUpstreamLoginComplete,
 	EventTypeAuthServerAuthCodeIssue,
 	EventTypeAuthServerAuthorizationRequest,
+	EventTypeAuthServerConsentDecide,
 	EventTypeAuthServerClientRegister,
 	EventTypeAuthServerDeviceAuthorizationApprove,
 	EventTypeAuthServerUpstreamTokenRefresh,

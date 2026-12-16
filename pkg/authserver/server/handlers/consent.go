@@ -236,12 +236,15 @@ func (h *Handler) ConsentHandler(w http.ResponseWriter, req *http.Request) {
 	}
 	if values.Get("decision") == "deny" {
 		h.provider.WriteAuthorizeError(req.Context(), w, ar, oauth2.ErrAccessDenied)
+		h.auditConsentDecision(req, pending, false)
 		return
 	}
 	approved := *pending
 	approved.ConsentStage = storage.ConsentStageApproved
 	approved.RememberConsent = h.rememberedStorage != nil && values.Get("remember") == "1"
-	h.beginUpstream(req.Context(), w, req, ar, &approved)
+	if h.beginUpstream(req.Context(), w, req, ar, &approved) {
+		h.auditConsentDecision(req, &approved, true)
+	}
 }
 
 // expectedBrowserOrigin derives the browser's serialized origin solely from the

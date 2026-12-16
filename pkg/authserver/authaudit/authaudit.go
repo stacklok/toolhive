@@ -48,9 +48,15 @@ const (
 	// EventTypeAuthCodeIssue is written when the server issues an
 	// authorization code at the end of a login.
 	EventTypeAuthCodeIssue = "auth_server.auth_code.issue"
-	// EventTypeAuthorizationRequest is written when /oauth/authorize refuses
+	// EventTypeAuthorizationRequest is written when /oauth/authorize or the
+	// connect entry point starts an authorization (outcome success, by the
+	// anonymous actor on an open endpoint), and when /oauth/authorize refuses
 	// a request (outcome denied) or fails to serve it (outcome error).
 	EventTypeAuthorizationRequest = "auth_server.authorization.request"
+	// EventTypeConsentDecide is written when the browser approves (success)
+	// or declines (denied) the consent page of a pending authorization, by
+	// the anonymous actor on an open endpoint.
+	EventTypeConsentDecide = "auth_server.consent.decide"
 	// EventTypeClientRegister is written when /oauth/register registers a
 	// client (success, by the anonymous actor on an open endpoint), refuses a
 	// registration (denied) or fails to serve it (error).

@@ -154,3 +154,55 @@ func TestConnectCallback_Audit(t *testing.T) {
 		})
 	}
 }
+
+// TestConnectHandler_Audit checks that a connect start writes one
+// authorization request success with the connect flag and the provider it
+// connects, by the anonymous actor naming no client, and that a start that
+// ends without storing an authorization writes none.
+func TestConnectHandler_Audit(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name      string
+		query     string
+		wantCode  int
+		wantEvent bool
+	}{
+		{name: "connectable provider", query: "provider=provider-2", wantCode: http.StatusSeeOther, wantEvent: true},
+		{name: "unknown provider", query: "provider=nope", wantCode: http.StatusOK},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h, state, _ := newConnectTestHandler(t, true)
+			log := withTestAuditor(t, h, &audit.Config{})
+
+			rec := serveConnect(h, tt.query)
+			require.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
+			if !tt.wantEvent {
+				assert.Empty(t, log.String())
+				return
+			}
+
+			require.Len(t, state.pendingAuths, 1)
+			var pendingSessionID string
+			for _, pending := range state.pendingAuths {
+				pendingSessionID = pending.SessionID
+			}
+			events := log.events(t)
+			require.Len(t, events, 1, log.String())
+			event := events[0]
+			assert.Equal(t, audit.EventTypeAuthServerAuthorizationRequest, event["type"])
+			assert.Equal(t, audit.OutcomeSuccess, event["outcome"])
+			assert.Equal(t, map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)},
+				eventObject(t, event, "subjects"), "a connect names no client")
+			assert.Equal(t, map[string]any{
+				"type":              "pending_authorization",
+				"id":                pendingSessionID,
+				"upstream_provider": "provider-1",
+				"connect":           "true",
+				"connect_provider":  "provider-2",
+			}, eventObject(t, event, "target"))
+			assert.Equal(t, true, eventExtra(t, event)[coreaudit.MetadataExtraKeyOpenEndpoint])
+		})
+	}
+}

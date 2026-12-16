@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"authelia.com/provider/oauth2"
@@ -36,6 +37,11 @@ const (
 	// targetTypeDeviceRequest is a pending device authorization request. Its
 	// id is deviceRequestID of the device code, never the code itself.
 	targetTypeDeviceRequest = "device_request"
+	// targetTypePendingAuthorization is an authorization /oauth/authorize or
+	// the connect entry point started. Its id is the authorization's session
+	// id, which every later leg keeps and the issued tokens carry as their
+	// tsid claim; it is never a storage key of the pending authorization.
+	targetTypePendingAuthorization = "pending_authorization"
 	// targetTypeClient is an OAuth client /oauth/register registered. Its id
 	// is the issued client_id; a refused registration has none.
 	targetTypeClient = "client"
@@ -45,6 +51,16 @@ const (
 // identifiers and public client metadata only.
 const (
 	auditKeyLeg = "leg"
+	// auditKeyResource is the resource an authorization is bound to.
+	auditKeyResource = "resource"
+	// auditKeyConnect is "true" on an authorization the connect entry point
+	// started, and "false" otherwise.
+	auditKeyConnect = "connect"
+	// auditKeyConnectProvider names the upstream a connect start connects.
+	auditKeyConnectProvider = "connect_provider"
+	// auditKeyRememberConsent is "true" when an approved consent is
+	// remembered for later requests.
+	auditKeyRememberConsent = "remember_consent"
 	// auditKeyClientName, auditKeyGrantTypes and
 	// auditKeyTokenEndpointAuthMethod are RFC 7591 metadata of a registered
 	// client.
@@ -68,7 +84,8 @@ const (
 	reasonExchangeFailed  = "exchange_failed"
 	reasonInvalidUserCode = "invalid_user_code"
 	// reasonAccessDenied is the reason of a device request the user declined,
-	// the OAuth error code the device then receives.
+	// or of a consent the browser declined: the OAuth error code the client
+	// then receives.
 	reasonAccessDenied = "access_denied"
 	// Reasons of a sign-in whose upstream login succeeded but whose ToolHive
 	// user could not be resolved: the user storage refuses to provision the
@@ -164,6 +181,59 @@ func (h *Handler) auditRegistrationRefused(req *http.Request, outcome, reason st
 		Target:  coreaudit.Target{Type: targetTypeClient},
 		Reason:  reason,
 	})
+}
+
+// auditAuthorizationStarted writes the success event for the authorization
+// pending that /oauth/authorize or the connect entry point started: it showed
+// the consent page or redirected the browser upstream. Nothing has verified
+// the user yet, so the actor is anonymous, naming the authorization's client.
+func (h *Handler) auditAuthorizationStarted(req *http.Request, pending *storage.PendingAuthorization) {
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeAuthorizationRequest,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   claimedClientActor(pending.ClientID),
+		Target:  pendingAuthorizationTarget(pending),
+	})
+}
+
+// auditConsentDecision writes the event for the browser's decision on the
+// consent page of pending: outcome success when approved is true, and a
+// refusal with reason access_denied otherwise. The actor is anonymous, naming
+// the authorization's client, since the user signs in only after consent.
+func (h *Handler) auditConsentDecision(req *http.Request, pending *storage.PendingAuthorization, approved bool) {
+	event := authaudit.Event{
+		Type:    authaudit.EventTypeConsentDecide,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   claimedClientActor(pending.ClientID),
+		Target:  pendingAuthorizationTarget(pending),
+	}
+	if !approved {
+		event.Outcome, event.Reason = coreaudit.OutcomeDenied, reasonAccessDenied
+	}
+	h.recordOpenEndpoint(req, event)
+}
+
+// pendingAuthorizationTarget returns the target that names pending by its
+// session id, with its requested scopes, resource and upstream, and whether
+// the connect entry point started it.
+func pendingAuthorizationTarget(pending *storage.PendingAuthorization) coreaudit.Target {
+	extra := map[string]string{auditKeyConnect: strconv.FormatBool(pending.Connect != nil)}
+	if scope := strings.Join(pending.Scopes, " "); scope != "" {
+		extra[tokenAuditKeyScope] = scope
+	}
+	if pending.Resource != "" {
+		extra[auditKeyResource] = pending.Resource
+	}
+	if pending.UpstreamProviderName != "" {
+		extra[authaudit.KeyUpstreamProvider] = pending.UpstreamProviderName
+	}
+	if pending.Connect != nil && pending.Connect.Provider != "" {
+		extra[auditKeyConnectProvider] = pending.Connect.Provider
+	}
+	if pending.RememberConsent {
+		extra[auditKeyRememberConsent] = "true"
+	}
+	return coreaudit.Target{Type: targetTypePendingAuthorization, ID: pending.SessionID, Extra: extra}
 }
 
 // auditUserCreate writes the event for the user userID a login through

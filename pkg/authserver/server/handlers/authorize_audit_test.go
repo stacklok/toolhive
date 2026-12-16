@@ -215,12 +215,95 @@ func TestAuthorizeHandler_Audit_Refusals(t *testing.T) {
 		})
 	}
 
-	t.Run("an accepted request writes no event here", func(t *testing.T) {
-		t.Parallel()
-		handler, _, log := auditedHandlerTestSetup(t)
-		rec := httptest.NewRecorder()
-		handler.AuthorizeHandler(rec, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeParams().Encode(), nil))
-		require.Equal(t, http.StatusOK, rec.Code, "the consent page")
-		assert.Empty(t, log.String())
-	})
+}
+
+// wantPendingAuthorizationTarget is the target of the test handler's
+// authorization named by sessionID, requesting scope (none when empty).
+func wantPendingAuthorizationTarget(sessionID, scope string) map[string]any {
+	target := map[string]any{
+		"type":              "pending_authorization",
+		"id":                sessionID,
+		"resource":          "https://api.example.com",
+		"upstream_provider": "test-upstream",
+		"connect":           "false",
+	}
+	if scope != "" {
+		target["scope"] = scope
+	}
+	return target
+}
+
+// onlyPending returns the one pending authorization in storState.
+func onlyPending(t *testing.T, storState *testStorageState) *storage.PendingAuthorization {
+	t.Helper()
+	require.Len(t, storState.pendingAuths, 1)
+	for _, pending := range storState.pendingAuths {
+		return pending
+	}
+	return nil
+}
+
+// TestAuthorizeHandler_Audit_Success checks that an accepted /oauth/authorize
+// request writes one success by the anonymous actor on an open endpoint,
+// naming the stored authorization by its session id, whether it shows the
+// consent page or, for a consent-exempt client, redirects upstream.
+func TestAuthorizeHandler_Audit_Success(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		// setup returns the handler, its storage and the request query.
+		setup     func(t *testing.T) (*Handler, *testStorageState, url.Values)
+		wantCode  int
+		wantScope string
+	}{
+		{
+			name: "consent page",
+			setup: func(t *testing.T) (*Handler, *testStorageState, url.Values) {
+				t.Helper()
+				h, state, _ := handlerTestSetup(t)
+				return h, state, validAuthorizeParams()
+			},
+			wantCode:  http.StatusOK,
+			wantScope: "openid",
+		},
+		{
+			name: "consent exempt client redirects upstream",
+			setup: func(t *testing.T) (*Handler, *testStorageState, url.Values) {
+				t.Helper()
+				h, state, _, _ := newConsentExemptHandler(t)
+				return h, state, consentExemptAuthorizeParams(testAuthRedirectURI)
+			},
+			wantCode: http.StatusSeeOther,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, storState, params := tt.setup(t)
+			log := withTestAuditor(t, handler, &audit.Config{})
+			req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
+			req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))
+			rec := httptest.NewRecorder()
+			handler.AuthorizeHandler(rec, req)
+			require.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
+
+			pending := onlyPending(t, storState)
+			events := log.events(t)
+			require.Len(t, events, 1, log.String())
+			event := events[0]
+			assert.Equal(t, audit.EventTypeAuthServerAuthorizationRequest, event["type"])
+			assert.Equal(t, audit.OutcomeSuccess, event["outcome"])
+			assert.Equal(t, map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+				coreaudit.SubjectKeyClientID:      testAuthClientID,
+			}, eventObject(t, event, "subjects"))
+			require.NotEmpty(t, pending.SessionID)
+			assert.Equal(t, wantPendingAuthorizationTarget(pending.SessionID, tt.wantScope), eventObject(t, event, "target"))
+			assert.Equal(t, true, eventExtra(t, event)[coreaudit.MetadataExtraKeyOpenEndpoint])
+			for key := range storState.pendingAuths {
+				assert.NotContains(t, log.String(), key, "the event never names a storage key")
+			}
+			audittest.NewChecker().AssertConforms(t, []byte(log.String()))
+		})
+	}
 }

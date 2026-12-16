@@ -222,9 +222,11 @@ func (h *Handler) auditAuthorizeRefusal(req *http.Request, err error) {
 }
 
 // auditDeviceApproval writes the event for the signed-in user's decision on
-// the pending device request with deviceCode: outcome success when approved,
-// and a refusal with reason access_denied when declined. It records
-// deviceRequestID of the code, never the code.
+// the pending device request confirmation records: outcome success when
+// approved is true, and a refusal with reason access_denied otherwise. The
+// actor is confirmation's resolved user, acting through the client its
+// upstream tokens name. The target names the request by deviceRequestID of
+// its device code, never the code.
 func (h *Handler) auditDeviceApproval(
 	req *http.Request, confirmation *storage.PendingDeviceConfirmation, approved bool,
 ) {

@@ -160,8 +160,8 @@ func (r *upstreamTokenRefresher) RefreshAndStore(
 // describing the remembered rejection is returned instead. The memory holds
 // ErrGrantRejected results for which rotatedElsewhere did not return a
 // successor (it also returns nil on a failed re-read, ErrNotFound, or an
-// expired successor), so transient and non-invalid_grant failures are always
-// retried. An entry is keyed on the row, the client registration generation
+// expired successor), so transient failures and other OAuth error codes are
+// always retried. An entry is keyed on the row, the client registration generation
 // read before the IdP call, and a digest of the row's refresh token, access
 // token and access token expiry. It runs inside the singleflight group for
 // rowID, so the check and the add do not race within a process. The row is

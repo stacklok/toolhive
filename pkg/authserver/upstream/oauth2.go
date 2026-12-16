@@ -379,9 +379,11 @@ var ErrCABundleWithInjectedClient = errors.New("caFilePath cannot be combined wi
 
 // ErrGrantRejected is wrapped by a token request error when the upstream
 // authorization server rejected the grant with the OAuth 2.0 invalid_grant
-// error code (RFC 6749 Section 5.2). The classification is
+// error code (RFC 6749 Section 5.2), or with a provider's non-standard code
+// for the same verdict (Slack's invalid_refresh_token, GitHub's
+// bad_refresh_token). The classification is
 // oautherr.IsRejectedRefreshGrant, shared with the client-side token source:
-// invalid_grant on any response except a 5xx or 429, which are treated as
+// one of those codes on any response except a 5xx or 429, which are treated as
 // transient, and a response with no HTTP status is not counted. It applies to
 // both token requests a provider makes: on the authorization code exchange it
 // means the code or PKCE verifier was rejected, and on refresh it means the

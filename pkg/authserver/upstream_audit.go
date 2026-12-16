@@ -24,8 +24,6 @@ const (
 	// targetTypeGrant is an authorization grant. Its id is the OAuth2
 	// provider's request id, which names the grant across its tokens.
 	targetTypeGrant = "grant"
-	// auditKeyUpstreamProvider names the upstream in a target's extra.
-	auditKeyUpstreamProvider = "upstream_provider"
 
 	// reasonInvalidGrant is an upstream refresh the IdP rejected.
 	reasonInvalidGrant = "invalid_grant"
@@ -59,11 +57,11 @@ func (a upstreamAudit) refreshed(ctx context.Context, sessionID string, row *sto
 	event := authaudit.Event{
 		Type:    authaudit.EventTypeUpstreamTokenRefresh,
 		Outcome: coreaudit.OutcomeSuccess,
-		Actor:   a.userActor(row.UserID, row.ClientID),
+		Actor:   authaudit.UserActor(row.UserID, a.issuer, row.ClientID),
 		Target: coreaudit.Target{
 			Type:  targetTypeUpstreamSession,
 			ID:    sessionID,
-			Extra: map[string]string{auditKeyUpstreamProvider: row.ProviderID},
+			Extra: map[string]string{authaudit.KeyUpstreamProvider: row.ProviderID},
 		},
 	}
 	if err != nil {
@@ -96,12 +94,12 @@ func (a upstreamAudit) revoked(ctx context.Context, requester oauth2.AccessReque
 	}
 	var extra map[string]string
 	if provider != "" {
-		extra = map[string]string{auditKeyUpstreamProvider: provider}
+		extra = map[string]string{authaudit.KeyUpstreamProvider: provider}
 	}
 	event := authaudit.Event{
 		Type:    authaudit.EventTypeGrantRevoke,
 		Outcome: coreaudit.OutcomeSuccess,
-		Actor:   a.userActor(userID, clientID),
+		Actor:   authaudit.UserActor(userID, a.issuer, clientID),
 		Target:  coreaudit.Target{Type: targetTypeGrant, ID: requester.GetID(), Extra: extra},
 		Reason:  reasonUpstreamRefreshRejected,
 	}
@@ -112,14 +110,4 @@ func (a upstreamAudit) revoked(ctx context.Context, requester oauth2.AccessReque
 	// keeps on the context.
 	req, _ := ctx.Value(oauth2.RequestContextKey).(*http.Request)
 	a.auditor.Record(ctx, req, event)
-}
-
-// userActor returns the actor of an event about the ToolHive user userID,
-// issued by this server, acting through clientID when it is not empty.
-func (a upstreamAudit) userActor(userID, clientID string) coreaudit.Actor {
-	var opts []coreaudit.ActorOption
-	if clientID != "" {
-		opts = append(opts, coreaudit.WithActorClientID(clientID))
-	}
-	return coreaudit.NewUserActor(userID, a.issuer, opts...)
 }

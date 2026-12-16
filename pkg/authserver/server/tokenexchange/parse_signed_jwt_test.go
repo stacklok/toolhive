@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -33,17 +34,17 @@ func TestParseSignedJWT_HeaderLengthLimit(t *testing.T) {
 	atLimit := compactWithHeaderLength(t, oauthproto.MaxJWSHeaderLength)
 	overLimit := compactWithHeaderLength(t, oauthproto.MaxJWSHeaderLength+4)
 
-	parsed, err := parseSignedJWT(atLimit)
+	parsed, err := server.ParseSignedJWT(atLimit)
 	require.NoError(t, err)
 	require.Len(t, parsed.Headers, 1)
 
-	_, err = parseSignedJWT(overLimit)
+	_, err = server.ParseSignedJWT(overLimit)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "protected header exceeds")
 
 	// Every pre-verification reader in the package goes through the cap.
-	assert.Equal(t, "JWT", assertionType(atLimit))
-	assert.Empty(t, assertionType(overLimit))
+	assert.Equal(t, "JWT", server.AssertionType(atLimit))
+	assert.Empty(t, server.AssertionType(overLimit))
 	_, err = classifyAssertionType(overLimit)
 	require.Error(t, err)
 	_, err = peekIssuer(overLimit)

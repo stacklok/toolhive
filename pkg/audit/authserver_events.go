@@ -58,9 +58,6 @@ var authServerEventTypes = []string{
 
 // Target types of the auth server's events.
 const (
-	// targetTypeAccessToken is the target of a token the server issued. Its
-	// id is the access token's jti claim.
-	targetTypeAccessToken = "access_token"
 	// targetTypeTokenEndpoint is the target of a token request that issued
 	// no token.
 	targetTypeTokenEndpoint = "token_endpoint"

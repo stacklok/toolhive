@@ -234,7 +234,8 @@ func TestAccessTokenID(t *testing.T) {
 			t.Parallel()
 			response := oauth2.NewAccessResponse()
 			response.SetAccessToken(tt.token)
-			assert.Equal(t, tt.want, accessTokenID(context.Background(), response))
+			claims := issuedTokenClaims(context.Background(), response)
+			assert.Equal(t, tt.want, accessTokenID(context.Background(), claims))
 		})
 	}
 }

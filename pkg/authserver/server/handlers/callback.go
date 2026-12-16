@@ -111,7 +111,7 @@ func (h *Handler) loadPendingOrCompleteDeviceLogin(
 		case deviceLoginNotFound:
 			slog.Warn("pending authorization not found", "error", err)
 			http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
-			h.auditUpstreamLoginFailure(req, "", "", "", reasonStateMismatch)
+			h.auditLoginRefusal(req, "", "", reasonStateMismatch)
 			return nil, nil, false
 		}
 	}
@@ -175,7 +175,7 @@ func (h *Handler) consumeBoundPending(
 		// A record still awaiting consent is checked by the consent form, not
 		// by an upstream callback, so only a callback's mismatch is audited.
 		if pending.ConsentStage != storage.ConsentStageAwaiting {
-			h.auditUpstreamLoginFailure(req, "", pending.ClientID, pending.UpstreamProviderName, reasonStateMismatch)
+			h.auditLoginRefusal(req, pending.ClientID, pending.UpstreamProviderName, reasonStateMismatch)
 		}
 		return false
 	}

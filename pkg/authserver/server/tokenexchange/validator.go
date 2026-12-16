@@ -19,16 +19,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
-// allowedSignatureAlgorithms lists the signing algorithms accepted during JWT
-// verification: server.SignedJWTAlgorithms, shared with the parser the token
-// endpoint routes and audits JWT-bearer assertions with.
-var allowedSignatureAlgorithms = server.SignedJWTAlgorithms()
-
-// parseSignedJWT is server.ParseSignedJWT.
-func parseSignedJWT(rawToken string) (*jwt.JSONWebToken, error) {
-	return server.ParseSignedJWT(rawToken)
-}
-
 // ValidatedClaims holds the verified claims extracted from a subject token.
 // All fields are populated from a successfully validated JWT that was issued
 // by this authorization server.
@@ -181,7 +171,7 @@ func NewSelfIssuedTokenValidator(
 //
 // Returns the validated claims on success, or a descriptive error on failure.
 func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) (*ValidatedClaims, error) {
-	parsedToken, err := parseSignedJWT(rawToken)
+	parsedToken, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return nil, fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}
@@ -252,7 +242,7 @@ func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) 
 // is enough to trust the token's claims to refuse it, never to accept it, which
 // is why it is separate from Validate.
 func (v *SelfIssuedTokenValidator) signedByThisServer(rawToken string) (*ValidatedClaims, error) {
-	parsedToken, err := parseSignedJWT(rawToken)
+	parsedToken, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return nil, fmt.Errorf("token is not a valid JWT: %w", err)
 	}

@@ -62,6 +62,27 @@ const (
 	EventTypeGrantRevoke = "auth_server.grant.revoke"
 )
 
+// Target types and target extra keys that events of more than one package of
+// the auth server share. They are part of the event schema docs/middleware.md
+// documents.
+const (
+	// TargetTypeAccessToken is a token the server issued. Its id is the
+	// token's jti claim.
+	TargetTypeAccessToken = "access_token"
+	// KeyUpstreamProvider names the upstream provider in a target's extra.
+	KeyUpstreamProvider = "upstream_provider"
+)
+
+// UserActor returns the actor of an event about the ToolHive user userID,
+// whose tokens issuer issues, acting through clientID when it is not empty.
+func UserActor(userID, issuer, clientID string) coreaudit.Actor {
+	var opts []coreaudit.ActorOption
+	if clientID != "" {
+		opts = append(opts, coreaudit.WithActorClientID(clientID))
+	}
+	return coreaudit.NewUserActor(userID, issuer, opts...)
+}
+
 // Event is one audit event of the auth server, written through
 // Auditor.Record. Every value in it is an identifier, never a token, an
 // authorization code, a device or user code, a PKCE verifier, an assertion or

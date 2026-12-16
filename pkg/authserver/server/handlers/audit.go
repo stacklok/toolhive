@@ -19,10 +19,6 @@ import (
 
 // Target types of the handlers' audit events, besides the token endpoint's.
 const (
-	// targetTypeAccessToken is a token the server issued. Its id is the
-	// token's jti claim. It names the same target pkg/audit's TokenIssued
-	// writes.
-	targetTypeAccessToken = "access_token"
 	// targetTypeUser is the ToolHive user a login created. Its id is the
 	// user id.
 	targetTypeUser = "user"
@@ -44,8 +40,7 @@ const (
 // Keys of the target extra of the handlers' audit events. They hold
 // identifiers only.
 const (
-	auditKeyUpstreamProvider = "upstream_provider"
-	auditKeyLeg              = "leg"
+	auditKeyLeg = "leg"
 )
 
 // Leg kinds of an upstream login: the first leg of a chain signs the user in,
@@ -78,11 +73,7 @@ func (h *Handler) record(req *http.Request, event authaudit.Event) {
 // userActor returns the actor of an event about the ToolHive user userID,
 // issued by this server, acting through clientID when it is not empty.
 func (h *Handler) userActor(userID, clientID string) coreaudit.Actor {
-	var opts []coreaudit.ActorOption
-	if clientID != "" {
-		opts = append(opts, coreaudit.WithActorClientID(clientID))
-	}
-	return coreaudit.NewUserActor(userID, h.config.GetAccessTokenIssuer(), opts...)
+	return authaudit.UserActor(userID, h.config.GetAccessTokenIssuer(), clientID)
 }
 
 // claimedClientActor returns the anonymous actor of a refusal made before the
@@ -106,7 +97,7 @@ func (h *Handler) auditUserCreate(req *http.Request, userID, clientID, provider 
 		Target: coreaudit.Target{
 			Type:  targetTypeUser,
 			ID:    userID,
-			Extra: map[string]string{auditKeyUpstreamProvider: provider},
+			Extra: map[string]string{authaudit.KeyUpstreamProvider: provider},
 		},
 	})
 }
@@ -122,21 +113,26 @@ func (h *Handler) auditUpstreamLogin(req *http.Request, userID, clientID, provid
 	})
 }
 
-// auditUpstreamLoginFailure writes the event of a failed login leg at
-// provider with reason: outcome failure for the user userID when the leg's
-// user is known, otherwise a refusal by the anonymous actor naming clientID.
-// provider is empty when the callback could not be tied to a leg.
-func (h *Handler) auditUpstreamLoginFailure(req *http.Request, userID, clientID, provider, reason string) {
-	if userID == "" {
-		h.record(req, authaudit.Event{
-			Type:    authaudit.EventTypeUpstreamLoginComplete,
-			Outcome: coreaudit.OutcomeDenied,
-			Actor:   claimedClientActor(clientID),
-			Target:  upstreamLoginTarget(provider, ""),
-			Reason:  reason,
-		})
-		return
-	}
+// auditLoginRefusal writes the refusal of a login leg at provider whose user
+// is not known, with reason, by the anonymous actor naming clientID. Either
+// is empty when the callback could not be tied to a pending login, or that
+// login names no client. The target has no leg kind: nothing tells which leg
+// failed.
+func (h *Handler) auditLoginRefusal(req *http.Request, clientID, provider, reason string) {
+	h.record(req, authaudit.Event{
+		Type:    authaudit.EventTypeUpstreamLoginComplete,
+		Outcome: coreaudit.OutcomeDenied,
+		Actor:   claimedClientActor(clientID),
+		Target:  upstreamLoginTarget(provider, ""),
+		Reason:  reason,
+	})
+}
+
+// auditLaterLegFailure writes outcome failure, with reason, for a login leg at
+// provider that the user userID, acting through clientID, started. A user is
+// known only on a later leg of a chain, which carries the user the first leg
+// resolved, so the leg kind is always connect.
+func (h *Handler) auditLaterLegFailure(req *http.Request, userID, clientID, provider, reason string) {
 	h.record(req, authaudit.Event{
 		Type:    authaudit.EventTypeUpstreamLoginComplete,
 		Outcome: coreaudit.OutcomeFailure,
@@ -151,7 +147,7 @@ func (h *Handler) auditUpstreamLoginFailure(req *http.Request, userID, clientID,
 func upstreamLoginTarget(provider, leg string) coreaudit.Target {
 	extra := map[string]string{}
 	if provider != "" {
-		extra[auditKeyUpstreamProvider] = provider
+		extra[authaudit.KeyUpstreamProvider] = provider
 	}
 	if leg != "" {
 		extra[auditKeyLeg] = leg
@@ -160,10 +156,14 @@ func upstreamLoginTarget(provider, leg string) coreaudit.Target {
 }
 
 // auditPendingLoginFailure writes the failure event of the login leg pending
-// records: a user is known only on a later leg, which carries the user the
-// first leg resolved.
+// records: auditLaterLegFailure when pending carries the user an earlier leg
+// resolved, otherwise auditLoginRefusal.
 func (h *Handler) auditPendingLoginFailure(req *http.Request, pending *storage.PendingAuthorization, reason string) {
-	h.auditUpstreamLoginFailure(req, pending.ResolvedUserID, pending.ClientID, pending.UpstreamProviderName, reason)
+	if pending.ResolvedUserID != "" {
+		h.auditLaterLegFailure(req, pending.ResolvedUserID, pending.ClientID, pending.UpstreamProviderName, reason)
+		return
+	}
+	h.auditLoginRefusal(req, pending.ClientID, pending.UpstreamProviderName, reason)
 }
 
 // auditAuthCodeIssue writes the event for the authorization code the server

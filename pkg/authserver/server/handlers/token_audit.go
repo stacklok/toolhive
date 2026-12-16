@@ -144,8 +144,8 @@ func (t *tokenAudit) issued(request oauth2.AccessRequester, response oauth2.Acce
 	if t.eventType == "" {
 		return
 	}
-	jti := accessTokenID(t.req.Context(), response)
 	claims := issuedTokenClaims(t.req.Context(), response)
+	jti := accessTokenID(t.req.Context(), claims)
 	actor := t.issuedActor(request, claims)
 	if t.eventType != authaudit.EventTypeTokenExchange {
 		t.auditor.TokenIssued(t.req, t.eventType, actor, jti, t.details(request))
@@ -155,7 +155,7 @@ func (t *tokenAudit) issued(request oauth2.AccessRequester, response oauth2.Acce
 		Type:    t.eventType,
 		Outcome: coreaudit.OutcomeSuccess,
 		Actor:   actor,
-		Target:  coreaudit.Target{Type: targetTypeAccessToken, ID: jti, Extra: t.details(request)},
+		Target:  coreaudit.Target{Type: authaudit.TargetTypeAccessToken, ID: jti, Extra: t.details(request)},
 	}
 	if act, ok := claims["act"]; ok {
 		event.Delegation = coreaudit.ParseDelegationChain(act, coreaudit.DefaultMaxDelegationDepth)
@@ -172,11 +172,11 @@ func (t *tokenAudit) issuedActor(request oauth2.AccessRequester, claims jwt.MapC
 	switch t.grantType {
 	case oauthproto.GrantTypeJWTBearer, oauthproto.GrantTypeTokenExchange:
 		if sub, _ := claims["sub"].(string); sub != "" {
-			var opts []coreaudit.ActorOption
-			if client := request.GetClient(); client != nil && client.GetID() != "" {
-				opts = append(opts, coreaudit.WithActorClientID(client.GetID()))
+			clientID := ""
+			if client := request.GetClient(); client != nil {
+				clientID = client.GetID()
 			}
-			return coreaudit.NewUserActor(sub, t.issuer, opts...)
+			return authaudit.UserActor(sub, t.issuer, clientID)
 		}
 	}
 	return t.actor(request)
@@ -331,15 +331,13 @@ func claimedClientID(req *http.Request) string {
 	return ""
 }
 
-// accessTokenID returns the jti claim of the access token response carries.
-// Every access token the server issues is a JWT (the provider's JWT
-// strategy), which gives each one a fresh jti while signing, so the jti is read from the
-// token rather than stored anywhere. The server just signed the token, so its
-// payload is decoded without verifying the signature, with golang-jwt rather
-// than the provider's token/jwt or jose packages. When it cannot be read, the event is
-// still written, without a target id.
-func accessTokenID(ctx context.Context, response oauth2.AccessResponder) string {
-	jti, _ := issuedTokenClaims(ctx, response)["jti"].(string)
+// accessTokenID returns the jti claim of claims, the issued access token's
+// claims issuedTokenClaims read. Every access token the server issues is a JWT
+// (the provider's JWT strategy), which gives each one a fresh jti while
+// signing, so the jti is read from the token rather than stored anywhere.
+// When it cannot be read, the event is still written, without a target id.
+func accessTokenID(ctx context.Context, claims jwt.MapClaims) string {
+	jti, _ := claims["jti"].(string)
 	if jti == "" {
 		slog.DebugContext(ctx, "issued access token has no jti for its audit event")
 	}
@@ -347,7 +345,9 @@ func accessTokenID(ctx context.Context, response oauth2.AccessResponder) string 
 }
 
 // issuedTokenClaims returns the claims of the access token response carries,
-// decoded as accessTokenID describes, or nil when they cannot be read.
+// or nil when they cannot be read. The server just signed the token, so its
+// payload is decoded without verifying the signature, with golang-jwt rather
+// than the provider's token/jwt or jose packages.
 func issuedTokenClaims(ctx context.Context, response oauth2.AccessResponder) jwt.MapClaims {
 	claims := jwt.MapClaims{}
 	if _, _, err := jwt.NewParser().ParseUnverified(response.GetAccessToken(), claims); err != nil {

@@ -199,7 +199,7 @@ func (h *Handler) tryCompleteDeviceLogin(
 	}
 	if bindErr := h.verifyBrowserBinding(req, internalState, devicePending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr, "flow", "device", "upstream_provider", devicePending.UpstreamProviderName)
-		h.auditUpstreamLoginFailure(req, "", "", devicePending.UpstreamProviderName, reasonStateMismatch)
+		h.auditLoginRefusal(req, "", devicePending.UpstreamProviderName, reasonStateMismatch)
 		return deviceLoginRejected
 	}
 	h.completeDeviceLogin(ctx, w, req, devicePending, code)
@@ -237,10 +237,10 @@ func (h *Handler) tryDenyDeviceLoginOnUpstreamError(
 	}
 	if bindErr := h.verifyBrowserBinding(req, internalState, devicePending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr, "flow", "device", "upstream_provider", devicePending.UpstreamProviderName)
-		h.auditUpstreamLoginFailure(req, "", "", devicePending.UpstreamProviderName, reasonStateMismatch)
+		h.auditLoginRefusal(req, "", devicePending.UpstreamProviderName, reasonStateMismatch)
 		return true
 	}
-	h.auditUpstreamLoginFailure(req, "", "", devicePending.UpstreamProviderName, reasonUpstreamError)
+	h.auditLoginRefusal(req, "", devicePending.UpstreamProviderName, reasonUpstreamError)
 	if err := h.deviceStorage.MarkDeviceRequestDenied(ctx, devicePending.DeviceCode); err != nil {
 		slog.Warn("device verification: failed to mark device request denied after upstream error", "error", err)
 	}
@@ -293,7 +293,7 @@ func (h *Handler) completeDeviceLogin(
 	if err != nil {
 		slog.Error("device verification: failed to exchange code or resolve identity", "error", err)
 		renderError(w, http.StatusInternalServerError, "Sign-in failed. Please try again.")
-		h.auditUpstreamLoginFailure(req, "", device.ClientID, pending.UpstreamProviderName, reasonExchangeFailed)
+		h.auditLoginRefusal(req, device.ClientID, pending.UpstreamProviderName, reasonExchangeFailed)
 		return
 	}
 

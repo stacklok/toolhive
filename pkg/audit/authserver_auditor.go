@@ -145,7 +145,7 @@ func (a *AuthServerAuditor) TokenIssued(
 		Type:    eventType,
 		Outcome: OutcomeSuccess,
 		Actor:   actor,
-		Target:  coreaudit.Target{Type: targetTypeAccessToken, ID: tokenID, Extra: details},
+		Target:  coreaudit.Target{Type: authaudit.TargetTypeAccessToken, ID: tokenID, Extra: details},
 	})
 }
 

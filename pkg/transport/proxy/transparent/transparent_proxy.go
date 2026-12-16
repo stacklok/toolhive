@@ -1159,37 +1159,10 @@ func (r *backendRecovery) reinitializeAndReplay(req *http.Request, origBody []by
 	}
 	initCtx := httptrace.WithClientTrace(req.Context(), trace)
 
-	// Build a fresh initialize request to the ClusterIP (no Mcp-Session-Id —
-	// the backend assigns a new session ID in the response).
-	parsedTarget, err := url.Parse(r.targetURI)
+	initReq, err := r.buildInitRequest(initCtx, req, sess, initBody)
 	if err != nil {
 		return nil, nil
 	}
-	initURL := *req.URL
-	if initURI, ok := sess.GetMetadataValue(sessionMetadataInitURI); ok && initURI != "" {
-		if parsedInit, parseErr := url.ParseRequestURI(initURI); parseErr == nil {
-			initURL = *parsedInit
-		}
-	}
-	initURL.Scheme = parsedTarget.Scheme
-	initURL.Host = parsedTarget.Host
-	rewriteSessionQuery(&initURL, "")
-
-	initReq, err := http.NewRequestWithContext(initCtx, http.MethodPost, initURL.String(), bytes.NewReader([]byte(initBody)))
-	if err != nil {
-		return nil, nil
-	}
-	// Replay only the allowlisted headers saved from the original initialize
-	// request plus the current request's Authorization header (which belongs to
-	// the same authenticated owner and may carry a refreshed token). Arbitrary
-	// headers from the triggering request are not forwarded.
-	if rawHdrs, ok := sess.GetMetadataValue(sessionMetadataInitHeaders); ok && rawHdrs != "" {
-		applyInitHeaders(initReq.Header, rawHdrs)
-	}
-	if authz := req.Header.Get("Authorization"); authz != "" {
-		initReq.Header.Set("Authorization", authz)
-	}
-	initReq.Header.Set("Content-Type", "application/json")
 
 	initResp, err := r.forward(initReq)
 	if err != nil {
@@ -1214,14 +1187,7 @@ func (r *backendRecovery) reinitializeAndReplay(req *http.Request, origBody []by
 	backendInternalSID := normalizeSessionID(newBackendSID)
 	reservedBackend := backendInternalSID != internalSID
 	if reservedBackend {
-		backendSession := session.NewProxySession(backendInternalSID)
-		if ep, ok := sess.GetMetadataValue(sessionMetadataEndpointPath); ok && ep != "" {
-			backendSession.SetMetadata(sessionMetadataEndpointPath, ep)
-		}
-		if sp, ok := sess.GetMetadataValue(sessionMetadataStreamPath); ok && sp != "" {
-			backendSession.SetMetadata(sessionMetadataStreamPath, sp)
-		}
-		if err := sessionbinding.AddOwnedSession(req.Context(), r.sessions, backendSession); err != nil {
+		if err := r.reserveBackendSession(req.Context(), sess, backendInternalSID); err != nil {
 			return ownershipErrorResponse(req, nil, err), nil
 		}
 	}
@@ -1239,6 +1205,63 @@ func (r *backendRecovery) reinitializeAndReplay(req *http.Request, origBody []by
 	}
 
 	return r.replay(req, origBody, newBackendSID, newPodURL)
+}
+
+// buildInitRequest constructs a fresh initialize request to the ClusterIP using
+// the original initialize URI and allowlisted headers stored on sess.
+func (r *backendRecovery) buildInitRequest(
+	ctx context.Context,
+	req *http.Request,
+	sess session.Session,
+	initBody string,
+) (*http.Request, error) {
+	parsedTarget, err := url.Parse(r.targetURI)
+	if err != nil {
+		return nil, err
+	}
+	initURL := *req.URL
+	if initURI, ok := sess.GetMetadataValue(sessionMetadataInitURI); ok && initURI != "" {
+		if parsedInit, parseErr := url.ParseRequestURI(initURI); parseErr == nil {
+			initURL = *parsedInit
+		}
+	}
+	initURL.Scheme = parsedTarget.Scheme
+	initURL.Host = parsedTarget.Host
+	rewriteSessionQuery(&initURL, "")
+
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, initURL.String(), bytes.NewReader([]byte(initBody)))
+	if err != nil {
+		return nil, err
+	}
+	// Replay only the allowlisted headers saved from the original initialize
+	// request plus the current request's Authorization header (which belongs to
+	// the same authenticated owner and may carry a refreshed token). Arbitrary
+	// headers from the triggering request are not forwarded.
+	if rawHdrs, ok := sess.GetMetadataValue(sessionMetadataInitHeaders); ok && rawHdrs != "" {
+		applyInitHeaders(initReq.Header, rawHdrs)
+	}
+	if authz := req.Header.Get("Authorization"); authz != "" {
+		initReq.Header.Set("Authorization", authz)
+	}
+	initReq.Header.Set("Content-Type", "application/json")
+	return initReq, nil
+}
+
+// reserveBackendSession reserves backendInternalSID for the current caller and
+// copies endpoint/stream path bindings from sess.
+func (r *backendRecovery) reserveBackendSession(
+	ctx context.Context,
+	sess session.Session,
+	backendInternalSID string,
+) error {
+	backendSession := session.NewProxySession(backendInternalSID)
+	if ep, ok := sess.GetMetadataValue(sessionMetadataEndpointPath); ok && ep != "" {
+		backendSession.SetMetadata(sessionMetadataEndpointPath, ep)
+	}
+	if sp, ok := sess.GetMetadataValue(sessionMetadataStreamPath); ok && sp != "" {
+		backendSession.SetMetadata(sessionMetadataStreamPath, sp)
+	}
+	return sessionbinding.AddOwnedSession(ctx, r.sessions, backendSession)
 }
 
 func (r *backendRecovery) failedRecoveryResponse(

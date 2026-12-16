@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/actor"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
@@ -92,7 +92,7 @@ type IDJAGHandler struct {
 
 	// audienceStrategy matches a requested resource against a client's
 	// registered audiences.
-	audienceStrategy fosite.AudienceStrategyProvider
+	audienceStrategy oauth2.AudienceStrategyProvider
 
 	// governedResources is the set of resources this server issues tokens for
 	// (allowed_audiences). Every value of an ID-JAG resource claim must be in
@@ -198,29 +198,43 @@ func newIDJAGIssuanceHandler(
 // CanHandleTokenEndpointRequest claims only recognized ID-JAG assertions —
 // the exact complement of JWTBearerHandler's matcher, so for any given
 // jwt-bearer request at most one of the two handlers is responsible.
-func (*IDJAGHandler) CanHandleTokenEndpointRequest(_ context.Context, requester fosite.AccessRequester) bool {
+func (*IDJAGHandler) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeJWTBearer) &&
 		assertionType(requester.GetRequestForm().Get("assertion")) == oauthproto.JWTTypeIDJAG
 }
 
 // CanSkipClientAuth permits skipping client authentication only for a request
-// that carries no client credentials at all. fosite then gives the handler its
+// that carries no client credentials at all. The provider then gives the handler its
 // placeholder client with an empty ID, and HandleTokenEndpointRequest refuses
-// it with invalid_client, instead of fosite's invalid_request. A request that
+// it with invalid_client, instead of the provider's invalid_request. A request that
 // carries any credentials, or a client_id alone, is authenticated or
-// identified by fosite first, and a failure is returned to the client. Public
+// identified by the provider first, and a failure is returned to the client. Public
 // clients are refused by HandleTokenEndpointRequest (draft §4.4), so a
 // client_id alone never redeems an ID-JAG.
-func (*IDJAGHandler) CanSkipClientAuth(ctx context.Context, requester fosite.AccessRequester) bool {
+func (*IDJAGHandler) CanSkipClientAuth(ctx context.Context, requester oauth2.AccessRequester) bool {
 	return !mayCarryClientCredentials(ctx, requester.GetRequestForm())
 }
+
+// GrantTypesSupported returns the grant types supported by this handler.
+func (*IDJAGHandler) GrantTypesSupported(_ context.Context) []string {
+	return []string{oauthproto.GrantTypeJWTBearer}
+}
+
+// CodeChallengeMethodsSupported returns nil because this handler does not use PKCE.
+func (*IDJAGHandler) CodeChallengeMethodsSupported(_ context.Context) []string { return nil }
+
+// IDTokenSigningAlgValuesSupported returns nil because this handler does not issue ID tokens.
+func (*IDJAGHandler) IDTokenSigningAlgValuesSupported(_ context.Context) []string { return nil }
+
+// RFC8693TokenTypesSupported returns nil because this handler does not issue RFC 8693 tokens.
+func (*IDJAGHandler) RFC8693TokenTypesSupported(_ context.Context) []string { return nil }
 
 // HandleTokenEndpointRequest validates the ID-JAG assertion, its client
 // binding, and per-issuer policy, then prepares a bounded access-token
 // session. A resolve issuer's subject is resolved to a local user.
-func (h *IDJAGHandler) HandleTokenEndpointRequest(ctx context.Context, requester fosite.AccessRequester) error {
+func (h *IDJAGHandler) HandleTokenEndpointRequest(ctx context.Context, requester oauth2.AccessRequester) error {
 	if !h.CanHandleTokenEndpointRequest(ctx, requester) {
-		return errorsx.WithStack(fosite.ErrUnknownRequest)
+		return errorsx.WithStack(oauth2.ErrUnknownRequest)
 	}
 	// First, so a caller that did not authenticate learns nothing about the
 	// assertion: no validation and no consumption. Only the unverified JOSE
@@ -269,7 +283,7 @@ func (h *IDJAGHandler) HandleTokenEndpointRequest(ctx context.Context, requester
 // names the authenticated client. With confidential dynamic client
 // registration any client can register itself and resend the parameter, so
 // the line is at Warn the first time per (client, reason) and at Debug after.
-func (h *IDJAGHandler) checkRequestClient(ctx context.Context, requester fosite.AccessRequester) error {
+func (h *IDJAGHandler) checkRequestClient(ctx context.Context, requester oauth2.AccessRequester) error {
 	if err := checkClientAuthenticated(requester.GetClient()); err != nil {
 		return err
 	}
@@ -287,7 +301,7 @@ func (h *IDJAGHandler) checkRequestClient(ctx context.Context, requester fosite.
 // the resolved user, and before consumption, so a refusal leaves the ID-JAG
 // unconsumed.
 func (h *IDJAGHandler) completeRedemption(
-	ctx context.Context, requester fosite.AccessRequester, claims *ValidatedClaims,
+	ctx context.Context, requester oauth2.AccessRequester, claims *ValidatedClaims,
 	policy *JWTBearerGrantPolicy, resource string,
 ) error {
 	clientID := requester.GetClient().GetID()
@@ -304,10 +318,10 @@ func (h *IDJAGHandler) completeRedemption(
 // PopulateTokenEndpointResponse issues only an access token, through the
 // redeemer it shares with the plain handler.
 func (h *IDJAGHandler) PopulateTokenEndpointResponse(
-	ctx context.Context, requester fosite.AccessRequester, responder fosite.AccessResponder,
+	ctx context.Context, requester oauth2.AccessRequester, responder oauth2.AccessResponder,
 ) error {
 	if !h.CanHandleTokenEndpointRequest(ctx, requester) {
-		return errorsx.WithStack(fosite.ErrUnknownRequest)
+		return errorsx.WithStack(oauth2.ErrUnknownRequest)
 	}
 	return h.redeemer.populate(ctx, requester, responder)
 }
@@ -317,7 +331,7 @@ func (h *IDJAGHandler) PopulateTokenEndpointResponse(
 // returns the resource the token is for. The subject binding check is for
 // namespaced issuers; a resolve issuer has no bindings.
 func (h *IDJAGHandler) checkIDJAGPolicy(
-	requester fosite.AccessRequester, claims *ValidatedClaims, policy *JWTBearerGrantPolicy,
+	requester oauth2.AccessRequester, claims *ValidatedClaims, policy *JWTBearerGrantPolicy,
 ) (string, error) {
 	if err := checkAssertionMaxAge(claims, policy); err != nil {
 		return "", err
@@ -345,11 +359,11 @@ func (h *IDJAGHandler) checkIDJAGPolicy(
 // resource claim. Draft -06 section 4.4.1 requires access_denied here, and the
 // description does not echo the resource.
 func (h *IDJAGHandler) checkClientAudience(
-	ctx context.Context, requester fosite.AccessRequester, resource string,
+	ctx context.Context, requester oauth2.AccessRequester, resource string,
 ) error {
 	err := server.ValidateIDJAGClientAudience(resource, requester.GetClient(), h.audienceStrategy.GetAudienceStrategy(ctx))
 	if errors.Is(err, server.ErrInvalidTarget) {
-		return errorsx.WithStack(redemptionRefusal(fosite.ErrAccessDenied.ErrorField, reasonResourceDenied, ""))
+		return errorsx.WithStack(redemptionRefusal(oauth2.ErrAccessDenied.ErrorField, reasonResourceDenied, ""))
 	}
 	return err
 }
@@ -417,7 +431,7 @@ func (h *IDJAGHandler) logDraftDepartures(
 	// it is left out of the defaults, and accepted_audiences must not overlap
 	// allowed_audiences. No IdP could fix the finding, and the startup warning
 	// in newIDJAGIssuanceHandler already reports the configuration.
-	asIssuer := h.profile.issuer.GetAccessTokenIssuer(ctx)
+	asIssuer := h.profile.issuer.GetIssuer(ctx)
 	if asIssuer != "" && !h.profile.issuerIsResource && !slices.Contains(claims.Audience, asIssuer) {
 		found = append(found, departureAudienceNotIssuer)
 	}
@@ -455,23 +469,23 @@ func audienceHint(policy *JWTBearerGrantPolicy, asIssuer string) string {
 
 // checkClientGrant refuses an explicit-grant client whose registered grant types
 // do not include jwt-bearer.
-func (h *IDJAGHandler) checkClientGrant(requester fosite.AccessRequester) error {
+func (h *IDJAGHandler) checkClientGrant(requester oauth2.AccessRequester) error {
 	client := requester.GetClient()
 	if _, explicit := h.explicitGrantClients[client.GetID()]; !explicit {
 		return nil
 	}
 	if !slices.Contains(client.GetGrantTypes(), oauthproto.GrantTypeJWTBearer) {
-		return errorsx.WithStack(fosite.ErrUnauthorizedClient.WithHint("The client is not registered for the jwt-bearer grant."))
+		return errorsx.WithStack(oauth2.ErrUnauthorizedClient.WithHint("The client is not registered for the jwt-bearer grant."))
 	}
 	return nil
 }
 
-// checkClientAuthenticated refuses a nil client, the ID-less placeholder fosite
-// uses when a request carried no credentials, and a public client, which fosite
-// only identifies by client_id. Draft §4.4 requires client authentication or a
-// sender-constrained ID-JAG, and sender-constrained ID-JAGs are refused until
-// proof of possession (DPoP or mTLS) can be verified.
-func checkClientAuthenticated(client fosite.Client) error {
+// checkClientAuthenticated refuses a nil client, the ID-less placeholder the
+// provider uses when a request carried no credentials, and a public client,
+// which the provider only identifies by client_id. Draft §4.4 requires client
+// authentication or a sender-constrained ID-JAG, and sender-constrained ID-JAGs
+// are refused until proof of possession (DPoP or mTLS) can be verified.
+func checkClientAuthenticated(client oauth2.Client) error {
 	if client == nil || client.GetID() == "" || client.IsPublic() {
 		return clientAuthRequired()
 	}
@@ -480,12 +494,12 @@ func checkClientAuthenticated(client fosite.Client) error {
 
 // checkClientBinding enforces the draft's §4.4.1 client_id continuity: the
 // assertion's client_id claim (minted by the IdP from its resource
-// connection) must name the client fosite resolved for this request. Both
+// connection) must name the client the provider resolved for this request. Both
 // sides are required to be non-empty first so the check can never
 // degenerate into an empty-equals-empty pass. HandleTokenEndpointRequest
 // already refuses an unauthenticated client; repeating checkClientAuthenticated
 // here keeps the binding safe on its own and returns the same refusal.
-func (*IDJAGHandler) checkClientBinding(requester fosite.AccessRequester, claims *ValidatedClaims) error {
+func (*IDJAGHandler) checkClientBinding(requester oauth2.AccessRequester, claims *ValidatedClaims) error {
 	if claims.ClientID == "" {
 		return invalidAssertion("The ID-JAG assertion must carry a 'client_id' claim.")
 	}
@@ -555,7 +569,7 @@ func checkClientAccessTokenLifespans(lifespans map[string]time.Duration) error {
 	return nil
 }
 
-var _ fosite.TokenEndpointHandler = (*IDJAGHandler)(nil)
+var _ oauth2.TokenEndpointHandler = (*IDJAGHandler)(nil)
 
 // enabledPolicy returns the issuer's policy for this grant, refusing an issuer
 // that is not enabled for it. Unlike the plain grant, it does not refuse an

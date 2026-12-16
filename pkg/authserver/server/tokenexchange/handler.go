@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
@@ -27,8 +27,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
-// Compile-time check that Handler implements fosite.TokenEndpointHandler.
-var _ fosite.TokenEndpointHandler = (*Handler)(nil)
+// Compile-time check that Handler implements oauth2.TokenEndpointHandler.
+var _ oauth2.TokenEndpointHandler = (*Handler)(nil)
 
 // maxDelegationDepth bounds how many nested "act" entries a subject token's
 // delegation chain may carry. Without a cap, a client could repeatedly
@@ -69,7 +69,7 @@ const anyDelegateClient = "*"
 // token effort. Single-use applies only to requests for a refresh token (see
 // RefreshTokenHandler).
 type Handler struct {
-	*oauth2.HandleHelper
+	*hoauth2.HandleHelper
 	validator          SubjectTokenValidator // for subject tokens (multi-issuer)
 	selfValidator      SubjectTokenValidator // for actor tokens (self-issued only)
 	issuer             string
@@ -149,34 +149,48 @@ type formParams struct {
 
 // tokenExchangeConfig defines the configuration interface needed by the handler.
 type tokenExchangeConfig interface {
-	fosite.ScopeStrategyProvider
-	fosite.AudienceStrategyProvider
-	fosite.AccessTokenLifespanProvider
+	oauth2.ScopeStrategyProvider
+	oauth2.AudienceStrategyProvider
+	oauth2.AccessTokenLifespanProvider
 }
 
 // CanHandleTokenEndpointRequest returns true if the request's grant_type is
 // the RFC 8693 token exchange grant type and the request does not involve a
 // refresh-token type. RefreshTokenHandler claims the opposite, through the same
 // isRefreshTokenExchange predicate, so the two never both handle a request.
-func (*Handler) CanHandleTokenEndpointRequest(_ context.Context, requester fosite.AccessRequester) bool {
+func (*Handler) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeTokenExchange) &&
 		!isRefreshTokenExchange(requester.GetRequestForm())
 }
 
 // CanSkipClientAuth always returns false: RFC 8693 token exchange requires
 // client authentication, and other handlers decide their own requirements.
-func (*Handler) CanSkipClientAuth(_ context.Context, _ fosite.AccessRequester) bool {
+func (*Handler) CanSkipClientAuth(_ context.Context, _ oauth2.AccessRequester) bool {
 	return false
 }
+
+// GrantTypesSupported returns the grant types supported by this handler.
+func (*Handler) GrantTypesSupported(_ context.Context) []string {
+	return []string{oauthproto.GrantTypeTokenExchange}
+}
+
+// CodeChallengeMethodsSupported returns nil because this handler does not use PKCE.
+func (*Handler) CodeChallengeMethodsSupported(_ context.Context) []string { return nil }
+
+// IDTokenSigningAlgValuesSupported returns nil because this handler does not issue ID tokens.
+func (*Handler) IDTokenSigningAlgValuesSupported(_ context.Context) []string { return nil }
+
+// RFC8693TokenTypesSupported returns nil because this handler does not advertise RFC 8693 provider token types.
+func (*Handler) RFC8693TokenTypesSupported(_ context.Context) []string { return nil }
 
 // HandleTokenEndpointRequest validates the token exchange request parameters,
 // verifies the subject token, and constructs a delegated session with the act claim.
 //
 // The delegated token's lifetime is the minimum of the subject token's remaining
 // lifetime and the configured delegation lifespan.
-func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosite.AccessRequester) error {
+func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester oauth2.AccessRequester) error {
 	if !h.CanHandleTokenEndpointRequest(ctx, requester) {
-		return errorsx.WithStack(fosite.ErrUnknownRequest)
+		return errorsx.WithStack(oauth2.ErrUnknownRequest)
 	}
 
 	client := requester.GetClient()
@@ -184,7 +198,7 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 	// The client MUST be confidential — only authenticated confidential clients
 	// may act on behalf of a user.
 	if client.IsPublic() {
-		return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+		return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 			"The OAuth 2.0 Client is marked as public and is thus not allowed to use authorization grant 'token-exchange'."))
 	}
 
@@ -192,7 +206,7 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 	// subject-token validation work. PopulateTokenEndpointResponse repeats
 	// this check as defense-in-depth.
 	if !client.GetGrantTypes().Has(oauthproto.GrantTypeTokenExchange) {
-		return errorsx.WithStack(fosite.ErrUnauthorizedClient.WithHint(
+		return errorsx.WithStack(oauth2.ErrUnauthorizedClient.WithHint(
 			"The OAuth 2.0 Client is not allowed to use authorization grant 'token-exchange'."))
 	}
 
@@ -236,7 +250,7 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 		// This is a documented deviation: RFC 6749 §5.2's invalid_grant covers
 		// "was issued to another client", §2.2.2 permits other error codes for
 		// other failures, and both Keycloak and Hydra follow this same split.
-		return errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The subject token is invalid or could not be verified."))
 	}
 
@@ -269,10 +283,10 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 	// remaining lifetime and the configured delegation lifespan.
 	lifetime, err := h.computeLifetime(validatedClaims.Expiry)
 	if err != nil {
-		return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+		return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 			"The subject token has expired."))
 	}
-	delegatedSession.SetExpiresAt(fosite.AccessToken, time.Now().UTC().Add(lifetime))
+	delegatedSession.SetExpiresAt(oauth2.AccessToken, time.Now().UTC().Add(lifetime))
 
 	requester.SetSession(delegatedSession)
 
@@ -286,7 +300,7 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 // token's no-upstream-session marker; every other exchange gets the act claim
 // from buildActClaim and no marker.
 func (h *Handler) newDelegatedSession(
-	client fosite.Client, validatedClaims *ValidatedClaims, actorSub string,
+	client oauth2.Client, validatedClaims *ValidatedClaims, actorSub string,
 ) (*session.Session, error) {
 	// Build the delegated session with the user's identity and the
 	// authenticated client's identity. The third argument becomes the
@@ -347,10 +361,10 @@ func refuseTerminalToken(r restrictions, label, actorID, delegatedHint, detailsH
 	switch {
 	case r.DelegatedAccess:
 		slog.Warn(label+" token refused", "reason", reasonDelegatedAccessToken, "actor", actorID)
-		return errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(delegatedHint))
+		return errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(delegatedHint))
 	case r.AuthorizationDetails:
 		slog.Warn(label+" token refused", "reason", reasonAuthorizationDetailsToken, "actor", actorID)
-		return errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(detailsHint))
+		return errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(detailsHint))
 	}
 	return nil
 }
@@ -359,7 +373,7 @@ func refuseTerminalToken(r restrictions, label, actorID, delegatedHint, detailsH
 // this client or request cannot use. Both token-exchange handlers return it, so
 // a client sees one text whichever of them refuses.
 func unsupportedTokenType(param, value string) error {
-	return fosite.ErrInvalidRequest.WithHintf(
+	return oauth2.ErrInvalidRequest.WithHintf(
 		"The '%s' value %q is not supported for this client. The access token type %q is always supported.",
 		param, value, oauthproto.TokenTypeAccessToken)
 }
@@ -369,20 +383,20 @@ func unsupportedTokenType(param, value string) error {
 // registry is configured and details were granted, it also echoes the granted
 // details as the RFC 9396 authorization_details response member.
 func (h *Handler) PopulateTokenEndpointResponse(
-	ctx context.Context, requester fosite.AccessRequester, responder fosite.AccessResponder,
+	ctx context.Context, requester oauth2.AccessRequester, responder oauth2.AccessResponder,
 ) error {
 	if !h.CanHandleTokenEndpointRequest(ctx, requester) {
-		return errorsx.WithStack(fosite.ErrUnknownRequest)
+		return errorsx.WithStack(oauth2.ErrUnknownRequest)
 	}
 
 	if !requester.GetClient().GetGrantTypes().Has(oauthproto.GrantTypeTokenExchange) {
-		return errorsx.WithStack(fosite.ErrUnauthorizedClient.WithHint(
+		return errorsx.WithStack(oauth2.ErrUnauthorizedClient.WithHint(
 			"The OAuth 2.0 Client is not allowed to use authorization grant 'token-exchange'."))
 	}
 
 	if err := issueBoundedAccessToken(ctx, h.HandleHelper, h.config.GetAccessTokenLifespan(ctx), requester, responder,
 		func() error {
-			return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint("The delegated token's bound lifetime has already elapsed."))
+			return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint("The delegated token's bound lifetime has already elapsed."))
 		}); err != nil {
 		return err
 	}
@@ -417,13 +431,13 @@ func (h *Handler) PopulateTokenEndpointResponse(
 // one.
 func issueBoundedAccessToken(
 	ctx context.Context,
-	helper *oauth2.HandleHelper,
+	helper *hoauth2.HandleHelper,
 	lifespan time.Duration,
-	requester fosite.AccessRequester,
-	responder fosite.AccessResponder,
+	requester oauth2.AccessRequester,
+	responder oauth2.AccessResponder,
 	elapsed func() error,
 ) error {
-	if sessionExpiry := requester.GetSession().GetExpiresAt(fosite.AccessToken); !sessionExpiry.IsZero() {
+	if sessionExpiry := requester.GetSession().GetExpiresAt(oauth2.AccessToken); !sessionExpiry.IsZero() {
 		remaining := time.Until(sessionExpiry)
 		if remaining <= 0 {
 			return elapsed()
@@ -438,7 +452,7 @@ func issueBoundedAccessToken(
 
 // verifiedSPIFFEID returns the verified SPIFFE ID of an authenticated SPIFFE
 // client, and "" for every other client.
-func verifiedSPIFFEID(client fosite.Client) string {
+func verifiedSPIFFEID(client oauth2.Client) string {
 	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
 		return spiffeClient.SPIFFEID().String()
 	}
@@ -451,8 +465,8 @@ func verifiedSPIFFEID(client fosite.Client) string {
 // check.
 func (h *Handler) authorizeDelegation(
 	ctx context.Context,
-	requester fosite.AccessRequester,
-	client fosite.Client,
+	requester oauth2.AccessRequester,
+	client oauth2.Client,
 	params *formParams,
 	validatedClaims *ValidatedClaims,
 	actorSub string,
@@ -512,7 +526,7 @@ func (h *Handler) authorizeDelegation(
 // stored client an embedder wrote around them (an unmarked row
 // ClientAdmissionStorage still serves) must not be able to act as a workload.
 func (h *Handler) resolveActorIdentity(
-	ctx context.Context, params *formParams, client fosite.Client,
+	ctx context.Context, params *formParams, client oauth2.Client,
 ) (string, error) {
 	spiffeClient, isSPIFFE := client.(*registration.AuthenticatedSPIFFEClient)
 
@@ -524,7 +538,7 @@ func (h *Handler) resolveActorIdentity(
 	} else if spiffeauth.HasSPIFFEPrefix(callerID) {
 		slog.Warn("Token exchange refused: client ID is in the reserved SPIFFE ID namespace",
 			"client_id", client.GetID())
-		return "", errorsx.WithStack(fosite.ErrUnauthorizedClient.WithHint(
+		return "", errorsx.WithStack(oauth2.ErrUnauthorizedClient.WithHint(
 			"The client's ID is reserved for SPIFFE IDs, so it cannot act in a token exchange."))
 	}
 
@@ -536,7 +550,7 @@ func (h *Handler) resolveActorIdentity(
 	actorClaims, err := h.selfValidator.Validate(ctx, params.actorToken)
 	if err != nil {
 		slog.Debug("Actor token validation failed", "error", fmt.Errorf("actor token: %w", err))
-		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return "", errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The actor token is invalid or could not be verified."))
 	}
 	// A terminal token is refused as an actor token too. This runs before any
@@ -548,19 +562,19 @@ func (h *Handler) resolveActorIdentity(
 	// Client-ID binding: actor_token's client_id claim MUST match the
 	// authenticated client ID. This prevents replay attacks where a leaked
 	// actor token is presented by a different client. The client ID is
-	// always verified by fosite's client authentication before reaching here.
+	// always verified by the provider's client authentication before reaching here.
 	// RFC 8693 §2.2.2 requires invalid_request when an actor token is
 	// unacceptable based on policy.
 	if actorClaims.ClientID != client.GetID() {
 		slog.Warn("Token exchange refused: actor token client_id does not match the caller",
 			"client_id", client.GetID())
-		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return "", errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The actor token's client_id claim does not match the authenticated client identity."))
 	}
 	if actorClaims.Subject != callerID {
 		slog.Warn("Token exchange refused: actor token subject does not match the caller identity",
 			"client_id", client.GetID())
-		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(mismatchHint))
+		return "", errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(mismatchHint))
 	}
 	return callerID, nil
 }
@@ -570,13 +584,13 @@ func (h *Handler) resolveActorIdentity(
 func validateFormParams(form url.Values) (*formParams, error) {
 	subjectToken := form.Get("subject_token")
 	if subjectToken == "" {
-		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'subject_token' parameter is required for token exchange."))
 	}
 
 	subjectTokenType := form.Get("subject_token_type")
 	if subjectTokenType == "" {
-		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'subject_token_type' parameter is required for token exchange."))
 	}
 
@@ -591,7 +605,7 @@ func validateFormParams(form url.Values) (*formParams, error) {
 	case oauthproto.TokenTypeAccessToken, oauthproto.TokenTypeJWT:
 		// Valid subject token types.
 	default:
-		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHintf(
+		return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHintf(
 			"The 'subject_token_type' value %q is not supported. Use %q or %q.",
 			subjectTokenType, oauthproto.TokenTypeAccessToken, oauthproto.TokenTypeJWT))
 	}
@@ -601,13 +615,13 @@ func validateFormParams(form url.Values) (*formParams, error) {
 
 	// actor_token_type without actor_token is invalid.
 	if actorTokenType != "" && actorToken == "" {
-		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'actor_token_type' parameter requires 'actor_token' to be present."))
 	}
 
 	// actor_token requires actor_token_type.
 	if actorToken != "" && actorTokenType == "" {
-		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'actor_token_type' parameter is required when 'actor_token' is present."))
 	}
 
@@ -619,7 +633,7 @@ func validateFormParams(form url.Values) (*formParams, error) {
 		case oauthproto.TokenTypeAccessToken, oauthproto.TokenTypeJWT:
 			// Valid actor token types.
 		default:
-			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHintf(
+			return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHintf(
 				"The 'actor_token_type' value %q is not supported. Use %q or %q.",
 				actorTokenType, oauthproto.TokenTypeAccessToken, oauthproto.TokenTypeJWT))
 		}
@@ -658,7 +672,7 @@ func delegatedSubject(validatedClaims *ValidatedClaims) string {
 
 // logExchangeValidated records a validated exchange at debug level. A SPIFFE
 // client's log line also names how it authenticated.
-func logExchangeValidated(client fosite.Client, validatedClaims *ValidatedClaims, actorSub string, lifetime time.Duration) {
+func logExchangeValidated(client oauth2.Client, validatedClaims *ValidatedClaims, actorSub string, lifetime time.Duration) {
 	attrs := []any{
 		"subject", validatedClaims.Subject,
 		"actor", actorSub,
@@ -744,7 +758,7 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 		if chain.Malformed {
 			// MalformedReason is a closed, value-free enum; it is surfaced to the
 			// client and MUST stay that way — never interpolate claim contents here.
-			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHintf(
+			return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHintf(
 				"The subject token's delegation chain is malformed (%s).", chain.MalformedReason))
 		}
 		// len(Chain) is the prior chain's depth: the parser appends exactly one
@@ -753,7 +767,7 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 		// on top — one for the acting client, two when an external issuer is
 		// also nested — so the resulting chain never exceeds the cap.
 		if len(chain.Chain)+newLevels > maxDelegationDepth {
-			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 				"The subject token's delegation chain is too deep."))
 		}
 		// Rebuild the nested act from the parsed chain rather than nesting
@@ -774,18 +788,18 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 		// displacing it.
 		normalizedAct, err := chainToAct(chain.Chain)
 		if err != nil {
-			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 				"The subject token's delegation chain contains an empty actor."))
 		}
 		nestUnder["act"] = normalizedAct
 	}
 	encodedAct, err := json.Marshal(act)
 	if err != nil {
-		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The subject token's delegation chain cannot be serialized."))
 	}
 	if len(encodedAct) > maxActClaimSize {
-		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The subject token's delegation chain is too large."))
 	}
 
@@ -804,7 +818,7 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 // no-upstream-session marker set to true. Without the marker the token could be
 // a user login token, and omitting the hop would let any client turn it into a
 // token indistinguishable from a login token. Every other exchange gets a hop.
-func isSelfExchange(validatedClaims *ValidatedClaims, client fosite.Client, actorID string) bool {
+func isSelfExchange(validatedClaims *ValidatedClaims, client oauth2.Client, actorID string) bool {
 	spiffeID := verifiedSPIFFEID(client)
 	// actorID != spiffeID cannot happen today (resolveActorIdentity always
 	// returns a SPIFFE client's own ID); it stays as a backstop.
@@ -893,7 +907,7 @@ func checkSourcePolicy(validatedClaims *ValidatedClaims, clientID string, policy
 	if sourceClientAllowed(validatedClaims, clientID, policy) {
 		return nil
 	}
-	return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+	return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 		"The subject token was not issued to this client or to one of its allowed source clients."))
 }
 
@@ -907,7 +921,7 @@ func checkSubjectTokenAudience(validatedClaims *ValidatedClaims, policy Configur
 	if carriesAnyAudience(validatedClaims, policy.SubjectTokenAudiences) {
 		return nil
 	}
-	return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+	return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 		"The subject token was not issued for one of this client's accepted audiences."))
 }
 
@@ -1033,13 +1047,13 @@ func checkDelegationConsent(
 		// consent then covers every workload of that client, and the issued
 		// token still names only the exchanging workload.
 		if validatedClaims.MayAct.Sub != actorSub && (spiffeID == "" || validatedClaims.MayAct.Sub != clientID) {
-			return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+			return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 				"The subject token does not authorize this client to act on behalf of the subject."))
 		}
 		// AllowedDelegateClients binds to the authenticated ToolHive client
 		// (clientID), not the acting party — see the doc comment above.
 		if validatedClaims.ExternalIssuer != "" && !delegateClientAllowed(validatedClaims.AllowedDelegateClients, clientID) {
-			return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+			return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 				"This client is not authorized to exchange subject tokens from the external actor's issuer."))
 		}
 	case validatedClaims.ExternalActorAuthorized:
@@ -1059,21 +1073,21 @@ func checkDelegationConsent(
 		// this ToolHive client", independent of which of the client's
 		// workloads makes the request.
 		if !delegateClientAllowed(validatedClaims.AllowedDelegateClients, clientID) {
-			return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+			return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 				"This client is not authorized to exchange subject tokens from the external actor's issuer."))
 		}
 	case validatedClaims.ClientID != "" && validatedClaims.ClientID != clientID && !selfIssuedDelegate:
-		return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+		return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 			"The subject token was issued to a different client."))
 	case validatedClaims.ClientID == "":
-		return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+		return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 			"The subject token carries no verifiable client binding: it has neither a 'may_act' claim nor a 'client_id' claim."))
 	// The same hint also covers a token that names no workload, for example one
 	// whose act.sub is the client ID or whose act is malformed. Every token
 	// ToolHive issues with this client ID names a workload, so such a token
 	// cannot be this caller's.
 	case isAnotherWorkloadsToken(validatedClaims, clientID, spiffeID):
-		return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+		return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 			"The subject token was issued to a different workload of this client."))
 	}
 	return nil
@@ -1109,7 +1123,7 @@ func isAnotherWorkloadsToken(validatedClaims *ValidatedClaims, clientID, spiffeI
 // escalating privileges beyond what the user authorized. A subject token
 // without a scope claim grants no scopes.
 func (h *Handler) grantScopes(
-	ctx context.Context, requester fosite.AccessRequester, client fosite.Client, validatedClaims *ValidatedClaims,
+	ctx context.Context, requester oauth2.AccessRequester, client oauth2.Client, validatedClaims *ValidatedClaims,
 ) error {
 	subjectScopes := strings.Fields(validatedClaims.Scopes)
 	subjectScopeSet := make(map[string]bool, len(subjectScopes))
@@ -1119,11 +1133,11 @@ func (h *Handler) grantScopes(
 
 	for _, scope := range requester.GetRequestedScopes() {
 		if !h.config.GetScopeStrategy(ctx)(client.GetScopes(), scope) {
-			return errorsx.WithStack(fosite.ErrInvalidScope.WithHintf(
+			return errorsx.WithStack(oauth2.ErrInvalidScope.WithHintf(
 				"The OAuth 2.0 Client is not allowed to request scope '%s'.", scope))
 		}
 		if !subjectScopeSet[scope] {
-			return errorsx.WithStack(fosite.ErrInvalidScope.WithHintf(
+			return errorsx.WithStack(oauth2.ErrInvalidScope.WithHintf(
 				"The scope '%s' was not granted by the subject token.", scope))
 		}
 		requester.GrantScope(scope)
@@ -1146,12 +1160,12 @@ func (h *Handler) grantScopes(
 // could exchange a user token minted for A into a token for B, an escalation
 // the user never consented to.
 func (h *Handler) grantAndBoundAudiences(
-	ctx context.Context, requester fosite.AccessRequester, client fosite.Client, validatedClaims *ValidatedClaims,
+	ctx context.Context, requester oauth2.AccessRequester, client oauth2.Client, validatedClaims *ValidatedClaims,
 ) error {
 	if scoped, ok := client.(server.ResourceScopedClient); ok {
 		if err := server.GrantSingleResource(requester, scoped.Resources(), h.allowedAudiences); err != nil {
 			slog.Debug("SPIFFE token exchange rejected",
-				"client_id", client.GetID(), "reason", fosite.ErrorToRFC6749Error(err).HintField)
+				"client_id", client.GetID(), "reason", oauth2.ErrorToRFC6749Error(err).HintField)
 			return errorsx.WithStack(err)
 		}
 		return ensureAudienceSubsetOfSubject(requester.GetGrantedAudience(), validatedClaims.Audience)
@@ -1172,13 +1186,15 @@ func (h *Handler) grantAndBoundAudiences(
 // client and grants it. A refused audience is reported as invalid_target, as a
 // refused "resource" is (RFC 8693 §2.2.2); an audience that is not a parseable
 // URI is a malformed request and keeps the strategy's invalid_request.
-func (h *Handler) grantAudiences(ctx context.Context, requester fosite.AccessRequester, client fosite.Client) error {
+func (h *Handler) grantAudiences(ctx context.Context, requester oauth2.AccessRequester, client oauth2.Client) error {
 	match := h.config.GetAudienceStrategy(ctx)
 	requested := requester.GetRequestedAudience()
 	if err := match(client.GetAudience(), requested); err != nil {
 		for _, aud := range requested {
 			if _, parseErr := url.Parse(aud); parseErr != nil {
-				return errorsx.WithStack(err)
+				return errorsx.WithStack(
+					oauth2.ErrInvalidRequest.WithHintf("Requested audience %q is not a valid URI.", aud).WithWrap(parseErr),
+				)
 			}
 		}
 		refused := strings.Join(requested, " ")
@@ -1204,7 +1220,7 @@ func (h *Handler) grantAudiences(ctx context.Context, requester fosite.AccessReq
 // Per RFC 8707 §2, a request MAY carry multiple resource parameters; this
 // handler deliberately narrows that to at most one, since a delegated MCP
 // token is expected to target a single resource.
-func (h *Handler) grantResourceAudience(ctx context.Context, requester fosite.AccessRequester, client fosite.Client) error {
+func (h *Handler) grantResourceAudience(ctx context.Context, requester oauth2.AccessRequester, client oauth2.Client) error {
 	resources := requester.GetRequestForm()["resource"]
 	if len(resources) > 1 {
 		return errorsx.WithStack(server.ErrInvalidTarget.WithHint(
@@ -1240,17 +1256,17 @@ func (h *Handler) grantResourceAudience(ctx context.Context, requester fosite.Ac
 // default audience is checked against the client's registered audiences
 // like any explicitly requested audience, so a client is never granted an
 // audience it wasn't registered for.
-func (h *Handler) grantDefaultAudience(ctx context.Context, requester fosite.AccessRequester, client fosite.Client) error {
+func (h *Handler) grantDefaultAudience(ctx context.Context, requester oauth2.AccessRequester, client oauth2.Client) error {
 	if len(requester.GetGrantedAudience()) > 0 {
 		return nil
 	}
 	if len(h.allowedAudiences) != 1 {
-		return errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"An explicit 'resource' or 'audience' parameter is required because no unambiguous default audience is configured."))
 	}
 	defaultAudience := h.allowedAudiences[0]
 	if err := h.config.GetAudienceStrategy(ctx)(client.GetAudience(), []string{defaultAudience}); err != nil {
-		return errorsx.WithStack(fosite.ErrInvalidRequest.WithHintf(
+		return errorsx.WithStack(oauth2.ErrInvalidRequest.WithHintf(
 			"The client is not permitted to request a token for the default audience %q; "+
 				"an explicit 'resource' or 'audience' parameter is required.", defaultAudience))
 	}

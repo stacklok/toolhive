@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -29,24 +29,24 @@ const (
 // and counts the calls that follow. Error writing goes through the embedded
 // real provider.
 type seamProvider struct {
-	fosite.OAuth2Provider
-	request  *fosite.AccessRequest
-	response fosite.AccessResponder
+	oauth2.Provider
+	request  *oauth2.AccessRequest
+	response oauth2.AccessResponder
 
 	responses int
 	written   int
 }
 
-func (p *seamProvider) NewAccessRequest(context.Context, *http.Request, fosite.Session) (fosite.AccessRequester, error) {
+func (p *seamProvider) NewAccessRequest(context.Context, *http.Request, oauth2.Session) (oauth2.AccessRequester, error) {
 	return p.request, nil
 }
 
-func (p *seamProvider) NewAccessResponse(context.Context, fosite.AccessRequester) (fosite.AccessResponder, error) {
+func (p *seamProvider) NewAccessResponse(context.Context, oauth2.AccessRequester) (oauth2.AccessResponder, error) {
 	p.responses++
 	return p.response, nil
 }
 
-func (p *seamProvider) WriteAccessResponse(_ context.Context, w http.ResponseWriter, _ fosite.AccessRequester, _ fosite.AccessResponder) {
+func (p *seamProvider) WriteAccessResponse(_ context.Context, w http.ResponseWriter, _ oauth2.AccessRequester, _ oauth2.AccessResponder) {
 	p.written++
 	w.WriteHeader(http.StatusOK)
 }
@@ -61,7 +61,7 @@ type seamCase struct {
 	issuedType    string
 }
 
-func (c seamCase) request() *fosite.AccessRequest {
+func (c seamCase) request() *oauth2.AccessRequest {
 	form := url.Values{}
 	if c.requestedType != "" {
 		form.Set("requested_token_type", c.requestedType)
@@ -69,11 +69,11 @@ func (c seamCase) request() *fosite.AccessRequest {
 	if c.resource != "" {
 		form.Set("resource", c.resource)
 	}
-	req := fosite.NewAccessRequest(nil)
-	req.GrantTypes = fosite.Arguments{c.grantType}
+	req := oauth2.NewAccessRequest(nil)
+	req.GrantTypes = oauth2.Arguments{c.grantType}
 	req.Form = form
 	if c.clientID != "" {
-		req.Client = &fosite.DefaultClient{ID: c.clientID}
+		req.Client = &oauth2.DefaultClient{ID: c.clientID}
 	}
 	for _, aud := range c.granted {
 		req.GrantAudience(aud)
@@ -86,11 +86,11 @@ func (c seamCase) run(t *testing.T) (*seamProvider, *httptest.ResponseRecorder) 
 	t.Helper()
 
 	handler, _, _ := handlerTestSetup(t)
-	response := fosite.NewAccessResponse()
+	response := oauth2.NewAccessResponse()
 	if c.issuedType != "" {
 		response.SetExtra("issued_token_type", c.issuedType)
 	}
-	provider := &seamProvider{OAuth2Provider: handler.provider, request: c.request(), response: response}
+	provider := &seamProvider{Provider: handler.provider, request: c.request(), response: response}
 	handler.provider = provider
 
 	req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(""))

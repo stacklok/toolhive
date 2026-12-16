@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -50,14 +50,14 @@ type deviceAuthorizationResponse struct {
 	Interval                int    `json:"interval,omitempty"`
 }
 
-// clientAuthenticator is satisfied by *fosite.Fosite (the concrete type
-// behind every fosite.OAuth2Provider this codebase constructs). It is
+// clientAuthenticator is satisfied by *oauth2.Fosite (the concrete type
+// behind every oauth2.Provider this codebase constructs). It is
 // asserted out of h.provider rather than added to a wider interface because
-// fosite.OAuth2Provider itself does not expose AuthenticateClient -- it is
+// oauth2.Provider itself does not expose AuthenticateClient -- it is
 // only called internally by NewAccessRequest, the revocation handler, and
 // the PAR handler.
 type clientAuthenticator interface {
-	AuthenticateClient(ctx context.Context, r *http.Request, form url.Values) (fosite.Client, error)
+	AuthenticateClient(ctx context.Context, r *http.Request, form url.Values) (oauth2.Client, string, error)
 }
 
 // DeviceAuthorizationHandler handles POST /oauth/device_authorization
@@ -108,13 +108,13 @@ func (h *Handler) DeviceAuthorizationHandler(w http.ResponseWriter, req *http.Re
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to authenticate client")
 		return
 	}
-	client, err := authenticator.AuthenticateClient(ctx, req, req.PostForm)
+	client, _, err := authenticator.AuthenticateClient(ctx, req, req.PostForm)
 	if err != nil {
 		if errors.Is(err, storage.ErrCIMDRateLimited) {
 			writeCIMDRateLimitedOAuth(w)
 			return
 		}
-		rfcErr := fosite.ErrorToRFC6749Error(err)
+		rfcErr := oauth2.ErrorToRFC6749Error(err)
 		slog.Debug("device authorization: client authentication failed", "client_id", clientID, "error", err)
 		writeOAuthError(w, rfcErr.CodeField, rfcErr.ErrorField, rfcErr.GetDescription())
 		return

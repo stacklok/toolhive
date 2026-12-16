@@ -55,15 +55,15 @@
 //	}
 //	authServerConfig, err := server.NewAuthorizationServerConfig(params)
 //
-// For creating OAuth clients, build a fosite client and store it with
+// For creating OAuth clients, build an oauth2.Client and store it with
 // Storage.RegisterClient. Clients written this way carry no marker, so client
-// admission serves them. The exception is a confidential *fosite.DefaultClient
-// whose grant types are exactly token-exchange (on Redis, also such an OIDC
+// admission serves them. The exception is a confidential *oauth2.DefaultClient
+// whose grant types are exactly token-exchange (on Redis, also such a JAR/OIDC
 // client with no token endpoint auth method, which reads back as a
 // DefaultClient): it matches the legacy delegate shape and is hidden unless its
 // ID is a configured delegate client.
 //
-//	client := &fosite.DefaultClient{
+//	client := &oauth2.DefaultClient{
 //	    ID:            "my-client",
 //	    RedirectURIs:  []string{"http://127.0.0.1:8080/callback"},
 //	    ResponseTypes: []string{"code"},

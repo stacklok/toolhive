@@ -11,8 +11,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -117,7 +117,7 @@ type upstreamRefreshGuard struct {
 	tokens       storage.UpstreamTokenStorage
 	refresher    storage.UpstreamTokenRefresher
 	providers    map[string]struct{}
-	revoker      oauth2.TokenRevocationStorage
+	revoker      hoauth2.TokenRevocationStorage
 	recheckDelay time.Duration
 	checkTimeout time.Duration
 	// userKeyed is set only when storage is the user-keyed layer; the guard
@@ -127,7 +127,7 @@ type upstreamRefreshGuard struct {
 	userKeyed *userKeyedCheck
 }
 
-var _ fosite.TokenEndpointHandler = (*upstreamRefreshGuard)(nil)
+var _ oauth2.TokenEndpointHandler = (*upstreamRefreshGuard)(nil)
 
 // newUpstreamRefreshGuard returns the guard for the given storage, the
 // server's shared refresher and the names of the configured upstreams.
@@ -155,24 +155,36 @@ func newUpstreamRefreshGuard(
 }
 
 // CanSkipClientAuth always returns false. refreshGrantValidators never calls
-// it; it is part of fosite.TokenEndpointHandler.
-func (*upstreamRefreshGuard) CanSkipClientAuth(context.Context, fosite.AccessRequester) bool {
+// it; it is part of oauth2.TokenEndpointHandler.
+func (*upstreamRefreshGuard) CanSkipClientAuth(context.Context, oauth2.AccessRequester) bool {
 	return false
 }
 
 // CanHandleTokenEndpointRequest reports whether the request is a refresh_token
 // grant.
-func (*upstreamRefreshGuard) CanHandleTokenEndpointRequest(_ context.Context, requester fosite.AccessRequester) bool {
+func (*upstreamRefreshGuard) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return isRefreshTokenGrant(requester)
 }
+
+// GrantTypesSupported returns nil because this handler only augments the refresh_token grant.
+func (*upstreamRefreshGuard) GrantTypesSupported(context.Context) []string { return nil }
+
+// CodeChallengeMethodsSupported returns nil because this handler does not enforce PKCE.
+func (*upstreamRefreshGuard) CodeChallengeMethodsSupported(context.Context) []string { return nil }
+
+// IDTokenSigningAlgValuesSupported returns nil because this handler does not issue ID tokens.
+func (*upstreamRefreshGuard) IDTokenSigningAlgValuesSupported(context.Context) []string { return nil }
+
+// RFC8693TokenTypesSupported returns nil because this handler does not issue RFC 8693 tokens.
+func (*upstreamRefreshGuard) RFC8693TokenTypesSupported(context.Context) []string { return nil }
 
 // HandleTokenEndpointRequest refuses the grant with invalid_grant when the
 // session's upstream credential is definitively dead, revoking the refresh
 // token when the refusal is final. A session without a tsid (a session-less
 // grant) is not checked.
-func (g *upstreamRefreshGuard) HandleTokenEndpointRequest(ctx context.Context, requester fosite.AccessRequester) error {
+func (g *upstreamRefreshGuard) HandleTokenEndpointRequest(ctx context.Context, requester oauth2.AccessRequester) error {
 	if !g.CanHandleTokenEndpointRequest(ctx, requester) {
-		return fosite.ErrUnknownRequest
+		return oauth2.ErrUnknownRequest
 	}
 	sess, ok := requester.GetSession().(session.UpstreamSession)
 	if !ok || sess.GetIDPSessionID() == "" {
@@ -203,17 +215,17 @@ func (g *upstreamRefreshGuard) HandleTokenEndpointRequest(ctx context.Context, r
 	)
 	// Log tsid at DEBUG only; it is credential-adjacent.
 	slog.DebugContext(ctx, "refused refresh grant for token session", "tsid", tsid)
-	return fosite.ErrInvalidGrant.WithHint(
+	return oauth2.ErrInvalidGrant.WithHint(
 		"The upstream identity provider session is no longer valid. Re-authorization is required.")
 }
 
 // PopulateTokenEndpointResponse contributes nothing; the guard only refuses.
 // refreshGrantValidators never calls it; it is part of
-// fosite.TokenEndpointHandler.
+// oauth2.TokenEndpointHandler.
 func (*upstreamRefreshGuard) PopulateTokenEndpointResponse(
-	context.Context, fosite.AccessRequester, fosite.AccessResponder,
+	context.Context, oauth2.AccessRequester, oauth2.AccessResponder,
 ) error {
-	return fosite.ErrUnknownRequest
+	return oauth2.ErrUnknownRequest
 }
 
 // refusal is why the guard refuses a grant.

@@ -34,6 +34,9 @@ const (
 	// KeyTypePKCE is the key type for PKCE requests.
 	KeyTypePKCE = "pkce"
 
+	// KeyTypePKCEChallenge is the key type for PKCE code_challenge replay markers (RFC 9700 §2.1.1).
+	KeyTypePKCEChallenge = "pkce:challenge"
+
 	// KeyTypeClient is the key type for OAuth clients.
 	KeyTypeClient = "client"
 

@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -25,7 +25,7 @@ func requireRefusal(t *testing.T, err error, wantCode, wantDescription string) {
 func requireRefusalStatus(t *testing.T, err error, wantStatus int, wantCode, wantDescription string) {
 	t.Helper()
 	require.Error(t, err)
-	var rfcErr *fosite.RFC6749Error
+	var rfcErr *oauth2.RFC6749Error
 	require.True(t, errors.As(err, &rfcErr), "expected fosite RFC6749Error, got %v", err)
 	assert.Equal(t, wantCode, rfcErr.ErrorField)
 	assert.Equal(t, wantStatus, rfcErr.CodeField)

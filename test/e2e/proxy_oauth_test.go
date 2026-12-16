@@ -59,7 +59,7 @@ var _ = Describe("Proxy OAuth Authentication E2E", Label("proxy", "oauth", "e2e"
 		// port 0 rather than a preselected port to close the find-then-bind
 		// TOCTOU window.
 
-		// Start mock OIDC server using Ory Fosite
+		// Start mock OIDC server using authelia/oauth2-provider
 		By("Starting mock OIDC server")
 		specReport := CurrentSpecReport()
 		if strings.Contains(specReport.FullText(), "Proxy OAuth Authentication E2E") {

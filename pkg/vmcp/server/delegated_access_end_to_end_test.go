@@ -20,12 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/oauth2-proxy/mockoidc"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -510,7 +510,7 @@ func newTestAuthServer(
 	t *testing.T, cfg *authserver.RunConfig, audience string, stor storage.Storage, opts ...runner.EmbeddedAuthServerOption,
 ) *runner.EmbeddedAuthServer {
 	t.Helper()
-	require.NoError(t, stor.RegisterClient(t.Context(), &fosite.DefaultClient{
+	require.NoError(t, stor.RegisterClient(t.Context(), &oauth2.DefaultClient{
 		ID: chainSourceApp, Public: true, RedirectURIs: []string{chainRedirect}, ResponseTypes: []string{"code"},
 		GrantTypes: []string{oauthproto.GrantTypeAuthorizationCode},
 		Scopes:     []string{"openid", "profile", "offline_access"}, Audience: []string{audience},

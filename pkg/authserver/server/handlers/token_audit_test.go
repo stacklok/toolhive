@@ -6,8 +6,6 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -19,14 +17,16 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/compose"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/compose"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/audit/audittest"
 	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 )
@@ -187,7 +187,7 @@ func TestTokenHandler_NoAuditor_WritesNothing(t *testing.T) {
 	rec := postToken(handler, refreshForm(tokens.RefreshToken))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
-	// Without an auditor the handler leaves fosite to generate the jti while
+	// Without an auditor the handler leaves the provider to generate the jti while
 	// signing, and stores sessions without one.
 	assert.NotEmpty(t, accessTokenClaims(t, tokens.AccessToken)["jti"])
 	for _, stored := range storState.refreshSessions {
@@ -218,7 +218,7 @@ func TestAccessTokenID(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			response := fosite.NewAccessResponse()
+			response := oauth2.NewAccessResponse()
 			response.SetAccessToken(tt.token)
 			assert.Equal(t, tt.want, accessTokenID(context.Background(), response))
 		})
@@ -295,24 +295,18 @@ func TestTokenHandler_Audit_OtherGrantsSilent(t *testing.T) {
 		})
 	}
 
-	t.Run("a client_credentials token keeps a fosite-generated jti", func(t *testing.T) {
+	t.Run("a client_credentials token keeps a provider-generated jti", func(t *testing.T) {
 		t.Parallel()
 		_, oauth2Config, stor, storState := baseTestSetup(t)
-		rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		jwtStrategy, err := server.NewSigner(oauth2Config.SigningKey).AccessTokenStrategy(oauth2Config.Config, false)
 		require.NoError(t, err)
-		jwtStrategy := compose.NewOAuth2JWTStrategy(
-			func(context.Context) (any, error) { return rsaKey, nil },
-			compose.NewOAuth2HMACStrategy(oauth2Config.Config),
-			oauth2Config.Config,
-		)
 		provider := compose.Compose(oauth2Config.Config, stor,
 			&compose.CommonStrategy{CoreStrategy: jwtStrategy}, compose.OAuth2ClientCredentialsGrantFactory)
-		ctx := context.Background()
 		const clientID, clientSecret = "machine-client", "machine-secret"
-		hashed, err := oauth2Config.GetSecretsHasher(ctx).Hash(ctx, []byte(clientSecret))
+		hashed, err := oauth2.NewBCryptClientSecretPlain(clientSecret, bcrypt.MinCost)
 		require.NoError(t, err)
-		storState.clients[clientID] = &fosite.DefaultClient{
-			ID: clientID, Secret: hashed, GrantTypes: []string{"client_credentials"},
+		storState.clients[clientID] = &oauth2.DefaultClient{
+			ID: clientID, ClientSecret: hashed, GrantTypes: []string{"client_credentials"},
 			Scopes: []string{"read"}, Audience: []string{auditTestResource},
 		}
 		handler, err := NewHandler(provider, oauth2Config, stor, nil)
@@ -329,7 +323,7 @@ func TestTokenHandler_Audit_OtherGrantsSilent(t *testing.T) {
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		var tokens tokenResponse
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &tokens))
-		assert.NotEmpty(t, accessTokenClaims(t, tokens.AccessToken)["jti"], "fosite generates the jti")
+		assert.NotEmpty(t, accessTokenClaims(t, tokens.AccessToken)["jti"], "the provider generates the jti")
 		assert.Empty(t, log.String(), "this code path writes no event for client_credentials")
 	})
 }
@@ -411,7 +405,7 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			},
 		},
 		{
-			// fosite trims and drops empty parts of the grant_type value, so a
+			// The provider trims and drops empty parts of the grant_type value, so a
 			// padded value is served as refresh_token and must be audited.
 			name: "padded grant type",
 			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
@@ -446,16 +440,16 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			},
 		},
 		{
-			// fosite refuses a Basic user name it cannot decode, and the
-			// event names the raw user name.
+			// The provider refuses a Basic user name it cannot decode, and
+			// the event names the raw user name.
 			name: "HTTP Basic user name that does not decode",
 			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
 				return postToken(h, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"x"}},
 					withBasicAuth("bad%zzclient"))
 			},
 			wantType:   audit.EventTypeAuthServerTokenRefresh,
-			wantReason: "invalid_request",
-			wantStatus: http.StatusBadRequest,
+			wantReason: "invalid_client",
+			wantStatus: http.StatusUnauthorized,
 			wantSubjects: func(*testing.T, *testStorageState) map[string]any {
 				return map[string]any{
 					coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
@@ -464,8 +458,9 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			},
 		},
 		{
-			// With a client assertion fosite ignores the Basic header, so the
-			// event names the form's client_id, the only id it may have read.
+			// With a client assertion the event still names the form's
+			// client_id, the id the provider reads first; the id inside the
+			// assertion is not read.
 			name: "client assertion with HTTP Basic credentials",
 			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
 				return postToken(h, url.Values{
@@ -485,8 +480,9 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			},
 		},
 		{
-			// fosite authenticates the Basic client and ignores the form's
-			// client_id, so the event names the Basic client too.
+			// The provider reads the form's client_id first and refuses a
+			// request whose Basic user name differs, so the event names the
+			// form's client_id.
 			name: "HTTP Basic credentials and a form client_id",
 			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
 				return postToken(h, url.Values{
@@ -499,7 +495,7 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			wantSubjects: func(*testing.T, *testStorageState) map[string]any {
 				return map[string]any{
 					coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
-					coreaudit.SubjectKeyClientID:      "basic-client",
+					coreaudit.SubjectKeyClientID:      "form-client",
 				}
 			},
 		},
@@ -532,25 +528,25 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 }
 
 // TestTokenAudit_AnonymousActor pins which client an anonymous event names:
-// the one fosite authenticated when the access request has one, else the
+// the one the provider authenticated when the access request has one, else the
 // one the request claims.
 func TestTokenAudit_AnonymousActor(t *testing.T) {
 	t.Parallel()
-	withClient := func(id string) fosite.AccessRequester {
-		request := fosite.NewAccessRequest(session.New("", "", "", session.UserClaims{}))
+	withClient := func(id string) oauth2.AccessRequester {
+		request := oauth2.NewAccessRequest(session.New("", "", "", session.UserClaims{}))
 		if id != "" {
-			request.Client = &fosite.DefaultClient{ID: id}
+			request.Client = &oauth2.DefaultClient{ID: id}
 		}
 		return request
 	}
 	tests := []struct {
 		name    string
-		request fosite.AccessRequester
+		request oauth2.AccessRequester
 		want    string
 	}{
 		{name: "no access request", want: "claimed-client"},
 		{name: "access request without a client", request: withClient(""), want: "claimed-client"},
-		{name: "client fosite authenticated", request: withClient("authenticated-client"), want: "authenticated-client"},
+		{name: "client the provider authenticated", request: withClient("authenticated-client"), want: "authenticated-client"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -570,7 +566,7 @@ func TestTokenAudit_AnonymousActor(t *testing.T) {
 func TestTokenHandler_Audit_CIMDRateLimited(t *testing.T) {
 	t.Parallel()
 	handler, _, log := auditedHandlerTestSetup(t,
-		withGetClientErrorAfterCalls(0, fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)))
+		withGetClientErrorAfterCalls(0, oauth2.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)))
 
 	rec := postToken(handler, url.Values{
 		"grant_type": {"authorization_code"},

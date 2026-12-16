@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
+	"github.com/stacklok/toolhive/pkg/authserver/internal/oauth2jose"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -37,7 +37,7 @@ func TestConfiguredStamp_ReconcileStampsAndOtherWritesDoNot(t *testing.T) {
 			name: "RegisterClient refuses an already-stamped client",
 			write: func(t *testing.T, s Storage) string {
 				t.Helper()
-				stamped, ok := registration.MarkConfigured(&fosite.DefaultClient{ID: stampTestClientID})
+				stamped, ok := registration.MarkConfigured(&oauth2.DefaultClient{ID: stampTestClientID})
 				require.True(t, ok)
 				err := s.RegisterClient(t.Context(), stamped)
 				require.ErrorContains(t, err, "must not carry the configured stamp")
@@ -49,7 +49,7 @@ func TestConfiguredStamp_ReconcileStampsAndOtherWritesDoNot(t *testing.T) {
 			name: "ReconcileConfiguredClient refuses an already-stamped client",
 			write: func(t *testing.T, s Storage) string {
 				t.Helper()
-				stamped, ok := registration.MarkConfigured(&fosite.DefaultClient{ID: stampTestClientID})
+				stamped, ok := registration.MarkConfigured(&oauth2.DefaultClient{ID: stampTestClientID})
 				require.True(t, ok)
 				err := s.ReconcileConfiguredClient(t.Context(), stamped)
 				require.ErrorContains(t, err, "already stamped")
@@ -72,7 +72,7 @@ func TestConfiguredStamp_ReconcileStampsAndOtherWritesDoNot(t *testing.T) {
 			write: func(t *testing.T, s Storage) string {
 				t.Helper()
 				require.NoError(t, s.ReconcileConfiguredClient(t.Context(),
-					&fosite.DefaultClient{ID: stampTestClientID, RedirectURIs: []string{"http://127.0.0.1/cb"}}))
+					&oauth2.DefaultClient{ID: stampTestClientID, RedirectURIs: []string{"http://127.0.0.1/cb"}}))
 				return stampTestClientID
 			},
 			wantConfigured: true,
@@ -81,7 +81,7 @@ func TestConfiguredStamp_ReconcileStampsAndOtherWritesDoNot(t *testing.T) {
 			name: "RegisterClient of an embedder client is not stamped",
 			write: func(t *testing.T, s Storage) string {
 				t.Helper()
-				require.NoError(t, s.RegisterClient(t.Context(), &fosite.DefaultClient{ID: stampTestClientID}))
+				require.NoError(t, s.RegisterClient(t.Context(), &oauth2.DefaultClient{ID: stampTestClientID}))
 				return stampTestClientID
 			},
 		},
@@ -90,7 +90,7 @@ func TestConfiguredStamp_ReconcileStampsAndOtherWritesDoNot(t *testing.T) {
 			write: func(t *testing.T, s Storage) string {
 				t.Helper()
 				require.NoError(t, s.RegisterClient(t.Context(),
-					registration.MarkDCRIssued(&fosite.DefaultClient{ID: stampTestClientID, Public: true})))
+					registration.MarkDCRIssued(&oauth2.DefaultClient{ID: stampTestClientID, Public: true})))
 				return stampTestClientID
 			},
 			wantDCRIssued: true,
@@ -100,7 +100,7 @@ func TestConfiguredStamp_ReconcileStampsAndOtherWritesDoNot(t *testing.T) {
 			write: func(t *testing.T, s Storage) string {
 				t.Helper()
 				require.NoError(t, s.UpsertDCRIssuedClient(t.Context(),
-					registration.MarkDCRIssued(&fosite.DefaultClient{ID: cimdID, Public: true})))
+					registration.MarkDCRIssued(&oauth2.DefaultClient{ID: cimdID, Public: true})))
 				return cimdID
 			},
 			wantDCRIssued: true,
@@ -131,16 +131,16 @@ func TestConfiguredStamp_OIDCClientKeepsJWKS(t *testing.T) {
 
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	client := &fosite.DefaultOpenIDConnectClient{
-		DefaultClient: &fosite.DefaultClient{
+	client := &oauth2.DefaultJARClient{
+		DefaultClient: &oauth2.DefaultClient{
 			ID:            stampTestClientID,
 			GrantTypes:    []string{"authorization_code"},
 			ResponseTypes: []string{"code"},
 			RedirectURIs:  []string{"https://app.example/cb"},
 		},
-		TokenEndpointAuthMethod:           oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
-		TokenEndpointAuthSigningAlgorithm: "RS256",
-		JSONWebKeys: fositejose.ToFositeKeySet(&jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+		TokenEndpointAuthMethod:     oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
+		TokenEndpointAuthSigningAlg: "RS256",
+		JSONWebKeys: oauth2jose.ToProviderKeySet(&jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
 			Key: &privateKey.PublicKey, KeyID: "client-key", Algorithm: "RS256", Use: "sig",
 		}}}),
 	}
@@ -154,10 +154,10 @@ func TestConfiguredStamp_OIDCClientKeepsJWKS(t *testing.T) {
 			got, err := s.GetClient(t.Context(), stampTestClientID)
 			require.NoError(t, err)
 			require.True(t, registration.IsConfigured(got))
-			oidc, ok := got.(fosite.OpenIDConnectClient)
-			require.True(t, ok, "stamped client must still satisfy fosite.OpenIDConnectClient")
+			oidc, ok := got.(oauth2.AuthenticationMethodClient)
+			require.True(t, ok, "stamped client must still satisfy oauth2.AuthenticationMethodClient")
 			assert.Equal(t, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT, oidc.GetTokenEndpointAuthMethod())
-			assert.Equal(t, "RS256", oidc.GetTokenEndpointAuthSigningAlgorithm())
+			assert.Equal(t, "RS256", oidc.GetTokenEndpointAuthSigningAlg())
 			jwks := oidc.GetJSONWebKeys()
 			require.NotNil(t, jwks)
 			require.Len(t, jwks.Keys, 1)
@@ -251,7 +251,7 @@ func TestConfiguredStamp_RedisPublicRowWithTTLIsNotDCRIssued(t *testing.T) {
 	ctx := t.Context()
 
 	require.NoError(t, s.ReconcileConfiguredClient(ctx,
-		&fosite.DefaultClient{ID: stampTestClientID, Public: true, RedirectURIs: []string{"http://127.0.0.1/cb"}}))
+		&oauth2.DefaultClient{ID: stampTestClientID, Public: true, RedirectURIs: []string{"http://127.0.0.1/cb"}}))
 	mr.SetTTL(redisTestKey(KeyTypeClient, stampTestClientID), time.Hour)
 
 	got, err := s.GetClient(ctx, stampTestClientID)
@@ -286,7 +286,7 @@ func TestConfiguredStamp_MemoryClearedByOtherWritesAndExpiry(t *testing.T) {
 				s.mu.Lock()
 				defer s.mu.Unlock()
 				s.putExpiringClientLocked(stampTestClientID,
-					registration.MarkDCRIssued(&fosite.DefaultClient{ID: stampTestClientID, Public: true}),
+					registration.MarkDCRIssued(&oauth2.DefaultClient{ID: stampTestClientID, Public: true}),
 					time.Now().Add(time.Hour))
 			},
 		},
@@ -295,7 +295,7 @@ func TestConfiguredStamp_MemoryClearedByOtherWritesAndExpiry(t *testing.T) {
 			clear: func(s *MemoryStorage) {
 				s.mu.Lock()
 				defer s.mu.Unlock()
-				s.putPermanentClientLocked(stampTestClientID, &fosite.DefaultClient{ID: stampTestClientID})
+				s.putPermanentClientLocked(stampTestClientID, &oauth2.DefaultClient{ID: stampTestClientID})
 			},
 		},
 	}
@@ -305,7 +305,7 @@ func TestConfiguredStamp_MemoryClearedByOtherWritesAndExpiry(t *testing.T) {
 			s := NewMemoryStorage()
 			t.Cleanup(func() { _ = s.Close() })
 			require.NoError(t, s.ReconcileConfiguredClient(t.Context(),
-				&fosite.DefaultClient{ID: stampTestClientID}))
+				&oauth2.DefaultClient{ID: stampTestClientID}))
 			got, err := s.GetClient(t.Context(), stampTestClientID)
 			require.NoError(t, err)
 			require.True(t, registration.IsConfigured(got))

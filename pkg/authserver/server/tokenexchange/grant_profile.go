@@ -7,7 +7,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 )
 
 // grantProfile holds the assertion rules shared by the JWT-bearer grant
@@ -18,9 +18,8 @@ type grantProfile struct {
 	tokenEndpoint string
 
 	// issuer supplies this authorization server's issuer identifier, the same
-	// value the server's own token validator uses (fosite.Config
-	// AccessTokenIssuer).
-	issuer fosite.AccessTokenIssuerProvider
+	// value the server's own token validator uses (oauth2.Config Issuer).
+	issuer oauth2.IssuerProvider
 
 	// issuerIsResource is set once at construction when the issuer identifier
 	// is also one of the server's resource audiences (allowed_audiences). The
@@ -63,7 +62,7 @@ func (d issuanceDeps) grantProfile(noun string) grantProfile {
 // out when it is also a resource audience (issuerIsResource).
 func (p grantProfile) defaultAudiences(ctx context.Context) []string {
 	audiences := []string{p.tokenEndpoint}
-	if issuer := p.issuer.GetAccessTokenIssuer(ctx); issuer != "" && !p.issuerIsResource {
+	if issuer := p.issuer.GetIssuer(ctx); issuer != "" && !p.issuerIsResource {
 		audiences = append(audiences, issuer)
 	}
 	return audiences

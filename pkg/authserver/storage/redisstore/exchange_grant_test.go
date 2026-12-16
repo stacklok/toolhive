@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -156,7 +156,7 @@ func TestRedisStorage_ExchangeGrantFarFutureExpiry(t *testing.T) {
 
 	reuse := storagetest.ContractGrant("sig-2")
 	reuse.SourceJTI = g.SourceJTI
-	assert.ErrorIs(t, s.CreateExchangeGrant(ctx, reuse), fosite.ErrJTIKnown)
+	assert.ErrorIs(t, s.CreateExchangeGrant(ctx, reuse), oauth2.ErrJTIKnown)
 
 	got, err := s.GetExchangeGrant(ctx, "sig-1")
 	require.NoError(t, err)

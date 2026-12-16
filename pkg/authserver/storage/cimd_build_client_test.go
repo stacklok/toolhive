@@ -12,12 +12,12 @@ import (
 	"github.com/stacklok/toolhive/pkg/oauthproto/cimd"
 )
 
-func TestBuildFositeClient_CopiesRedirectURIs(t *testing.T) {
+func TestBuildOAuth2Client_CopiesRedirectURIs(t *testing.T) {
 	t.Parallel()
 
 	uris := make([]string, 1, 64)
 	uris[0] = "http://127.0.0.1/callback"
-	client := buildFositeClient(fositeClientParams{
+	client := buildOAuth2Client(oauth2ClientParams{
 		doc: &cimd.ClientMetadataDocument{ClientID: "https://client.example/metadata.json", RedirectURIs: uris},
 	})
 

@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"slices"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
@@ -30,7 +30,7 @@ import (
 // once per backoff window at Error. RFC6749Error.Error() returns only the
 // error code, so the diagnostic fields are read individually.
 func logAccessError(ctx context.Context, msg string, err error) {
-	rfcErr := fosite.ErrorToRFC6749Error(err)
+	rfcErr := oauth2.ErrorToRFC6749Error(err)
 	lvl := slog.LevelDebug
 	if rfcErr.CodeField >= http.StatusInternalServerError && !isIssuerUnavailable(rfcErr) {
 		lvl = slog.LevelError
@@ -48,8 +48,8 @@ func logAccessError(ctx context.Context, msg string, err error) {
 // refusal the redemption grants return when an issuer's signing keys cannot
 // be obtained. No other token-endpoint path returns temporarily_unavailable,
 // so matching on the code and status is enough here.
-func isIssuerUnavailable(rfcErr *fosite.RFC6749Error) bool {
-	return rfcErr.ErrorField == fosite.ErrTemporarilyUnavailable.ErrorField &&
+func isIssuerUnavailable(rfcErr *oauth2.RFC6749Error) bool {
+	return rfcErr.ErrorField == oauth2.ErrTemporarilyUnavailable.ErrorField &&
 		rfcErr.CodeField == http.StatusServiceUnavailable
 }
 
@@ -70,13 +70,17 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 	// row when its fetch limiter refuses.
 	ctx = storage.WithPersistedClientFallback(ctx)
 
+	restoreResource := stashLegacyResourceParam(req)
+
 	// Parse and validate the access request
 	accessRequest, err := h.provider.NewAccessRequest(ctx, req, sess)
+	restoreResource(accessRequest)
 	// Built after NewAccessRequest, which parses the form the audit reads the
 	// grant type and the claimed client id from. Every event is written after
 	// the response, so auditing cannot change it.
 	trail := h.newTokenAudit(req)
 	if err != nil {
+		err = normalizeMissingCredentialsError(req, err)
 		if errors.Is(err, storage.ErrCIMDRateLimited) {
 			writeCIMDRateLimitedOAuth(w)
 			trail.refused(reasonCIMDRateLimited)
@@ -103,8 +107,8 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 			slog.Warn("DPoP-bound ID-JAGs are not supported; request refused",
 				"client_id", accessRequest.GetClient().GetID(),
 			)
-			h.provider.WriteAccessError(ctx, w, accessRequest, &fosite.RFC6749Error{
-				ErrorField:       fosite.ErrInvalidRequest.ErrorField,
+			h.provider.WriteAccessError(ctx, w, accessRequest, &oauth2.RFC6749Error{
+				ErrorField:       oauth2.ErrInvalidRequest.ErrorField,
 				DescriptionField: server.ReasonDPoPNotSupported,
 				CodeField:        http.StatusBadRequest,
 			})
@@ -139,7 +143,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 			"granted_audience_count", len(accessRequest.GetGrantedAudience()),
 		)
 		h.provider.WriteAccessError(ctx, w, accessRequest,
-			fosite.ErrServerError.WithHint("The token could not be issued."))
+			oauth2.ErrServerError.WithHint("The token could not be issued."))
 		return
 	}
 
@@ -166,10 +170,78 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 	trail.issued(accessRequest, response)
 }
 
+// stashLegacyResourceParam temporarily removes the RFC 8707 resource parameter
+// from req.PostForm for authorization_code and refresh_token grants across
+// NewAccessRequest so Authelia's handlers restore GrantedAudience into
+// RequestedAudience rather than skipping it in favor of GrantedResource.
+// The returned function restores the stashed values onto both req.PostForm and
+// accessRequest.GetRequestForm() so applyResourceAudience enforces exact
+// equality against the authorized audience.
+func stashLegacyResourceParam(req *http.Request) func(oauth2.AccessRequester) {
+	if err := req.ParseForm(); err != nil {
+		return func(oauth2.AccessRequester) {}
+	}
+	gt := req.PostForm.Get("grant_type")
+	if (gt != oauthproto.GrantTypeAuthorizationCode && gt != oauthproto.GrantTypeRefreshToken) ||
+		!req.PostForm.Has("resource") {
+		return func(oauth2.AccessRequester) {}
+	}
+	stashed := slices.Clone(req.PostForm["resource"])
+	delete(req.PostForm, "resource")
+	return func(accessRequest oauth2.AccessRequester) {
+		req.PostForm["resource"] = stashed
+		if accessRequest != nil && accessRequest.GetRequestForm() != nil {
+			accessRequest.GetRequestForm()["resource"] = stashed
+		}
+	}
+}
+
+// normalizeMissingCredentialsError maps a provider-emitted 401 invalid_client
+// to 400 invalid_client when the token request presented no client credentials
+// at all (no Authorization header and no non-empty client_id, client_secret,
+// client_assertion, or client_assertion_type form field). Per RFC 6749 §5.2
+// and RFC 9110 §15.5.2, a 401 response requires an applicable WWW-Authenticate
+// challenge, whereas 400 invalid_client is the standard status when HTTP
+// authentication was not attempted. Requests that attempted HTTP Basic auth
+// keep 401 with the provider's Basic challenge, requests presenting form
+// secrets or client assertions keep their provider status, and handler-authored
+// refusals with custom descriptions (such as ID-JAG's
+// client_authentication_required) are left untouched. The error is copied
+// before the status is changed, so the provider's value is never mutated.
+func normalizeMissingCredentialsError(req *http.Request, err error) error {
+	rfcErr, ok := oauth2.AsRFC6749Error(err)
+	if !ok ||
+		rfcErr.ErrorField != oauth2.ErrInvalidClient.ErrorField ||
+		rfcErr.CodeField != http.StatusUnauthorized ||
+		rfcErr.DescriptionField != oauth2.ErrInvalidClient.DescriptionField {
+		return err
+	}
+	if hasTokenRequestClientCredentials(req) {
+		return err
+	}
+	normalized := *rfcErr
+	normalized.CodeField = http.StatusBadRequest
+	return &normalized
+}
+
+// hasTokenRequestClientCredentials reports whether req carried an Authorization
+// header or any non-empty client authentication form parameter.
+func hasTokenRequestClientCredentials(req *http.Request) bool {
+	if req == nil || len(req.Header.Values("Authorization")) > 0 {
+		return true
+	}
+	for _, field := range []string{"client_id", "client_secret", "client_assertion", "client_assertion_type"} {
+		if slices.ContainsFunc(req.PostForm[field], func(v string) bool { return v != "" }) {
+			return true
+		}
+	}
+	return false
+}
+
 // applySubjectIdentifier removes stale sub_id and upstream subject claims from
 // every grant, then adds both claims only when the current runtime policy
 // permits the final login-token audience.
-func (h *Handler) applySubjectIdentifier(request fosite.AccessRequester) {
+func (h *Handler) applySubjectIdentifier(request oauth2.AccessRequester) {
 	stored := request.GetSession()
 	if stored == nil {
 		return
@@ -219,7 +291,7 @@ func subjectIdentifierAudienceEnabled(configured []string, audience string) bool
 // applyResourceAudience applies the RFC 8707 resource parameter to the access
 // request's granted audience. It returns the error to answer the request with
 // when the resource parameter is refused.
-func (h *Handler) applyResourceAudience(accessRequest fosite.AccessRequester) error {
+func (h *Handler) applyResourceAudience(accessRequest oauth2.AccessRequester) error {
 	// RFC 8707: Handle resource parameter for audience claim.
 	// The resource parameter allows clients to specify which protected resource (MCP server)
 	// the token is intended for. This value becomes the "aud" claim in the JWT.

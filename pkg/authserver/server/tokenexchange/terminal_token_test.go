@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -180,8 +180,8 @@ func TestTerminalTokenRefusedFromExternalIssuer(t *testing.T) {
 
 func requireTerminalHint(t *testing.T, err error, hint string) {
 	t.Helper()
-	require.ErrorIs(t, err, fosite.ErrInvalidRequest)
-	var rfcErr *fosite.RFC6749Error
+	require.ErrorIs(t, err, oauth2.ErrInvalidRequest)
+	var rfcErr *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &rfcErr)
 	assert.Equal(t, "invalid_request", rfcErr.ErrorField)
 	assert.Equal(t, hint, rfcErr.HintField)

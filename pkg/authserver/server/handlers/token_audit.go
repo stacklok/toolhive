@@ -10,8 +10,8 @@ import (
 	"net/url"
 	"strings"
 
+	"authelia.com/provider/oauth2"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/ory/fosite"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
@@ -46,12 +46,12 @@ type tokenAudit struct {
 }
 
 // newTokenAudit returns the audit of the token request req. Call it after
-// fosite's NewAccessRequest, which parses the form it reads.
+// the provider's NewAccessRequest, which parses the form it reads.
 func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 	if h.auditor == nil {
 		return tokenAudit{}
 	}
-	// fosite reads the grant type from the same form value, split on spaces
+	// The provider reads the grant type from the same form value, split on spaces
 	// with each part trimmed and empty parts dropped, so a padded value such
 	// as "refresh_token " is served as refresh_token. Parse it the same way,
 	// or a padded request would be served without an event. A value naming
@@ -79,10 +79,10 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 	}
 }
 
-// singleGrantType returns the grant type that value names, parsed as fosite
+// singleGrantType returns the grant type that value names, parsed as the provider
 // parses the grant_type form value: split on spaces, each part trimmed, empty
 // parts dropped. It returns "" unless exactly one grant type remains, which
-// is also what fosite's ExactOne requires before it serves a grant.
+// is also what the provider's ExactOne requires before it serves a grant.
 func singleGrantType(value string) string {
 	var grants []string
 	for _, part := range strings.Split(value, " ") {
@@ -98,7 +98,7 @@ func singleGrantType(value string) string {
 
 // issued writes the success event for the token request issued, naming the
 // access token response carries by its jti.
-func (t *tokenAudit) issued(request fosite.AccessRequester, response fosite.AccessResponder) {
+func (t *tokenAudit) issued(request oauth2.AccessRequester, response oauth2.AccessResponder) {
 	if t.eventType == "" {
 		return
 	}
@@ -106,7 +106,7 @@ func (t *tokenAudit) issued(request fosite.AccessRequester, response fosite.Acce
 		t.details(request))
 }
 
-// refused writes a refusal with reason, made before fosite looked up the
+// refused writes a refusal with reason, made before the provider looked up the
 // client, so its actor is anonymous and names the client id the request
 // claims.
 func (t *tokenAudit) refused(reason string) {
@@ -116,12 +116,12 @@ func (t *tokenAudit) refused(reason string) {
 	t.auditor.TokenRefused(t.req, t.eventType, t.anonymousActor(nil), reason)
 }
 
-// requestError writes the event for the error err that fosite's
-// NewAccessRequest returned with request, which is nil on one fosite branch.
-// fosite may have loaded the stored session into request before it refused,
+// requestError writes the event for the error err that the provider's
+// NewAccessRequest returned with request, which may be nil.
+// The provider may have loaded the stored session into request before it refused,
 // but nothing has verified the user, so the actor is anonymous; it names the
-// client fosite authenticated, when it got that far.
-func (t *tokenAudit) requestError(request fosite.AccessRequester, err error) {
+// client the provider authenticated, when it got that far.
+func (t *tokenAudit) requestError(request oauth2.AccessRequester, err error) {
 	if t.eventType == "" {
 		return
 	}
@@ -131,7 +131,7 @@ func (t *tokenAudit) requestError(request fosite.AccessRequester, err error) {
 // accessError writes the event for the error err the server answered the
 // access request request with, after NewAccessRequest accepted it. Its actor
 // is the user the session names.
-func (t *tokenAudit) accessError(request fosite.AccessRequester, err error) {
+func (t *tokenAudit) accessError(request oauth2.AccessRequester, err error) {
 	if t.eventType == "" {
 		return
 	}
@@ -142,7 +142,7 @@ func (t *tokenAudit) accessError(request fosite.AccessRequester, err error) {
 // actor: a refusal for a 4xx and an error for a 5xx, with the OAuth error
 // code as the reason. Callers check that the request is audited.
 func (t *tokenAudit) writeError(actor coreaudit.Actor, err error) {
-	rfcErr := fosite.ErrorToRFC6749Error(err)
+	rfcErr := oauth2.ErrorToRFC6749Error(err)
 	switch {
 	case rfcErr.CodeField >= http.StatusInternalServerError:
 		t.auditor.TokenFailed(t.req, t.eventType, actor, rfcErr.ErrorField)
@@ -155,7 +155,7 @@ func (t *tokenAudit) writeError(actor coreaudit.Actor, err error) {
 // accepted: the user its session names, issued by this server and acting
 // through its client, or, when the session names no user, the anonymous
 // actor of anonymousActor.
-func (t *tokenAudit) actor(request fosite.AccessRequester) coreaudit.Actor {
+func (t *tokenAudit) actor(request oauth2.AccessRequester) coreaudit.Actor {
 	if sess, ok := request.GetSession().(*session.Session); ok && sess.JWTSession != nil &&
 		sess.JWTClaims != nil && sess.JWTClaims.Subject != "" {
 		var opts []coreaudit.ActorOption
@@ -168,10 +168,10 @@ func (t *tokenAudit) actor(request fosite.AccessRequester) coreaudit.Actor {
 }
 
 // anonymousActor returns an anonymous actor for an event about request. It
-// names the client fosite authenticated for request (for a public client,
-// only looked up by its id), or, when request is nil or fosite set no client,
+// names the client the provider authenticated for request (for a public client,
+// only looked up by its id), or, when request is nil or the provider set no client,
 // the client id the request claims.
-func (t *tokenAudit) anonymousActor(request fosite.AccessRequester) coreaudit.Actor {
+func (t *tokenAudit) anonymousActor(request oauth2.AccessRequester) coreaudit.Actor {
 	clientID := func() string {
 		if request != nil {
 			if client := request.GetClient(); client != nil && client.GetID() != "" {
@@ -191,7 +191,7 @@ func (t *tokenAudit) anonymousActor(request fosite.AccessRequester) coreaudit.Ac
 // type, the granted scopes and audience, the upstream session id, and the
 // issuer of the verified upstream login when the session records one. Each
 // is an identifier, never a token.
-func (t *tokenAudit) details(request fosite.AccessRequester) map[string]string {
+func (t *tokenAudit) details(request oauth2.AccessRequester) map[string]string {
 	details := map[string]string{tokenAuditKeyGrantType: t.grantType}
 	if scope := strings.Join(request.GetGrantedScopes(), " "); scope != "" {
 		details[tokenAuditKeyScope] = scope
@@ -211,16 +211,15 @@ func (t *tokenAudit) details(request fosite.AccessRequester) map[string]string {
 }
 
 // claimedClientID returns the client id an unauthenticated token request
-// names, in the order fosite authenticates the client. A request with a
-// client_assertion_type names its client_id form value only: fosite then
-// ignores the Basic header, and the client id in the assertion is not read.
-// Otherwise it is the user name of its HTTP Basic credentials, decoded as RFC
-// 6749 section 2.3.1 encodes it, or else its client_id form value. The
-// password is never read. The value is the client's claim, not a verified
-// identity.
+// names, in the order the OAuth2 provider reads it when it authenticates the
+// client: its client_id form value, or else the user name of its HTTP Basic
+// credentials, decoded as RFC 6749 section 2.3.1 encodes it. The provider
+// refuses a request whose two ids differ, and the client id inside a client
+// assertion is not read. The password is never read. The value is the
+// client's claim, not a verified identity.
 func claimedClientID(req *http.Request) string {
-	if req.PostForm.Get("client_assertion_type") != "" {
-		return req.PostForm.Get("client_id")
+	if clientID := req.PostForm.Get("client_id"); clientID != "" {
+		return clientID
 	}
 	if user, _, ok := req.BasicAuth(); ok {
 		if decoded, err := url.QueryUnescape(user); err == nil {
@@ -228,17 +227,17 @@ func claimedClientID(req *http.Request) string {
 		}
 		return user
 	}
-	return req.PostForm.Get("client_id")
+	return ""
 }
 
 // accessTokenID returns the jti claim of the access token response carries.
-// Every access token the server issues is a JWT (fosite's JWT strategy), and
-// fosite gives each one a fresh jti while signing, so the jti is read from the
+// Every access token the server issues is a JWT (the provider's JWT
+// strategy), which gives each one a fresh jti while signing, so the jti is read from the
 // token rather than stored anywhere. The server just signed the token, so its
 // payload is decoded without verifying the signature, with golang-jwt rather
-// than fosite's token/jwt or go-jose v3. When it cannot be read, the event is
+// than the provider's token/jwt or jose packages. When it cannot be read, the event is
 // still written, without a target id.
-func accessTokenID(ctx context.Context, response fosite.AccessResponder) string {
+func accessTokenID(ctx context.Context, response oauth2.AccessResponder) string {
 	claims := jwt.MapClaims{}
 	if _, _, err := jwt.NewParser().ParseUnverified(response.GetAccessToken(), claims); err != nil {
 		slog.DebugContext(ctx, "failed to read the jti of an issued access token for its audit event", "error", err)

@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	xoauth2 "golang.org/x/oauth2"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/audit/audittest"
@@ -137,9 +140,64 @@ func TestRefresher_Audit_Outcomes(t *testing.T) {
 		},
 		{
 			name:        "IdP unreachable",
-			refreshErr:  errors.New("dial tcp: connection refused"),
+			refreshErr:  fmt.Errorf("request failed: %w", &url.Error{Op: "Post", URL: "https://idp.example.com/token", Err: errors.New("dial tcp: connection refused")}),
 			wantOutcome: audit.OutcomeFailure,
 			wantReason:  "upstream_unavailable",
+		},
+		{
+			name:        "IdP answers with a 5xx",
+			refreshErr:  retrieveError(http.StatusBadGateway, ""),
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "upstream_unavailable",
+		},
+		{
+			name:        "upstream still waiting for discovery",
+			refreshErr:  fmt.Errorf("upstream %q: %w", "idp", upstream.ErrUpstreamUnavailable),
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "upstream_unavailable",
+		},
+		{
+			// A rotated client secret is a misconfiguration, not an outage.
+			name:        "IdP refuses the client",
+			refreshErr:  retrieveError(http.StatusUnauthorized, "invalid_client"),
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "invalid_client",
+		},
+		{
+			name:        "IdP answers a 4xx without an OAuth error code",
+			refreshErr:  retrieveError(http.StatusBadRequest, ""),
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "upstream_error",
+		},
+		{
+			name:        "IdP error code a reason cannot carry",
+			refreshErr:  retrieveError(http.StatusBadRequest, "Not A Reason"),
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "upstream_error",
+		},
+		{
+			name:        "refreshed ID token names a different user",
+			refreshErr:  upstream.ErrSubjectMismatch,
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "subject_mismatch",
+		},
+		{
+			name:        "refreshed ID token fails validation",
+			refreshErr:  fmt.Errorf("%w: %w", upstream.ErrIDTokenInvalid, errors.New("token is expired")),
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "id_token_invalid",
+		},
+		{
+			name:        "refreshed ID token yields no subject",
+			refreshErr:  fmt.Errorf("%w: %w", upstream.ErrIdentityResolutionFailed, errors.New("claim missing")),
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "identity_resolution_failed",
+		},
+		{
+			name:        "any other failure",
+			refreshErr:  errors.New("unexpected token_type"),
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "upstream_error",
 		},
 	}
 	for _, tt := range tests {
@@ -419,4 +477,13 @@ func TestUpstreamRefreshGuard_Audit(t *testing.T) {
 				revokes[0]["target"])
 		})
 	}
+}
+
+// retrieveError returns a token endpoint answer with status and OAuth error
+// code, as the upstream provider wraps it.
+func retrieveError(status int, code string) error {
+	return fmt.Errorf("token request failed: %w", &xoauth2.RetrieveError{
+		Response:  &http.Response{StatusCode: status, Status: http.StatusText(status)},
+		ErrorCode: code,
+	})
 }

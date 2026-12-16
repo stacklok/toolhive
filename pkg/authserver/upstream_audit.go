@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 
 	"authelia.com/provider/oauth2"
+	xoauth2 "golang.org/x/oauth2"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
@@ -27,10 +29,21 @@ const (
 
 	// reasonInvalidGrant is an upstream refresh the IdP rejected.
 	reasonInvalidGrant = "invalid_grant"
-	// reasonUpstreamUnavailable is an upstream refresh that failed for any
-	// other reason: the IdP could not be reached, or answered with an error
-	// that may be transient.
+	// reasonUpstreamUnavailable is an upstream refresh that could not reach a
+	// working IdP: a transport error, a 5xx answer, or an upstream whose
+	// discovery has not succeeded yet.
 	reasonUpstreamUnavailable = "upstream_unavailable"
+	// reasonSubjectMismatch is a refresh whose ID token names a different
+	// subject than the session's upstream identity.
+	reasonSubjectMismatch = "subject_mismatch"
+	// reasonIDTokenInvalid is a refresh whose ID token failed validation.
+	reasonIDTokenInvalid = "id_token_invalid"
+	// reasonIdentityResolutionFailed is a refresh whose ID token yielded no
+	// subject to compare.
+	reasonIdentityResolutionFailed = "identity_resolution_failed"
+	// reasonUpstreamError is a refresh that failed in any other way, such as
+	// a 4xx answer without an OAuth error code.
+	reasonUpstreamError = "upstream_error"
 	// reasonUpstreamRefreshRejected is why the refresh guard revokes a grant:
 	// the session's upstream credential can no longer be used.
 	reasonUpstreamRefreshRejected = "upstream_refresh_rejected"
@@ -47,9 +60,8 @@ type upstreamAudit struct {
 // refreshed writes the event of one upstream refresh of row, the token
 // session sessionID's tokens (empty when the rows belong to the user, not to
 // a session), that reached the IdP: outcome success when err is nil,
-// otherwise failure with invalid_grant when the IdP rejected the refresh
-// token and upstream_unavailable for any other error. A row with no user
-// writes nothing, since there is no actor to name.
+// otherwise failure with the reason refreshFailureReason gives err. A row
+// with no user writes nothing, since there is no actor to name.
 func (a upstreamAudit) refreshed(ctx context.Context, sessionID string, row *storage.UpstreamTokens, err error) {
 	if a.auditor == nil || row.UserID == "" {
 		return
@@ -65,10 +77,7 @@ func (a upstreamAudit) refreshed(ctx context.Context, sessionID string, row *sto
 		},
 	}
 	if err != nil {
-		event.Outcome, event.Reason = coreaudit.OutcomeFailure, reasonUpstreamUnavailable
-		if errors.Is(err, upstream.ErrGrantRejected) {
-			event.Reason = reasonInvalidGrant
-		}
+		event.Outcome, event.Reason = coreaudit.OutcomeFailure, refreshFailureReason(err)
 	}
 	// The refresh runs detached from the request that started it, and other
 	// callers may share it, so no request is its source.
@@ -110,4 +119,42 @@ func (a upstreamAudit) revoked(ctx context.Context, requester oauth2.AccessReque
 	// keeps on the context.
 	req, _ := ctx.Value(oauth2.RequestContextKey).(*http.Request)
 	a.auditor.Record(ctx, req, event)
+}
+
+// refreshFailureReason returns the reason of a failed upstream refresh err:
+// invalid_grant when the IdP rejected the refresh token; upstream_unavailable
+// only when no working IdP answered (a transport error, a 5xx, or an upstream
+// still waiting for discovery); the IdP's own OAuth error code, such as
+// invalid_client, when it sent one a reason can carry; subject_mismatch,
+// id_token_invalid or identity_resolution_failed when the refreshed ID token
+// failed the identity checks; and upstream_error otherwise. Nothing
+// deterministic, such as a misconfigured client or a different user's ID
+// token, is reported as an outage.
+func refreshFailureReason(err error) string {
+	var retrieveErr *xoauth2.RetrieveError
+	var urlErr *url.Error
+	switch {
+	case errors.Is(err, upstream.ErrGrantRejected):
+		return reasonInvalidGrant
+	case errors.Is(err, upstream.ErrSubjectMismatch):
+		return reasonSubjectMismatch
+	case errors.Is(err, upstream.ErrIDTokenInvalid):
+		return reasonIDTokenInvalid
+	case errors.Is(err, upstream.ErrIdentityResolutionFailed):
+		return reasonIdentityResolutionFailed
+	case errors.Is(err, upstream.ErrUpstreamUnavailable):
+		return reasonUpstreamUnavailable
+	case errors.As(err, &retrieveErr):
+		if retrieveErr.Response != nil && retrieveErr.Response.StatusCode >= http.StatusInternalServerError {
+			return reasonUpstreamUnavailable
+		}
+		if coreaudit.IsValidReason(retrieveErr.ErrorCode) {
+			return retrieveErr.ErrorCode
+		}
+		return reasonUpstreamError
+	case errors.As(err, &urlErr), errors.Is(err, context.DeadlineExceeded):
+		return reasonUpstreamUnavailable
+	default:
+		return reasonUpstreamError
+	}
 }

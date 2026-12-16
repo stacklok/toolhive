@@ -2460,11 +2460,17 @@ the plain path for it.
 
 - **Audit.** With audit enabled, an RFC 8693 token exchange that issues an
   access token writes `auth_server.token.exchange`: the actor is the issued
-  token's `sub`, the event's `delegation` chain is parsed from the issued
-  token's `act` claim, and the target is the access token's `jti` with the
-  `grant_type`, `requested_token_type`, `scope` and `audience`. A plain RFC 7523
-  JWT-bearer grant (and a WAG) writes `auth_server.token.issue` with the issued
-  token's `sub` as the actor. Refusals and errors carry the OAuth error code.
+  token's `sub` acting through the authenticated exchange client
+  (`subjects.client_id`), the event's `delegation` chain is parsed from the
+  issued token's `act` claim, and the target is the access token's `jti` with
+  the `grant_type`, `requested_token_type`, `scope` and `audience`. The
+  upstream provider would be recorded for an exchange that releases upstream
+  credentials, but none does: a delegated token links no upstream session. A
+  plain RFC 7523 JWT-bearer grant (and a WAG) writes `auth_server.token.issue`
+  with the issued token's `sub` as the actor, acting through the client the
+  request authenticated. Refusals and errors carry the OAuth error code, with
+  the anonymous actor naming the authenticated client, or the claimed client
+  id before one was authenticated.
   Neither event records the subject token, the actor token or the assertion.
   Requests the exchange-grant and ID-JAG events own write none of these: an
   ID-JAG redemption, a token exchange asking for an ID-JAG, and a token

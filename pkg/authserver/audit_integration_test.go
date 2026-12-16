@@ -416,6 +416,7 @@ func TestAuthServerAudit_JWTBearer(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode, body)
 	accessToken, _ := body["access_token"].(string)
 	claims := unverifiedClaims(t, accessToken)
+	require.NotEmpty(t, claims["client_id"], "the issued token names the client, which the event must record")
 
 	events := eventsOfType(readAuditLog(t, logFile), audit.EventTypeAuthServerTokenIssue)
 	require.Len(t, events, 1)

@@ -712,6 +712,119 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 	}
 }
 
+// TestTokenHandler_Audit_MachineRefusals pins that a refused token exchange
+// or jwt-bearer request writes one event of its type with the OAuth error
+// code of the response as the reason, outcome denied for a 4xx and error for
+// a 5xx, and an anonymous actor naming the client the provider authenticated
+// or, before it authenticated one, the client id the request claims. The
+// response equals that of a handler without an auditor. Every grant shares
+// writeError, so the 5xx mapping to outcome error that this test server
+// cannot reach for these grants is pinned by TestTokenHandler_Audit_ServerError.
+func TestTokenHandler_Audit_MachineRefusals(t *testing.T) {
+	t.Parallel()
+
+	tokenExchange := func(clientID string) url.Values {
+		form := url.Values{
+			"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+			"subject_token":      {"subject-token-value"},
+			"subject_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
+		}
+		if clientID != "" {
+			form.Set("client_id", clientID)
+		}
+		return form
+	}
+	jwtBearer := func(clientID string) url.Values {
+		form := url.Values{
+			"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
+			"assertion":  {unsignedAssertion("JWT")},
+		}
+		if clientID != "" {
+			form.Set("client_id", clientID)
+		}
+		return form
+	}
+	tests := []struct {
+		name        string
+		form        url.Values
+		wantType    string
+		wantOutcome string
+		// wantClientID is the client id the anonymous actor names, or empty
+		// when it names none.
+		wantClientID string
+	}{
+		{
+			name:         "token exchange by an unknown client",
+			form:         tokenExchange("unknown-client"),
+			wantType:     audit.EventTypeAuthServerTokenExchange,
+			wantOutcome:  audit.OutcomeDenied,
+			wantClientID: "unknown-client",
+		},
+		{
+			name:         "token exchange by a registered client",
+			form:         tokenExchange(testAuthClientID),
+			wantType:     audit.EventTypeAuthServerTokenExchange,
+			wantOutcome:  audit.OutcomeDenied,
+			wantClientID: testAuthClientID,
+		},
+		{
+			name:        "jwt-bearer with no client",
+			form:        jwtBearer(""),
+			wantType:    audit.EventTypeAuthServerTokenIssue,
+			wantOutcome: audit.OutcomeDenied,
+		},
+		{
+			name:         "jwt-bearer by an unknown client",
+			form:         jwtBearer("unknown-client"),
+			wantType:     audit.EventTypeAuthServerTokenIssue,
+			wantOutcome:  audit.OutcomeDenied,
+			wantClientID: "unknown-client",
+		},
+		{
+			name:         "jwt-bearer by a registered client",
+			form:         jwtBearer(testAuthClientID),
+			wantType:     audit.EventTypeAuthServerTokenIssue,
+			wantOutcome:  audit.OutcomeDenied,
+			wantClientID: testAuthClientID,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, _, log := auditedHandlerTestSetup(t)
+			rec := postToken(handler, tt.form)
+
+			plain, _, _ := handlerTestSetup(t)
+			plainRec := postToken(plain, tt.form)
+			assert.Equal(t, plainRec.Code, rec.Code)
+			assert.Equal(t, plainRec.Body.String(), rec.Body.String())
+			assert.Equal(t, plainRec.Header(), rec.Header())
+			require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest, rec.Body.String())
+			require.Less(t, rec.Code, http.StatusInternalServerError, rec.Body.String())
+			var body struct {
+				Error string `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body), rec.Body.String())
+			require.NotEmpty(t, body.Error)
+
+			events := log.tokenEvents(t)
+			require.Len(t, events, 1, log.String())
+			event := events[0]
+			assert.Equal(t, tt.wantType, event["type"])
+			assert.Equal(t, tt.wantOutcome, event["outcome"])
+			assert.Equal(t, body.Error, eventExtra(t, event)[coreaudit.MetadataExtraKeyReason],
+				"the reason is the OAuth error code of the response")
+			wantSubjects := map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)}
+			if tt.wantClientID != "" {
+				wantSubjects[coreaudit.SubjectKeyClientID] = tt.wantClientID
+			}
+			assert.Equal(t, wantSubjects, event["subjects"])
+			assert.Equal(t, map[string]any{"type": "token_endpoint", "id": ""}, event["target"])
+			audittest.NewChecker().AssertConforms(t, []byte(log.String()))
+		})
+	}
+}
+
 // TestTokenAudit_AnonymousActor pins which client an anonymous event names:
 // the one the provider authenticated when the access request has one, else the
 // one the request claims.

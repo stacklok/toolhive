@@ -231,13 +231,15 @@ func TestIntegration_TokenExchange_AuthServerAuditEvent(t *testing.T) {
 	// accepts; the success event must not carry it.
 	actorToken := signTestJWT(t, ts.PrivateKey, agentClientID, map[string]any{"client_id": agentClientID})
 	resp := makeTokenRequest(t, ts.Server.URL, url.Values{
-		"grant_type":         {oauthproto.GrantTypeTokenExchange},
-		"subject_token":      {subjectToken},
-		"subject_token_type": {oauthproto.TokenTypeAccessToken},
-		"actor_token":        {actorToken},
-		"actor_token_type":   {oauthproto.TokenTypeAccessToken},
-		"client_id":          {agentClientID},
-		"client_secret":      {agentClientSecret},
+		"grant_type":           {oauthproto.GrantTypeTokenExchange},
+		"subject_token":        {subjectToken},
+		"subject_token_type":   {oauthproto.TokenTypeAccessToken},
+		"actor_token":          {actorToken},
+		"actor_token_type":     {oauthproto.TokenTypeAccessToken},
+		"requested_token_type": {oauthproto.TokenTypeAccessToken},
+		"audience":             {testAudience},
+		"client_id":            {agentClientID},
+		"client_secret":        {agentClientSecret},
 	})
 	defer resp.Body.Close()
 	body := parseTokenResponse(t, resp)
@@ -261,8 +263,19 @@ func TestIntegration_TokenExchange_AuthServerAuditEvent(t *testing.T) {
 	assert.Equal(t, "access_token", target["type"])
 	assert.Equal(t, unverifiedClaims(t, delegated)["jti"], target["id"])
 	assert.Equal(t, oauthproto.GrantTypeTokenExchange, target["grant_type"])
+	claims := unverifiedClaims(t, delegated)
+	assert.Equal(t, claims["sub"], event["subjects"].(map[string]any)["user_id"], "the subject is the issued token's sub")
+	assert.Equal(t, claims["client_id"], event["subjects"].(map[string]any)["client_id"],
+		"the client is the exchange client the issued token names")
+	assert.Equal(t, oauthproto.TokenTypeAccessToken, target["requested_token_type"])
+	assert.Equal(t, audienceString(t, claims["aud"]), target["audience"], "the audience is the issued token's")
+	// A delegated token links no upstream session, so the exchange releases
+	// no upstream credentials and the event names no upstream provider.
+	assert.NotContains(t, claims, "tsid")
+	assert.NotContains(t, target, "upstream_provider")
+	assert.NotContains(t, target, "tsid")
 
-	act, ok := unverifiedClaims(t, delegated)["act"].(map[string]any)
+	act, ok := claims["act"].(map[string]any)
 	require.True(t, ok, "the issued token carries an act claim")
 	chain, ok := event["delegation"].(map[string]any)
 	require.True(t, ok, "the event carries the delegation chain")
@@ -274,12 +287,54 @@ func TestIntegration_TokenExchange_AuthServerAuditEvent(t *testing.T) {
 	assert.Equal(t, act["sub"], hop["sub"], "the chain names the actor of the issued token's act claim")
 	assert.Equal(t, agentClientID, hop["sub"])
 
+	// The token exchange handler refuses a subject token it cannot verify;
+	// the refusal names the exchange client the server authenticated.
+	refused := makeTokenRequest(t, ts.Server.URL, url.Values{
+		"grant_type":         {oauthproto.GrantTypeTokenExchange},
+		"subject_token":      {"not-a-jwt"},
+		"subject_token_type": {oauthproto.TokenTypeAccessToken},
+		"client_id":          {agentClientID},
+		"client_secret":      {agentClientSecret},
+	})
+	defer refused.Body.Close()
+	refusedBody := parseTokenResponse(t, refused)
+	require.Equal(t, http.StatusBadRequest, refused.StatusCode, refusedBody)
+	events = eventsOfType(readAuditLog(t, logFile), audit.EventTypeAuthServerTokenExchange)
+	require.Len(t, events, 2)
+	refusal := events[1]
+	assert.Equal(t, audit.OutcomeDenied, refusal["outcome"])
+	assert.Equal(t, map[string]any{"principal_kind": "anonymous", "client_id": agentClientID}, refusal["subjects"])
+	refusalExtra, ok := refusal["metadata"].(map[string]any)["extra"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, refusedBody["error"], refusalExtra["reason"], "the reason is the OAuth error code of the response")
+
 	raw, err := os.ReadFile(logFile)
 	require.NoError(t, err)
 	for _, secret := range []string{
-		subjectToken, actorToken, strings.Split(actorToken, ".")[1], delegated, agentClientSecret,
+		subjectToken, actorToken, strings.Split(actorToken, ".")[1], delegated, agentClientSecret, "not-a-jwt",
 	} {
 		assert.NotContains(t, string(raw), secret)
+	}
+}
+
+// audienceString returns the aud claim aud as the space-separated string the
+// audit event's audience records.
+func audienceString(t *testing.T, aud any) string {
+	t.Helper()
+	switch v := aud.(type) {
+	case string:
+		return v
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, a := range v {
+			s, ok := a.(string)
+			require.True(t, ok)
+			parts = append(parts, s)
+		}
+		return strings.Join(parts, " ")
+	default:
+		t.Fatalf("unexpected aud claim %T", aud)
+		return ""
 	}
 }
 

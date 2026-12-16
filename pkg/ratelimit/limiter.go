@@ -33,6 +33,14 @@ func Allow(ctx context.Context, limiter Limiter, identity *auth.Identity, toolNa
 	return contract.Allow(ctx, limiter, identity, toolName)
 }
 
+// allowEvent checks whether identity may receive the MCP event type eventName
+// through limiter. Events are keyed with contract.EventKey, so they spend the
+// server-level shared and per-user buckets but never a per-tool bucket, even
+// one configured for a tool with the same name.
+func allowEvent(ctx context.Context, limiter Limiter, identity *auth.Identity, eventName string) error {
+	return contract.AllowKey(ctx, limiter, identity, contract.EventKey(eventName))
+}
+
 // NewLimiter constructs a Limiter from CRD configuration.
 // Returns a no-op limiter (always allows) when crd is nil.
 // namespace and name identify the MCP server for Redis key derivation.
@@ -161,7 +169,13 @@ func (l *limiter) hasToolBucket(toolName string) bool {
 // Allow atomically checks all applicable rate limit buckets for the request.
 // Tokens are only consumed if ALL buckets have sufficient capacity, preventing
 // a rejected per-tool or per-user call from draining other budgets.
-func (l *limiter) Allow(ctx context.Context, toolName, userID string) (*Decision, error) {
+//
+// key is decoded with contract.ToolNameFromKey, so only a tool key can match a
+// per-tool rule. An event key leaves toolName empty and spends only the
+// server-level shared and per-user buckets, whatever the event is called.
+func (l *limiter) Allow(ctx context.Context, key, userID string) (*Decision, error) {
+	toolName, _ := contract.ToolNameFromKey(key)
+
 	// Attribution for the caller and tool goes on the span, not the metric: userID is
 	// unbounded, so it would multiply the decisions counter by the size of the user base.
 	// toolName is client-supplied, so only a name with a configured bucket is recorded;

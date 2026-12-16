@@ -5,6 +5,8 @@ package handlers
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -30,14 +32,18 @@ const (
 	tokenAuditKeyAudience       = "audience"
 	tokenAuditKeySessionID      = "tsid"
 	tokenAuditKeyUpstreamIssuer = "upstream_issuer"
+	// tokenAuditKeyRequestedTokenType is the RFC 8693 requested_token_type
+	// of a token exchange.
+	tokenAuditKeyRequestedTokenType = "requested_token_type"
 )
 
 // tokenAudit writes the audit events of one token request. It audits the
-// authorization_code, device_code and refresh_token grants only; for any
-// other grant, or when the handler has no auditor, every method does nothing.
+// grants tokenEventType names; for any other request, or when the handler has
+// no auditor, every method does nothing.
 type tokenAudit struct {
-	auditor   authaudit.Auditor
-	req       *http.Request
+	auditor authaudit.Auditor
+	req     *http.Request
+	// eventType is the type tokenEventType chose for the request.
 	eventType string
 	grantType string
 	// issuer is the issuer of the tokens the server issues, and of the user
@@ -57,16 +63,7 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 	// or a padded request would be served without an event. A value naming
 	// several grants is refused as unsupported, so it is not audited here.
 	grantType := singleGrantType(req.PostForm.Get("grant_type"))
-	eventType := func() string {
-		switch grantType {
-		case oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeDeviceCode:
-			return authaudit.EventTypeTokenIssue
-		case oauthproto.GrantTypeRefreshToken:
-			return authaudit.EventTypeTokenRefresh
-		default:
-			return ""
-		}
-	}()
+	eventType := tokenEventType(req.PostForm, grantType)
 	if eventType == "" {
 		return tokenAudit{}
 	}
@@ -77,6 +74,68 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 		grantType: grantType,
 		issuer:    h.config.GetAccessTokenIssuer(),
 	}
+}
+
+// tokenEventType returns the event type of a token request for grantType
+// with form, or "" for a request this code does not audit:
+//
+//   - authorization_code, device_code, client_credentials, and jwt-bearer
+//     with any assertion but an ID-JAG, issue tokens: auth_server.token.issue
+//   - refresh_token refreshes them: auth_server.token.refresh
+//   - an RFC 8693 token exchange for an access token is
+//     auth_server.token.exchange
+//
+// A request the exchange-grant and ID-JAG events own is not audited here
+// (#7375, #7187): a jwt-bearer grant redeeming an ID-JAG, a token exchange
+// asking for an ID-JAG, and a token exchange that issues or redeems an
+// exchange grant, which names the refresh-token type as its requested or
+// subject token type. Each form value is read as its first value, as the
+// handlers that serve these grants read it.
+func tokenEventType(form url.Values, grantType string) string {
+	switch grantType {
+	case oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeDeviceCode,
+		oauthproto.GrantTypeClientCredentials:
+		return authaudit.EventTypeTokenIssue
+	case oauthproto.GrantTypeRefreshToken:
+		return authaudit.EventTypeTokenRefresh
+	case oauthproto.GrantTypeJWTBearer:
+		if oauthproto.IsJOSEType(assertionTyp(form.Get("assertion")), oauthproto.JWTTypeIDJAG) {
+			return ""
+		}
+		return authaudit.EventTypeTokenIssue
+	case oauthproto.GrantTypeTokenExchange:
+		if form.Get("requested_token_type") == oauthproto.TokenTypeIDJAG ||
+			form.Get("requested_token_type") == oauthproto.TokenTypeRefreshToken ||
+			form.Get("subject_token_type") == oauthproto.TokenTypeRefreshToken {
+			return ""
+		}
+		return authaudit.EventTypeTokenExchange
+	default:
+		return ""
+	}
+}
+
+// assertionTyp returns the JOSE typ header of a compact JWS assertion, or ""
+// when it has none or cannot be read. It decodes only the protected header,
+// and only when it is no longer than oauthproto.MaxJWSHeaderLength; the
+// grant's handler has already validated or refused the assertion.
+func assertionTyp(assertion string) string {
+	if oauthproto.JWSHeaderTooLong(assertion) {
+		return ""
+	}
+	segment, _, _ := strings.Cut(assertion, ".")
+	raw, err := base64.RawURLEncoding.DecodeString(segment)
+	if err != nil {
+		return ""
+	}
+	var header struct {
+		Typ any `json:"typ"`
+	}
+	if err := json.Unmarshal(raw, &header); err != nil {
+		return ""
+	}
+	typ, _ := header.Typ.(string)
+	return typ
 }
 
 // singleGrantType returns the grant type that value names, parsed as the provider
@@ -97,13 +156,48 @@ func singleGrantType(value string) string {
 }
 
 // issued writes the success event for the token request issued, naming the
-// access token response carries by its jti.
+// access token response carries by its jti. A token exchange's event also
+// carries the delegation chain of the issued token's act claim.
 func (t *tokenAudit) issued(request oauth2.AccessRequester, response oauth2.AccessResponder) {
 	if t.eventType == "" {
 		return
 	}
-	t.auditor.TokenIssued(t.req, t.eventType, t.actor(request), accessTokenID(t.req.Context(), response),
-		t.details(request))
+	jti := accessTokenID(t.req.Context(), response)
+	claims := issuedTokenClaims(t.req.Context(), response)
+	actor := t.issuedActor(request, claims)
+	if t.eventType != authaudit.EventTypeTokenExchange {
+		t.auditor.TokenIssued(t.req, t.eventType, actor, jti, t.details(request))
+		return
+	}
+	event := authaudit.Event{
+		Type:    t.eventType,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   actor,
+		Target:  coreaudit.Target{Type: targetTypeAccessToken, ID: jti, Extra: t.details(request)},
+	}
+	if act, ok := claims["act"]; ok {
+		event.Delegation = coreaudit.ParseDelegationChain(act, coreaudit.DefaultMaxDelegationDepth)
+	}
+	t.auditor.Record(t.req.Context(), t.req, event)
+}
+
+// issuedActor returns the actor of the success event for request, which
+// issued a token with claims: the client itself, as a service account, for
+// client_credentials; the user the issued token's sub names for jwt-bearer and
+// token exchange, whose session the grant's handler built; and otherwise the
+// actor of actor.
+func (t *tokenAudit) issuedActor(request oauth2.AccessRequester, claims jwt.MapClaims) coreaudit.Actor {
+	switch t.grantType {
+	case oauthproto.GrantTypeJWTBearer, oauthproto.GrantTypeTokenExchange:
+		if sub, _ := claims["sub"].(string); sub != "" {
+			var opts []coreaudit.ActorOption
+			if client := request.GetClient(); client != nil && client.GetID() != "" {
+				opts = append(opts, coreaudit.WithActorClientID(client.GetID()))
+			}
+			return coreaudit.NewUserActor(sub, t.issuer, opts...)
+		}
+	}
+	return t.actor(request)
 }
 
 // refused writes a refusal with reason, made before the provider looked up the
@@ -165,10 +259,17 @@ func isDevicePollAnswer(rfcErr *oauth2.RFC6749Error) bool {
 }
 
 // actor returns the actor of an event about request, which NewAccessRequest
-// accepted: the user its session names, issued by this server and acting
-// through its client, or, when the session names no user, the anonymous
-// actor of anonymousActor.
+// accepted: for client_credentials the authenticated client as a service
+// account, otherwise the user its session names, issued by this server and
+// acting through its client, or, when the session names no user, the
+// anonymous actor of anonymousActor.
 func (t *tokenAudit) actor(request oauth2.AccessRequester) coreaudit.Actor {
+	if t.grantType == oauthproto.GrantTypeClientCredentials {
+		if client := request.GetClient(); client != nil && client.GetID() != "" {
+			return coreaudit.NewServiceAccountActor(client.GetID())
+		}
+		return t.anonymousActor(request)
+	}
 	if sess, ok := request.GetSession().(*session.Session); ok && sess.JWTSession != nil &&
 		sess.JWTClaims != nil && sess.JWTClaims.Subject != "" {
 		var opts []coreaudit.ActorOption
@@ -201,11 +302,16 @@ func (t *tokenAudit) anonymousActor(request oauth2.AccessRequester) coreaudit.Ac
 }
 
 // details returns the target extra of the issue event for request: the grant
-// type, the granted scopes and audience, the upstream session id, and the
-// issuer of the verified upstream login when the session records one. Each
-// is an identifier, never a token.
+// type, the requested token type of a token exchange, the granted scopes and
+// audience, the upstream session id, and the issuer of the verified upstream
+// login when the session records one. Each is an identifier, never a token.
 func (t *tokenAudit) details(request oauth2.AccessRequester) map[string]string {
 	details := map[string]string{tokenAuditKeyGrantType: t.grantType}
+	if t.eventType == authaudit.EventTypeTokenExchange {
+		if requested := t.req.PostForm.Get("requested_token_type"); requested != "" {
+			details[tokenAuditKeyRequestedTokenType] = requested
+		}
+	}
 	if scope := strings.Join(request.GetGrantedScopes(), " "); scope != "" {
 		details[tokenAuditKeyScope] = scope
 	}
@@ -251,14 +357,20 @@ func claimedClientID(req *http.Request) string {
 // than the provider's token/jwt or jose packages. When it cannot be read, the event is
 // still written, without a target id.
 func accessTokenID(ctx context.Context, response oauth2.AccessResponder) string {
-	claims := jwt.MapClaims{}
-	if _, _, err := jwt.NewParser().ParseUnverified(response.GetAccessToken(), claims); err != nil {
-		slog.DebugContext(ctx, "failed to read the jti of an issued access token for its audit event", "error", err)
-		return ""
-	}
-	jti, _ := claims["jti"].(string)
+	jti, _ := issuedTokenClaims(ctx, response)["jti"].(string)
 	if jti == "" {
 		slog.DebugContext(ctx, "issued access token has no jti for its audit event")
 	}
 	return jti
+}
+
+// issuedTokenClaims returns the claims of the access token response carries,
+// decoded as accessTokenID describes, or nil when they cannot be read.
+func issuedTokenClaims(ctx context.Context, response oauth2.AccessResponder) jwt.MapClaims {
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(response.GetAccessToken(), claims); err != nil {
+		slog.DebugContext(ctx, "failed to read the claims of an issued access token for its audit event", "error", err)
+		return nil
+	}
+	return claims
 }

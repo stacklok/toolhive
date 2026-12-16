@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/oauth2-proxy/mockoidc"
@@ -251,4 +252,49 @@ func TestAuthServerAudit_DeviceFlow(t *testing.T) {
 	approvedAt := slices.IndexFunc(events, func(e map[string]any) bool { return e["audit_id"] == approval["audit_id"] })
 	issuedAt := slices.IndexFunc(events, func(e map[string]any) bool { return e["audit_id"] == issue["audit_id"] })
 	assert.Less(t, approvedAt, issuedAt, "the approval is written before the token is issued")
+}
+
+// TestAuthServerAudit_JWTBearer pins the issue event of a plain jwt-bearer
+// grant: the actor is the user the issued token's sub names, and the
+// assertion is never recorded.
+func TestAuthServerAudit_JWTBearer(t *testing.T) {
+	t.Parallel()
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: logFile})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, auditor.Close()) })
+	ts, signAssertion := setupJWTBearerGrantTestServer(t, withAuditor(auditor))
+	now := time.Now()
+	assertion := signAssertion("external-subject", now, now.Add(2*time.Minute), "audit-assertion")
+
+	resp := makeTokenRequest(t, ts.Server.URL, url.Values{
+		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
+		"assertion":  {assertion},
+		"resource":   {testAudience},
+	})
+	defer resp.Body.Close()
+	body := parseTokenResponse(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode, body)
+	accessToken, _ := body["access_token"].(string)
+	claims := unverifiedClaims(t, accessToken)
+
+	events := eventsOfType(readAuditLog(t, logFile), audit.EventTypeAuthServerTokenIssue)
+	require.Len(t, events, 1)
+	event := events[0]
+	assert.Equal(t, audit.OutcomeSuccess, event["outcome"])
+	assert.Equal(t, map[string]any{
+		coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+		coreaudit.SubjectKeyUserID:        claims["sub"],
+		coreaudit.SubjectKeyIssuer:        testIssuer,
+		coreaudit.SubjectKeyClientID:      claims["client_id"],
+	}, event["subjects"])
+	target, ok := event["target"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, claims["jti"], target["id"])
+	assert.Equal(t, "urn:ietf:params:oauth:grant-type:jwt-bearer", target["grant_type"])
+
+	raw, err := os.ReadFile(logFile)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), assertion)
+	assert.NotContains(t, string(raw), strings.Split(assertion, ".")[1])
 }

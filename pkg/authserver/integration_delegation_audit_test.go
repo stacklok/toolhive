@@ -202,6 +202,67 @@ func TestIntegration_TokenExchange_AuditDelegationChain(t *testing.T) {
 		"the delegation chain must record the acting agent client")
 }
 
+// TestIntegration_TokenExchange_AuthServerAuditEvent pins the auth server's
+// own event for an RFC 8693 token exchange: one auth_server.token.exchange
+// whose actor is the delegated user and whose delegation chain names the
+// acting agent from the issued token's act claim, never the subject token.
+func TestIntegration_TokenExchange_AuthServerAuditEvent(t *testing.T) {
+	t.Parallel()
+
+	const (
+		agentClientID     = "test-exchange-audit-agent"
+		agentClientSecret = "test-exchange-audit-secret"
+		delegatedUserSub  = "exchange-audit-user-sub"
+	)
+	agentClient, err := registration.New(registration.Config{
+		ID:                      agentClientID,
+		Secret:                  agentClientSecret,
+		TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodClientSecretPost,
+		GrantTypes:              []string{oauthproto.GrantTypeTokenExchange},
+		Scopes:                  registration.DefaultScopes,
+		Audience:                []string{testAudience},
+	})
+	require.NoError(t, err)
+	ts, logFile := startAuditedServer(t, withExtraClient(agentClient))
+
+	subjectToken := signTestJWT(t, ts.PrivateKey, delegatedUserSub, map[string]any{"client_id": agentClientID})
+	delegated := exchangeForDelegatedToken(t, ts.Server.URL, agentClientID, agentClientSecret, subjectToken)
+
+	events := eventsOfType(readAuditLog(t, logFile), audit.EventTypeAuthServerTokenExchange)
+	require.Len(t, events, 1)
+	event := events[0]
+	assert.Equal(t, audit.OutcomeSuccess, event["outcome"])
+	assert.Equal(t, map[string]any{
+		"principal_kind": "user",
+		"user_id":        delegatedUserSub,
+		"issuer":         testIssuer,
+		"client_id":      agentClientID,
+	}, event["subjects"])
+	target, ok := event["target"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "access_token", target["type"])
+	assert.Equal(t, unverifiedClaims(t, delegated)["jti"], target["id"])
+	assert.Equal(t, oauthproto.GrantTypeTokenExchange, target["grant_type"])
+
+	act, ok := unverifiedClaims(t, delegated)["act"].(map[string]any)
+	require.True(t, ok, "the issued token carries an act claim")
+	chain, ok := event["delegation"].(map[string]any)
+	require.True(t, ok, "the event carries the delegation chain")
+	hops, ok := chain["chain"].([]any)
+	require.True(t, ok)
+	require.Len(t, hops, 1)
+	hop, ok := hops[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, act["sub"], hop["sub"], "the chain names the actor of the issued token's act claim")
+	assert.Equal(t, agentClientID, hop["sub"])
+
+	raw, err := os.ReadFile(logFile)
+	require.NoError(t, err)
+	for _, secret := range []string{subjectToken, delegated, agentClientSecret} {
+		assert.NotContains(t, string(raw), secret)
+	}
+}
+
 // TestIntegration_AuditMiddleware_NonDelegatedTokenOmitsDelegationChain is the
 // negative companion to TestIntegration_TokenExchange_AuditDelegationChain: a
 // plain (non-delegated) token through the same audit(auth(stub)) chain must

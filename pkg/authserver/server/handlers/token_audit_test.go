@@ -293,52 +293,192 @@ func TestTokenHandler_Audit_Success(t *testing.T) {
 func TestTokenHandler_Audit_OtherGrantsSilent(t *testing.T) {
 	t.Parallel()
 
-	for _, grantType := range []string{
-		"client_credentials",
-		"urn:ietf:params:oauth:grant-type:token-exchange",
-		"urn:ietf:params:oauth:grant-type:jwt-bearer",
-		"authorization_code refresh_token",
-	} {
+	for _, grantType := range []string{"password", "authorization_code refresh_token"} {
 		t.Run(grantType, func(t *testing.T) {
 			t.Parallel()
 			handler, _, log := auditedHandlerTestSetup(t)
 			rec := postToken(handler, url.Values{"grant_type": {grantType}, "client_id": {testAuthClientID}})
 			require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
-			assert.Empty(t, log.String(), "only authorization_code and refresh_token are audited here")
+			assert.Empty(t, log.String(), "a grant this server does not serve writes no event")
 		})
 	}
+}
 
-	t.Run("a client_credentials token keeps a provider-generated jti", func(t *testing.T) {
-		t.Parallel()
-		_, oauth2Config, stor, storState := baseTestSetup(t)
-		jwtStrategy, err := server.NewSigner(oauth2Config.SigningKey).AccessTokenStrategy(oauth2Config.Config, false)
-		require.NoError(t, err)
-		provider := compose.Compose(oauth2Config.Config, stor,
-			&compose.CommonStrategy{CoreStrategy: jwtStrategy}, compose.OAuth2ClientCredentialsGrantFactory)
-		const clientID, clientSecret = "machine-client", "machine-secret"
-		hashed, err := oauth2.NewBCryptClientSecretPlain(clientSecret, bcrypt.MinCost)
-		require.NoError(t, err)
-		storState.clients[clientID] = &oauth2.DefaultClient{
-			ID: clientID, ClientSecret: hashed, GrantTypes: []string{"client_credentials"},
-			Scopes: []string{"read"}, Audience: []string{auditTestResource},
+// TestTokenHandler_Audit_ClientCredentials pins the issue event of a
+// client_credentials grant: the client acts as a service account.
+func TestTokenHandler_Audit_ClientCredentials(t *testing.T) {
+	t.Parallel()
+	_, oauth2Config, stor, storState := baseTestSetup(t)
+	jwtStrategy, err := server.NewSigner(oauth2Config.SigningKey).AccessTokenStrategy(oauth2Config.Config, false)
+	require.NoError(t, err)
+	provider := compose.Compose(oauth2Config.Config, stor,
+		&compose.CommonStrategy{CoreStrategy: jwtStrategy}, compose.OAuth2ClientCredentialsGrantFactory)
+	const clientID, clientSecret = "machine-client", "machine-secret"
+	hashed, err := oauth2.NewBCryptClientSecretPlain(clientSecret, bcrypt.MinCost)
+	require.NoError(t, err)
+	storState.clients[clientID] = &oauth2.DefaultClient{
+		ID: clientID, ClientSecret: hashed, GrantTypes: []string{"client_credentials"},
+		Scopes: []string{"read"}, Audience: []string{auditTestResource},
+	}
+	handler, err := NewHandler(provider, oauth2Config, stor, nil)
+	require.NoError(t, err)
+	log := withTestAuditor(t, handler, &audit.Config{})
+
+	rec := postToken(handler, url.Values{"grant_type": {"client_credentials"}, "scope": {"read"}},
+		func(req *http.Request) { req.SetBasicAuth(clientID, clientSecret) })
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var tokens tokenResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &tokens))
+	events := log.events(t)
+	require.Len(t, events, 1)
+	event := events[0]
+	assert.Equal(t, audit.EventTypeAuthServerTokenIssue, event["type"])
+	assert.Equal(t, audit.OutcomeSuccess, event["outcome"])
+	assert.Equal(t, map[string]any{
+		coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindServiceAccount),
+		coreaudit.SubjectKeyUserID:        clientID,
+	}, eventObject(t, event, "subjects"))
+	target := eventObject(t, event, "target")
+	assert.Equal(t, accessTokenClaims(t, tokens.AccessToken)["jti"], target["id"])
+	assert.Equal(t, "client_credentials", target["grant_type"])
+	audittest.NewChecker(audittest.WithSecrets(clientSecret, tokens.AccessToken)).AssertConforms(t, []byte(log.String()))
+}
+
+// unsignedAssertion returns a compact JWS whose protected header carries typ
+// and whose signature is not valid.
+func unsignedAssertion(typ string) string {
+	enc := base64.RawURLEncoding.EncodeToString
+	return enc([]byte(`{"alg":"RS256","typ":"`+typ+`"}`)) + "." +
+		enc([]byte(`{"iss":"https://idp.example.com","sub":"agent","aud":"x"}`)) + ".c2lnbmF0dXJl"
+}
+
+// TestTokenHandler_Audit_DelegatedSkipped pins the dispatch guard: requests
+// the exchange-grant and ID-JAG events own write no token event here, while a
+// plain request of the same grant does.
+func TestTokenHandler_Audit_DelegatedSkipped(t *testing.T) {
+	t.Parallel()
+
+	tokenExchange := func(edit func(url.Values)) url.Values {
+		form := url.Values{
+			"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+			"client_id":          {testAuthClientID},
+			"subject_token":      {"subject-token-value"},
+			"subject_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
 		}
-		handler, err := NewHandler(provider, oauth2Config, stor, nil)
-		require.NoError(t, err)
-		log := withTestAuditor(t, handler, &audit.Config{})
+		edit(form)
+		return form
+	}
+	tests := []struct {
+		name      string
+		form      url.Values
+		wantEvent string
+	}{
+		{
+			name: "ID-JAG redemption",
+			form: url.Values{
+				"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
+				"assertion":  {unsignedAssertion("oauth-id-jag+jwt")},
+			},
+		},
+		{
+			name: "ID-JAG redemption with the media type prefix",
+			form: url.Values{
+				"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
+				"assertion":  {unsignedAssertion("application/oauth-id-jag+jwt")},
+			},
+		},
+		{
+			name: "ID-JAG issuance",
+			form: tokenExchange(func(f url.Values) {
+				f.Set("requested_token_type", "urn:ietf:params:oauth:token-type:id-jag")
+			}),
+		},
+		{
+			name: "exchange grant issuance",
+			form: tokenExchange(func(f url.Values) {
+				f.Set("requested_token_type", "urn:ietf:params:oauth:token-type:refresh_token")
+				f.Set("authorization_details", `[{"type":"https://toolhive.dev/exchange_grant"}]`)
+			}),
+		},
+		{
+			name: "exchange grant redemption",
+			form: tokenExchange(func(f url.Values) {
+				f.Set("subject_token_type", "urn:ietf:params:oauth:token-type:refresh_token")
+			}),
+		},
+		{
+			name: "plain jwt-bearer is audited",
+			form: url.Values{
+				"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
+				"assertion":  {unsignedAssertion("JWT")},
+			},
+			wantEvent: audit.EventTypeAuthServerTokenIssue,
+		},
+		{
+			name:      "plain token exchange is audited",
+			form:      tokenExchange(func(url.Values) {}),
+			wantEvent: audit.EventTypeAuthServerTokenExchange,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, _, log := auditedHandlerTestSetup(t)
+			rec := postToken(handler, tt.form)
+			require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest, "this test server serves none of these")
 
-		req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(
-			url.Values{"grant_type": {"client_credentials"}, "scope": {"read"}}.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.SetBasicAuth(clientID, clientSecret)
-		rec := httptest.NewRecorder()
-		handler.TokenHandler(rec, req)
+			events := log.events(t)
+			if tt.wantEvent == "" {
+				assert.Empty(t, events, "no auth_server.token.* event for a request #7375 and #7187 own")
+				return
+			}
+			require.Len(t, events, 1)
+			assert.Equal(t, tt.wantEvent, events[0]["type"])
+			assert.Equal(t, audit.OutcomeDenied, events[0]["outcome"])
+		})
+	}
+}
 
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		var tokens tokenResponse
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &tokens))
-		assert.NotEmpty(t, accessTokenClaims(t, tokens.AccessToken)["jti"], "the provider generates the jti")
-		assert.Empty(t, log.String(), "this code path writes no event for client_credentials")
-	})
+// TestTokenHandler_Audit_MachineNoSecrets scans the lines the machine grants
+// write for the subject token, actor token, assertion and client secret the
+// requests carried.
+func TestTokenHandler_Audit_MachineNoSecrets(t *testing.T) {
+	t.Parallel()
+	handler, _, log := auditedHandlerTestSetup(t)
+	const (
+		subjectToken = "subject-token-secret-value"
+		actorToken   = "actor-token-secret-value"
+		clientSecret = "machine-client-secret-value"
+	)
+	assertion := unsignedAssertion("JWT")
+
+	for _, form := range []url.Values{
+		{
+			"grant_type": {"urn:ietf:params:oauth:grant-type:token-exchange"}, "client_id": {testAuthClientID},
+			"client_secret": {clientSecret}, "subject_token": {subjectToken},
+			"subject_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
+			"actor_token":        {actorToken}, "actor_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
+		},
+		{"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"}, "assertion": {assertion}},
+		{"grant_type": {"client_credentials"}, "client_id": {testAuthClientID}, "client_secret": {clientSecret}},
+	} {
+		postToken(handler, form)
+	}
+
+	written := log.String()
+	require.Len(t, log.events(t), 3, "one refusal per request")
+	for name, secret := range map[string]string{
+		"subject token":     subjectToken,
+		"actor token":       actorToken,
+		"assertion":         assertion,
+		"assertion payload": strings.Split(assertion, ".")[1],
+		"client secret":     clientSecret,
+	} {
+		assert.NotContains(t, written, secret, "the audit log must not contain the %s", name)
+	}
+	audittest.NewChecker(audittest.WithSecrets(subjectToken, actorToken, assertion, clientSecret)).
+		AssertConforms(t, []byte(written))
 }
 
 func TestTokenHandler_Audit_Refusals(t *testing.T) {

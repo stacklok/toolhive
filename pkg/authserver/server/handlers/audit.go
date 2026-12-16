@@ -19,6 +19,10 @@ import (
 
 // Target types of the handlers' audit events, besides the token endpoint's.
 const (
+	// targetTypeAccessToken is a token the server issued. Its id is the
+	// token's jti claim. It names the same target pkg/audit's TokenIssued
+	// writes.
+	targetTypeAccessToken = "access_token"
 	// targetTypeUser is the ToolHive user a login created. Its id is the
 	// user id.
 	targetTypeUser = "user"

@@ -33,8 +33,9 @@ type Service interface {
 	//   - ErrSessionNotFound if no upstream tokens exist for the session/provider
 	//   - ErrNoRefreshToken if the access token is expired and no refresh token is available
 	//   - ErrRefreshFailed if the refresh attempt fails (e.g., revoked refresh token).
-	//     When the upstream IdP definitively rejected the refresh with
-	//     invalid_grant, the error also satisfies errors.Is(err, upstream.ErrGrantRejected);
+	//     When the upstream IdP definitively rejected the refresh (invalid_grant,
+	//     or an equivalent code that oautherr.IsRejectedRefreshGrant accepts),
+	//     the error also satisfies errors.Is(err, upstream.ErrGrantRejected);
 	//     a network or 5xx failure does not. Any token endpoint answer also keeps
 	//     its *oauth2.RetrieveError in the chain for the oautherr predicates; use
 	//     IsRejectedRefreshGrant, not IsPermanentCredentialError, to decide

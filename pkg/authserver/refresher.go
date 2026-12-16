@@ -160,8 +160,8 @@ func (r *upstreamTokenRefresher) RefreshAndStore(
 // describing the remembered rejection is returned instead. The memory holds
 // ErrGrantRejected results for which rotatedElsewhere did not return a
 // successor (it also returns nil on a failed re-read, ErrNotFound, or an
-// expired successor), so transient and non-invalid_grant failures are always
-// retried. An entry is keyed on the row, the client registration generation
+// expired successor), so transient failures and other OAuth error codes are
+// always retried. An entry is keyed on the row, the client registration generation
 // read before the IdP call, and a digest of the row's refresh token, access
 // token and access token expiry. It runs inside the singleflight group for
 // rowID, so the check and the add do not race within a process. The row is
@@ -543,8 +543,8 @@ func (r *upstreamTokenRefresher) resolveConcurrentRefreshConflict(
 }
 
 // rotatedElsewhere is consulted when the upstream provider rejected this
-// call's refresh token with invalid_grant. A rotating provider answers that
-// way to the replica that loses a cross-process refresh race (singleflight
+// call's refresh token (upstream.ErrGrantRejected). A rotating provider answers
+// that way to the replica that loses a cross-process refresh race (singleflight
 // only deduplicates within this process), even though the winner has already
 // stored a valid row. If the stored row now holds a different refresh token
 // and an unexpired access token, that row is the result to use, so a lost race
@@ -571,7 +571,7 @@ func (r *upstreamTokenRefresher) rotatedElsewhere(
 		// still the rejected one, or it is gone. Anything else is a storage
 		// fault worth a diagnostic, though the caller's rejection still stands.
 		if !errors.Is(err, storage.ErrExpired) && !errors.Is(err, storage.ErrNotFound) {
-			slog.Debug("re-read after upstream invalid_grant failed; returning the rejection",
+			slog.Debug("re-read after upstream refresh rejection failed; returning the rejection",
 				"session_id", sessionID,
 				"provider_id", expired.ProviderID,
 				"error", err,

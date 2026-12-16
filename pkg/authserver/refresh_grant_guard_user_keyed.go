@@ -63,7 +63,7 @@ func newUserKeyedUpstreamRefreshGuard(
 // It refuses and revokes the presented refresh token when the identity
 // provider's row is absent, deleted during the refresh, a placeholder or
 // without an access token, expired with no refresh token, or its refresh was
-// rejected with invalid_grant and the rejection is confirmed. It refuses
+// rejected (upstream.ErrGrantRejected) and the rejection is confirmed. It refuses
 // without revoking when the row belongs to another user, the session has no
 // canonical user, or the identity provider is not configured on this replica.
 // It grants, with one WARN, when the outcome is uncertain, and without one
@@ -140,7 +140,7 @@ func (g *upstreamRefreshGuard) deadUserKeyedUpstream(ctx context.Context, tsid, 
 		g.clearRejectedRefreshToken(ctx, tsid, idp, snapshot)
 		return &refusal{
 			provider: idp, revoke: true, rejected: true,
-			reason: "upstream refresh was rejected with invalid_grant",
+			reason: "upstream refresh token was rejected by the provider",
 		}
 	case errors.Is(err, upstreamtoken.ErrNoRefreshToken):
 		return &refusal{

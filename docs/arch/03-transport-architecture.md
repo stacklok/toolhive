@@ -620,6 +620,10 @@ export TOOLHIVE_PROXY_REQUEST_TIMEOUT=5m
 thv run my-slow-server
 ```
 
+An `events/stream` request with an SSE response is exempt: it stays open until the client or the server ends it.
+When a request times out, the proxy sends the backend `notifications/cancelled` for it
+(see [Server->Client Routing (Streamable HTTP)](#server-client-routing-streamable-http)).
+
 **Note:** This MCP response-correlation timeout only affects the streamable HTTP proxy used with stdio transport.
 The transparent proxy used by SSE and streamable-http transports (where the container runs its own HTTP server)
 does not impose an MCP response-correlation timeout, but it does enforce the HTTP request read timeout described below.
@@ -880,7 +884,8 @@ otherwise be delivered to whichever session remains.
 **Implementation**: `pkg/transport/proxy/streamable/streamable_proxy.go`,
 `pkg/transport/proxy/streamable/dispatcher.go`,
 `pkg/transport/proxy/streamable/dispatcher_streams.go`,
-`pkg/transport/proxy/streamable/dispatcher_routing.go`
+`pkg/transport/proxy/streamable/dispatcher_routing.go`,
+`pkg/transport/proxy/streamable/subscription_streams.go`
 
 The streamable HTTP proxy sits in front of a single shared backend process
 (one container, one stdio pipe -- see `pkg/transport/stdio.go`) that may be
@@ -917,8 +922,9 @@ routes by concrete JSON-RPC type and method:
 | `notifications/tools\|resources\|prompts/list_changed` | every connected session's standalone GET stream | `serverStreams.broadcast` -- GLOBAL, no session-specific payload |
 | `notifications/progress` | the ONE originating request's POST SSE stream | `routeProgress` + `sessionRouter`'s progress-token table |
 | `notifications/resources/updated` | only sessions subscribed to the notification's `uri` | `routeResourceUpdated` + `sessionRouter`'s subscription table |
+| `notifications/events/*` except `list_changed` | the ONE `events/stream` request named by the notification's `_meta["io.modelcontextprotocol/subscriptionId"]` | `routeSubscriptionNotification` + `subscriptionStreamRegistry` |
 | `notifications/message` (logging) | nobody -- **SECURE-DROP** | shared-backend log content is unattributable to any session |
-| anything else | nobody | dropped, logged at Debug |
+| anything else, including `notifications/events/list_changed` | nobody | dropped, logged at Debug |
 
 **Progress correlation.** A client that wants progress for a request sets
 `params._meta.progressToken` and sends the request with
@@ -943,6 +949,69 @@ Because `ptGlobal` is unique per request regardless of what token value the
 client chose, two different sessions asking for progress with the identical
 client-visible token can never cross-deliver: each is keyed internally by its
 own UUID.
+
+**Subscription streams (MCP Events).** An `events/stream` request sent with
+`Accept: text/event-stream` opens a subscription stream: its POST SSE response
+stays open while the server pushes `notifications/events/active`, `event` and
+`heartbeat`, each tagged with `_meta["io.modelcontextprotocol/subscriptionId"]`
+set to the id of the request that opened the stream. On the backend side of the
+proxy that id is the request's composite key, so `handleSingleRequestSSE`
+registers a `subscriptionStream` (delivery channel + the client's *original*
+JSON-RPC id) under that key in `subscriptionStreamRegistry`
+(`subscription_streams.go`). The route is registered by a hook that
+`sendCorrelatedRequest` runs after `createWaiter` mints the key and **before**
+the request is sent, because the server may notify before it answers.
+`routeSubscriptionNotification` looks the tag up, puts the client's own id
+(string or number) back in it, and hands the notification to that one stream.
+A notification with no tag, or a tag that matches no in-flight stream, is
+dropped, never fanned out. Because the key is unique per request, two clients
+that open streams with the same JSON-RPC id each receive only their own
+notifications. The route is removed with the request's waiter.
+`notifications/events/list_changed` carries no subscription id and is not
+routed. A plain JSON POST of `events/stream` gets no route and keeps
+`requestTimeout`, since it has no stream to push notifications on.
+
+An `events/stream` request on the SSE path is exempt from the proxy request
+timeout (`requestContext`): it lives until the client closes it or the server
+ends it, and the server's heartbeat frames are its liveness signal. The proxy
+writes no SSE keep-alive comments on it, so the wire matches a direct
+connection to the server. Every other request keeps `requestTimeout`.
+
+**Back-pressure.** Each subscription stream has a delivery buffer of 256
+notifications (`subscriptionStreamBufferSize`). The handler writes each one to
+the client as it arrives, so the buffer fills only when the client stops
+reading. A full buffer does not drop the notification, which would leave a
+silent gap: `subscriptionStreamRegistry.offer` removes the route, so later
+notifications for it are dropped as unmatched, and the routing side logs a
+warning and sends `notifications/cancelled` upstream at once, even if the
+handler is still blocked writing to the stalled client. The handler then
+returns as soon as it can, writing a final `-32000` error event ("stream ended:
+client not reading fast enough") and closing the client's response, without
+sending a second cancellation. The client reconnects with its cursor and the server
+replays what was missed.
+
+**Cancellation on client abandonment.** Whenever the proxy stops waiting for a
+request before its response arrives, it sends the backend
+`notifications/cancelled` with `requestId` set to the request's composite key
+and a fixed reason (`abandonRequest`). This applies to every request, on both
+the SSE path (`handleSingleRequestSSE`) and the JSON path (`doRequest`), and
+covers the client disconnecting, the request timeout firing, a failed write to
+the client's SSE stream, and proxy shutdown; a full subscription stream buffer
+is cancelled by the routing side (see above). Internal round trips that use
+`doRequest`, such as forwarded `resources/subscribe` and the `logging/setLevel`
+reconcile, are cancelled the same way. The cancellation is best effort: on
+proxy shutdown the stdio transport stops reading the proxy's outgoing messages
+before the proxy stops, so a shutdown cancellation does not reach the server
+today. It stops abandoned work, such as a tool call, and releases
+subscription streams the server would otherwise keep until it restarts. A
+request whose response is already queued sends no cancellation, and neither
+does `initialize`, which MCP forbids cancelling. A subscription stream sends at
+most one: a per-stream once-guard (`subscriptionStream.claimCancel`) is
+claimed by whichever comes first of the overflow cancel, the handler
+abandoning the request, or the response arriving, which claims it without
+sending anything. The send is best effort and
+never blocks: if the backend is gone or its channel is full, the failure is
+logged at Debug.
 
 **Subscriptions.** `resources/subscribe` and `resources/unsubscribe` are
 ref-counted per `uri` in `sessionRouter`'s subscription table, for **Legacy,
@@ -1024,7 +1093,9 @@ path for server->client messages.
   restore the prior behavior (GET returns 405).
 - Delivery is **best-effort and non-blocking** throughout: a stream (or
   progress delivery channel) whose buffer is full has its message dropped
-  (logged) rather than blocking delivery to anything else.
+  (logged) rather than blocking delivery to anything else. A subscription
+  stream is the exception: a full buffer ends the stream instead (see
+  back-pressure above).
 - A notification dispatched while no GET stream is connected for its target
   session is dropped. There is no replay buffer or pending-message queue -- a
   client that wants server->client notifications must keep a GET stream open.

@@ -24,6 +24,9 @@ const (
 	methodLoggingMessage       = "notifications/message"
 	methodResourcesSubscribe   = "resources/subscribe"
 	methodResourcesUnsubscribe = "resources/unsubscribe"
+	methodEventsStream         = "events/stream"
+	methodEventsListChanged    = "notifications/events/list_changed"
+	methodCancelled            = "notifications/cancelled"
 )
 
 // listChangedNotificationMethods is the set of server->client notification
@@ -82,6 +85,10 @@ func (p *HTTPProxy) dispatchResponses() {
 //   - notifications/resources/updated: subscription-scoped -- delivered ONLY
 //     to sessions currently subscribed to the notification's uri, via
 //     routeResourceUpdated.
+//   - notifications/events/* other than list_changed: stream-scoped --
+//     delivered ONLY to the in-flight events/stream request named by the
+//     notification's _meta subscriptionId tag, via
+//     routeSubscriptionNotification. Never broadcast or fanned out.
 //   - notifications/message (logging): SECURE-DROP. The shared backend is one
 //     process serving every session; a log message it emits carries no
 //     session attribution, so there is no way to deliver it to the session
@@ -97,6 +104,8 @@ func (p *HTTPProxy) routeNotification(m *jsonrpc2.Request) {
 		p.routeProgress(m)
 	case m.Method == methodResourcesUpdated:
 		p.routeResourceUpdated(m)
+	case isSubscriptionStreamNotification(m.Method):
+		p.routeSubscriptionNotification(m)
 	case m.Method == methodLoggingMessage:
 		// SECURE-DROP: shared-backend log content is unattributable to any
 		// one session and forwarding it (to all sessions, or a guessed one)
@@ -217,6 +226,13 @@ func (p *HTTPProxy) routeResponseToWaiter(resp *jsonrpc2.Response) {
 	if !ok {
 		slog.Warn("no waiter found for composite key; dropping", "composite_key", sID)
 		return
+	}
+
+	// A request that got its response must never be cancelled: claim the
+	// subscription stream's cancellation, if any, before delivering, on this
+	// same goroutine that detects stream overflow (see claimCancel).
+	if s, ok := p.subStreams.lookup(sID); ok {
+		s.claimCancel(func() {})
 	}
 
 	select {

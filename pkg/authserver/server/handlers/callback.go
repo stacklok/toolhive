@@ -111,6 +111,7 @@ func (h *Handler) loadPendingOrCompleteDeviceLogin(
 		case deviceLoginNotFound:
 			slog.Warn("pending authorization not found", "error", err)
 			http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
+			h.auditUpstreamLoginFailure(req, "", "", "", reasonStateMismatch)
 			return nil, nil, false
 		}
 	}
@@ -171,6 +172,11 @@ func (h *Handler) consumeBoundPending(
 			"client_id", pending.ClientID,
 			"upstream_provider", pending.UpstreamProviderName,
 		)
+		// A record still awaiting consent is checked by the consent form, not
+		// by an upstream callback, so only a callback's mismatch is audited.
+		if pending.ConsentStage != storage.ConsentStageAwaiting {
+			h.auditUpstreamLoginFailure(req, "", pending.ClientID, pending.UpstreamProviderName, reasonStateMismatch)
+		}
 		return false
 	}
 	if pending.CreatedAt.IsZero() || !time.Now().Before(pending.CreatedAt.Add(storage.DefaultPendingAuthorizationTTL)) {
@@ -576,16 +582,21 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	// directly as an ephemeral session key and skip the LastAuthenticated
 	// update (no provider_identities row to bump).
 	var subject, userName, userEmail string
+	leg := legConnect
 	if pending.ResolvedUserID == "" {
 		// First leg — this is the identity provider
+		leg = legSignIn
 		if result.Synthetic {
 			subject = result.Subject
 		} else {
-			user, ok := h.resolveFirstLegUser(ctx, w, ar, providerID, providerSubject, rememberedUser)
+			user, created, ok := h.resolveFirstLegUser(ctx, w, ar, providerID, providerSubject, rememberedUser)
 			if !ok {
 				return
 			}
 			subject = user.ID
+			if created {
+				h.auditUserCreate(req, user.ID, pending.ClientID, providerID)
+			}
 			if pending.RememberConsent {
 				clone := *pending
 				clone.FirstProviderSubject = providerSubject
@@ -650,6 +661,7 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("failed to store session"))
 		return
 	}
+	h.auditUpstreamLogin(req, subject, pending.ClientID, providerID, leg)
 
 	// Build the credential-free principal for the optional upstream filter, keyed on
 	// the identity the first leg just established. providerSubject is the claim-mapped
@@ -1104,11 +1116,11 @@ func (h *Handler) resolveFirstLegUser(
 	ar oauth2.AuthorizeRequester,
 	providerID, providerSubject string,
 	remembered *storage.User,
-) (*storage.User, bool) {
+) (user *storage.User, created, ok bool) {
 	if remembered != nil {
-		return remembered, true
+		return remembered, false, true
 	}
-	user, _, err := h.userResolver.ResolveUser(ctx, providerID, providerSubject)
+	user, created, err := h.userResolver.ResolveUser(ctx, providerID, providerSubject)
 	if err != nil {
 		// A refused later upstream is a deliberate denial, not a server fault.
 		switch {
@@ -1135,9 +1147,9 @@ func (h *Handler) resolveFirstLegUser(
 				"the account's identity link was created under a different issuer or subject claim")
 		}
 		h.provider.WriteAuthorizeError(ctx, w, ar, resolveErr)
-		return nil, false
+		return nil, false, false
 	}
-	return user, true
+	return user, created, true
 }
 
 // carryFirstUpstreamIdentity stores provenance only when this callback establishes the local user.
@@ -1194,6 +1206,7 @@ func verifiedUpstreamIdentity(identity *upstream.Identity) session.UpstreamSubje
 func (h *Handler) writeAuthorizationResponse(
 	ctx context.Context,
 	w http.ResponseWriter,
+	req *http.Request,
 	pending *storage.PendingAuthorization,
 	sessionID string,
 	subject string,
@@ -1278,6 +1291,7 @@ func (h *Handler) writeAuthorizationResponse(
 	// Write the redirect response using the provider's RFC 6749 compliant handler
 	// This handles status code (303), cache headers, and URL building
 	h.provider.WriteAuthorizeResponse(ctx, w, authorizeRequest, response)
+	h.auditAuthCodeIssue(req, authorizeRequest, subject)
 	return nil
 }
 
@@ -1380,6 +1394,7 @@ func (h *Handler) handleUpstreamError(
 			// tokens stay untouched, as for any other record.
 			if h.consumeBoundPending(ctx, w, req, internalState, pending) {
 				slog.Debug("connect: upstream returned an error")
+				h.auditPendingLoginFailure(req, pending, reasonUpstreamError)
 				h.endConnect(w, req, false)
 			}
 			return
@@ -1394,6 +1409,7 @@ func (h *Handler) handleUpstreamError(
 			if !h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) {
 				return
 			}
+			h.auditPendingLoginFailure(req, pending, reasonUpstreamError)
 			ar, clientErr := h.buildAuthorizeRequesterFromPending(ctx, pending)
 			if clientErr != nil {
 				writePendingClientError(w, pending.ClientID, clientErr)
@@ -1516,7 +1532,7 @@ func (h *Handler) continueChainOrComplete(
 	// force a needless re-auth on what is a retryable error, so we keep it and
 	// just surface the failure to the client.
 	if pending.SingleLeg {
-		if err := h.writeAuthorizationResponse(ctx, w, pending, sessionID, subject, name, email); err != nil {
+		if err := h.writeAuthorizationResponse(ctx, w, req, pending, sessionID, subject, name, email); err != nil {
 			slog.Error("failed to create authorization response", "error", err)
 			h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("failed to create authorization code"))
 		}
@@ -1555,7 +1571,7 @@ func (h *Handler) continueChainOrComplete(
 			return
 		}
 		if nextProvider == "" {
-			h.completeChain(ctx, w, ar, pending, sessionID, chain, subject, name, email)
+			h.completeChain(ctx, w, req, ar, pending, sessionID, chain, subject, name, email)
 			return
 		}
 		if h.redirectToNextLeg(ctx, w, req, ar, pending, nextLeg{
@@ -1579,6 +1595,7 @@ func (h *Handler) continueChainOrComplete(
 func (h *Handler) completeChain(
 	ctx context.Context,
 	w http.ResponseWriter,
+	req *http.Request,
 	ar oauth2.AuthorizeRequester,
 	pending *storage.PendingAuthorization,
 	sessionID string,
@@ -1601,7 +1618,7 @@ func (h *Handler) completeChain(
 	}
 
 	// Every leg is satisfied or skipped — issue authorization code
-	if err := h.writeAuthorizationResponse(ctx, w, pending, sessionID, subject, name, email); err != nil {
+	if err := h.writeAuthorizationResponse(ctx, w, req, pending, sessionID, subject, name, email); err != nil {
 		slog.Error("failed to create authorization response", "error", err)
 		// Preserve upstream tokens: every leg is satisfied or skipped and the chain is
 		// identity-verified, so the stored credentials are valid. Only the downstream
@@ -1763,6 +1780,7 @@ func (h *Handler) handleExchangeFailure(
 	pending *storage.PendingAuthorization,
 	err error,
 ) {
+	h.auditPendingLoginFailure(req, pending, reasonExchangeFailed)
 	if h.canSkipCallbackLeg(pending) {
 		// The detail may echo the upstream's response, so it stays at DEBUG; the
 		// skip itself is the operator-visible WARN, and its failure class says

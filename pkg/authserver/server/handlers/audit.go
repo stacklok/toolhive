@@ -1,0 +1,209 @@
+// SPDX-FileCopyrightText: Copyright 2026 Stacklok, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+package handlers
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+
+	"authelia.com/provider/oauth2"
+
+	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
+	"github.com/stacklok/toolhive/pkg/authserver/storage"
+)
+
+// Target types of the handlers' audit events, besides the token endpoint's.
+const (
+	// targetTypeUser is the ToolHive user a login created. Its id is the
+	// user id.
+	targetTypeUser = "user"
+	// targetTypeUpstreamLogin is one upstream login leg. It has no id; its
+	// extra names the upstream and the leg kind.
+	targetTypeUpstreamLogin = "upstream_login"
+	// targetTypeAuthorizeRequest is the authorization request an
+	// authorization code was issued for. Its id is the OAuth2 provider's
+	// request id, which the grant keeps for the tokens issued from the code.
+	targetTypeAuthorizeRequest = "authorize_request"
+	// targetTypeAuthorizationEndpoint is an /oauth/authorize request the
+	// server refused before it stored anything.
+	targetTypeAuthorizationEndpoint = "authorization_endpoint"
+)
+
+// Keys of the target extra of the handlers' audit events. They hold
+// identifiers only.
+const (
+	auditKeyUpstreamProvider = "upstream_provider"
+	auditKeyLeg              = "leg"
+)
+
+// Leg kinds of an upstream login: the first leg of a chain signs the user in,
+// and every later leg connects a further upstream for the signed-in user.
+const (
+	legSignIn  = "sign_in"
+	legConnect = "connect"
+)
+
+// Reasons of the handlers' refusals and failures. The token endpoint and
+// /oauth/authorize use the OAuth error code instead.
+const (
+	reasonUpstreamError  = "upstream_error"
+	reasonStateMismatch  = "state_mismatch"
+	reasonExchangeFailed = "exchange_failed"
+)
+
+// record writes event for req through the handler's auditor, if it has one.
+func (h *Handler) record(req *http.Request, event authaudit.Event) {
+	if h.auditor == nil {
+		return
+	}
+	h.auditor.Record(req.Context(), req, event)
+}
+
+// userActor returns the actor of an event about the ToolHive user userID,
+// issued by this server, acting through clientID when it is not empty.
+func (h *Handler) userActor(userID, clientID string) coreaudit.Actor {
+	var opts []coreaudit.ActorOption
+	if clientID != "" {
+		opts = append(opts, coreaudit.WithActorClientID(clientID))
+	}
+	return coreaudit.NewUserActor(userID, h.config.GetAccessTokenIssuer(), opts...)
+}
+
+// claimedClientActor returns the anonymous actor of a refusal made before the
+// caller was known, naming clientID, the client the request claims or the
+// pending authorization names, when it is not empty.
+func claimedClientActor(clientID string) coreaudit.Actor {
+	var opts []coreaudit.ActorOption
+	if clientID != "" {
+		opts = append(opts, coreaudit.WithActorClientID(clientID))
+	}
+	return coreaudit.NewAnonymousActor(opts...)
+}
+
+// auditUserCreate writes the event for the user userID a login through
+// provider created, acting through clientID.
+func (h *Handler) auditUserCreate(req *http.Request, userID, clientID, provider string) {
+	h.record(req, authaudit.Event{
+		Type:    authaudit.EventTypeUserCreate,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   h.userActor(userID, clientID),
+		Target: coreaudit.Target{
+			Type:  targetTypeUser,
+			ID:    userID,
+			Extra: map[string]string{auditKeyUpstreamProvider: provider},
+		},
+	})
+}
+
+// auditUpstreamLogin writes the success event of a login leg of kind leg at
+// provider, for the user userID acting through clientID.
+func (h *Handler) auditUpstreamLogin(req *http.Request, userID, clientID, provider, leg string) {
+	h.record(req, authaudit.Event{
+		Type:    authaudit.EventTypeUpstreamLoginComplete,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   h.userActor(userID, clientID),
+		Target:  upstreamLoginTarget(provider, leg),
+	})
+}
+
+// auditUpstreamLoginFailure writes the event of a failed login leg at
+// provider with reason: outcome failure for the user userID when the leg's
+// user is known, otherwise a refusal by the anonymous actor naming clientID.
+// provider is empty when the callback could not be tied to a leg.
+func (h *Handler) auditUpstreamLoginFailure(req *http.Request, userID, clientID, provider, reason string) {
+	if userID == "" {
+		h.record(req, authaudit.Event{
+			Type:    authaudit.EventTypeUpstreamLoginComplete,
+			Outcome: coreaudit.OutcomeDenied,
+			Actor:   claimedClientActor(clientID),
+			Target:  upstreamLoginTarget(provider, ""),
+			Reason:  reason,
+		})
+		return
+	}
+	h.record(req, authaudit.Event{
+		Type:    authaudit.EventTypeUpstreamLoginComplete,
+		Outcome: coreaudit.OutcomeFailure,
+		Actor:   h.userActor(userID, clientID),
+		Target:  upstreamLoginTarget(provider, legConnect),
+		Reason:  reason,
+	})
+}
+
+// upstreamLoginTarget returns the target of a login leg of kind leg at
+// provider, leaving out either when it is empty.
+func upstreamLoginTarget(provider, leg string) coreaudit.Target {
+	extra := map[string]string{}
+	if provider != "" {
+		extra[auditKeyUpstreamProvider] = provider
+	}
+	if leg != "" {
+		extra[auditKeyLeg] = leg
+	}
+	return coreaudit.Target{Type: targetTypeUpstreamLogin, Extra: extra}
+}
+
+// auditPendingLoginFailure writes the failure event of the login leg pending
+// records: a user is known only on a later leg, which carries the user the
+// first leg resolved.
+func (h *Handler) auditPendingLoginFailure(req *http.Request, pending *storage.PendingAuthorization, reason string) {
+	h.auditUpstreamLoginFailure(req, pending.ResolvedUserID, pending.ClientID, pending.UpstreamProviderName, reason)
+}
+
+// auditAuthCodeIssue writes the event for the authorization code the server
+// issued for request to the user userID. It records the request's id, granted
+// scopes and audience, never the code.
+func (h *Handler) auditAuthCodeIssue(req *http.Request, request oauth2.AuthorizeRequester, userID string) {
+	if h.auditor == nil {
+		return
+	}
+	extra := map[string]string{}
+	if scope := strings.Join(request.GetGrantedScopes(), " "); scope != "" {
+		extra[tokenAuditKeyScope] = scope
+	}
+	if aud := strings.Join(request.GetGrantedAudience(), " "); aud != "" {
+		extra[tokenAuditKeyAudience] = aud
+	}
+	clientID := ""
+	if client := request.GetClient(); client != nil {
+		clientID = client.GetID()
+	}
+	h.record(req, authaudit.Event{
+		Type:    authaudit.EventTypeAuthCodeIssue,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   h.userActor(userID, clientID),
+		Target:  coreaudit.Target{Type: targetTypeAuthorizeRequest, ID: request.GetID(), Extra: extra},
+	})
+}
+
+// auditAuthorizeRefusal writes the event for the error err /oauth/authorize
+// answered req with, before it stored anything: a refusal for a 4xx with the
+// OAuth error code as the reason, or cimd_rate_limited when the CIMD fetch
+// limiter refused the client lookup, and an error for a 5xx. Nothing has
+// verified the user, so the actor is anonymous and names the client id the
+// request claims.
+func (h *Handler) auditAuthorizeRefusal(req *http.Request, err error) {
+	if h.auditor == nil {
+		return
+	}
+	outcome, reason := func() (string, string) {
+		if errors.Is(err, storage.ErrCIMDRateLimited) {
+			return coreaudit.OutcomeDenied, reasonCIMDRateLimited
+		}
+		rfcErr := oauth2.ErrorToRFC6749Error(err)
+		if rfcErr.CodeField >= http.StatusInternalServerError {
+			return coreaudit.OutcomeError, rfcErr.ErrorField
+		}
+		return coreaudit.OutcomeDenied, rfcErr.ErrorField
+	}()
+	h.record(req, authaudit.Event{
+		Type:    authaudit.EventTypeAuthorizationRequest,
+		Outcome: outcome,
+		Actor:   claimedClientActor(req.Form.Get("client_id")),
+		Target:  coreaudit.Target{Type: targetTypeAuthorizationEndpoint},
+		Reason:  reason,
+	})
+}

@@ -16,6 +16,7 @@ import (
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/audit/audittest"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 )
 
 const (
@@ -127,6 +128,7 @@ func TestAuthServerAuditor_NilWritesNothing(t *testing.T) {
 		auditor.TokenIssued(req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "jti", nil)
 		auditor.TokenRefused(req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor(), "invalid_grant")
 		auditor.TokenFailed(req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "server_error")
+		auditor.Record(req.Context(), nil, authaudit.Event{Type: EventTypeAuthServerUserCreate})
 	})
 	assert.NoError(t, auditor.Close())
 }
@@ -223,6 +225,48 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 				coreaudit.SubjectKeyClientID:      authServerTestClient,
 			},
 			wantTarget: map[string]any{"type": "token_endpoint", "id": ""},
+			wantSource: map[string]any{"type": SourceTypeLocal},
+		},
+		{
+			name: "recorded failure for a user",
+			log: func(a *AuthServerAuditor, r *http.Request) {
+				a.Record(r.Context(), r, authaudit.Event{
+					Type: EventTypeAuthServerUpstreamLoginComplete, Outcome: OutcomeFailure,
+					Actor:  authServerTestUserActor(),
+					Target: coreaudit.Target{Type: "upstream_login", Extra: map[string]string{"leg": "connect"}},
+					Reason: "upstream_error",
+				})
+			},
+			wantOutcome: OutcomeFailure,
+			wantReason:  "upstream_error",
+			wantSubjects: map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+				SubjectKeyUserID:                  authServerTestUser,
+				coreaudit.SubjectKeyIssuer:        authServerTestIssuer,
+				coreaudit.SubjectKeyClientID:      authServerTestClient,
+			},
+			wantTarget: map[string]any{"type": "upstream_login", "id": "", "leg": "connect"},
+			wantSource: map[string]any{"type": SourceTypeNetwork, "value": "192.0.2.10"},
+		},
+		{
+			// An upstream refresh can outlive its request, so it is recorded
+			// without one and gets the builder's local source.
+			name: "recorded without a request",
+			log: func(a *AuthServerAuditor, r *http.Request) {
+				a.Record(r.Context(), nil, authaudit.Event{
+					Type: EventTypeAuthServerUpstreamTokenRefresh, Outcome: OutcomeSuccess,
+					Actor:  authServerTestUserActor(),
+					Target: coreaudit.Target{Type: "upstream_session", ID: "tsid-1"},
+				})
+			},
+			wantOutcome: OutcomeSuccess,
+			wantSubjects: map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+				SubjectKeyUserID:                  authServerTestUser,
+				coreaudit.SubjectKeyIssuer:        authServerTestIssuer,
+				coreaudit.SubjectKeyClientID:      authServerTestClient,
+			},
+			wantTarget: map[string]any{"type": "upstream_session", "id": "tsid-1"},
 			wantSource: map[string]any{"type": SourceTypeLocal},
 		},
 	}

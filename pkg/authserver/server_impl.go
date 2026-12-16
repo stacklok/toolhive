@@ -1361,7 +1361,7 @@ func buildHandlerOptions(
 	consentExemptClientIDs []string,
 	connectEntryPoint bool,
 	connectReturnURL string,
-	auditor authaudit.TokenAuditor,
+	auditor authaudit.Auditor,
 ) []handlers.Option {
 	opts := []handlers.Option{handlers.WithUpstreamRefresher(refresher)}
 	if filter != nil {

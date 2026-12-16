@@ -74,6 +74,20 @@ func (l *auditLog) events(t *testing.T) []map[string]any {
 	return events
 }
 
+// tokenEvents decodes the token endpoint's audit lines written so far,
+// leaving out the login events of the authorization flows the tests run
+// first.
+func (l *auditLog) tokenEvents(t *testing.T) []map[string]any {
+	t.Helper()
+	var events []map[string]any
+	for _, event := range l.events(t) {
+		if eventType, _ := event["type"].(string); strings.HasPrefix(eventType, "auth_server.token.") {
+			events = append(events, event)
+		}
+	}
+	return events
+}
+
 // withTestAuditor gives handler an auth server auditor for cfg that writes to
 // the returned log through slog handler wrap, closed when the test ends.
 func withTestAuditor(t *testing.T, handler *Handler, cfg *audit.Config) *auditLog {
@@ -235,7 +249,7 @@ func TestTokenHandler_Audit_Success(t *testing.T) {
 	var refreshed tokenResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &refreshed))
 
-	events := log.events(t)
+	events := log.tokenEvents(t)
 	require.Len(t, events, 2, "one event per token request")
 	for i, tc := range []struct {
 		eventType string
@@ -515,7 +529,7 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			assert.Equal(t, plainRec.Body.String(), rec.Body.String())
 			assert.Equal(t, plainRec.Header(), rec.Header())
 
-			events := log.events(t)
+			events := log.tokenEvents(t)
 			require.Len(t, events, tt.wantPrior+1)
 			event := events[tt.wantPrior]
 			assert.Equal(t, tt.wantType, event["type"])
@@ -600,7 +614,7 @@ func TestTokenHandler_Audit_CIMDRateLimited(t *testing.T) {
 	})
 
 	assertOAuthRateLimited(t, rec)
-	events := log.events(t)
+	events := log.tokenEvents(t)
 	require.Len(t, events, 1)
 	assert.Equal(t, audit.OutcomeDenied, events[0]["outcome"])
 	assert.Equal(t, "cimd_rate_limited", eventExtra(t, events[0])[coreaudit.MetadataExtraKeyReason])
@@ -692,7 +706,7 @@ func TestTokenHandler_Audit_ServerError(t *testing.T) {
 			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 			assert.Equal(t, plainRec.Body.String(), rec.Body.String())
 
-			events := log.events(t)
+			events := log.tokenEvents(t)
 			require.Len(t, events, 1)
 			event := events[0]
 			assert.Equal(t, tt.wantType, event["type"])
@@ -728,7 +742,7 @@ func TestTokenHandler_Audit_NoSecrets(t *testing.T) {
 	handler.TokenHandler(httptest.NewRecorder(), basic)
 
 	written := log.String()
-	require.Len(t, log.events(t), 6)
+	require.Len(t, log.tokenEvents(t), 6)
 	for name, secret := range map[string]string{
 		"authorization code":    code,
 		"second code":           otherCode,
@@ -865,7 +879,7 @@ func TestTokenHandler_Audit_Source(t *testing.T) {
 			handler, storState, log := auditedHandlerTestSetup(t, tt.setup...)
 			tt.run(t, handler, storState)
 
-			events := log.events(t)
+			events := log.tokenEvents(t)
 			require.Len(t, events, 1)
 			event := events[0]
 			assert.Equal(t, tt.wantOutcome, event["outcome"])

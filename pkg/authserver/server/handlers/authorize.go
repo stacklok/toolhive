@@ -98,6 +98,7 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	errAr := wrapLoopbackErrorRequester(ar, rewrittenFrom)
 	if err != nil {
 		h.writeAuthorizeRequestError(ctx, w, errAr, err)
+		h.auditAuthorizeRefusal(req, err)
 		return
 	}
 
@@ -118,8 +119,10 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	// cannot multiply the size of the stored pending authorization.
 	scopes := registration.UnionScopes(ar.GetRequestedScopes(), nil)
 
-	resource, ok := h.admitAuthorization(ctx, w, errAr, ar)
-	if !ok {
+	resource, err := h.admitAuthorization(ctx, ar)
+	if err != nil {
+		h.provider.WriteAuthorizeError(ctx, w, errAr, err)
+		h.auditAuthorizeRefusal(req, err)
 		return
 	}
 
@@ -169,45 +172,38 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 }
 
 // admitAuthorization runs the last checks before a validated request stores a
-// pending authorization, answering the request itself when one fails, and
-// returns the bound resource.
-func (h *Handler) admitAuthorization(
-	ctx context.Context, w http.ResponseWriter, errAr oauth2.AuthorizeRequester, ar oauth2.AuthorizeRequester,
-) (string, bool) {
+// pending authorization, and returns the bound resource, or the error to
+// answer the request with when one fails.
+func (h *Handler) admitAuthorization(ctx context.Context, ar oauth2.AuthorizeRequester) (string, error) {
 	// Token-only servers have no interactive authorization flow. Validation
 	// before this deliberately still runs first, so client and redirect errors
 	// retain their normal OAuth semantics.
 	if h.tokenOnly {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, oauth2.ErrUnsupportedResponseType)
-		return "", false
+		return "", oauth2.ErrUnsupportedResponseType
 	}
 	// Bind the resource while the client request is still being authorized.
 	// Multi-audience deployments require an explicit choice before upstream login.
-	resource, ok := h.validateAuthorizationResource(ctx, w, errAr, ar)
-	if !ok {
-		return "", false
+	resource, err := h.validateAuthorizationResource(ctx, ar)
+	if err != nil {
+		return "", err
 	}
 	// Spend a token only now, when every path below stores a pending
 	// authorization: a request that failed validation stores nothing and must
 	// not drain the bucket for legitimate users. The client and redirect_uri
 	// are validated, so this is the RFC 6749 section 4.1.2.1 error redirect.
 	if h.authorizeLimiter != nil && !h.authorizeLimiter.Allow() {
-		h.provider.WriteAuthorizeError(ctx, w, errAr,
-			oauth2.ErrTemporarilyUnavailable.WithHint("Too many authorization requests, retry later."))
-		return "", false
+		return "", oauth2.ErrTemporarilyUnavailable.WithHint("Too many authorization requests, retry later.")
 	}
-	return resource, true
+	return resource, nil
 }
 
 // validateAuthorizationResource resolves and validates the requested resource
-// before authorization continues to consent or upstream authentication.
-func (h *Handler) validateAuthorizationResource(
-	ctx context.Context, w http.ResponseWriter, errAr oauth2.AuthorizeRequester, ar oauth2.AuthorizeRequester,
-) (string, bool) {
+// before authorization continues to consent or upstream authentication. It
+// returns the error to answer the request with when the resource is refused.
+func (h *Handler) validateAuthorizationResource(ctx context.Context, ar oauth2.AuthorizeRequester) (string, error) {
 	resources := ar.GetRequestForm()["resource"]
 	if len(resources) > 1 || (len(resources) == 1 && resources[0] == "") {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, server.ErrInvalidTarget.WithHint("Exactly one non-empty resource is required"))
-		return "", false
+		return "", server.ErrInvalidTarget.WithHint("Exactly one non-empty resource is required")
 	}
 	resource := ""
 	if len(resources) == 1 {
@@ -215,26 +211,21 @@ func (h *Handler) validateAuthorizationResource(
 	} else if len(h.config.AllowedAudiences) == 1 {
 		resource = h.config.AllowedAudiences[0]
 	} else {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, server.ErrInvalidTarget.WithHint("Specify one resource for this authorization"))
-		return "", false
+		return "", server.ErrInvalidTarget.WithHint("Specify one resource for this authorization")
 	}
 	if resource == "" {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, server.ErrInvalidTarget.WithHint("No resource audience is configured"))
-		return "", false
+		return "", server.ErrInvalidTarget.WithHint("No resource audience is configured")
 	}
 	if err := server.ValidateAudienceURI(resource); err != nil {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, err)
-		return "", false
+		return "", err
 	}
 	if err := server.ValidateAudienceAllowed(resource, h.config.AllowedAudiences); err != nil {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, err)
-		return "", false
+		return "", err
 	}
 	if err := server.ValidateClientAudience(resource, ar.GetClient(), h.config.GetAudienceStrategy(ctx)); err != nil {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, err)
-		return "", false
+		return "", err
 	}
-	return resource, true
+	return resource, nil
 }
 
 // beginIfRemembered skips the consent page when a covering server-side approval
@@ -418,12 +409,9 @@ func (h *Handler) rejectBackChannelOnlyAuthorizeClient(ctx context.Context, w ht
 	}
 	authorizeRequest := oauth2.NewAuthorizeRequest()
 	authorizeRequest.Client = client
-	h.provider.WriteAuthorizeError(
-		ctx,
-		w,
-		authorizeRequest,
-		oauth2.ErrInvalidClient.WithHint("The requested OAuth 2.0 Client does not exist."),
-	)
+	refusal := oauth2.ErrInvalidClient.WithHint("The requested OAuth 2.0 Client does not exist.")
+	h.provider.WriteAuthorizeError(ctx, w, authorizeRequest, refusal)
+	h.auditAuthorizeRefusal(req, refusal)
 	return true
 }
 
@@ -445,14 +433,11 @@ func (h *Handler) rejectUnsafeRequestObject(ctx context.Context, w http.Response
 		return false
 	}
 	slog.Warn("rejected request object that is not a compact JWS with a short JSON header, a JSON payload and no embedded key")
-	h.provider.WriteAuthorizeError(
-		ctx,
-		w,
-		oauth2.NewAuthorizeRequest(),
-		oauth2.ErrInvalidRequestObject.WithHintf(
-			"The request object must be a compact JWS with a JSON header and payload, a protected header of at most %d "+
-				"characters, and no embedded JSON Web Key.", oauthproto.MaxJWSHeaderLength),
-	)
+	refusal := oauth2.ErrInvalidRequestObject.WithHintf(
+		"The request object must be a compact JWS with a JSON header and payload, a protected header of at most %d "+
+			"characters, and no embedded JSON Web Key.", oauthproto.MaxJWSHeaderLength)
+	h.provider.WriteAuthorizeError(ctx, w, oauth2.NewAuthorizeRequest(), refusal)
+	h.auditAuthorizeRefusal(req, refusal)
 	return true
 }
 
@@ -478,8 +463,9 @@ func (h *Handler) rejectOversizedAuthorizeQuery(ctx context.Context, w http.Resp
 	// multipart and request-object rejections. No request value is logged.
 	slog.Warn("rejected authorization request with oversized query",
 		"query_length", len(req.URL.RawQuery), "max", MaxAuthorizeQueryLength)
-	h.provider.WriteAuthorizeError(ctx, w, oauth2.NewAuthorizeRequest(),
-		oauth2.ErrInvalidRequest.WithHintf("The query string must not exceed %d bytes.", MaxAuthorizeQueryLength))
+	refusal := oauth2.ErrInvalidRequest.WithHintf("The query string must not exceed %d bytes.", MaxAuthorizeQueryLength)
+	h.provider.WriteAuthorizeError(ctx, w, oauth2.NewAuthorizeRequest(), refusal)
+	h.auditAuthorizeRefusal(req, refusal)
 	return true
 }
 

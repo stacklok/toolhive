@@ -67,7 +67,7 @@ type embeddedAuthServerOptions struct {
 	nonFatalSecondaryLegs        bool
 	connectEntryPoint            bool
 	connectReturnURL             string
-	auditor                      authaudit.TokenAuditor
+	auditor                      authaudit.Auditor
 }
 
 // WithUserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
@@ -257,7 +257,7 @@ func WithNonFatalSecondaryLegs() EmbeddedAuthServerOption {
 // one anonymous budget. It is deliberately not a RunConfig field; the runner
 // and thv vmcp serve build one from their audit config. Repeated options
 // replace the auditor.
-func WithAuditor(auditor authaudit.TokenAuditor) EmbeddedAuthServerOption {
+func WithAuditor(auditor authaudit.Auditor) EmbeddedAuthServerOption {
 	return func(options *embeddedAuthServerOptions) { options.auditor = auditor }
 }
 

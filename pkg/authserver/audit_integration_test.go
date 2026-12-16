@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/oauth2-proxy/mockoidc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -25,14 +26,23 @@ import (
 // startAuditedServer starts a server with mockoidc as its upstream and an
 // auth server auditor writing to a log file, and returns the server and the
 // path of the log.
-func startAuditedServer(t *testing.T) (*testServerWithUpstream, string) {
+func startAuditedServer(t *testing.T, opts ...testServerOption) (*testServerWithUpstream, string) {
+	t.Helper()
+	return startAuditedServerOn(t, startMockOIDC(t), opts...)
+}
+
+// startAuditedServerOn is startAuditedServer with m as the upstream and opts
+// forwarded to the server setup.
+func startAuditedServerOn(
+	t *testing.T, m *mockoidc.MockOIDC, opts ...testServerOption,
+) (*testServerWithUpstream, string) {
 	t.Helper()
 	logFile := filepath.Join(t.TempDir(), "audit.log")
 	auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: logFile})
 	require.NoError(t, err)
 	// Registered first, so it runs after the server's cleanup closes it.
 	t.Cleanup(func() { assert.NoError(t, auditor.Close()) })
-	return setupTestServerWithMockOIDC(t, startMockOIDC(t), withAuditor(auditor)), logFile
+	return setupTestServerWithMockOIDC(t, m, append([]testServerOption{withAuditor(auditor)}, opts...)...), logFile
 }
 
 // loginTokens logs in through the mock upstream, exchanges the code for
@@ -130,10 +140,56 @@ func TestAuthServerAudit_CodeExchange(t *testing.T) {
 
 	accessToken, _ := loginTokens(t, ts)
 
-	events := readAuditLog(t, logFile)
-	require.Len(t, events, 1, "one event for the one token request")
-	require.Equal(t, audit.EventTypeAuthServerTokenIssue, events[0]["type"])
+	events := eventsOfType(readAuditLog(t, logFile), audit.EventTypeAuthServerTokenIssue)
+	require.Len(t, events, 1, "one token event for the one token request")
 	assertTokenEvent(t, events[0], accessToken)
+}
+
+// TestAuthServerAudit_Login pins the login events of two browser logins of
+// the same upstream identity on a fresh store: only the first creates a user,
+// each writes one upstream login and one authorization code event, and every
+// one of them names the user the issued token's sub names.
+func TestAuthServerAudit_Login(t *testing.T) {
+	t.Parallel()
+	m := startMockOIDC(t)
+	ts, logFile := startAuditedServerOn(t, m)
+
+	firstToken, _ := loginTokens(t, ts)
+	firstEvents := readAuditLog(t, logFile)
+	// mockoidc serves each queued user once; sign the same identity in again.
+	m.QueueUser(&mockoidc.MockUser{Subject: "mock-user-sub-123", Email: "testuser@example.com"})
+	secondToken, _ := loginTokens(t, ts)
+	allEvents := readAuditLog(t, logFile)
+	secondEvents := allEvents[len(firstEvents):]
+
+	sub := unverifiedClaims(t, firstToken)["sub"]
+	require.NotEmpty(t, sub)
+	assert.Equal(t, sub, unverifiedClaims(t, secondToken)["sub"], "both logins sign in the same user")
+
+	assert.Len(t, eventsOfType(firstEvents, audit.EventTypeAuthServerUserCreate), 1,
+		"the first login of a new upstream identity creates one user")
+	assert.Empty(t, eventsOfType(secondEvents, audit.EventTypeAuthServerUserCreate),
+		"a second login of the same identity creates none")
+
+	for name, events := range map[string][]map[string]any{"first": firstEvents, "second": secondEvents} {
+		logins := eventsOfType(events, audit.EventTypeAuthServerUpstreamLoginComplete)
+		codes := eventsOfType(events, audit.EventTypeAuthServerAuthCodeIssue)
+		require.Len(t, logins, 1, "%s login", name)
+		require.Len(t, codes, 1, "%s login", name)
+		for _, event := range append(logins, codes...) {
+			assert.Equal(t, audit.OutcomeSuccess, event["outcome"], "%s login", name)
+			subjects, ok := event["subjects"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, sub, subjects[coreaudit.SubjectKeyUserID],
+				"%s login: the event names the user the token is issued to", name)
+			assert.Equal(t, testIssuer, subjects[coreaudit.SubjectKeyIssuer])
+		}
+	}
+	for _, event := range eventsOfType(allEvents, audit.EventTypeAuthServerUserCreate) {
+		subjects, ok := event["subjects"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, sub, subjects[coreaudit.SubjectKeyUserID])
+	}
 }
 
 func TestAuthServerAudit_Refresh(t *testing.T) {

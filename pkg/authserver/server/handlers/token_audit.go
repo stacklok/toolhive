@@ -36,7 +36,7 @@ const (
 // authorization_code and refresh_token grants only; for any other grant, or
 // when the handler has no auditor, every method does nothing.
 type tokenAudit struct {
-	auditor   authaudit.TokenAuditor
+	auditor   authaudit.Auditor
 	req       *http.Request
 	eventType string
 	grantType string

@@ -51,6 +51,10 @@ const (
 	// EventTypeAuthorizationRequest is written when /oauth/authorize refuses
 	// a request (outcome denied) or fails to serve it (outcome error).
 	EventTypeAuthorizationRequest = "auth_server.authorization.request"
+	// EventTypeClientRegister is written when /oauth/register registers a
+	// client (success, by the anonymous actor on an open endpoint), refuses a
+	// registration (denied) or fails to serve it (error).
+	EventTypeClientRegister = "auth_server.client.register"
 	// EventTypeDeviceAuthorizationApprove is written when a signed-in user
 	// approves (success) or declines (denied) a pending device request, and as
 	// a refusal when a submitted user code matches no pending request.
@@ -110,6 +114,11 @@ type Event struct {
 	// Delegation is the RFC 8693 delegation chain of the token the event is
 	// about, or nil.
 	Delegation *coreaudit.DelegationChain
+	// OpenEndpoint marks an action on an endpoint that is unauthenticated by
+	// design, such as /oauth/register or /oauth/authorize. It is what lets an
+	// anonymous actor record outcome success (toolhive-core's
+	// audit.WithOpenEndpoint). Set it only on the events of such an endpoint.
+	OpenEndpoint bool
 }
 
 // Auditor writes every audit event of the auth server. The server calls it

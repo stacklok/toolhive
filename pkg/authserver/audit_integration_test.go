@@ -493,3 +493,73 @@ func TestAuthServerAudit_JWTBearer(t *testing.T) {
 		})
 	}
 }
+
+// registerPublicClient registers a public client with testRedirectURI through
+// /oauth/register on serverURL and returns its client id.
+func registerPublicClient(t *testing.T, serverURL string) string {
+	t.Helper()
+	body, err := json.Marshal(oauthproto.DynamicClientRegistrationRequest{
+		RedirectURIs: []string{testRedirectURI},
+		ClientName:   "Audit Test App",
+		Scopes:       oauthproto.ScopeList{"openid", "profile", "offline_access"},
+	})
+	require.NoError(t, err)
+	resp, err := http.Post(serverURL+"/oauth/register", "application/json", strings.NewReader(string(body)))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	var registered oauthproto.DynamicClientRegistrationResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&registered))
+	require.NotEmpty(t, registered.ClientID)
+	return registered.ClientID
+}
+
+// eventMap returns event[key] as a JSON object.
+func eventMap(t *testing.T, event map[string]any, key string) map[string]any {
+	t.Helper()
+	value, ok := event[key].(map[string]any)
+	require.True(t, ok, "event has no %s object", key)
+	return value
+}
+
+// TestAuthServerAudit_Register registers a public client through a server
+// built by New and logs in with it: the registration writes one anonymous
+// success on an open endpoint naming the issued client id, and that client id
+// is the one the later token event names.
+func TestAuthServerAudit_Register(t *testing.T) {
+	t.Parallel()
+	ts, logFile := startAuditedServer(t)
+
+	clientID := registerPublicClient(t, ts.Server.URL)
+	verifier := servercrypto.GeneratePKCEVerifier()
+	code, _ := completeAuthorizationFlow(t, ts.Server.URL, authorizationParams{
+		ClientID:     clientID,
+		RedirectURI:  testRedirectURI,
+		State:        "register-state",
+		Challenge:    servercrypto.ComputePKCEChallenge(verifier),
+		Scope:        "openid profile",
+		ResponseType: "code",
+	})
+	tokens := exchangeCodeForTokensAs(t, ts.Server.URL, clientID, code, verifier, testAudience)
+	require.NotEmpty(t, tokens["access_token"])
+
+	events := readAuditLog(t, logFile)
+	registrations := eventsOfType(events, audit.EventTypeAuthServerClientRegister)
+	require.Len(t, registrations, 1)
+	registration := registrations[0]
+	assert.Equal(t, audit.OutcomeSuccess, registration["outcome"])
+	assert.Equal(t, map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)},
+		registration["subjects"])
+	target := eventMap(t, registration, "target")
+	assert.Equal(t, "client", target["type"])
+	assert.Equal(t, clientID, target["id"], "the event names the issued client id")
+	assert.Equal(t, "Audit Test App", target["client_name"])
+	assert.Equal(t, "none", target["token_endpoint_auth_method"])
+	extra := eventMap(t, eventMap(t, registration, "metadata"), "extra")
+	assert.Equal(t, true, extra[coreaudit.MetadataExtraKeyOpenEndpoint])
+
+	issued := eventsOfType(events, audit.EventTypeAuthServerTokenIssue)
+	require.Len(t, issued, 1)
+	assert.Equal(t, clientID, eventMap(t, issued[0], "subjects")[coreaudit.SubjectKeyClientID],
+		"the registered client id is the one the token event names")
+}

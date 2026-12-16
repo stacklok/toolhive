@@ -15,6 +15,7 @@ import (
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // Target types of the handlers' audit events, besides the token endpoint's.
@@ -35,12 +36,21 @@ const (
 	// targetTypeDeviceRequest is a pending device authorization request. Its
 	// id is deviceRequestID of the device code, never the code itself.
 	targetTypeDeviceRequest = "device_request"
+	// targetTypeClient is an OAuth client /oauth/register registered. Its id
+	// is the issued client_id; a refused registration has none.
+	targetTypeClient = "client"
 )
 
 // Keys of the target extra of the handlers' audit events. They hold
-// identifiers only.
+// identifiers and public client metadata only.
 const (
 	auditKeyLeg = "leg"
+	// auditKeyClientName, auditKeyGrantTypes and
+	// auditKeyTokenEndpointAuthMethod are RFC 7591 metadata of a registered
+	// client.
+	auditKeyClientName              = "client_name"
+	auditKeyGrantTypes              = "grant_types"
+	auditKeyTokenEndpointAuthMethod = "token_endpoint_auth_method"
 )
 
 // Leg kinds of an upstream login: the first leg of a chain signs the user in,
@@ -69,6 +79,12 @@ const (
 	reasonUpstreamCannotCreateUsers = "upstream_cannot_create_users"
 	reasonIdentityBindingMismatch   = "identity_binding_mismatch"
 	reasonUserResolutionFailed      = "user_resolution_failed"
+	// reasonRateLimited is the reason of a request an endpoint's own rate
+	// limiter refused.
+	reasonRateLimited = "rate_limited"
+	// reasonRegistrationCapReached is the reason of a registration refused
+	// because the server holds as many registered clients as it allows.
+	reasonRegistrationCapReached = "registration_cap_reached"
 )
 
 // record writes event for req through the handler's auditor, if it has one.
@@ -94,6 +110,60 @@ func claimedClientActor(clientID string) coreaudit.Actor {
 		opts = append(opts, coreaudit.WithActorClientID(clientID))
 	}
 	return coreaudit.NewAnonymousActor(opts...)
+}
+
+// recordOpenEndpoint writes event, an action of an endpoint that is
+// unauthenticated by design, through the handler's auditor, if it has one. An
+// anonymous success is marked as such (authaudit.Event.OpenEndpoint), the
+// mark that lets the anonymous actor record outcome success; every other
+// event is written as record writes it.
+func (h *Handler) recordOpenEndpoint(req *http.Request, event authaudit.Event) {
+	event.OpenEndpoint = event.Outcome == coreaudit.OutcomeSuccess &&
+		event.Actor.Kind() == coreaudit.PrincipalKindAnonymous
+	h.record(req, event)
+}
+
+// refusalOutcome returns the outcome of an open-endpoint request answered
+// with status: error for a 5xx, and denied, a refusal, otherwise.
+func refusalOutcome(status int) string {
+	if status >= http.StatusInternalServerError {
+		return coreaudit.OutcomeError
+	}
+	return coreaudit.OutcomeDenied
+}
+
+// auditClientRegistered writes the event for the client clientID that
+// /oauth/register registered with the effective metadata validated and
+// authMethod. Nothing authenticated the caller, so the actor is anonymous. The
+// target records public client metadata only, never the issued client secret.
+func (h *Handler) auditClientRegistered(
+	req *http.Request, clientID string, validated *oauthproto.DynamicClientRegistrationRequest, authMethod string,
+) {
+	extra := map[string]string{auditKeyTokenEndpointAuthMethod: authMethod}
+	if validated.ClientName != "" {
+		extra[auditKeyClientName] = validated.ClientName
+	}
+	if grantTypes := strings.Join(validated.GrantTypes, " "); grantTypes != "" {
+		extra[auditKeyGrantTypes] = grantTypes
+	}
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeClientRegister,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   coreaudit.NewAnonymousActor(),
+		Target:  coreaudit.Target{Type: targetTypeClient, ID: clientID, Extra: extra},
+	})
+}
+
+// auditRegistrationRefused writes the event for a registration /oauth/register
+// answered with outcome and reason instead of registering a client.
+func (h *Handler) auditRegistrationRefused(req *http.Request, outcome, reason string) {
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeClientRegister,
+		Outcome: outcome,
+		Actor:   coreaudit.NewAnonymousActor(),
+		Target:  coreaudit.Target{Type: targetTypeClient},
+		Reason:  reason,
+	})
 }
 
 // auditUserCreate writes the event for the user userID a login through

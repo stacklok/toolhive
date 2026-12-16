@@ -25,6 +25,8 @@ const (
 	// EventTypeAuthServerAuthorizationRequest is
 	// authaudit.EventTypeAuthorizationRequest.
 	EventTypeAuthServerAuthorizationRequest = authaudit.EventTypeAuthorizationRequest
+	// EventTypeAuthServerClientRegister is authaudit.EventTypeClientRegister.
+	EventTypeAuthServerClientRegister = authaudit.EventTypeClientRegister
 	// EventTypeAuthServerDeviceAuthorizationApprove is
 	// authaudit.EventTypeDeviceAuthorizationApprove.
 	EventTypeAuthServerDeviceAuthorizationApprove = authaudit.EventTypeDeviceAuthorizationApprove
@@ -51,6 +53,7 @@ var authServerEventTypes = []string{
 	EventTypeAuthServerUpstreamLoginComplete,
 	EventTypeAuthServerAuthCodeIssue,
 	EventTypeAuthServerAuthorizationRequest,
+	EventTypeAuthServerClientRegister,
 	EventTypeAuthServerDeviceAuthorizationApprove,
 	EventTypeAuthServerUpstreamTokenRefresh,
 	EventTypeAuthServerGrantRevoke,

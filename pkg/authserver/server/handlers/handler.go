@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/time/rate"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
@@ -485,6 +486,7 @@ func (h *Handler) rateLimitRegister(next http.HandlerFunc) http.HandlerFunc {
 		if h.registerLimiter != nil && !h.registerLimiter.Allow() {
 			w.Header().Set("Retry-After", strconv.Itoa(limiterRetryAfterSeconds(h.registerLimiter)))
 			http.Error(w, "rate limit exceeded, retry later", http.StatusTooManyRequests)
+			h.auditRegistrationRefused(req, coreaudit.OutcomeDenied, reasonRateLimited)
 			return
 		}
 		next(w, req)

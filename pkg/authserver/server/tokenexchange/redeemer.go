@@ -95,11 +95,27 @@ type redemption struct {
 	// scopes are granted on the issued token. Only WAG redemption sets them;
 	// nil grants none, as for plain JWT-bearer and ID-JAG redemptions.
 	scopes []string
+	// lifetimeCap, when non-zero, bounds the issued token's lifetime in place
+	// of the assertion's exp. Only WAG redemption sets it. This is a deliberate
+	// deviation from draft-carleton-workload-authz-grant section 5 and RFC 7521
+	// section 4.1, which say the token SHOULD NOT outlive the assertion by a
+	// significant period: some WAG issuers sign assertions valid for well under
+	// a minute (one signs them for 45 seconds or less) and expect a token that
+	// lasts across an agent's tool calls, so the token lives for the shorter of
+	// the base lifespan and the cap, not until the assertion's exp. Expired
+	// assertions are still refused and the replay entry still expires at the
+	// assertion's exp.
+	lifetimeCap time.Duration
 }
 
 // delegatedAccessMarkerCap is the longest lifetime of a token that carries the
 // delegated-access marker.
 const delegatedAccessMarkerCap = 5 * time.Minute
+
+// wagAccessTokenLifetime is the longest lifetime of a token issued for a WAG.
+// It matches delegatedAccessMarkerCap and the 300 s expires_in WAG issuers
+// expect; it stays a fixed value until an operator asks for a setting.
+const wagAccessTokenLifetime = 5 * time.Minute
 
 // newRedeemer builds the redeemer from validated dependencies. Callers run
 // deps.validate first, so it cannot fail.
@@ -186,14 +202,16 @@ func (r *redeemer) consumeAssertion(
 	return nil
 }
 
-// assertionBoundedExpiry returns the issued token's expiry. The base is the
-// redeeming client's own lifespan when it has one, else the configured
-// access-token lifespan. The expiry is the earliest of now plus the base, the
-// assertion's own exp, and, for a token that carries the delegated-access
-// marker, now plus delegatedAccessMarkerCap. Every bound is taken from one
-// reading of the clock and the assertion's exp is used as is, so a token
-// derived from an assertion never outlives it, not even by the time between
-// this call and building the session.
+// assertionBoundedExpiry returns the issued token's expiry, and refuses an
+// already-expired assertion. The base is the redeeming client's own lifespan
+// when it has one, else the configured access-token lifespan. The expiry is the
+// earliest of now plus the base and the assertion's own exp, so the token does
+// not outlive its assertion. When d.lifetimeCap is set (WAG redemptions only),
+// now plus the cap takes the place of the assertion's exp. For a token
+// that carries the delegated-access marker, the expiry is also capped at now
+// plus delegatedAccessMarkerCap. Every bound is taken from one reading of the
+// clock and the assertion's exp is used as is, so a token bounded by it does not
+// outlive it, not even by the time between this call and building the session.
 func (r *redeemer) assertionBoundedExpiry(ctx context.Context, d redemption) (time.Time, error) {
 	now := time.Now().UTC()
 	if !d.claims.Expiry.After(now) {
@@ -204,7 +222,11 @@ func (r *redeemer) assertionBoundedExpiry(ctx context.Context, d redemption) (ti
 		base = r.config.GetAccessTokenLifespan(ctx)
 	}
 	expiresAt := now.Add(base)
-	if d.claims.Expiry.Before(expiresAt) {
+	if d.lifetimeCap > 0 {
+		if capped := now.Add(d.lifetimeCap); capped.Before(expiresAt) {
+			expiresAt = capped
+		}
+	} else if d.claims.Expiry.Before(expiresAt) {
 		expiresAt = d.claims.Expiry.UTC()
 	}
 	// Last, so the cap wins over every earlier bound.

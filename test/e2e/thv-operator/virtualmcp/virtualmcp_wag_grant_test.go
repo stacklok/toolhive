@@ -125,9 +125,9 @@ var _ = ginkgo.Describe("VirtualMCPServer WAG grant", ginkgo.Label("wag"), ginkg
 		mcpURL := endpoint + "/mcp"
 		rawClient, err := e2e.NewRawMCPClient(30 * time.Second)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		// Each attempt mints and redeems a fresh WAG, because the issued token
-		// expires with its 30 s assertion. A failed mint or redemption returns an
-		// error so the attempt retries instead of failing the spec.
+		// Each attempt mints and redeems a fresh WAG, because a WAG is
+		// single-use and expires after 30 s. A failed mint or redemption returns
+		// an error so the attempt retries instead of failing the spec.
 		var sessionID string
 		attempt := 0
 		gomega.Eventually(func() error {
@@ -144,7 +144,7 @@ var _ = ginkgo.Describe("VirtualMCPServer WAG grant", ginkgo.Label("wag"), ginkg
 			return initErr
 		}, timeout, pollInterval).Should(gomega.Succeed())
 
-		// Tokens live only as long as their assertion; the session binds issuer and subject, not the token.
+		// Redeem a fresh WAG to verify that the session binds issuer and subject rather than a specific token.
 		token := redeemWAGForToken(oidcLocalPort, endpoint, resource, agent, vmcpIssuer,
 			"jti-"+suffix+"-vmcp-fresh", map[string]any{"roles": []string{"databases-team"}})
 		headers := bearerHeader(token)

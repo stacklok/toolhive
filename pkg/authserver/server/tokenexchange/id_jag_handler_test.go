@@ -33,20 +33,23 @@ const (
 )
 
 // recordingAssertionConsumer captures the arguments of the last consume call
-// so tests can pin the replay-key namespace, not just that consumption happened.
+// so tests can pin the replay-key namespace and expiry, not just that
+// consumption happened.
 type recordingAssertionConsumer struct {
 	err     error
 	purpose string
 	issuer  string
 	key     string
+	expiry  time.Time
 }
 
 func (c *recordingAssertionConsumer) ConsumeAssertionJWT(
-	_ context.Context, purpose, issuer, key string, _ time.Time,
+	_ context.Context, purpose, issuer, key string, expiry time.Time,
 ) error {
 	c.purpose = purpose
 	c.issuer = issuer
 	c.key = key
+	c.expiry = expiry
 	return c.err
 }
 

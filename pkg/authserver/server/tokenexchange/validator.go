@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -16,33 +15,18 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
-// allowedSignatureAlgorithms lists the signing algorithms accepted during JWT verification.
-// This restricts which algorithms the validator will accept, preventing algorithm
-// confusion attacks where an attacker might try to use a weaker algorithm.
-var allowedSignatureAlgorithms = []jose.SignatureAlgorithm{
-	jose.ES256,
-	jose.ES384,
-	jose.RS256,
-	jose.RS384,
-	jose.RS512,
-	jose.EdDSA,
-}
+// allowedSignatureAlgorithms lists the signing algorithms accepted during JWT
+// verification: server.SignedJWTAlgorithms, shared with the parser the token
+// endpoint routes and audits JWT-bearer assertions with.
+var allowedSignatureAlgorithms = server.SignedJWTAlgorithms()
 
-// parseSignedJWT parses a compact JWS with the accepted algorithms. It refuses
-// a protected header longer than oauthproto.MaxJWSHeaderLength before go-jose
-// decodes it, since subject tokens and assertions reach this parser before
-// their signature is checked.
+// parseSignedJWT is server.ParseSignedJWT.
 func parseSignedJWT(rawToken string) (*jwt.JSONWebToken, error) {
-	if oauthproto.JWSHeaderTooLong(rawToken) {
-		// The caller answers with a generic error, so name the limit here.
-		slog.Debug("refused JWT whose protected header is too long",
-			"max_header_length", oauthproto.MaxJWSHeaderLength)
-		return nil, fmt.Errorf("protected header exceeds %d characters", oauthproto.MaxJWSHeaderLength)
-	}
-	return jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
+	return server.ParseSignedJWT(rawToken)
 }
 
 // ValidatedClaims holds the verified claims extracted from a subject token.

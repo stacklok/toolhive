@@ -619,13 +619,11 @@ func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
 // oauthproto.IsJOSEType, so no spelling of the ID-JAG or WAG type passes as an
 // access token. Revisit the ID-JAG exactness if an issuer is found to emit a
 // variant spelling.
+//
+// It is server.AssertionType, which the token endpoint's audit also calls, so
+// the audit leaves to the ID-JAG events exactly the requests routed here.
 func assertionType(assertion string) string {
-	parsed, err := parseSignedJWT(assertion)
-	if err != nil || len(parsed.Headers) != 1 {
-		return ""
-	}
-	typ, _ := parsed.Headers[0].ExtraHeaders[jose.HeaderType].(string)
-	return typ
+	return server.AssertionType(assertion)
 }
 
 // validateJWTBearerAssertionClaims validates the assertion's registered

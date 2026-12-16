@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: Copyright 2026 Stacklok, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+package server
+
+import (
+	"fmt"
+	"log/slog"
+	"slices"
+
+	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
+
+	"github.com/stacklok/toolhive/pkg/oauthproto"
+)
+
+// signedJWTAlgorithms lists the signing algorithms accepted for a subject
+// token, an actor token or a JWT-bearer assertion. This restricts which
+// algorithms the validators accept, preventing algorithm confusion attacks
+// where an attacker might try to use a weaker algorithm.
+var signedJWTAlgorithms = []jose.SignatureAlgorithm{
+	jose.ES256,
+	jose.ES384,
+	jose.RS256,
+	jose.RS384,
+	jose.RS512,
+	jose.EdDSA,
+}
+
+// SignedJWTAlgorithms returns a copy of the signing algorithms ParseSignedJWT
+// accepts.
+func SignedJWTAlgorithms() []jose.SignatureAlgorithm {
+	return slices.Clone(signedJWTAlgorithms)
+}
+
+// ParseSignedJWT parses a compact JWS with the accepted algorithms. It refuses
+// a protected header longer than oauthproto.MaxJWSHeaderLength before go-jose
+// decodes it, since subject tokens and assertions reach this parser before
+// their signature is checked.
+func ParseSignedJWT(rawToken string) (*jwt.JSONWebToken, error) {
+	if oauthproto.JWSHeaderTooLong(rawToken) {
+		// The caller answers with a generic error, so name the limit here.
+		slog.Debug("refused JWT whose protected header is too long",
+			"max_header_length", oauthproto.MaxJWSHeaderLength)
+		return nil, fmt.Errorf("protected header exceeds %d characters", oauthproto.MaxJWSHeaderLength)
+	}
+	return jwt.ParseSigned(rawToken, signedJWTAlgorithms)
+}
+
+// AssertionType returns the raw JOSE typ header of a JWT-bearer assertion, or
+// "" when it does not parse with ParseSignedJWT or carries other than exactly
+// one signature. The value is not normalized. The token endpoint routes a
+// JWT-bearer request to the ID-JAG handler exactly when this value is
+// oauthproto.JWTTypeIDJAG (see tokenexchange's routing), and the token
+// endpoint's audit leaves exactly those requests to the ID-JAG events.
+//
+// It lives in this package, not in tokenexchange, because package handlers
+// calls it and must not import tokenexchange and its dependencies.
+func AssertionType(assertion string) string {
+	parsed, err := ParseSignedJWT(assertion)
+	if err != nil || len(parsed.Headers) != 1 {
+		return ""
+	}
+	typ, _ := parsed.Headers[0].ExtraHeaders[jose.HeaderType].(string)
+	return typ
+}

@@ -348,8 +348,13 @@ func TestTokenHandler_Audit_ClientCredentials(t *testing.T) {
 // unsignedAssertion returns a compact JWS whose protected header carries typ
 // and whose signature is not valid.
 func unsignedAssertion(typ string) string {
+	return unsignedAssertionWithAlg("RS256", typ)
+}
+
+// unsignedAssertionWithAlg is unsignedAssertion with alg in its header.
+func unsignedAssertionWithAlg(alg, typ string) string {
 	enc := base64.RawURLEncoding.EncodeToString
-	return enc([]byte(`{"alg":"RS256","typ":"`+typ+`"}`)) + "." +
+	return enc([]byte(`{"alg":"`+alg+`","typ":"`+typ+`"}`)) + "." +
 		enc([]byte(`{"iss":"https://idp.example.com","sub":"agent","aud":"x"}`)) + ".c2lnbmF0dXJl"
 }
 
@@ -388,6 +393,24 @@ func TestTokenHandler_Audit_DelegatedSkipped(t *testing.T) {
 			form: url.Values{
 				"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
 				"assertion":  {unsignedAssertion("Application/oauth-id-jag+jwt")},
+			},
+			wantEvent: audit.EventTypeAuthServerTokenIssue,
+		},
+		{
+			// The router refuses to parse an unsigned JWS, so the plain
+			// JWT-bearer handler refuses it, and the refusal is audited.
+			name: "ID-JAG type with alg none is audited",
+			form: url.Values{
+				"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
+				"assertion":  {unsignedAssertionWithAlg("none", "oauth-id-jag+jwt")},
+			},
+			wantEvent: audit.EventTypeAuthServerTokenIssue,
+		},
+		{
+			name: "ID-JAG type without a signature segment is audited",
+			form: url.Values{
+				"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
+				"assertion":  {strings.Join(strings.Split(unsignedAssertion("oauth-id-jag+jwt"), ".")[:2], ".")},
 			},
 			wantEvent: audit.EventTypeAuthServerTokenIssue,
 		},

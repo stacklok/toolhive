@@ -5,8 +5,6 @@ package handlers
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -17,6 +15,7 @@ import (
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -86,8 +85,8 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 //     auth_server.token.exchange
 //
 // A request the exchange-grant and ID-JAG events own is not audited here
-// (#7375, #7187): a jwt-bearer grant redeeming an ID-JAG (typ exactly
-// oauthproto.JWTTypeIDJAG, the spelling the ID-JAG handler claims), a token exchange
+// (#7375, #7187): a jwt-bearer grant the token endpoint routes to the ID-JAG
+// handler (server.AssertionType is oauthproto.JWTTypeIDJAG), a token exchange
 // asking for an ID-JAG, and a token exchange that issues or redeems an
 // exchange grant, which names the refresh-token type as its requested or
 // subject token type. Each form value is read as its first value, as the
@@ -100,10 +99,12 @@ func tokenEventType(form url.Values, grantType string) string {
 	case oauthproto.GrantTypeRefreshToken:
 		return authaudit.EventTypeTokenRefresh
 	case oauthproto.GrantTypeJWTBearer:
-		// Exactly the router's predicate (tokenexchange's IDJAGHandler matches
-		// only this spelling): any other spelling of the ID-JAG type is refused
-		// by the plain JWT-bearer handler, and that refusal is audited here.
-		if assertionTyp(form.Get("assertion")) == oauthproto.JWTTypeIDJAG {
+		// The router's own predicate: tokenexchange sends a request to the
+		// ID-JAG handler exactly when this holds. Any other assertion, such as
+		// another spelling of the ID-JAG type or one signed with an algorithm
+		// the parser refuses, reaches the plain JWT-bearer handler, and its
+		// refusal is audited here.
+		if server.AssertionType(form.Get("assertion")) == oauthproto.JWTTypeIDJAG {
 			return ""
 		}
 		return authaudit.EventTypeTokenIssue
@@ -117,29 +118,6 @@ func tokenEventType(form url.Values, grantType string) string {
 	default:
 		return ""
 	}
-}
-
-// assertionTyp returns the JOSE typ header of a compact JWS assertion, or ""
-// when it has none or cannot be read. It decodes only the protected header,
-// and only when it is no longer than oauthproto.MaxJWSHeaderLength; the
-// grant's handler has already validated or refused the assertion.
-func assertionTyp(assertion string) string {
-	if oauthproto.JWSHeaderTooLong(assertion) {
-		return ""
-	}
-	segment, _, _ := strings.Cut(assertion, ".")
-	raw, err := base64.RawURLEncoding.DecodeString(segment)
-	if err != nil {
-		return ""
-	}
-	var header struct {
-		Typ any `json:"typ"`
-	}
-	if err := json.Unmarshal(raw, &header); err != nil {
-		return ""
-	}
-	typ, _ := header.Typ.(string)
-	return typ
 }
 
 // singleGrantType returns the grant type that value names, parsed as the provider

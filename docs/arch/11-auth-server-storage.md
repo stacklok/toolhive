@@ -1340,8 +1340,9 @@ user's clients share one row per provider. The guard changes to fit:
   add or lose without ending the login, so they no longer decide a refresh.
 - It refuses when that row is missing (or was deleted during the refresh), has
   a placeholder or empty access token, belongs to another user, is expired with
-  no refresh token, or its refresh was rejected with `invalid_grant` and the
-  rejection is confirmed by the recheck described under
+  no refresh token, or its refresh was rejected (`upstream.ErrGrantRejected`:
+  `invalid_grant` or a provider's equivalent code) and the rejection is
+  confirmed by the recheck described under
   [Upstream refresh guard](#upstream-refresh-guard). It also refuses when the
   session has no user, or when the identity provider is not configured on this
   server. This recheck compares against the refresh token the guard read before

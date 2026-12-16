@@ -33,7 +33,7 @@ Defer to: kubernetes-expert (operator), oauth-expert (auth), mcp-protocol-expert
 ## Key Design Decisions
 
 ### Container Runtime Detection
-Automatic order: Podman → Colima → Docker. Override with `TOOLHIVE_RUNTIME=kubernetes` or socket env vars (`TOOLHIVE_PODMAN_SOCKET`, `TOOLHIVE_COLIMA_SOCKET`, `TOOLHIVE_DOCKER_SOCKET`).
+Automatic order: Podman → Docker → Colima (`pkg/container/docker/sdk/factory.go`). Override with `TOOLHIVE_RUNTIME=kubernetes` or socket env vars (`TOOLHIVE_PODMAN_SOCKET`, `TOOLHIVE_COLIMA_SOCKET`, `TOOLHIVE_DOCKER_SOCKET`).
 
 ### Two-Boundary Authentication (vMCP)
 ```

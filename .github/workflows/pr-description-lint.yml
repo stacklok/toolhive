@@ -1,0 +1,107 @@
+name: PR Description Lint
+
+# Checks the PR title and body against .github/pull_request_template.md, so
+# the template's REQUIRED markers are enforced rather than requested.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+concurrency:
+  group: pr-description-lint-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint PR title and description
+    if: github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-slim
+    steps:
+      - name: Check title and body
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const title = pr.title || '';
+            const errors = [];
+
+            if (title.length > 70) {
+              errors.push(`Title is ${title.length} characters; keep it under 70.`);
+            }
+            if (/^(feat|fix|chore|docs|refactor|test|ci|build|perf|style|revert)(\([^)]*\))?!?:\s/i.test(title)) {
+              errors.push('Title uses a Conventional Commits prefix; use a plain imperative sentence.');
+            }
+            if (/\.\s*$/.test(title)) {
+              errors.push('Title ends with a period.');
+            }
+
+            // Drop template guidance so only what the author wrote is checked.
+            const body = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
+            const sections = {};
+            let current = null;
+            // A "##" line inside a fenced code block or <details> block is
+            // content, not a section heading.
+            let fence = null;
+            let detailsDepth = 0;
+            for (const line of body.split(/\r?\n/)) {
+              // CommonMark fences: at most 3 spaces of indent; a backtick opener
+              // has no backtick in its info string; a closer has no info string.
+              const marker = line.match(/^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$/);
+              if (marker) {
+                if (fence === null) {
+                  fence = marker[1];
+                } else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && marker[2].trim() === '') {
+                  fence = null;
+                }
+              }
+              if (fence === null && !marker) {
+                const bare = line.replace(/`[^`]*`/g, '');
+                detailsDepth += (bare.match(/<details[\s>]/gi) || []).length;
+                detailsDepth -= (bare.match(/<\/details>/gi) || []).length;
+                detailsDepth = Math.max(detailsDepth, 0);
+              }
+              const heading = fence === null && detailsDepth === 0 && !marker && line.match(/^##\s+(.+?)\s*$/);
+              if (heading) {
+                current = heading[1].toLowerCase();
+                sections[current] = [];
+              } else if (current) {
+                sections[current].push(line);
+              }
+            }
+            const text = (name) => (sections[name] || []).join('\n');
+            const checked = (name) => (text(name).match(/^\s*- \[[xX]\]/gm) || []).length;
+
+            const summary = text('summary').split('\n')
+              .map((l) => l.trim())
+              .filter((l) => l !== '' && l !== '-' && l !== 'Fixes #');
+            if (summary.length === 0) {
+              errors.push('Summary is empty: explain why the change is needed, then what changed.');
+            }
+            if (/^\s*(Fixes|Closes) #\s*$/m.test(text('summary'))) {
+              errors.push('Summary has an empty "Fixes #" line; add the issue number or remove the line.');
+            }
+            if (!('type of change' in sections) || checked('type of change') !== 1) {
+              errors.push('Type of change: check exactly one box.');
+            }
+            if (!('test plan' in sections) || checked('test plan') < 1) {
+              errors.push('Test plan: check at least one verification step you ran.');
+            }
+            if ('changes' in sections && /^\|\s*\|\s*\|\s*$/m.test(text('changes'))) {
+              errors.push('Changes still holds the empty template table; fill it in or remove the section.');
+            }
+            if ('implementation plan' in sections &&
+                text('implementation plan').replace(/<\/?details>|<\/?summary>|Approved implementation plan/g, '').trim() === '') {
+              errors.push('Implementation plan is empty; paste the plan or remove the section.');
+            }
+            for (const name of ['does this introduce a user-facing change?', 'special notes for reviewers']) {
+              if (name in sections && text(name).trim() === '') {
+                errors.push(`"${name}" is empty; fill it in or remove the section.`);
+              }
+            }
+
+            if (errors.length > 0) {
+              core.setFailed(errors.map((e) => `- ${e}`).join('\n'));
+            }

@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cd \"$CLAUDE_PROJECT_DIR\" && changed_file=\"$CLAUDE_TOOL_ARG_file_path\"; if [ -n \"$changed_file\" ] && echo \"$changed_file\" | grep -q '\\.go$'; then task lint-fix 2>/dev/null; task license-fix 2>/dev/null; fi; exit 0"
+            "command": "f=$(sed -n 's/.*\"file_path\": *\"\\([^\"]*\\)\".*/\\1/p' | head -n 1); case \"$f\" in *.go) cd \"$CLAUDE_PROJECT_DIR\" && { golangci-lint fmt \"$f\" >/dev/null 2>&1; addlicense -f .github/license-header.txt \"$f\" >/dev/null 2>&1; } ;; esac; exit 0"
           }
         ]
       }

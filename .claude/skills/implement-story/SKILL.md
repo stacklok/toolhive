@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: implement-story
 description: Implements a GitHub user story from planning through PR creation, with research, codebase analysis, and structured commits.
 ---
@@ -184,7 +185,7 @@ Run these **before committing** the related changes. Include the generated outpu
 
 ### 4.1 Push and Create PR
 
-Follow the PR template at `.github/pull_request_template.md` and the rules in `.claude/rules/pr-creation.md`:
+Follow the PR template at `.github/pull_request_template.md` (CI `pr-description-lint` checks it):
 
 - Title: under 70 chars, imperative mood, no conventional commit prefix
 - Summary: why first, then what. Reference the issue with `Closes #XXXX`

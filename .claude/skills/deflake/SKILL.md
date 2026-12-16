@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: deflake
 description: Finds flaky tests on the main branch by analyzing GitHub Actions failures, ranks them by frequency, and enters parallel plan mode to design deflake strategies. Use when you want to find and fix the flakiest tests.
 ---

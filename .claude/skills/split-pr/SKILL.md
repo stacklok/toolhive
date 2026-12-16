@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: split-pr
 description: Analyzes current changes and suggests how to split them into smaller, reviewable PRs
 ---

@@ -416,7 +416,7 @@ func TestResolveAndSignIn_BackendAcceptance(t *testing.T) {
 			assert.True(t, row.IsUnstamped())
 
 			// Sign-in returns the same user and stamps the row.
-			signedIn, err := handlers.NewUserResolver(stor,
+			signedIn, _, err := handlers.NewUserResolver(stor,
 				handlers.WithCreateOnlyFor("default"),
 				handlers.WithIdentityBinding("default", issuer, claim),
 			).ResolveUser(ctx, "default", "alice")
@@ -439,7 +439,7 @@ func TestResolveAndSignIn_BackendAcceptance(t *testing.T) {
 					handlers.WithCreateOnlyFor("default"),
 					handlers.WithIdentityBinding("default", tc.oldIssuer, tc.oldClaim),
 				)
-				oldUser, err := oldSignIn.ResolveUser(ctx, "default", "alice")
+				oldUser, _, err := oldSignIn.ResolveUser(ctx, "default", "alice")
 				require.NoError(t, err)
 
 				// Resolution works under old config.
@@ -469,7 +469,7 @@ func TestResolveAndSignIn_BackendAcceptance(t *testing.T) {
 					handlers.WithCreateOnlyFor("default"),
 					handlers.WithIdentityBinding("default", tc.newIssuer, tc.newClaim),
 				)
-				newUser, err := newSignIn.ResolveUser(ctx, "default", "alice")
+				newUser, _, err := newSignIn.ResolveUser(ctx, "default", "alice")
 				require.NoError(t, err)
 				assert.NotEqual(t, oldUser.ID, newUser.ID)
 

@@ -113,7 +113,7 @@ func TestResolveUser_LostStampRereadsRow(t *testing.T) {
 			tt.expect(users, swapper)
 
 			r := NewUserResolver(store, WithIdentityBinding(stampProvider, stampIssuer, stampClaim))
-			got, err := r.ResolveUser(context.Background(), stampProvider, stampSubject)
+			got, _, err := r.ResolveUser(context.Background(), stampProvider, stampSubject)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				assert.Nil(t, got)
@@ -163,7 +163,7 @@ func TestResolveLinkFailure_AdoptRereadsAfterLostStamp(t *testing.T) {
 			gomock.InOrder(calls...)
 
 			r := NewUserResolver(store, WithIdentityBinding(stampProvider, stampIssuer, stampClaim))
-			got, err := r.ResolveUser(context.Background(), stampProvider, stampSubject)
+			got, _, err := r.ResolveUser(context.Background(), stampProvider, stampSubject)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				assert.Nil(t, got)
@@ -202,7 +202,7 @@ func TestResolveLinkFailure_RollsBackWhenLinkIsGone(t *testing.T) {
 			}
 			gomock.InOrder(calls...)
 
-			got, err := NewUserResolver(m).ResolveUser(context.Background(), stampProvider, stampSubject)
+			got, _, err := NewUserResolver(m).ResolveUser(context.Background(), stampProvider, stampSubject)
 			require.ErrorIs(t, err, tt.linkErr)
 			assert.Nil(t, got)
 		})

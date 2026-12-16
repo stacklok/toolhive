@@ -95,16 +95,18 @@ func TestUserResolver_ConcurrentFirstLogins_OneUser(t *testing.T) {
 				start := make(chan struct{})
 				ids := make([]string, resolveRaceGoroutines)
 				errs := make([]error, resolveRaceGoroutines)
+				created := make([]bool, resolveRaceGoroutines)
 				var wg sync.WaitGroup
 				for i := range resolveRaceGoroutines {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
 						<-start
-						user, err := resolver.ResolveUser(ctx, "upstream", subject)
+						user, wasCreated, err := resolver.ResolveUser(ctx, "upstream", subject)
 						errs[i] = err
 						if err == nil {
 							ids[i] = user.ID
+							created[i] = wasCreated
 						}
 					}()
 				}
@@ -117,11 +119,16 @@ func TestUserResolver_ConcurrentFirstLogins_OneUser(t *testing.T) {
 					t.Fatal("timeout waiting for concurrent callers")
 				}
 
+				creators := 0
 				for i := range ids {
 					require.NoError(t, errs[i], "round %d caller %d", round, i)
 					require.NotEmpty(t, ids[i])
 					require.Equal(t, ids[0], ids[i], "round %d: callers resolved different users", round)
+					if created[i] {
+						creators++
+					}
 				}
+				require.Equal(t, 1, creators, "round %d: exactly one caller reports that it created the user", round)
 
 				identities, err := b.store.GetUserProviderIdentities(ctx, ids[0])
 				require.NoError(t, err)
@@ -143,14 +150,14 @@ func TestUserResolver_RepeatLogins_SameUser(t *testing.T) {
 			resolver := NewUserResolver(b.store)
 			ctx := context.Background()
 
-			first, err := resolver.ResolveUser(ctx, "upstream", "subject")
+			first, _, err := resolver.ResolveUser(ctx, "upstream", "subject")
 			require.NoError(t, err)
-			other, err := resolver.ResolveUser(ctx, "upstream", "other-subject")
+			other, _, err := resolver.ResolveUser(ctx, "upstream", "other-subject")
 			require.NoError(t, err)
 			require.NotEqual(t, first.ID, other.ID)
 
 			for range 5 {
-				again, err := resolver.ResolveUser(ctx, "upstream", "subject")
+				again, _, err := resolver.ResolveUser(ctx, "upstream", "subject")
 				require.NoError(t, err)
 				assert.Equal(t, first.ID, again.ID)
 			}
@@ -179,7 +186,7 @@ func TestUserResolver_ConcurrentMismatchedReplacements_OneNewUser(t *testing.T) 
 
 			for round := range resolveRaceRounds {
 				subject := fmt.Sprintf("replace-subject-%d", round)
-				oldUser, err := oldResolver.ResolveUser(ctx, "upstream", subject)
+				oldUser, _, err := oldResolver.ResolveUser(ctx, "upstream", subject)
 				require.NoError(t, err)
 
 				start := make(chan struct{})
@@ -191,7 +198,7 @@ func TestUserResolver_ConcurrentMismatchedReplacements_OneNewUser(t *testing.T) 
 					go func() {
 						defer wg.Done()
 						<-start
-						user, rErr := newResolver.ResolveUser(ctx, "upstream", subject)
+						user, _, rErr := newResolver.ResolveUser(ctx, "upstream", subject)
 						errs[i] = rErr
 						if rErr == nil {
 							ids[i] = user.ID
@@ -253,7 +260,7 @@ func TestUserResolver_ConcurrentUnstampedLogins_StampOnceSameUser(t *testing.T) 
 
 			for round := range resolveRaceRounds {
 				subject := fmt.Sprintf("stamp-subject-%d", round)
-				legacyUser, err := legacyResolver.ResolveUser(ctx, "upstream", subject)
+				legacyUser, _, err := legacyResolver.ResolveUser(ctx, "upstream", subject)
 				require.NoError(t, err)
 
 				start := make(chan struct{})
@@ -265,7 +272,7 @@ func TestUserResolver_ConcurrentUnstampedLogins_StampOnceSameUser(t *testing.T) 
 					go func() {
 						defer wg.Done()
 						<-start
-						user, rErr := boundResolver.ResolveUser(ctx, "upstream", subject)
+						user, _, rErr := boundResolver.ResolveUser(ctx, "upstream", subject)
 						errs[i] = rErr
 						if rErr == nil {
 							ids[i] = user.ID

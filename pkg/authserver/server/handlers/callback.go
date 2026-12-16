@@ -1108,7 +1108,7 @@ func (h *Handler) resolveFirstLegUser(
 	if remembered != nil {
 		return remembered, true
 	}
-	user, err := h.userResolver.ResolveUser(ctx, providerID, providerSubject)
+	user, _, err := h.userResolver.ResolveUser(ctx, providerID, providerSubject)
 	if err != nil {
 		// A refused later upstream is a deliberate denial, not a server fault.
 		switch {

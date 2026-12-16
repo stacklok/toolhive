@@ -22,6 +22,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
@@ -2383,6 +2384,17 @@ type Config struct {
 	// host, no userinfo, no fragment and a query that parses. Validate refuses
 	// a bad URL, and refuses any URL without ConnectEntryPoint.
 	ConnectReturnURL string
+
+	// Auditor writes the server's audit events: today the token endpoint's
+	// auth_server.token.issue and auth_server.token.refresh events for the
+	// authorization_code and refresh_token grants. Nil, the default, writes
+	// none; set it only to a non-nil value, since a nil pointer held in the
+	// interface is not nil. The server never closes it: the caller owns it.
+	// pkg/audit's AuthServerAuditor implements it; keep one per process
+	// across rebuilds of the server so that its refusal limiter holds one
+	// anonymous budget. It is Go-only and not part of RunConfig; the runner
+	// builds one from the run's audit config.
+	Auditor authaudit.TokenAuditor
 }
 
 // DelegateClient is the resolved form of DelegateClientRunConfig: the secret

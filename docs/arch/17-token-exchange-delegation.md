@@ -3503,24 +3503,26 @@ JWT-bearer assertion (see "Keeping AS-2 ID-JAG-only").
 
 ### Logging
 
-There is no audit record yet, so the Debug line below is the only record of a
-mint. A refusal logs "Exchange grant refused" at Warn with the reason and
-without `sub_id`. The Warn line's `error` field, when present, is the validator's
-own text with the literal actor token replaced by `[redacted]`, or ToolHive's own
-description of a timeout, a cancellation, a slot wait, a bad result or a panic
-(a panic includes a stack). For a server error from the grant's own checks, the token endpoint logs
-the cause once, at Error in `debug`, and the Warn line does not repeat it. A
-validator server error has no `debug` text. A 400 refusal
-has no Error line, because the endpoint logs 4xx at Debug. A successful mint is
-one Debug line, `ID-JAG minted`, with `client_id`, `sub`, `target`, `resource`,
-`has_parent`, `jti` and, when recorded, `sub_id`. For a client with an actor
-profile it also has `act_sub` (the AgentID) and, when the validator gives one,
-`actor_credential_subject`. ToolHive does not log the subject token,
-the actor token, the ID-JAG, any assertion, the form, the DPoP proof or
-`upstream_subject`. Of `authorization_details` it logs only the entry `types`
-of a refusal, never an entry's value (see [On ID-JAG
-minting](#on-id-jag-minting)). ToolHive redacts only the literal actor token, so a validator
-must keep credentials and user identifiers out of its error text (see the
+The auth server's audit events cover only the `authorization_code` and
+`refresh_token` grants so far; the exchange grant writes no audit record yet, so
+the Debug line below is the only record of a mint. A refusal logs "Exchange
+grant refused" at Warn with the reason and without `sub_id`. The Warn line's
+`error` field, when present, is the validator's own text with the literal actor
+token replaced by `[redacted]`, or ToolHive's own description of a timeout, a
+cancellation, a slot wait, a bad result or a panic (a panic includes a stack).
+For a server error from the grant's own checks, the token endpoint logs the
+cause once, at Error in `debug`, and the Warn line does not repeat it. A
+validator server error has no `debug` text. A 400 refusal has no Error line,
+because the endpoint logs 4xx at Debug. A successful mint is one Debug line,
+`ID-JAG minted`, with `client_id`, `sub`, `target`, `resource`, `has_parent`,
+`jti` and, when recorded, `sub_id`. For a client with an actor profile it also
+has `act_sub` (the AgentID) and, when the validator gives one,
+`actor_credential_subject`. ToolHive does not log the subject token, the actor
+token, the ID-JAG, any assertion, the form, the DPoP proof or
+`upstream_subject`. Of `authorization_details` it logs only the entry `types` of
+a refusal, never an entry's value (see [On ID-JAG minting](#on-id-jag-minting)).
+ToolHive redacts only the literal actor token, so a validator must keep
+credentials and user identifiers out of its error text (see the
 `ActorTokenValidator` contract in
 `pkg/authserver/server/tokenexchange/actor_validator.go`). The Warn line carries
 whatever the validator's error says.

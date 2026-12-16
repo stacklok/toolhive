@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/time/rate"
 
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -204,6 +205,9 @@ type Handler struct {
 	// flow is disabled, and in tests that construct Handler directly, which
 	// skips the limit.
 	deviceLoginLimiter *rate.Limiter
+	// auditor writes the token endpoint's audit events. Nil, the default,
+	// writes none. Set with WithAuditor.
+	auditor authaudit.TokenAuditor
 }
 
 // DefaultRegisterRate and DefaultRegisterBurst bound /oauth/register when no
@@ -313,6 +317,15 @@ func WithConnectReturnURL(u string) Option {
 // a connect for a provider and sign in at the identity provider.
 func WithConnectEntryPoint() Option {
 	return func(h *Handler) { h.connectEntryPoint = true }
+}
+
+// WithAuditor makes the handler write audit events through auditor. Without
+// it the handler writes no events. Pass only a non-nil auditor, since a nil
+// pointer held in the interface is not nil.
+func WithAuditor(auditor authaudit.TokenAuditor) Option {
+	return func(h *Handler) {
+		h.auditor = auditor
+	}
 }
 
 // NewHandler creates a new Handler with the given dependencies.

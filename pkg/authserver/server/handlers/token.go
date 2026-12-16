@@ -75,10 +75,15 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 	// Parse and validate the access request
 	accessRequest, err := h.provider.NewAccessRequest(ctx, req, sess)
 	restoreResource(accessRequest)
+	// Built after NewAccessRequest, which parses the form the audit reads the
+	// grant type and the claimed client id from. Every event is written after
+	// the response, so auditing cannot change it.
+	trail := h.newTokenAudit(req)
 	if err != nil {
 		err = normalizeMissingCredentialsError(req, err)
 		if errors.Is(err, storage.ErrCIMDRateLimited) {
 			writeCIMDRateLimitedOAuth(w)
+			trail.refused(reasonCIMDRateLimited)
 			return
 		}
 		// RFC6749Error.Error() returns only the error code, so a bare "error"
@@ -89,6 +94,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 		// failure) still surfaces at Error.
 		logAccessError(ctx, "failed to create access request", err)
 		h.provider.WriteAccessError(ctx, w, accessRequest, err)
+		trail.requestError(accessRequest, err)
 		return
 	}
 
@@ -108,7 +114,9 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 			})
 			return
 		}
-	} else if h.applyResourceAudience(ctx, w, accessRequest) {
+	} else if err := h.applyResourceAudience(accessRequest); err != nil {
+		h.provider.WriteAccessError(ctx, w, accessRequest, err)
+		trail.accessError(accessRequest, err)
 		return
 	}
 	h.applySubjectIdentifier(accessRequest)
@@ -121,6 +129,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 		// silently swallowed at Debug level.
 		logAccessError(ctx, "failed to create access response", err)
 		h.provider.WriteAccessError(ctx, w, accessRequest, err)
+		trail.accessError(accessRequest, err)
 		return
 	}
 
@@ -158,6 +167,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 
 	// Write the token response
 	h.provider.WriteAccessResponse(ctx, w, accessRequest, response)
+	trail.issued(accessRequest, response)
 }
 
 // stashLegacyResourceParam temporarily removes the RFC 8707 resource parameter
@@ -279,10 +289,9 @@ func subjectIdentifierAudienceEnabled(configured []string, audience string) bool
 }
 
 // applyResourceAudience applies the RFC 8707 resource parameter to the access
-// request's granted audience. It reports whether it already wrote an error response.
-func (h *Handler) applyResourceAudience(
-	ctx context.Context, w http.ResponseWriter, accessRequest oauth2.AccessRequester,
-) (handled bool) {
+// request's granted audience. It returns the error to answer the request with
+// when the resource parameter is refused.
+func (h *Handler) applyResourceAudience(accessRequest oauth2.AccessRequester) error {
 	// RFC 8707: Handle resource parameter for audience claim.
 	// The resource parameter allows clients to specify which protected resource (MCP server)
 	// the token is intended for. This value becomes the "aud" claim in the JWT.
@@ -295,17 +304,13 @@ func (h *Handler) applyResourceAudience(
 		// Fosite restores the authorized audience on code redemption and refresh;
 		// other grants (notably token exchange) may request audiences independently.
 		if len(requested) != 1 || len(resources) > 1 || (len(resources) == 1 && resources[0] != requested[0]) {
-			h.provider.WriteAccessError(ctx, w, accessRequest,
-				server.ErrInvalidTarget.WithHint("Resource differs from authorized audience"))
-			return true
+			return server.ErrInvalidTarget.WithHint("Resource differs from authorized audience")
 		}
 	} else if len(resources) > 1 {
 		slog.Debug("multiple resource parameters not supported", //nolint:gosec // G706: count is an integer
 			"count", len(resources),
 		)
-		h.provider.WriteAccessError(ctx, w, accessRequest,
-			server.ErrInvalidTarget.WithHint("Multiple resource parameters are not supported"))
-		return true
+		return server.ErrInvalidTarget.WithHint("Multiple resource parameters are not supported")
 	} else if len(resources) == 1 && resources[0] != "" {
 		resource := resources[0]
 		// Validate URI format per RFC 8707
@@ -314,8 +319,7 @@ func (h *Handler) applyResourceAudience(
 				"resource", resource,
 				"error", err,
 			)
-			h.provider.WriteAccessError(ctx, w, accessRequest, err)
-			return true
+			return err
 		}
 
 		// Validate against allowed audiences list
@@ -324,8 +328,7 @@ func (h *Handler) applyResourceAudience(
 				"resource", resource,
 				"error", err,
 			)
-			h.provider.WriteAccessError(ctx, w, accessRequest, err)
-			return true
+			return err
 		}
 
 		slog.Debug("granting audience from resource parameter", //nolint:gosec // G706: resource URI from token request
@@ -344,5 +347,5 @@ func (h *Handler) applyResourceAudience(
 		)
 		accessRequest.GrantAudience(h.config.AllowedAudiences[0])
 	}
-	return false
+	return nil
 }

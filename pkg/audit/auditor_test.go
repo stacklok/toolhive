@@ -431,10 +431,8 @@ func TestDetermineOutcome(t *testing.T) {
 	}
 }
 
-func TestGetClientIP(t *testing.T) {
+func TestClientIP(t *testing.T) {
 	t.Parallel()
-	auditor, err := NewAuditorWithTransport(&Config{}, "sse")
-	require.NoError(t, err)
 
 	tests := []struct {
 		name       string
@@ -477,7 +475,7 @@ func TestGetClientIP(t *testing.T) {
 				req.RemoteAddr = tt.remoteAddr
 			}
 
-			result := auditor.getClientIP(req)
+			result := clientIP(req)
 			assert.Equal(t, tt.expected, result)
 		})
 	}
@@ -1136,10 +1134,8 @@ func TestResponseWriterStatusCode(t *testing.T) {
 	assert.Equal(t, http.StatusCreated, rw.statusCode)
 }
 
-func TestExtractSourceWithHeaders(t *testing.T) {
+func TestNetworkSourceWithHeaders(t *testing.T) {
 	t.Parallel()
-	auditor, err := NewAuditorWithTransport(&Config{}, "sse")
-	require.NoError(t, err)
 
 	req := httptest.NewRequest("GET", "/test", nil)
 	req.Header.Set("User-Agent", "TestAgent/1.0")
@@ -1147,7 +1143,7 @@ func TestExtractSourceWithHeaders(t *testing.T) {
 	req.Header.Set("X-Forwarded-For", "203.0.113.9")
 	req.RemoteAddr = "192.168.1.100:8080"
 
-	source := auditor.extractSource(req)
+	source := networkSource(req)
 
 	assert.Equal(t, SourceTypeNetwork, source.Type)
 	assert.Equal(t, "192.168.1.100", source.Value)

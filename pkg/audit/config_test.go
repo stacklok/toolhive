@@ -670,3 +670,43 @@ func TestHTTPAuditor_WritesValidJSONToFile(t *testing.T) {
 		}
 	})
 }
+
+func TestConfig_Validate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		config  Config
+		wantErr string
+	}{
+		{
+			name:   "auth server types in EventTypes",
+			config: Config{EventTypes: []string{EventTypeAuthServerTokenIssue, EventTypeAuthServerTokenRefresh}},
+		},
+		{
+			name:   "auth server types in ExcludeEventTypes",
+			config: Config{ExcludeEventTypes: []string{EventTypeAuthServerTokenIssue, EventTypeAuthServerTokenRefresh}},
+		},
+		{
+			name:    "unknown auth server type in EventTypes",
+			config:  Config{EventTypes: []string{EventTypeAuthServerTokenIssue, "auth_server.token.revoke"}},
+			wantErr: "unknown event type: auth_server.token.revoke",
+		},
+		{
+			name:    "unknown auth server type in ExcludeEventTypes",
+			config:  Config{ExcludeEventTypes: []string{"auth_server.token.revoke"}},
+			wantErr: "unknown exclude event type: auth_server.token.revoke",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.config.Validate()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}

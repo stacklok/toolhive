@@ -234,6 +234,11 @@ func (c *Config) Validate() error {
 		// Written by the OBO middleware and strategy under the same filter.
 		EventTypeOBOTokenExchange: true,
 	}
+	// Written by the embedded auth server's AuthServerAuditor, which the
+	// runner and the vMCP build from the same config as the MCP auditor.
+	for _, eventType := range authServerEventTypes {
+		validEventTypes[eventType] = true
+	}
 
 	for _, eventType := range c.EventTypes {
 		if !validEventTypes[eventType] {

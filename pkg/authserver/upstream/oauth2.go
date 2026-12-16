@@ -1246,8 +1246,19 @@ func formatOAuth2Error(err error) error {
 	if errors.As(err, &retrieveErr) {
 		// RetrieveError contains the OAuth error response
 		if oautherr.IsRejectedRefreshGrant(retrieveErr) {
+			// A provider's own code for the same verdict (Slack's
+			// invalid_refresh_token, GitHub's bad_refresh_token) stays in the
+			// message so logs tell it from an RFC 6749 invalid_grant. The
+			// predicate matched it exactly, so it is one of a few fixed values.
+			providerCode := func() string {
+				if retrieveErr.ErrorCode == "invalid_grant" {
+					return ""
+				}
+				return " (" + retrieveErr.ErrorCode + ")"
+			}()
 			return newTokenRequestError(
-				fmt.Errorf("%s: %w - %s", prefix, ErrGrantRejected, retrieveErr.ErrorDescription), retrieveErr)
+				fmt.Errorf("%s: %w%s - %s", prefix, ErrGrantRejected, providerCode, retrieveErr.ErrorDescription),
+				retrieveErr)
 		}
 		if retrieveErr.ErrorCode != "" {
 			return newTokenRequestError(

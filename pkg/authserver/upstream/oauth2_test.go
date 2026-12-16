@@ -3552,8 +3552,16 @@ func TestFormatOAuth2Error_GrantRejected(t *testing.T) {
 		name             string
 		err              error
 		wantInvalidGrant bool
+		wantMsg          string
 	}{
-		{name: "invalid_grant with 400", err: retrieveErr(http.StatusBadRequest, "invalid_grant"), wantInvalidGrant: true},
+		{name: "invalid_grant with 400", err: retrieveErr(http.StatusBadRequest, "invalid_grant"), wantInvalidGrant: true,
+			wantMsg: "token request failed: invalid_grant - "},
+		{name: "Slack invalid_refresh_token keeps its code in the message",
+			err: retrieveErr(http.StatusOK, "invalid_refresh_token"), wantInvalidGrant: true,
+			wantMsg: "token request failed: invalid_grant (invalid_refresh_token) - "},
+		{name: "GitHub bad_refresh_token keeps its code in the message",
+			err: retrieveErr(http.StatusOK, "bad_refresh_token"), wantInvalidGrant: true,
+			wantMsg: "token request failed: invalid_grant (bad_refresh_token) - "},
 		{name: "invalid_grant with 401", err: retrieveErr(http.StatusUnauthorized, "invalid_grant"), wantInvalidGrant: true},
 		{name: "invalid_grant with 200", err: retrieveErr(http.StatusOK, "invalid_grant"), wantInvalidGrant: true},
 		{name: "invalid_grant without response", err: &oauth2.RetrieveError{ErrorCode: "invalid_grant"}},
@@ -3570,6 +3578,9 @@ func TestFormatOAuth2Error_GrantRejected(t *testing.T) {
 			err := formatOAuth2Error(tt.err)
 			require.Error(t, err)
 			assert.Equal(t, tt.wantInvalidGrant, errors.Is(err, ErrGrantRejected), "err = %v", err)
+			if tt.wantMsg != "" {
+				assert.Equal(t, tt.wantMsg, err.Error())
+			}
 		})
 	}
 }

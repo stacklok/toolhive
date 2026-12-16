@@ -543,8 +543,8 @@ func (r *upstreamTokenRefresher) resolveConcurrentRefreshConflict(
 }
 
 // rotatedElsewhere is consulted when the upstream provider rejected this
-// call's refresh token with invalid_grant. A rotating provider answers that
-// way to the replica that loses a cross-process refresh race (singleflight
+// call's refresh token (upstream.ErrGrantRejected). A rotating provider answers
+// that way to the replica that loses a cross-process refresh race (singleflight
 // only deduplicates within this process), even though the winner has already
 // stored a valid row. If the stored row now holds a different refresh token
 // and an unexpired access token, that row is the result to use, so a lost race
@@ -571,7 +571,7 @@ func (r *upstreamTokenRefresher) rotatedElsewhere(
 		// still the rejected one, or it is gone. Anything else is a storage
 		// fault worth a diagnostic, though the caller's rejection still stands.
 		if !errors.Is(err, storage.ErrExpired) && !errors.Is(err, storage.ErrNotFound) {
-			slog.Debug("re-read after upstream invalid_grant failed; returning the rejection",
+			slog.Debug("re-read after upstream refresh rejection failed; returning the rejection",
 				"session_id", sessionID,
 				"provider_id", expired.ProviderID,
 				"error", err,

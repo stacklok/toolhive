@@ -390,12 +390,6 @@ When upgrading to the release that adds the 60 second clock margin for `private_
 
 When upgrading to the release that adds upstream subject identifiers (`sub_id` and the `https://toolhive.dev/upstream_subject` claim), see [Storage and upgrades](arch/11-auth-server-storage.md#storage-and-upgrades): replicas running an older version drop the stored upstream identity during a rolling upgrade or after a rollback, and can issue a stored `sub_id` or upstream subject claim again without checking the disclosure setting.
 
-When upgrading to the release that adds auth server audit events (`auth_server.token.issue` and `auth_server.token.refresh`), note that a replica with audit enabled sets the access token's `jti` on the session it stores with the refresh token, so the event can name the token. Replicas on this release or later clear that stored `jti` before issuing the next token. A replica on an older version does not: during a rolling upgrade, or after a rollback, it copies the stored `jti` into every token it refreshes from that session, so several live access tokens share one `jti`, until a replica on this release or later refreshes that chain. Where tokens must have unique `jti` values (token exchange refuses a reused source `jti`):
-
-- **Audit already on**: an upgraded replica starts storing the `jti` on its first token request, while older replicas may still be serving. Turn audit off for the rolling upgrade and back on once every replica runs this release or later. Excluding the `auth_server.token.*` event types with `excludeEventTypes`, or leaving them out of `eventTypes`, does not stop the `jti` from being stored: the filter applies only when an event is written.
-- **Audit off**: enable it only after the upgrade finishes.
-- **Rollback**: disable audit first. Sessions refreshed after that no longer carry a `jti`, but one last refreshed with audit on keeps it until its refresh token expires or a replica on this release or later refreshes it.
-
 When upgrading to the release that binds provider-identity rows to `issuer` and `subject_claim`:
 
 - Both JSON members use `omitempty`, so pre-upgrade rows without them still decode and older replicas ignore them (including across `UpdateProviderIdentityLastUsed` Lua updates, which preserve unknown JSON members).

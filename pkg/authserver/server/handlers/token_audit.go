@@ -4,11 +4,13 @@
 package handlers
 
 import (
+	"context"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 
-	"github.com/google/uuid"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/ory/fosite"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
@@ -41,8 +43,6 @@ type tokenAudit struct {
 	// issuer is the issuer of the tokens the server issues, and of the user
 	// actors of its events.
 	issuer string
-	// tokenID is the jti stampTokenID set on the access token.
-	tokenID string
 }
 
 // newTokenAudit returns the audit of the token request req. Call it after
@@ -96,32 +96,14 @@ func singleGrantType(value string) string {
 	return grants[0]
 }
 
-// stampTokenID sets a fresh UUID as the jti of the access token request will
-// issue, so the issue event can name the token. fosite would otherwise
-// generate the jti while signing and keep it nowhere. The handler calls
-// clearStoredTokenID before this; see its doc comment for why a stored jti
-// must be cleared. The session is cloned before it is changed, so a session
-// fosite loaded from storage is not modified in place.
-func (t *tokenAudit) stampTokenID(request fosite.AccessRequester) {
-	if t.eventType == "" || request.GetSession() == nil {
-		return
-	}
-	cloned := request.GetSession().Clone()
-	sess, ok := cloned.(*session.Session)
-	if !ok || sess.JWTSession == nil || sess.JWTClaims == nil {
-		return
-	}
-	request.SetSession(cloned)
-	t.tokenID = uuid.NewString()
-	sess.JWTClaims.JTI = t.tokenID
-}
-
-// issued writes the success event for the token request issued.
-func (t *tokenAudit) issued(request fosite.AccessRequester) {
+// issued writes the success event for the token request issued, naming the
+// access token response carries by its jti.
+func (t *tokenAudit) issued(request fosite.AccessRequester, response fosite.AccessResponder) {
 	if t.eventType == "" {
 		return
 	}
-	t.auditor.TokenIssued(t.req, t.eventType, t.actor(request), t.tokenID, t.details(request))
+	t.auditor.TokenIssued(t.req, t.eventType, t.actor(request), accessTokenID(t.req.Context(), response),
+		t.details(request))
 }
 
 // refused writes a refusal with reason. request is the access request the
@@ -208,4 +190,24 @@ func claimedClientID(req *http.Request) string {
 		return user
 	}
 	return req.PostForm.Get("client_id")
+}
+
+// accessTokenID returns the jti claim of the access token response carries.
+// Every access token the server issues is a JWT (fosite's JWT strategy), and
+// fosite gives each one a fresh jti while signing, so the jti is read from the
+// token rather than stored anywhere. The server just signed the token, so its
+// payload is decoded without verifying the signature, with golang-jwt rather
+// than fosite's token/jwt or go-jose v3. When it cannot be read, the event is
+// still written, without a target id.
+func accessTokenID(ctx context.Context, response fosite.AccessResponder) string {
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(response.GetAccessToken(), claims); err != nil {
+		slog.DebugContext(ctx, "failed to read the jti of an issued access token for its audit event", "error", err)
+		return ""
+	}
+	jti, _ := claims["jti"].(string)
+	if jti == "" {
+		slog.DebugContext(ctx, "issued access token has no jti for its audit event")
+	}
+	return jti
 }

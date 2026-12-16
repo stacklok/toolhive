@@ -124,8 +124,6 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	h.applySubjectIdentifier(accessRequest)
-	clearStoredTokenID(accessRequest)
-	trail.stampTokenID(accessRequest)
 
 	// Generate the access response (tokens)
 	response, err := h.provider.NewAccessResponse(ctx, accessRequest)
@@ -176,7 +174,7 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 
 	// Write the token response
 	h.provider.WriteAccessResponse(ctx, w, accessRequest, response)
-	trail.issued(accessRequest)
+	trail.issued(accessRequest, response)
 }
 
 // applySubjectIdentifier removes stale sub_id and upstream subject claims from
@@ -223,26 +221,6 @@ func (h *Handler) applySubjectIdentifier(request fosite.AccessRequester) {
 		}
 	}
 	sess.SetSubjectIdentifier(sess.VerifiedUpstream)
-}
-
-// clearStoredTokenID clears a jti the session of request carries from an
-// earlier token, whether or not the handler has an auditor. A server with an
-// auditor stamps the jti on the session (tokenAudit.stampTokenID), and fosite
-// stores that session with the refresh token, so without this every token
-// refreshed from the session would reuse the stale jti. The session is cloned
-// before it is changed, so a session fosite loaded from storage is not
-// modified in place.
-func clearStoredTokenID(request fosite.AccessRequester) {
-	stored, ok := request.GetSession().(*session.Session)
-	if !ok || stored.JWTSession == nil || stored.JWTClaims == nil || stored.JWTClaims.JTI == "" {
-		return
-	}
-	cloned, ok := stored.Clone().(*session.Session)
-	if !ok {
-		return
-	}
-	cloned.JWTClaims.JTI = ""
-	request.SetSession(cloned)
 }
 
 func subjectIdentifierAudienceEnabled(configured []string, audience string) bool {

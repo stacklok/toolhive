@@ -197,31 +197,31 @@ func TestTokenHandler_NoAuditor_WritesNothing(t *testing.T) {
 	}
 }
 
-// TestTokenHandler_NoAuditor_IgnoresStoredJTI pins that a session stored while
-// a server audited, which carries the jti stamped then, does not make a
-// server without an auditor reuse that jti on every refresh.
-func TestTokenHandler_NoAuditor_IgnoresStoredJTI(t *testing.T) {
+// TestAccessTokenID pins that the issue event reads the jti from the issued
+// token, and that a token it cannot read yields no id rather than no event.
+func TestAccessTokenID(t *testing.T) {
 	t.Parallel()
-	handler, storState, _ := handlerTestSetup(t)
-	_, tokens := issueTokens(t, handler, storState)
-
-	const staleJTI = "jti-stamped-while-auditing"
-	for _, stored := range storState.refreshSessions {
-		sess, ok := stored.GetSession().(*session.Session)
-		require.True(t, ok)
-		sess.JWTClaims.JTI = staleJTI
+	unsigned := func(claims string) string {
+		enc := base64.RawURLEncoding.EncodeToString
+		return enc([]byte(`{"alg":"RS256","typ":"JWT"}`)) + "." + enc([]byte(claims)) + ".c2ln"
 	}
-
-	refreshToken := tokens.RefreshToken
-	for range 2 {
-		rec := postToken(handler, refreshForm(refreshToken))
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		var refreshed tokenResponse
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &refreshed))
-		jti := accessTokenClaims(t, refreshed.AccessToken)["jti"]
-		assert.NotEmpty(t, jti)
-		assert.NotEqual(t, staleJTI, jti, "a refresh gets a fresh jti")
-		refreshToken = refreshed.RefreshToken
+	tests := []struct {
+		name  string
+		token string
+		want  string
+	}{
+		{name: "jti claim", token: unsigned(`{"jti":"token-id","sub":"user"}`), want: "token-id"},
+		{name: "no jti claim", token: unsigned(`{"sub":"user"}`)},
+		{name: "jti is not a string", token: unsigned(`{"jti":42}`)},
+		{name: "not a JWT", token: "opaque-token"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			response := fosite.NewAccessResponse()
+			response.SetAccessToken(tt.token)
+			assert.Equal(t, tt.want, accessTokenID(context.Background(), response))
+		})
 	}
 }
 
@@ -267,6 +267,12 @@ func TestTokenHandler_Audit_Success(t *testing.T) {
 	}
 	assert.NotEqual(t, events[0]["target"].(map[string]any)["id"], events[1]["target"].(map[string]any)["id"],
 		"each token gets its own jti")
+	// The jti is read from the token, so the stored sessions carry none.
+	for _, stored := range storState.refreshSessions {
+		sess, ok := stored.GetSession().(*session.Session)
+		require.True(t, ok)
+		assert.Empty(t, sess.JWTClaims.JTI)
+	}
 	audittest.NewChecker().AssertConforms(t, []byte(log.String()))
 }
 

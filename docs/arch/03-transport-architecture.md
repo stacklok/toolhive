@@ -620,7 +620,7 @@ export TOOLHIVE_PROXY_REQUEST_TIMEOUT=5m
 thv run my-slow-server
 ```
 
-**Note:** This MCP response-correlation timeout only affects the streamable HTTP proxy used with stdio transport. It does not apply to a `subscriptions/listen` response stream, which stays open until either side ends it and gets SSE keep-alives instead.
+**Note:** This MCP response-correlation timeout only affects the streamable HTTP proxy used with stdio transport. It does not apply to a `subscriptions/listen` response stream, which stays open until either side ends it and gets SSE keep-alive comments instead.
 The transparent proxy used by SSE and streamable-http transports (where the container runs its own HTTP server)
 does not impose an MCP response-correlation timeout, but it does enforce the HTTP request read timeout described below.
 

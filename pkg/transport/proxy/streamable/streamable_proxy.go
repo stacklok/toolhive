@@ -800,7 +800,7 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 	setSessionHeader bool,
 ) {
 	// A subscriptions/listen stream stays open until the client leaves, so it
-	// gets keep-alives, which also detect a vanished client, instead of a deadline.
+	// gets keep-alive comments, which also detect a vanished client, instead of a deadline.
 	var keepAlive <-chan time.Time
 	if req.Method == methodSubscriptionsListen {
 		ticker := time.NewTicker(p.streamKeepAliveInterval())

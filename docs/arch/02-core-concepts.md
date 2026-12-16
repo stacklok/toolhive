@@ -679,9 +679,11 @@ permit(
 - Generic fallback events (unrecognized MCP requests, HTTP requests)
 - Authorization server events (`auth_server.*`): the embedded auth server's
   token endpoint, for the `authorization_code` and `refresh_token` grants.
-  The auth server's handlers write them through an `audit.AuthServerAuditor`,
-  which the runner and the vMCP build from the same audit config as the
-  middleware, so they reach the same log
+  The auth server's handlers write them through the `authaudit.TokenAuditor`
+  interface (`pkg/authserver/authaudit`, which imports only toolhive-core and
+  `net/http`). `audit.AuthServerAuditor` implements it, and the runner and the
+  vMCP build one from the same audit config as the middleware, so they reach
+  the same log
 
 See `pkg/audit/mcp_events.go` and `pkg/audit/authserver_events.go` for the
 complete list of event types.
@@ -699,8 +701,9 @@ complete list of event types.
 - Audit middleware: `pkg/audit/middleware.go`
 - Event types: `pkg/audit/event.go`, `pkg/audit/mcp_events.go`
 - Auditor: `pkg/audit/auditor.go`
-- Auth server auditor: `pkg/audit/authserver_auditor.go`, event types in
-  `pkg/audit/authserver_events.go`
+- Auth server auditor: `pkg/audit/authserver_auditor.go`, implementing
+  `authaudit.TokenAuditor` from `pkg/authserver/authaudit`, which defines the
+  event types that `pkg/audit/authserver_events.go` re-exports
 - Config: `pkg/audit/config.go`
 
 **Related concepts:** Middleware, Authorization, Parse

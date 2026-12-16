@@ -170,12 +170,16 @@ variables, use `runner.NewEmbeddedAuthServer` (or
 ### Audit events
 
 Set `Config.Auditor` (or pass `runner.WithAuditor` to the embedded server) to
-an `audit.AuthServerAuditor` and the token endpoint writes an
+an `authaudit.TokenAuditor`, such as `audit.AuthServerAuditor`, and the token
+endpoint writes an
 `auth_server.token.issue` event for each `authorization_code` request and an
 `auth_server.token.refresh` event for each `refresh_token` request: outcome
 `success` when it issues a token, `denied` when it refuses the request, and
-`error` when it fails. A nil `Auditor`, the default, writes no events. Other
-grants and endpoints write none yet.
+`error` when it fails. A nil `Auditor`, the default, writes no events; set it
+only to a non-nil value, since a nil pointer held in the interface is not nil.
+Other grants and endpoints write none yet. The interface and the event types
+live in `pkg/authserver/authaudit`, which imports only toolhive-core and
+`net/http`, so an embedder can supply its own implementation.
 
 ```go
 auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: "/var/log/audit.log"})
@@ -196,8 +200,8 @@ two options:
 - `audit.WithRefusalLimiter` writes refusals and anonymous events through your
   own toolhive-core `audit.RefusalLimiter`, which you close. Without it the
   auditor builds a limiter on its own logger and closes it on `Close`. Every
-  anonymous event shares the limiter's one budget per minute, so keep one
-  auditor per process, across rebuilds of the server.
+  anonymous auth server event shares the limiter's one budget per minute, so
+  keep one auditor per process, across rebuilds of the server.
 
 Events carry identifiers only, never a token, code, verifier or secret. See
 "Embedded auth server events" in [docs/middleware.md](../../docs/middleware.md)

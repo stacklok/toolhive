@@ -642,7 +642,7 @@ request fails with 403 and the decision is audited.
 
 #### Embedded auth server events
 
-When audit is enabled for a server that runs ToolHive's embedded authorization server (`thv run` and the proxy runner with an `embedded_auth_server_config`, which includes operator-managed `MCPServer`s, and `thv vmcp serve` with an auth server config), the auth server writes its own events to the same audit log as the MCP events, under the same `eventTypes` and `excludeEventTypes` filter. Without audit enabled it writes none.
+When audit is enabled for a server that runs ToolHive's embedded authorization server (`thv run` and the proxy runner with an `embedded_auth_server_config`, which includes operator-managed `MCPServer`s and `MCPRemoteProxy`s, and `thv vmcp serve` with an auth server config, which includes operator-managed `VirtualMCPServer`s), the auth server writes its own events to the same audit log as the MCP events, under the same `eventTypes` and `excludeEventTypes` filter. Without audit enabled it writes none.
 
 Today only the token endpoint writes events, and only for two grants:
 
@@ -653,14 +653,14 @@ Today only the token endpoint writes events, and only for two grants:
 
 Other grants (`device_code`, `client_credentials`, token exchange, JWT bearer) and other endpoints write no event yet.
 
-- **Component**: `toolhive-authserver`, unless the audit config sets `component`, which then names these events too. `thv vmcp serve --enable-audit` sets `vmcp-server`.
+- **Component**: `toolhive-authserver`, unless the audit config sets `component`, which then names these events too. `thv vmcp serve --enable-audit` sets `vmcp-server`, and for a `VirtualMCPServer` the operator sets the resource's name, so a filter on `toolhive-authserver` does not see those events.
 - **Actor**: `subjects` holds `principal_kind`, and for a user `user_id`, `issuer` and `client_id`. `user_id` is the `sub` of the tokens the server issues, which is also the `user_id` the audit middleware records for MCP calls made with those tokens, so the two join on it. `issuer` is the auth server's issuer.
 - **Anonymous refusals**: a request refused before the server tied it to a session (a bad code or PKCE verifier, an unknown or unauthenticated client, a replayed or rejected refresh token) has `principal_kind` `anonymous`. Its `subjects.client_id` names the client the server authenticated before it refused the request (for a public client, that only means it looked the client up by its id), as for a bad code or PKCE verifier or a rejected refresh token. When the server refused the request before authenticating a client, it is the client id the request *claims*: the `client_id` form value when the request carries a `client_assertion_type`, otherwise the user name of its HTTP Basic credentials when present, else its `client_id` form value.
-- **Target**: a `success` event targets `{"type": "access_token", "id": <the token's jti>}`, with `grant_type`, `scope`, `audience`, `tsid` (the upstream session id), and `upstream_issuer` when the session records a verified upstream login. A `denied` or `error` event targets `{"type": "token_endpoint"}`.
+- **Target**: a `success` event targets `{"type": "access_token", "id": <the token's jti>}`, with `grant_type`, plus `scope`, `audience` and `tsid` (the upstream session id) when set, and `upstream_issuer` when the session records a verified upstream login. A `denied` or `error` event targets `{"type": "token_endpoint"}`.
 - **Reason**: `denied` and `error` events carry the OAuth error code (`invalid_grant`, `invalid_client`, `invalid_request`, `unauthorized_client`, `invalid_scope`, `invalid_target`, `server_error`, ...) or `cimd_rate_limited` in `metadata.extra.reason`.
 - **Source**: `success` events, and `error` events for a known user, record the connection address (`RemoteAddr`); `X-Forwarded-For` is kept only as the client's claim in `source.extra.forwarded_for`. Refusals, and `error` events for an anonymous actor, go through the refusal limiter and record the server's local source.
 - **Request id**: `metadata.extra.request_id` is the id the auth server mints for each request.
-- **Bounded refusals**: refusals and anonymous events go through a refusal limiter. Every anonymous event in the process shares one budget of 100 lines a minute; past it they are counted in one `audit.anonymous_refusal.overflow` summary. Repeated refusals of one user for one reason are written once a minute and then summarized.
+- **Bounded refusals**: refusals and anonymous events go through a refusal limiter. Every anonymous auth server event in the process shares one budget of 100 lines a minute; past it they are counted in one `audit.anonymous_refusal.overflow` summary. Repeated refusals of one user for one reason are written once a minute and then summarized.
 - Events never contain a token, an authorization code, a PKCE verifier, or a client secret.
 
 #### Configuration
@@ -1046,9 +1046,10 @@ and the composite-tool workflow auditor through its own `*slog.Logger`, for
 example one whose handler is built with toolhive-core's
 `audit.HandlerMiddleware`, so that ToolHive's audit events and its own reach
 the same audit handler. Pass `audit.WithLogger(logger)` to
-`audit.NewAuditorWithTransport` or `audit.NewWorkflowAuditor`, or, for the
-vMCP, set `AuditLogger` on `server.Config`, or on both `server.ServerConfig`
-and `core.Config` when it calls `core.New` and `server.Serve` directly.
+`audit.NewAuditorWithTransport`, `audit.NewWorkflowAuditor` or
+`audit.NewAuthServerAuditor`, or, for the vMCP, set `AuditLogger` on
+`server.Config`, or on both `server.ServerConfig` and `core.Config` when it
+calls `core.New` and `server.Serve` directly.
 
 - It is set from Go only. It has no key in the audit configuration file.
 - Every event of those auditors, including the `sse_connection` event of a
@@ -1196,6 +1197,13 @@ Setting up the limiter:
   refusals, so `audit.NewAuditorWithTransport`, and the vMCP's handler, refuse
   a limiter without one. The workflow auditor writes no refusals and ignores
   it.
+- The embedded auth server's auditor (`audit.NewAuthServerAuditor`) also
+  takes `audit.WithRefusalLimiter`, and needs no actor resolver, since each
+  call names its actor. It writes its refusals and every anonymous event
+  through the limiter. Its component defaults to `toolhive-authserver`, so a
+  shared limiter's summaries name the component it was built with. Without a
+  limiter it builds its own on its logger and closes it when the auditor is
+  closed, so its refusals are bounded either way.
 
 #### CLI Usage
 

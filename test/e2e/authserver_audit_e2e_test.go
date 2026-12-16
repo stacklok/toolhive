@@ -53,14 +53,10 @@ var _ = Describe("Embedded auth server audit", Label("middleware", "audit", "aut
 		var err error
 		oidc, err = mockoidc.Run()
 		Expect(err).ToNot(HaveOccurred())
+		// Registered only once there is something to shut down, so a failed
+		// setup step reports its own error instead of a nil dereference.
+		DeferCleanup(oidc.Shutdown)
 		oidc.QueueUser(&mockoidc.MockUser{Subject: "e2e-audit-user", Email: "e2e-audit@example.com"})
-	})
-
-	AfterEach(func() {
-		if config.CleanupAfter {
-			Expect(e2e.StopAndRemoveMCPServer(config, workloadName)).To(Succeed())
-		}
-		Expect(oidc.Shutdown()).To(Succeed())
 	})
 
 	It("writes token events to the same audit log as the MCP events", func() {
@@ -70,6 +66,11 @@ var _ = Describe("Embedded auth server audit", Label("middleware", "audit", "aut
 		By("Seeding a run config for an audited server on a fixed port")
 		auditConfigFile := filepath.Join(tempDir, "audit_config.json")
 		writeAuditConfig(auditConfigFile, &audit.Config{Component: "authserver-audit-e2e", LogFile: auditLogFile})
+		DeferCleanup(func() {
+			if config.CleanupAfter {
+				Expect(e2e.StopAndRemoveMCPServer(config, workloadName)).To(Succeed())
+			}
+		})
 		e2e.NewTHVCommand(config, "run", "--name", workloadName, "--transport", "streamable-http",
 			"--proxy-port", fmt.Sprint(port), "--audit-config", auditConfigFile, "osv").ExpectSuccess()
 		Expect(e2e.WaitForMCPServer(config, workloadName, 60*time.Second)).To(Succeed())

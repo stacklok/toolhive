@@ -562,11 +562,11 @@ func (*Auditor) detectApplicationError(rw *responseWriter) *mcp.ParsedMCPRespons
 // claims (user agent, X-Request-ID, X-Forwarded-For) in source.extra. The
 // Auditor and the AuthServerAuditor both record sources through it.
 func networkSource(r *http.Request) EventSource {
-	clientIP := clientIP(r)
+	ip := clientIP(r)
 
 	source := EventSource{
 		Type:  SourceTypeNetwork,
-		Value: clientIP,
+		Value: ip,
 		Extra: make(map[string]any),
 	}
 

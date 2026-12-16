@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
@@ -160,12 +161,12 @@ func TestMintIDJAGGolden(t *testing.T) {
 	t.Run("the token is signed once with the ID-JAG typ", func(t *testing.T) {
 		t.Parallel()
 		assert.Equal(t, 1, signer.calls)
-		assert.Equal(t, oauthproto.JWTTypeIDJAG, header["typ"])
+		assert.Equal(t, corejose.JWTTypeIDJAG, header["typ"])
 	})
 
 	t.Run("header", func(t *testing.T) {
 		t.Parallel()
-		assert.Equal(t, map[string]any{"typ": oauthproto.JWTTypeIDJAG, "alg": "ES256", "kid": tj.jwk.KeyID}, header)
+		assert.Equal(t, map[string]any{"typ": corejose.JWTTypeIDJAG, "alg": "ES256", "kid": tj.jwk.KeyID}, header)
 	})
 
 	t.Run("the jti is a UUID", func(t *testing.T) {

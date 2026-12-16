@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	storagemocks "github.com/stacklok/toolhive/pkg/authserver/storage/mocks"
@@ -303,7 +304,7 @@ func TestRedeemer_Populate(t *testing.T) {
 			}
 			var typ any
 			if tt.reqIDJAG {
-				typ = oauthproto.JWTTypeIDJAG
+				typ = jose.JWTTypeIDJAG
 			}
 			sess := session.New("ext-user", "", "client", session.UserClaims{})
 			sess.SetExpiresAt(oauth2.AccessToken, time.Now().Add(tt.expiresIn))

@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -89,7 +90,7 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 
 	t.Run("a WAG redeems once for an access token only", func(t *testing.T) {
 		t.Parallel()
-		wag := signAssertionOfType(t, idpKey, oauthproto.JWTTypeWAG, issuer, "", "wag-jti-once")
+		wag := signAssertionOfType(t, idpKey, corejose.JWTTypeWAG, issuer, "", "wag-jti-once")
 
 		first := redeem(t, wag)
 		require.Equal(t, http.StatusOK, first.status, first.body)
@@ -113,7 +114,7 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 	t.Run("a claim binding decides a WAG addressed to the issuer", func(t *testing.T) {
 		t.Parallel()
 		platformWAG := func(jti string, roles ...string) string {
-			return signAssertionClaims(t, idpKey, oauthproto.JWTTypeWAG, jwt.Claims{
+			return signAssertionClaims(t, idpKey, corejose.JWTTypeWAG, jwt.Claims{
 				Issuer: wagPlatformIssuer, Subject: "agent-never-seen", Audience: jwt.Audience{issuer}, ID: jti,
 			}, map[string]any{"roles": roles, "tenant": "acme"})
 		}
@@ -135,7 +136,7 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 		platformWAG := func(jti string, extra map[string]any) string {
 			extra["roles"] = []string{"databases-team"}
 			extra["tenant"] = "acme"
-			return signAssertionClaims(t, idpKey, oauthproto.JWTTypeWAG, jwt.Claims{
+			return signAssertionClaims(t, idpKey, corejose.JWTTypeWAG, jwt.Claims{
 				Issuer: wagPlatformIssuer, Subject: "agent-scoped", Audience: jwt.Audience{issuer}, ID: jti,
 			}, extra)
 		}
@@ -192,7 +193,7 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 	t.Run("a WAG for another tenant is refused and not consumed", func(t *testing.T) {
 		t.Parallel()
 		platformWAG := func(tenant string) string {
-			return signAssertionClaims(t, idpKey, oauthproto.JWTTypeWAG, jwt.Claims{
+			return signAssertionClaims(t, idpKey, corejose.JWTTypeWAG, jwt.Claims{
 				Issuer: wagPlatformIssuer, Subject: "agent-never-seen", Audience: jwt.Audience{issuer}, ID: "tenant-jti",
 			}, map[string]any{"roles": []string{"databases-team"}, "tenant": tenant})
 		}

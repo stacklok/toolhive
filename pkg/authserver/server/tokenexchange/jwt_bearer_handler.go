@@ -24,6 +24,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -95,7 +96,7 @@ func newJWTBearerIssuanceHandler(deps issuanceDeps) (*JWTBearerHandler, error) {
 // unsupported typ values remain this handler's responsibility to reject.
 func (*JWTBearerHandler) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeJWTBearer) &&
-		assertionType(requester.GetRequestForm().Get("assertion")) != oauthproto.JWTTypeIDJAG
+		assertionType(requester.GetRequestForm().Get("assertion")) != corejose.JWTTypeIDJAG
 }
 
 // CanSkipClientAuth permits a credential-free plain JWT-bearer assertion.
@@ -112,7 +113,7 @@ func (*JWTBearerHandler) CanHandleTokenEndpointRequest(_ context.Context, reques
 // closed rather than open.
 func (*JWTBearerHandler) CanSkipClientAuth(ctx context.Context, requester oauth2.AccessRequester) bool {
 	form := requester.GetRequestForm()
-	return assertionType(form.Get("assertion")) != oauthproto.JWTTypeIDJAG && !mayCarryClientCredentials(ctx, form)
+	return assertionType(form.Get("assertion")) != corejose.JWTTypeIDJAG && !mayCarryClientCredentials(ctx, form)
 }
 
 // GrantTypesSupported returns the grant types supported by this handler.
@@ -578,7 +579,7 @@ func validateJWTBearerAssertionForm(form url.Values) (string, error) {
 
 // classifyAssertionType returns the assertion form named by the JOSE typ
 // header. Absent, "" or "JWT" is a plain assertion; a typ that matches
-// oauthproto.JWTTypeWAG per RFC 7515 Section 4.1.9 (case-insensitive, optional
+// corejose.JWTTypeWAG per RFC 7515 Section 4.1.9 (case-insensitive, optional
 // "application/" prefix) is a WAG. Every other value is refused, including
 // every spelling of the ID-JAG type.
 func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
@@ -598,14 +599,14 @@ func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
 		return "", invalidAssertion("The assertion JOSE typ header must be a string.")
 	}
 	// An ID-JAG is not accepted here. Routing sends only the exact
-	// oauthproto.JWTTypeIDJAG type to IDJAGHandler, so this handler never sees
+	// corejose.JWTTypeIDJAG type to IDJAGHandler, so this handler never sees
 	// that spelling, and any other spelling of the ID-JAG type must stay
 	// refused: it has not been through the client authentication IDJAGHandler
 	// requires.
 	switch {
 	case value == "" || value == "JWT":
 		return JWTBearerAssertionTypeJWTBearer, nil
-	case oauthproto.IsJOSEType(value, oauthproto.JWTTypeWAG):
+	case corejose.IsWAG(value):
 		return JWTBearerAssertionTypeWAG, nil
 	}
 	return "", invalidAssertion("The assertion JOSE typ header is not supported.")
@@ -623,8 +624,8 @@ func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
 // the deny side uses, which is safe because a WAG needs no client
 // authentication and so every spelling lands in the plain handler either way.
 // The deny side is the opposite for ID-JAG: rejectAuthorizationGrantType and
-// pkg/auth call oauthproto.IsAuthorizationGrantJWT, which compares with
-// oauthproto.IsJOSEType, so no spelling of the ID-JAG or WAG type passes as an
+// pkg/auth call corejose.IsAuthorizationGrant, which compares with
+// corejose.IsJOSEType, so no spelling of the ID-JAG or WAG type passes as an
 // access token. Revisit the ID-JAG exactness if an issuer is found to emit a
 // variant spelling.
 func assertionType(assertion string) string {

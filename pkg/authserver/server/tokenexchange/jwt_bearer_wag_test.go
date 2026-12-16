@@ -17,10 +17,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
-	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 const (
@@ -117,7 +117,7 @@ func TestJWTBearerHandler_WAGIssuesToken(t *testing.T) {
 			claims.Claims["act"] = map[string]any{"sub": "orchestrator"}
 			claims.Extra["act"] = map[string]any{"sub": "orchestrator"}
 			f := newWAGFixture(t, claims, wagTestIssuers(t, JWTBearerAssertionTypeWAG))
-			req := newWAGRequest(t, oauthproto.JWTTypeWAG, idJAGTestResource)
+			req := newWAGRequest(t, jose.JWTTypeWAG, idJAGTestResource)
 
 			require.NoError(t, f.handler.HandleTokenEndpointRequest(context.Background(), req))
 
@@ -158,7 +158,7 @@ func TestJWTBearerHandler_WAGMediaTypeIsRedeemed(t *testing.T) {
 	t.Parallel()
 
 	f := newWAGFixture(t, validWAGClaims(wagTestSubject), wagTestIssuers(t, JWTBearerAssertionTypeWAG))
-	req := newWAGRequest(t, "application/"+oauthproto.JWTTypeWAG, idJAGTestResource)
+	req := newWAGRequest(t, "application/"+jose.JWTTypeWAG, idJAGTestResource)
 
 	require.NoError(t, f.handler.HandleTokenEndpointRequest(context.Background(), req))
 
@@ -179,7 +179,7 @@ func TestJWTBearerHandler_WAGSubjectBinding(t *testing.T) {
 	f := newWAGFixture(t, claims, issuers)
 
 	require.NoError(t, f.handler.HandleTokenEndpointRequest(context.Background(),
-		newWAGRequest(t, oauthproto.JWTTypeWAG, idJAGTestResource)))
+		newWAGRequest(t, jose.JWTTypeWAG, idJAGTestResource)))
 }
 
 func TestJWTBearerHandler_WAG(t *testing.T) {
@@ -429,7 +429,7 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 			f.consumer.err = tt.consumerErr
 			typ := tt.typ
 			if typ == nil {
-				typ = oauthproto.JWTTypeWAG
+				typ = jose.JWTTypeWAG
 			}
 			resource := tt.resource
 			if resource == nil {
@@ -500,7 +500,7 @@ func TestJWTBearerHandler_WAGLogsMatchedBindings(t *testing.T) {
 
 			f := newWAGFixture(t, validWAGClaims(wagTestSubject), issuers)
 			_ = f.handler.HandleTokenEndpointRequest(context.Background(),
-				newWAGRequest(t, oauthproto.JWTTypeWAG, tt.resource))
+				newWAGRequest(t, jose.JWTTypeWAG, tt.resource))
 
 			var lines []map[string]any
 			for _, raw := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
@@ -604,7 +604,7 @@ func TestJWTBearerHandler_WAGTenantClaim(t *testing.T) {
 			f := newWAGFixture(t, claims, build(t))
 
 			err := f.handler.HandleTokenEndpointRequest(context.Background(),
-				newWAGRequest(t, oauthproto.JWTTypeWAG, idJAGTestResource))
+				newWAGRequest(t, jose.JWTTypeWAG, idJAGTestResource))
 
 			if tt.wantOK {
 				require.NoError(t, err)
@@ -634,7 +634,7 @@ func TestJWTBearerHandler_WAGTenantRefusalLog(t *testing.T) {
 	// ones at Debug, so a misbehaving platform cannot flood the log.
 	for range 2 {
 		_ = f.handler.HandleTokenEndpointRequest(context.Background(),
-			newWAGRequest(t, oauthproto.JWTTypeWAG, idJAGTestResource))
+			newWAGRequest(t, jose.JWTTypeWAG, idJAGTestResource))
 	}
 
 	var levels []any

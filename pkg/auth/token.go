@@ -27,6 +27,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/stacklok/toolhive-core/env"
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
@@ -1102,7 +1103,7 @@ func validateTokenHeader(token *jwt.Token) (string, error) {
 	// get one accepted here when no audience is configured. This runs in the
 	// key function, before the signature is verified; that is safe because the
 	// check can only refuse a token.
-	if typ, _ := token.Header["typ"].(string); oauthproto.IsAuthorizationGrantJWT(typ) {
+	if typ, _ := token.Header["typ"].(string); jose.IsAuthorizationGrant(typ) {
 		return "", errors.New("an authorization grant (ID-JAG or WAG) is not accepted as an access token")
 	}
 

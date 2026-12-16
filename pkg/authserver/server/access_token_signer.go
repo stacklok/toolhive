@@ -22,8 +22,8 @@ import (
 	"authelia.com/provider/oauth2/token/jwt"
 	"github.com/go-jose/go-jose/v4"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/oauth2jose"
-	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // hmacTokenPrefix preserves the "ory_ac_" / "ory_rt_" / "ory_at_" opaque token
@@ -127,7 +127,7 @@ func (s *Signer) encodeCompactJWS(claims map[string]any, extraHeaders map[string
 
 // SignIDJAG signs claims as an ID-JAG, with the JOSE header typ oauth-id-jag+jwt.
 func (s *Signer) SignIDJAG(ctx context.Context, claims map[string]any) (string, error) {
-	return s.sign(ctx, claims, oauthproto.JWTTypeIDJAG)
+	return s.sign(ctx, claims, corejose.JWTTypeIDJAG)
 }
 
 // sign signs claims with the given JOSE typ. It is only called by the typed
@@ -142,7 +142,7 @@ func (s *Signer) sign(_ context.Context, claims map[string]any, typ string) (str
 	if typ == "" {
 		return "", errors.New("authserver: sign requires a non-empty typ")
 	}
-	if oauthproto.IsJOSEType(typ, AccessTokenTypeATJWT) || oauthproto.IsJOSEType(typ, "JWT") {
+	if corejose.IsJOSEType(typ, AccessTokenTypeATJWT) || corejose.IsJOSEType(typ, "JWT") {
 		return "", fmt.Errorf("authserver: sign refuses the access-token typ %q", typ)
 	}
 	token, _, err := s.encodeCompactJWS(claims, map[string]any{"typ": typ})

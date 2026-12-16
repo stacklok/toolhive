@@ -24,11 +24,8 @@
 // ID-JAG rules. An ID-JAG is a JWT-bearer assertion profile that is obtained
 // through a token exchange. The redemption is not itself a token exchange.
 //
-// This package holds three functions:
-//
-//   - [IsIDJAG] is the typ test. Every access-token validator that shares a
-//     signing key with an ID-JAG issuer must call it, so an ID-JAG is never
-//     accepted as an access token.
+// This package holds two functions (the JOSE "typ" predicates live in
+// github.com/stacklok/toolhive-core/jose):
 //
 //   - [FromExchange] is the client's sanity check on the IdP response from
 //     step 1. It checks that the IdP honoured the request: token types, a

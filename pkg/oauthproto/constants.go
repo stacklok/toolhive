@@ -106,14 +106,6 @@ const (
 	// asked to mint an ID-JAG for a target application.
 	TokenTypeIDJAG = "urn:ietf:params:oauth:token-type:id-jag"
 
-	// JWTTypeIDJAG is the JOSE `typ` header value of an ID-JAG, as defined by
-	// draft-ietf-oauth-identity-assertion-authz-grant.
-	JWTTypeIDJAG = "oauth-id-jag+jwt"
-
-	// JWTTypeWAG is the JOSE typ header value of a Workload Authorization Grant,
-	// as defined by draft-carleton-workload-authz-grant-02, Section 5.1.
-	JWTTypeWAG = "oauth-wag+jwt"
-
 	// TokenTypeRefreshToken indicates an OAuth 2.0 refresh token (RFC 8693 Section 3).
 	TokenTypeRefreshToken = "urn:ietf:params:oauth:token-type:refresh_token"
 )

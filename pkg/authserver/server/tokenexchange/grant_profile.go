@@ -51,7 +51,7 @@ func (d issuanceDeps) grantProfile(noun string) grantProfile {
 //
 // Accepting the issuer is safe only if the profile's assertion typ is refused
 // on the RFC 8693 subject-token path and the access-token path
-// (oauthproto.IsAuthorizationGrantJWT, used by rejectAuthorizationGrantType
+// (jose.IsAuthorizationGrant, used by rejectAuthorizationGrantType
 // and pkg/auth's token validator). Otherwise an assertion with aud = issuer
 // could also be presented to this server as a subject token or an access
 // token. A profile for a new assertion type must add its typ to that check

@@ -86,7 +86,8 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 //     auth_server.token.exchange
 //
 // A request the exchange-grant and ID-JAG events own is not audited here
-// (#7375, #7187): a jwt-bearer grant redeeming an ID-JAG, a token exchange
+// (#7375, #7187): a jwt-bearer grant redeeming an ID-JAG (typ exactly
+// oauthproto.JWTTypeIDJAG, the spelling the ID-JAG handler claims), a token exchange
 // asking for an ID-JAG, and a token exchange that issues or redeems an
 // exchange grant, which names the refresh-token type as its requested or
 // subject token type. Each form value is read as its first value, as the
@@ -99,7 +100,10 @@ func tokenEventType(form url.Values, grantType string) string {
 	case oauthproto.GrantTypeRefreshToken:
 		return authaudit.EventTypeTokenRefresh
 	case oauthproto.GrantTypeJWTBearer:
-		if oauthproto.IsJOSEType(assertionTyp(form.Get("assertion")), oauthproto.JWTTypeIDJAG) {
+		// Exactly the router's predicate (tokenexchange's IDJAGHandler matches
+		// only this spelling): any other spelling of the ID-JAG type is refused
+		// by the plain JWT-bearer handler, and that refusal is audited here.
+		if assertionTyp(form.Get("assertion")) == oauthproto.JWTTypeIDJAG {
 			return ""
 		}
 		return authaudit.EventTypeTokenIssue

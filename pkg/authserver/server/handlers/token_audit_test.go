@@ -382,11 +382,14 @@ func TestTokenHandler_Audit_DelegatedSkipped(t *testing.T) {
 			},
 		},
 		{
-			name: "ID-JAG redemption with the media type prefix",
+			// The ID-JAG handler claims only the exact spelling, so the plain
+			// JWT-bearer handler refuses this one, and the refusal is audited.
+			name: "variant spelling of the ID-JAG type is audited",
 			form: url.Values{
 				"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
-				"assertion":  {unsignedAssertion("application/oauth-id-jag+jwt")},
+				"assertion":  {unsignedAssertion("Application/oauth-id-jag+jwt")},
 			},
+			wantEvent: audit.EventTypeAuthServerTokenIssue,
 		},
 		{
 			name: "ID-JAG issuance",

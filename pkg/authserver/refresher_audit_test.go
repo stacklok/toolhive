@@ -1,0 +1,282 @@
+// SPDX-FileCopyrightText: Copyright 2026 Stacklok, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+package authserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+
+	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive-core/audit/audittest"
+	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	"github.com/stacklok/toolhive/pkg/authserver/upstream"
+	upstreammocks "github.com/stacklok/toolhive/pkg/authserver/upstream/mocks"
+)
+
+// syncAuditBuffer is a concurrency-safe audit log.
+type syncAuditBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncAuditBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncAuditBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// events decodes every audit line written so far.
+func (b *syncAuditBuffer) events(t *testing.T) []map[string]any {
+	t.Helper()
+	var events []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(b.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var event map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &event), "audit line is not JSON: %s", line)
+		events = append(events, event)
+	}
+	return events
+}
+
+// newBufferedAuditAuditor returns an auth server auditor writing to the
+// returned buffer, closed when the test ends.
+func newBufferedAuditAuditor(t *testing.T) (*audit.AuthServerAuditor, *syncAuditBuffer) {
+	t.Helper()
+	buf := &syncAuditBuffer{}
+	logger := slog.New(coreaudit.HandlerMiddleware(coreaudit.WithWriter(buf))(slog.DiscardHandler))
+	auditor, err := audit.NewAuthServerAuditor(&audit.Config{}, audit.WithLogger(logger))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, auditor.Close()) })
+	return auditor, buf
+}
+
+// auditedRefresherFixture is a refresher over memory storage holding one
+// expired row, with a mock provider and an auditor.
+type auditedRefresherFixture struct {
+	refresher *upstreamTokenRefresher
+	provider  *upstreammocks.MockOAuth2Provider
+	log       *syncAuditBuffer
+	row       *storage.UpstreamTokens
+}
+
+const (
+	refreshAuditSession = "refresh-audit-session"
+	refreshAuditUser    = "refresh-audit-user"
+)
+
+func newAuditedRefresherFixture(t *testing.T) *auditedRefresherFixture {
+	t.Helper()
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = stor.Close() })
+	row := &storage.UpstreamTokens{
+		ProviderID:       "github",
+		AccessToken:      "old-access-token-value",
+		RefreshToken:     "old-refresh-token-value",
+		ExpiresAt:        time.Now().Add(-time.Minute),
+		SessionExpiresAt: time.Now().Add(time.Hour),
+		UserID:           refreshAuditUser,
+		UpstreamSubject:  "upstream-subject",
+		ClientID:         testClientID,
+	}
+	require.NoError(t, stor.StoreUpstreamTokens(context.Background(), refreshAuditSession, "github", row))
+	provider := upstreammocks.NewMockOAuth2Provider(gomock.NewController(t))
+	auditor, log := newBufferedAuditAuditor(t)
+	return &auditedRefresherFixture{
+		refresher: &upstreamTokenRefresher{
+			providers:            map[string]upstream.OAuth2Provider{"github": provider},
+			storage:              stor,
+			refreshTokenLifespan: time.Hour,
+			audit:                upstreamAudit{auditor: auditor, issuer: testIssuer},
+		},
+		provider: provider,
+		log:      log,
+		row:      row,
+	}
+}
+
+func TestRefresher_Audit_Outcomes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		refreshErr  error
+		wantOutcome string
+		wantReason  any
+	}{
+		{name: "success", wantOutcome: audit.OutcomeSuccess},
+		{
+			name:        "rejected by the IdP",
+			refreshErr:  fmt.Errorf("refresh: %w", upstream.ErrGrantRejected),
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "invalid_grant",
+		},
+		{
+			name:        "IdP unreachable",
+			refreshErr:  errors.New("dial tcp: connection refused"),
+			wantOutcome: audit.OutcomeFailure,
+			wantReason:  "upstream_unavailable",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := newAuditedRefresherFixture(t)
+			f.provider.EXPECT().RefreshTokens(gomock.Any(), f.row.RefreshToken, f.row.UpstreamSubject).
+				Return(&upstream.Tokens{
+					AccessToken: "new-access-token-value", RefreshToken: "new-refresh-token-value",
+					ExpiresAt: time.Now().Add(time.Hour),
+				}, tt.refreshErr)
+
+			ctx := coreaudit.ContextWithRequestID(context.Background(), "refresh-request")
+			_, err := f.refresher.RefreshAndStore(ctx, refreshAuditSession, f.row)
+			assert.Equal(t, tt.refreshErr != nil, err != nil, "refresh error: %v", err)
+
+			events := f.log.events(t)
+			require.Len(t, events, 1)
+			event := events[0]
+			assert.Equal(t, audit.EventTypeAuthServerUpstreamTokenRefresh, event["type"])
+			assert.Equal(t, tt.wantOutcome, event["outcome"])
+			extra, ok := event["metadata"].(map[string]any)["extra"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantReason, extra[coreaudit.MetadataExtraKeyReason])
+			assert.Equal(t, map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+				coreaudit.SubjectKeyUserID:        refreshAuditUser,
+				coreaudit.SubjectKeyIssuer:        testIssuer,
+				coreaudit.SubjectKeyClientID:      testClientID,
+			}, event["subjects"])
+			assert.Equal(t, map[string]any{"type": "upstream_session", "id": refreshAuditSession, "upstream_provider": "github"},
+				event["target"])
+			audittest.NewChecker(audittest.WithSecrets(
+				"old-access-token-value", "old-refresh-token-value", "new-access-token-value", "new-refresh-token-value",
+			)).AssertConforms(t, []byte(f.log.String()))
+		})
+	}
+}
+
+// TestRefresher_Audit_Dedup proves that callers who share one upstream
+// refresh produce one event: the singleflight leader's.
+func TestRefresher_Audit_Dedup(t *testing.T) {
+	t.Parallel()
+	const callers = 8
+	f := newAuditedRefresherFixture(t)
+
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int64
+	f.provider.EXPECT().RefreshTokens(gomock.Any(), f.row.RefreshToken, f.row.UpstreamSubject).
+		DoAndReturn(func(context.Context, string, string) (*upstream.Tokens, error) {
+			if calls.Add(1) == 1 {
+				close(inFlight)
+			}
+			<-release
+			return &upstream.Tokens{AccessToken: "new-access", RefreshToken: "new-refresh",
+				ExpiresAt: time.Now().Add(time.Hour)}, nil
+		}).AnyTimes()
+
+	var entered atomic.Int64
+	var wg sync.WaitGroup
+	errs := make([]error, callers)
+	call := func(i int) {
+		defer wg.Done()
+		entered.Add(1)
+		_, errs[i] = f.refresher.RefreshAndStore(context.Background(), refreshAuditSession, f.row)
+	}
+	wg.Add(callers)
+	go call(0)
+	select {
+	case <-inFlight:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for the leader to reach the provider")
+	}
+	for i := 1; i < callers; i++ {
+		go call(i)
+	}
+	require.Eventually(t, func() bool { return entered.Load() == callers }, 5*time.Second, time.Millisecond)
+	// The leader holds the singleflight key until release; give the followers
+	// a moment to join it.
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for the callers")
+	}
+
+	for i, err := range errs {
+		require.NoError(t, err, "caller %d", i)
+	}
+	require.Equal(t, int64(1), calls.Load(), "the callers share one upstream refresh")
+	events := f.log.events(t)
+	require.Len(t, events, 1, "one event for the one upstream refresh")
+	assert.Equal(t, audit.EventTypeAuthServerUpstreamTokenRefresh, events[0]["type"])
+	assert.Equal(t, audit.OutcomeSuccess, events[0]["outcome"])
+}
+
+func TestUpstreamAudit_Revoked(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		subject     string
+		ok          bool
+		wantOutcome string
+	}{
+		{name: "revoked", subject: guardUserID, ok: true, wantOutcome: audit.OutcomeSuccess},
+		{name: "revocation failed", subject: guardUserID, ok: false, wantOutcome: audit.OutcomeError},
+		{name: "session without a user writes nothing", subject: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			auditor, log := newBufferedAuditAuditor(t)
+			a := upstreamAudit{auditor: auditor, issuer: testIssuer}
+
+			a.revoked(context.Background(), guardRequestFor(tt.subject, guardTestTSID), "", tt.ok)
+
+			events := log.events(t)
+			if tt.wantOutcome == "" {
+				assert.Empty(t, events)
+				return
+			}
+			require.Len(t, events, 1)
+			assert.Equal(t, audit.EventTypeAuthServerGrantRevoke, events[0]["type"])
+			assert.Equal(t, tt.wantOutcome, events[0]["outcome"])
+			assert.Equal(t, map[string]any{"type": "grant", "id": guardTestRequestID}, events[0]["target"],
+				"a revocation for the whole session names no provider")
+		})
+	}
+
+	t.Run("no auditor writes nothing", func(t *testing.T) {
+		t.Parallel()
+		assert.NotPanics(t, func() {
+			upstreamAudit{}.revoked(context.Background(), guardRequestFor(guardUserID, guardTestTSID), "idp", true)
+			upstreamAudit{}.refreshed(context.Background(), "tsid", &storage.UpstreamTokens{UserID: "u"}, nil)
+		})
+	})
+}

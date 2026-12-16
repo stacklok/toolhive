@@ -125,6 +125,8 @@ type upstreamRefreshGuard struct {
 	// instead of walking the session's rows. See
 	// refresh_grant_guard_user_keyed.go.
 	userKeyed *userKeyedCheck
+	// audit writes the event of each revocation. The zero value writes none.
+	audit upstreamAudit
 }
 
 var _ oauth2.TokenEndpointHandler = (*upstreamRefreshGuard)(nil)
@@ -203,6 +205,9 @@ func (g *upstreamRefreshGuard) HandleTokenEndpointRequest(ctx context.Context, r
 	}
 	clientID := requester.GetClient().GetID()
 	revoked := refused.revoke && g.revoke(ctx, requester.GetID(), clientID)
+	if refused.revoke {
+		g.audit.revoked(ctx, requester, refused.provider, revoked)
+	}
 	level := slog.LevelDebug
 	if refused.revoke || refused.rejected {
 		level = slog.LevelWarn

@@ -81,6 +81,9 @@ type upstreamTokenRefresher struct {
 	// userKeyed is set when storage is the user-keyed layer, which reads the
 	// canonical user from the context on every call.
 	userKeyed bool
+	// audit writes one event for each refresh that reaches the IdP. The
+	// zero value writes none.
+	audit upstreamAudit
 }
 
 // bumpClientGeneration makes every rejection remembered so far stop matching.
@@ -277,16 +280,22 @@ func (r *upstreamTokenRefresher) refreshAndStore(
 		return nil, fmt.Errorf("no upstream provider configured for %q", expired.ProviderID)
 	}
 
-	// Refresh tokens via the upstream provider
+	// Refresh tokens via the upstream provider. This runs once per real
+	// refresh: deduplicated callers wait on the singleflight leader, and a
+	// remembered rejection never gets here, so each call writes one event.
 	newTokens, err := provider.RefreshTokens(ctx, expired.RefreshToken, expired.UpstreamSubject)
 	if err != nil {
 		if errors.Is(err, upstream.ErrGrantRejected) {
 			if winner := r.rotatedElsewhere(ctx, sessionID, expired); winner != nil {
+				// Another replica's refresh won and wrote its own event; this
+				// rejection is the expected answer to the losing redemption.
 				return winner, nil
 			}
 		}
+		r.audit.refreshed(ctx, r.auditSessionID(sessionID), expired, err)
 		return nil, fmt.Errorf("upstream token refresh failed: %w", err)
 	}
+	r.audit.refreshed(ctx, r.auditSessionID(sessionID), expired, nil)
 
 	// Defensive re-anchor of SessionExpiresAt: the post-PR callback write sets
 	// SessionExpiresAt unconditionally so it can be carried forward here as a
@@ -382,6 +391,17 @@ func (r *upstreamTokenRefresher) refreshAndStore(
 	)
 
 	return updated, nil
+}
+
+// auditSessionID returns the token session id an upstream refresh event names
+// for sessionID: sessionID itself, or "" with user-keyed storage, where rows
+// belong to the user rather than to a token session and sessionID is only the
+// storage key of the user's rows, which the event's actor already names.
+func (r *upstreamTokenRefresher) auditSessionID(sessionID string) string {
+	if r.userKeyed {
+		return ""
+	}
+	return sessionID
 }
 
 // cleanupAfterRotatedPersistFailure runs when the IdP rotated the refresh token

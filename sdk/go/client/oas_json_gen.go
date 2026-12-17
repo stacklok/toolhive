@@ -7332,6 +7332,8 @@ func (s *ClientClientApp) Decode(d *jx.Decoder) error {
 		*s = ClientClientAppQoder
 	case ClientClientAppPi:
 		*s = ClientClientAppPi
+	case ClientClientAppT3Code:
+		*s = ClientClientAppT3Code
 	default:
 		*s = ClientClientApp(v)
 	}

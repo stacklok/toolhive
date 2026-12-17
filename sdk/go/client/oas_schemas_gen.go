@@ -3635,6 +3635,7 @@ const (
 	ClientClientAppCopilotCli        ClientClientApp = "copilot-cli"
 	ClientClientAppQoder             ClientClientApp = "qoder"
 	ClientClientAppPi                ClientClientApp = "pi"
+	ClientClientAppT3Code            ClientClientApp = "t3-code"
 )
 
 // AllValues returns all ClientClientApp values.
@@ -3666,6 +3667,7 @@ func (ClientClientApp) AllValues() []ClientClientApp {
 		ClientClientAppCopilotCli,
 		ClientClientAppQoder,
 		ClientClientAppPi,
+		ClientClientAppT3Code,
 	}
 }
 
@@ -3723,6 +3725,8 @@ func (s ClientClientApp) MarshalText() ([]byte, error) {
 	case ClientClientAppQoder:
 		return []byte(s), nil
 	case ClientClientAppPi:
+		return []byte(s), nil
+	case ClientClientAppT3Code:
 		return []byte(s), nil
 	default:
 		return nil, errors.Errorf("invalid value: %q", s)
@@ -3809,6 +3813,9 @@ func (s *ClientClientApp) UnmarshalText(data []byte) error {
 		return nil
 	case ClientClientAppPi:
 		*s = ClientClientAppPi
+		return nil
+	case ClientClientAppT3Code:
+		*s = ClientClientAppT3Code
 		return nil
 	default:
 		return errors.Errorf("invalid value: %q", data)

@@ -219,6 +219,11 @@ func (m *defaultManager) addWorkloadsToClient(clientType ClientApp, workloads []
 		err := m.updateClientWithServer(
 			string(clientType), workload.Name, workload.URL, string(workload.TransportType),
 		)
+		if errors.Is(err, ErrIncompatibleServerName) {
+			slog.Warn("skipping workload with name incompatible with client",
+				"server", workload.Name, "client", clientType, "error", err)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("failed to add workload %s to client %s: %w", workload.Name, clientType, err)
 		}

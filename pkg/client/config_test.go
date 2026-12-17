@@ -1489,12 +1489,6 @@ func TestT3CodeConfigAndEnvOverride(t *testing.T) {
 			assertDefaultUntouched: true,
 		},
 		{
-			name:                   "tilde-backslash T3CODE_HOME expands against home directory",
-			envHome:                func(_, _ string) string { return `~\.t3-win` },
-			wantDir:                func(home, _, _ string) string { return filepath.Join(home, ".t3-win", "userdata") },
-			assertDefaultUntouched: true,
-		},
-		{
 			name:                   "relative T3CODE_HOME resolves against working directory",
 			envHome:                func(_, _ string) string { return "rel-t3" },
 			wantDir:                func(_, _, wd string) string { return filepath.Join(wd, "rel-t3", "userdata") },
@@ -1700,4 +1694,70 @@ func TestT3CodeServerNameValidation(t *testing.T) {
 			assert.Contains(t, servers, tt.serverName)
 		})
 	}
+}
+
+func TestExpandConfigDirTilde(t *testing.T) {
+	t.Parallel()
+
+	home := filepath.Join(string(filepath.Separator), "home", "alice")
+
+	tests := []struct {
+		name string
+		dir  string
+		goos Platform
+		want string
+	}{
+		{
+			name: "bare tilde expands on unix",
+			dir:  "~",
+			goos: PlatformLinux,
+			want: home,
+		},
+		{
+			name: "tilde slash expands on unix",
+			dir:  "~/.t3-alt",
+			goos: PlatformDarwin,
+			want: filepath.Join(home, ".t3-alt"),
+		},
+		{
+			name: "tilde backslash expands on windows",
+			dir:  `~\.t3-win`,
+			goos: PlatformWindows,
+			want: filepath.Join(home, ".t3-win"),
+		},
+		{
+			name: "tilde backslash left untouched on linux",
+			dir:  `~\.t3-win`,
+			goos: PlatformLinux,
+			want: `~\.t3-win`,
+		},
+		{
+			name: "tilde backslash left untouched on darwin",
+			dir:  `~\.t3-win`,
+			goos: PlatformDarwin,
+			want: `~\.t3-win`,
+		},
+		{
+			name: "relative path without tilde left untouched",
+			dir:  "custom/t3",
+			goos: PlatformLinux,
+			want: "custom/t3",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, expandConfigDirTilde(tt.dir, home, tt.goos))
+		})
+	}
+}
+
+func TestValidateServerNameForClient(t *testing.T) {
+	t.Parallel()
+
+	assert.NoError(t, validateServerNameForClient(T3Code, "fetch"))
+	assert.ErrorIs(t, validateServerNameForClient(T3Code, "io.github.foo"), ErrIncompatibleServerName)
+	assert.NoError(t, validateServerNameForClient(Cursor, "io.github.foo"))
+	assert.NoError(t, validateServerNameForClient(ClientApp("unknown"), "io.github.foo"))
 }

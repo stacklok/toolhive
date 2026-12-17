@@ -1543,14 +1543,10 @@ func (cm *ClientManager) configDirOverride(cfg *clientAppConfig) string {
 		return ""
 	}
 	dir := os.Getenv(cfg.ConfigDirEnvVar)
-	switch {
-	case dir == "":
+	if dir == "" {
 		return ""
-	case dir == "~":
-		dir = cm.homeDir
-	case strings.HasPrefix(dir, "~/"), strings.HasPrefix(dir, `~\`):
-		dir = filepath.Join(cm.homeDir, dir[2:])
 	}
+	dir = expandConfigDirTilde(dir, cm.homeDir, Platform(runtime.GOOS))
 	if !filepath.IsAbs(dir) {
 		if absolute, err := filepath.Abs(dir); err == nil {
 			dir = absolute
@@ -1563,6 +1559,22 @@ func (cm *ClientManager) configDirOverride(cfg *clientAppConfig) string {
 		dir = filepath.Join(parts...)
 	}
 	return dir
+}
+
+// expandConfigDirTilde expands a leading "~" or "~/" against homeDir.
+// Backslash-separated "~\" is only expanded on Windows so POSIX relative paths
+// starting with "~\" are left untouched.
+func expandConfigDirTilde(dir, homeDir string, goos Platform) string {
+	switch {
+	case dir == "~":
+		return homeDir
+	case strings.HasPrefix(dir, "~/"):
+		return filepath.Join(homeDir, dir[2:])
+	case goos == PlatformWindows && strings.HasPrefix(dir, `~\`):
+		return filepath.Join(homeDir, dir[2:])
+	default:
+		return dir
+	}
 }
 
 func buildConfigFilePath(settingsFile string, relPath []string, platformPrefix map[Platform][]string, path []string) string {
@@ -1622,6 +1634,21 @@ func validateConfigFileFormat(cf *ConfigFile) error {
 }
 
 const t3CodeMaxServerNameLen = 48
+
+// validateServerNameForClient validates an MCP server name against the client's
+// configured validator (if any) without requiring the client's config file to
+// exist on disk first.
+func validateServerNameForClient(clientType ClientApp, name string) error {
+	for i := range supportedClientIntegrations {
+		if supportedClientIntegrations[i].ClientType == clientType {
+			if supportedClientIntegrations[i].ValidateServerName != nil {
+				return supportedClientIntegrations[i].ValidateServerName(name)
+			}
+			return nil
+		}
+	}
+	return nil
+}
 
 // validateT3CodeServerName enforces T3 Code's McpServerName schema
 // (^[a-z][a-z0-9_-]*$, max 48 chars, excluding reserved built-in names).

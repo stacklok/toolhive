@@ -178,7 +178,13 @@ func (m *defaultManager) AddServerToClients(
 
 	// Add the server to each target client
 	for _, clientName := range targetClients {
-		if err := m.updateClientWithServer(clientName, serverName, serverURL, transportType); err != nil {
+		err := m.updateClientWithServer(clientName, serverName, serverURL, transportType)
+		if errors.Is(err, ErrIncompatibleServerName) {
+			slog.Warn("skipping workload with name incompatible with client",
+				"server", serverName, "client", clientName, "error", err)
+			continue
+		}
+		if err != nil {
 			slog.Warn("failed to update client", "client", clientName, "error", err)
 		}
 	}
@@ -276,6 +282,10 @@ func (*defaultManager) removeServerFromClient(clientName ClientApp, serverName s
 
 // updateClientWithServer updates a single client with an MCP server configuration, creating config if needed
 func (*defaultManager) updateClientWithServer(clientName, serverName, serverURL, transportType string) error {
+	if err := validateServerNameForClient(ClientApp(clientName), serverName); err != nil {
+		return err
+	}
+
 	clientConfig, err := FindClientConfig(ClientApp(clientName))
 	if err != nil {
 		if errors.Is(err, ErrConfigFileNotFound) {

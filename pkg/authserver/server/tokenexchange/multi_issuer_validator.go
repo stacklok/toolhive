@@ -718,11 +718,15 @@ func newExternalIssuerConfig(ctx context.Context, ti TrustedIssuer) (*externalIs
 	// from an untrusted discovery document, only on the fixed
 	// jwksRefreshInterval schedule plus occasional on-demand refreshes —
 	// no hot path here to trade the per-dial SSRF check away for.
+	//
+	// The trusted issuer is operator-configured, so the client honors
+	// HTTP(S)_PROXY / NO_PROXY.
 	builder := networking.NewHttpClientBuilder().
 		WithInsecureAllowHTTP(ti.InsecureAllowHTTP).
 		WithPrivateIPs(ti.AllowPrivateIPs).
 		WithTimeout(httpTimeout).
-		WithDisableKeepAlives(true)
+		WithDisableKeepAlives(true).
+		WithProxyFromEnvironment(true)
 	if ti.CAFilePath != "" {
 		builder = builder.WithSystemRootsPlusCABundle(ti.CAFilePath)
 	}

@@ -1795,11 +1795,15 @@ func newDCRHTTPClient(
 // does not stop a redirect to a different public host, so the redirect policy
 // is a required complement, not an optional one.
 func newGuardedDCRClient(host string, allowPrivateIPs, serverSuppliedEndpoints bool, caFilePath string) (*http.Client, error) {
+	// Only the operator-configured branch honors HTTP(S)_PROXY / NO_PROXY: a
+	// proxy resolves the destination itself, so routing a server-supplied
+	// host through it would hand the private-IP decision to the proxy.
 	builder := func() *networking.HttpClientBuilder {
 		if serverSuppliedEndpoints {
 			return networking.NewServerSuppliedHostClientBuilder(host, allowPrivateIPs, false)
 		}
-		return networking.NewHostScopedClientBuilder(host, allowPrivateIPs, false)
+		return networking.NewHostScopedClientBuilder(host, allowPrivateIPs, false).
+			WithProxyFromEnvironment(true)
 	}()
 	if caFilePath != "" {
 		builder.WithSystemRootsPlusCABundle(caFilePath)

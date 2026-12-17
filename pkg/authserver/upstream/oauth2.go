@@ -1339,9 +1339,14 @@ func (e *tokenRequestError) Unwrap() []error { return []error{e.msg, e.cause} }
 // grants.go): corporate IdP chains can take more than 10s to send the first
 // byte. That holds for every call made with this client, because discovery,
 // JWKS, userinfo and the token endpoint are all served by the same IdP.
+//
+// The host is operator-configured, so the client honors HTTP(S)_PROXY and
+// NO_PROXY (see networking.HttpClientBuilder.WithProxyFromEnvironment).
+// newHTTPClientForServerSuppliedHost does not.
 func newHTTPClientForHost(host string, allowPrivateIPs, insecureAllowHTTP bool, caFilePath string) (*http.Client, error) {
 	builder := networking.NewHostScopedClientBuilder(host, allowPrivateIPs, insecureAllowHTTP).
-		WithResponseHeaderTimeout(0)
+		WithResponseHeaderTimeout(0).
+		WithProxyFromEnvironment(true)
 	if caFilePath != "" {
 		builder.WithSystemRootsPlusCABundle(caFilePath)
 	}

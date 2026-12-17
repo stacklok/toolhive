@@ -10,6 +10,8 @@ import (
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 )
 
 // signRawPayload signs payload as is, so a test controls every byte of the
@@ -58,7 +60,7 @@ func TestVerifySignature_AuthorizationDetailsRaw(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			token, err := jwt.ParseSigned(keys.signRawPayload(t, tc.payload), allowedSignatureAlgorithms)
+			token, err := jwt.ParseSigned(keys.signRawPayload(t, tc.payload), server.SignedJWTAlgorithms())
 			require.NoError(t, err)
 
 			verified, _, err := verifySignature(token, keys.publicJWKS())

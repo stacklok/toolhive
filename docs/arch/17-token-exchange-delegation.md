@@ -2458,6 +2458,35 @@ the plain path for it.
 
 ## Operational notes
 
+- **Audit.** With audit enabled, an RFC 8693 token exchange that issues an
+  access token writes `auth_server.token.exchange`: the actor is the issued
+  token's `sub` acting through the authenticated exchange client
+  (`subjects.client_id`), as a service account for a SPIFFE workload
+  exchanging its own token and as a user otherwise, the event's `delegation` chain is parsed from the
+  issued token's `act` claim, and the target is the access token's `jti` with
+  the `grant_type`, `requested_token_type`, `scope` and `audience`. The
+  upstream provider would be recorded for an exchange that releases upstream
+  credentials, but none does: a delegated token links no upstream session. A
+  plain RFC 7523 JWT-bearer grant (and a WAG) writes `auth_server.token.issue`
+  with the issued token's `sub` as the actor, acting through the client the
+  request authenticated: a confidential client whose secret or client
+  assertion was verified, and none for a credential-free assertion or a bare
+  public `client_id`, which proves nothing. It is never the synthetic client
+  the issued token names: the redemption records the authenticated client
+  before it installs the synthetic one. Refusals and errors carry the OAuth error code. Their
+  actor is the verified caller when there is one (a confidential client or a
+  SPIFFE workload, as a service account), and otherwise the anonymous actor
+  naming the public client looked up, or the claimed client id before one
+  was. A token exchange refused after the server built the delegated token's
+  `act` claim keeps that chain as `delegation`.
+  Neither event records the subject token, the actor token or the assertion.
+  Requests the exchange-grant and ID-JAG events own write none of these: an
+  ID-JAG redemption, and a token exchange with a refresh token as its
+  requested or subject token type, which issues or redeems an exchange grant
+  or mints an ID-JAG from one (the routing predicate
+  `server.IsRefreshTokenExchange`) (see "Logging" under
+  "Minting ID-JAGs from a grant"). See `docs/middleware.md` for the event
+  shape.
 - **Audience.** The requested audience is bounded by the subject token's own
   `aud` claim (`ensureAudienceSubsetOfSubject`); a request for an audience the
   subject token doesn't carry fails with `invalid_target`. An external IdP's
@@ -3503,9 +3532,11 @@ JWT-bearer assertion (see "Keeping AS-2 ID-JAG-only").
 
 ### Logging
 
-The auth server's audit events cover only the `authorization_code` and
-`refresh_token` grants so far; the exchange grant writes no audit record yet, so
-the Debug line below is the only record of a mint. A refusal logs "Exchange
+The auth server's audit events cover logins, the user grants, and the plain
+token exchange and JWT-bearer grants (`auth_server.token.exchange` and
+`auth_server.token.issue`), but the exchange grant and ID-JAG issuance and
+redemption write no audit record yet, so the Debug line below is the only
+record of a mint. A refusal logs "Exchange
 grant refused" at Warn with the reason and without `sub_id`. The Warn line's
 `error` field, when present, is the validator's own text with the literal actor
 token replaced by `[redacted]`, or ToolHive's own description of a timeout, a

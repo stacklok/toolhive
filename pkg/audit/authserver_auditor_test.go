@@ -16,6 +16,7 @@ import (
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/audit/audittest"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 )
 
 const (
@@ -26,10 +27,10 @@ const (
 
 // newAuthServerTestAuditor returns an auth server auditor for cfg writing to
 // the returned buffer, closed when the test ends.
-func newAuthServerTestAuditor(t *testing.T, cfg *Config, opts ...Option) (*AuthServerAuditor, *syncBuffer) {
+func newAuthServerTestAuditor(t *testing.T, cfg *Config) (*AuthServerAuditor, *syncBuffer) {
 	t.Helper()
 	logger, buf := newHandlerLogger()
-	auditor, err := NewAuthServerAuditor(cfg, append([]Option{WithLogger(logger)}, opts...)...)
+	auditor, err := NewAuthServerAuditor(cfg, WithLogger(logger))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, auditor.Close()) })
 	return auditor, buf
@@ -46,6 +47,33 @@ func authServerTestRequest() *http.Request {
 func authServerTestUserActor() coreaudit.Actor {
 	return coreaudit.NewUserActor(authServerTestUser, authServerTestIssuer,
 		coreaudit.WithActorClientID(authServerTestClient))
+}
+
+// tokenIssued records the success event the token endpoint writes for an
+// issued access token.
+func tokenIssued(
+	a *AuthServerAuditor, r *http.Request, eventType string, actor coreaudit.Actor, jti string, details map[string]string,
+) {
+	a.Record(r.Context(), r, authaudit.Event{
+		Type: eventType, Outcome: OutcomeSuccess, Actor: actor,
+		Target: coreaudit.Target{Type: authaudit.TargetTypeAccessToken, ID: jti, Extra: details},
+	})
+}
+
+// tokenRefused records the refusal the token endpoint writes.
+func tokenRefused(a *AuthServerAuditor, r *http.Request, eventType string, actor coreaudit.Actor, reason string) {
+	a.Record(r.Context(), r, authaudit.Event{
+		Type: eventType, Outcome: OutcomeDenied, Actor: actor,
+		Target: coreaudit.Target{Type: authaudit.TargetTypeTokenEndpoint}, Reason: reason,
+	})
+}
+
+// tokenFailed records the server_error the token endpoint writes.
+func tokenFailed(a *AuthServerAuditor, r *http.Request, eventType string, actor coreaudit.Actor) {
+	a.Record(r.Context(), r, authaudit.Event{
+		Type: eventType, Outcome: OutcomeError, Actor: actor,
+		Target: coreaudit.Target{Type: authaudit.TargetTypeTokenEndpoint}, Reason: "server_error",
+	})
 }
 
 func TestNewAuthServerAuditor(t *testing.T) {
@@ -124,9 +152,10 @@ func TestAuthServerAuditor_NilWritesNothing(t *testing.T) {
 	var auditor *AuthServerAuditor
 	req := authServerTestRequest()
 	assert.NotPanics(t, func() {
-		auditor.TokenIssued(req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "jti", nil)
-		auditor.TokenRefused(req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor(), "invalid_grant")
-		auditor.TokenFailed(req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "server_error")
+		tokenIssued(auditor, req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "jti", nil)
+		tokenRefused(auditor, req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor(), "invalid_grant")
+		tokenFailed(auditor, req, EventTypeAuthServerTokenIssue, authServerTestUserActor())
+		auditor.Record(req.Context(), nil, authaudit.Event{Type: EventTypeAuthServerUserCreate})
 	})
 	assert.NoError(t, auditor.Close())
 }
@@ -146,7 +175,7 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 		{
 			name: "issued",
 			log: func(a *AuthServerAuditor, r *http.Request) {
-				a.TokenIssued(r, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "jti-1",
+				tokenIssued(a, r, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "jti-1",
 					map[string]string{"grant_type": "authorization_code", "scope": "openid"})
 			},
 			wantOutcome: OutcomeSuccess,
@@ -164,7 +193,7 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 		{
 			name: "refused anonymously",
 			log: func(a *AuthServerAuditor, r *http.Request) {
-				a.TokenRefused(r, EventTypeAuthServerTokenIssue,
+				tokenRefused(a, r, EventTypeAuthServerTokenIssue,
 					coreaudit.NewAnonymousActor(coreaudit.WithActorClientID("claimed")), "invalid_grant")
 			},
 			wantOutcome: OutcomeDenied,
@@ -180,7 +209,7 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 		{
 			name: "failed for a user",
 			log: func(a *AuthServerAuditor, r *http.Request) {
-				a.TokenFailed(r, EventTypeAuthServerTokenRefresh, authServerTestUserActor(), "server_error")
+				tokenFailed(a, r, EventTypeAuthServerTokenRefresh, authServerTestUserActor())
 			},
 			wantOutcome: OutcomeError,
 			wantReason:  "server_error",
@@ -198,8 +227,8 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 			// without a known user records no client address either.
 			name: "failed anonymously",
 			log: func(a *AuthServerAuditor, r *http.Request) {
-				a.TokenFailed(r, EventTypeAuthServerTokenRefresh,
-					coreaudit.NewAnonymousActor(coreaudit.WithActorClientID("claimed")), "server_error")
+				tokenFailed(a, r, EventTypeAuthServerTokenRefresh,
+					coreaudit.NewAnonymousActor(coreaudit.WithActorClientID("claimed")))
 			},
 			wantOutcome: OutcomeError,
 			wantReason:  "server_error",
@@ -213,7 +242,7 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 		{
 			name: "an invalid reason is left out",
 			log: func(a *AuthServerAuditor, r *http.Request) {
-				a.TokenRefused(r, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "Not A Token")
+				tokenRefused(a, r, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "Not A Token")
 			},
 			wantOutcome: OutcomeDenied,
 			wantSubjects: map[string]any{
@@ -223,6 +252,48 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 				coreaudit.SubjectKeyClientID:      authServerTestClient,
 			},
 			wantTarget: map[string]any{"type": "token_endpoint", "id": ""},
+			wantSource: map[string]any{"type": SourceTypeLocal},
+		},
+		{
+			name: "recorded failure for a user",
+			log: func(a *AuthServerAuditor, r *http.Request) {
+				a.Record(r.Context(), r, authaudit.Event{
+					Type: EventTypeAuthServerUpstreamLoginComplete, Outcome: OutcomeFailure,
+					Actor:  authServerTestUserActor(),
+					Target: coreaudit.Target{Type: "upstream_login", Extra: map[string]string{"leg": "connect"}},
+					Reason: "upstream_error",
+				})
+			},
+			wantOutcome: OutcomeFailure,
+			wantReason:  "upstream_error",
+			wantSubjects: map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+				SubjectKeyUserID:                  authServerTestUser,
+				coreaudit.SubjectKeyIssuer:        authServerTestIssuer,
+				coreaudit.SubjectKeyClientID:      authServerTestClient,
+			},
+			wantTarget: map[string]any{"type": "upstream_login", "id": "", "leg": "connect"},
+			wantSource: map[string]any{"type": SourceTypeNetwork, "value": "192.0.2.10"},
+		},
+		{
+			// An upstream refresh can outlive its request, so it is recorded
+			// without one and gets the builder's local source.
+			name: "recorded without a request",
+			log: func(a *AuthServerAuditor, r *http.Request) {
+				a.Record(r.Context(), nil, authaudit.Event{
+					Type: EventTypeAuthServerUpstreamTokenRefresh, Outcome: OutcomeSuccess,
+					Actor:  authServerTestUserActor(),
+					Target: coreaudit.Target{Type: "upstream_session", ID: "tsid-1"},
+				})
+			},
+			wantOutcome: OutcomeSuccess,
+			wantSubjects: map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+				SubjectKeyUserID:                  authServerTestUser,
+				coreaudit.SubjectKeyIssuer:        authServerTestIssuer,
+				coreaudit.SubjectKeyClientID:      authServerTestClient,
+			},
+			wantTarget: map[string]any{"type": "upstream_session", "id": "tsid-1"},
 			wantSource: map[string]any{"type": SourceTypeLocal},
 		},
 	}
@@ -289,9 +360,9 @@ func TestAuthServerAuditor_Filtering(t *testing.T) {
 			auditor, buf := newAuthServerTestAuditor(t, tt.config)
 			for _, eventType := range []string{EventTypeAuthServerTokenIssue, EventTypeAuthServerTokenRefresh} {
 				req := authServerTestRequest()
-				auditor.TokenIssued(req, eventType, authServerTestUserActor(), "jti", nil)
-				auditor.TokenRefused(req, eventType, coreaudit.NewAnonymousActor(), "invalid_grant")
-				auditor.TokenFailed(req, eventType, authServerTestUserActor(), "server_error")
+				tokenIssued(auditor, req, eventType, authServerTestUserActor(), "jti", nil)
+				tokenRefused(auditor, req, eventType, coreaudit.NewAnonymousActor(), "invalid_grant")
+				tokenFailed(auditor, req, eventType, authServerTestUserActor())
 			}
 
 			var got []string
@@ -306,6 +377,118 @@ func TestAuthServerAuditor_Filtering(t *testing.T) {
 			assert.Equal(t, want, got)
 		})
 	}
+}
+
+// authServerRecordedEventTypes are the auth server event types beyond token
+// issue and refresh, listed by hand so that dropping one from
+// authServerEventTypes fails a test.
+var authServerRecordedEventTypes = []string{
+	EventTypeAuthServerTokenExchange,
+	EventTypeAuthServerUserCreate,
+	EventTypeAuthServerUpstreamLoginComplete,
+	EventTypeAuthServerAuthCodeIssue,
+	EventTypeAuthServerAuthorizationRequest,
+	EventTypeAuthServerDeviceAuthorizationApprove,
+	EventTypeAuthServerUpstreamTokenRefresh,
+	EventTypeAuthServerGrantRevoke,
+}
+
+func TestAuthServerEventTypes_PassValidate(t *testing.T) {
+	t.Parallel()
+
+	assert.ElementsMatch(t,
+		append([]string{EventTypeAuthServerTokenIssue, EventTypeAuthServerTokenRefresh}, authServerRecordedEventTypes...),
+		authServerEventTypes,
+		"authServerEventTypes holds exactly the auth server's event types")
+
+	for _, eventType := range authServerRecordedEventTypes {
+		t.Run(eventType, func(t *testing.T) {
+			t.Parallel()
+			for _, cfg := range []Config{
+				{EventTypes: []string{eventType}},
+				{ExcludeEventTypes: []string{eventType}},
+			} {
+				assert.NoError(t, cfg.Validate(),
+					"EventTypes %v, ExcludeEventTypes %v", cfg.EventTypes, cfg.ExcludeEventTypes)
+			}
+		})
+	}
+}
+
+func TestAuthServerAuditor_RecordFiltering(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		config *Config
+		want   []string
+	}{
+		{
+			name:   "type absent from a non-empty EventTypes",
+			config: &Config{EventTypes: []string{EventTypeAuthServerGrantRevoke}},
+			want:   []string{EventTypeAuthServerGrantRevoke},
+		},
+		{
+			name:   "excluded type",
+			config: &Config{ExcludeEventTypes: []string{EventTypeAuthServerGrantRevoke}},
+			want:   []string{EventTypeAuthServerUserCreate},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			auditor, buf := newAuthServerTestAuditor(t, tt.config)
+			req := authServerTestRequest()
+			for _, eventType := range []string{EventTypeAuthServerUserCreate, EventTypeAuthServerGrantRevoke} {
+				auditor.Record(req.Context(), req, authaudit.Event{
+					Type: eventType, Outcome: OutcomeSuccess,
+					Actor:  authServerTestUserActor(),
+					Target: coreaudit.Target{Type: "user", ID: authServerTestUser},
+				})
+			}
+
+			var got []string
+			for _, event := range decodeLines(t, buf.String()) {
+				eventType, _ := event["type"].(string)
+				got = append(got, eventType)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestAuthServerAuditor_DelegationDepth pins that Record applies the config's
+// MaxDelegationDepth to an event's delegation chain, as the MCP auditors do,
+// without changing the caller's chain.
+func TestAuthServerAuditor_DelegationDepth(t *testing.T) {
+	t.Parallel()
+
+	one := 1
+	auditor, buf := newAuthServerTestAuditor(t, &Config{MaxDelegationDepth: &one})
+	chain := &coreaudit.DelegationChain{
+		Chain: []coreaudit.DelegatedActor{{Subject: "agent-1"}, {Subject: "agent-2"}},
+	}
+	req := authServerTestRequest()
+	auditor.Record(req.Context(), req, authaudit.Event{
+		Type: EventTypeAuthServerTokenExchange, Outcome: OutcomeSuccess,
+		Actor:      authServerTestUserActor(),
+		Target:     coreaudit.Target{Type: authaudit.TargetTypeAccessToken, ID: "jti-1"},
+		Delegation: chain,
+	})
+
+	event := requireOneEvent(t, decodeLines(t, buf.String()))
+	delegation := eventMap(t, event, "delegation")
+	hops, ok := delegation["chain"].([]any)
+	require.True(t, ok, "delegation.chain must be a list")
+	require.Len(t, hops, 1, "the chain must be capped at MaxDelegationDepth")
+	assert.Equal(t, "agent-1", hops[0].(map[string]any)["sub"])
+	assert.Equal(t, true, delegation["truncated"])
+	assert.EqualValues(t, 1, delegation["omitted"])
+
+	require.Len(t, chain.Chain, 2, "the caller's chain must not be changed")
+	assert.False(t, chain.Truncated)
+	assert.Zero(t, chain.Omitted)
+	audittest.NewChecker().AssertConforms(t, []byte(buf.String()))
 }
 
 func TestAuthServerAuditor_Component(t *testing.T) {
@@ -328,12 +511,12 @@ func TestAuthServerAuditor_Component(t *testing.T) {
 			t.Cleanup(func() { _ = closeAuditor() })
 
 			req := authServerTestRequest()
-			auditor.TokenIssued(req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "jti", nil)
+			tokenIssued(auditor, req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "jti", nil)
 			// The second identical refusal in the window is suppressed and
 			// counted in the summary the auditor's own limiter writes when
 			// the auditor closes.
 			for range 2 {
-				auditor.TokenRefused(req, EventTypeAuthServerTokenRefresh, authServerTestUserActor(), "invalid_target")
+				tokenRefused(auditor, req, EventTypeAuthServerTokenRefresh, authServerTestUserActor(), "invalid_target")
 			}
 			require.NoError(t, closeAuditor())
 
@@ -359,7 +542,7 @@ func TestAuthServerAuditor_CallerLimiter(t *testing.T) {
 
 	req := authServerTestRequest()
 	for range 2 {
-		auditor.TokenRefused(req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "invalid_grant")
+		tokenRefused(auditor, req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "invalid_grant")
 	}
 	require.NoError(t, auditor.Close())
 	require.Len(t, decodeLines(t, buf.String()), 1, "closing the auditor leaves the caller's limiter open")
@@ -377,8 +560,8 @@ func TestAuthServerAuditor_AnonymousEventsAreBounded(t *testing.T) {
 	req := authServerTestRequest()
 	const flood = 3 * coreaudit.AnonymousRefusalBudget
 	for range flood {
-		auditor.TokenRefused(req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor(), "invalid_client")
-		auditor.TokenFailed(req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor(), "server_error")
+		tokenRefused(auditor, req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor(), "invalid_client")
+		tokenFailed(auditor, req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor())
 	}
 	// The budget counts lines, the overflow summary the limiter writes when
 	// the window closes included.

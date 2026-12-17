@@ -905,7 +905,7 @@ var errIssuerKeysUnavailable = errors.New("issuer signing keys unavailable")
 func (v *MultiIssuerTokenValidator) verifyExternalSignature(
 	ctx context.Context, rawToken string, issuerConfig *externalIssuerConfig,
 ) (*jwt.JSONWebToken, verifiedClaims, error) {
-	parsedToken, err := parseSignedJWT(rawToken)
+	parsedToken, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return nil, verifiedClaims{}, fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}
@@ -1341,7 +1341,7 @@ func (*MultiIssuerTokenValidator) refreshOnUnknownKid(ctx context.Context, issue
 
 // peekIssuer parses a JWT without signature verification to extract the "iss" claim.
 func peekIssuer(rawToken string) (string, error) {
-	token, err := parseSignedJWT(rawToken)
+	token, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return "", fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}

@@ -205,9 +205,9 @@ type Handler struct {
 	// flow is disabled, and in tests that construct Handler directly, which
 	// skips the limit.
 	deviceLoginLimiter *rate.Limiter
-	// auditor writes the token endpoint's audit events. Nil, the default,
+	// auditor writes the handlers' audit events. Nil, the default,
 	// writes none. Set with WithAuditor.
-	auditor authaudit.TokenAuditor
+	auditor authaudit.Auditor
 }
 
 // DefaultRegisterRate and DefaultRegisterBurst bound /oauth/register when no
@@ -322,7 +322,7 @@ func WithConnectEntryPoint() Option {
 // WithAuditor makes the handler write audit events through auditor. Without
 // it the handler writes no events. Pass only a non-nil auditor, since a nil
 // pointer held in the interface is not nil.
-func WithAuditor(auditor authaudit.TokenAuditor) Option {
+func WithAuditor(auditor authaudit.Auditor) Option {
 	return func(h *Handler) {
 		h.auditor = auditor
 	}

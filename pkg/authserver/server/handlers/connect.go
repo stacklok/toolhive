@@ -112,6 +112,7 @@ func (h *Handler) connectCallback(
 	result, err := upstreamProvider.ExchangeCodeForIdentity(ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
 	if err != nil {
 		slog.Warn("connect: upstream code exchange failed", "upstream_provider", pending.UpstreamProviderName)
+		h.auditPendingLoginFailure(req, pending, reasonExchangeFailed)
 		fail("exchange_failed", "error", err)
 		return
 	}
@@ -130,6 +131,7 @@ func (h *Handler) connectCallback(
 		return
 	}
 	h.userResolver.UpdateLastAuthenticated(ctx, pending.UpstreamProviderName, result.Subject)
+	h.auditUpstreamLogin(req, user.ID, "", pending.UpstreamProviderName, legSignIn)
 
 	next := &storage.PendingAuthorization{
 		UpstreamProviderName: pending.Connect.Provider,
@@ -164,6 +166,7 @@ func (h *Handler) connectProviderLeg(
 		ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
 	if err != nil {
 		slog.Warn("connect: upstream code exchange failed", "upstream_provider", pending.UpstreamProviderName)
+		h.auditPendingLoginFailure(req, pending, reasonExchangeFailed)
 		fail("exchange_failed", "error", err)
 		return
 	}
@@ -186,6 +189,7 @@ func (h *Handler) connectProviderLeg(
 			"hint", "if the stored refresh token is dead, set prompt=consent "+
 				"(Google: access_type=offline) in the provider's additional_authorization_params")
 	}
+	h.auditUpstreamLogin(req, pending.ResolvedUserID, "", pending.UpstreamProviderName, legConnect)
 	h.endConnect(w, req, true)
 }
 

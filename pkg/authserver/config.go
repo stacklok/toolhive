@@ -2385,16 +2385,17 @@ type Config struct {
 	// a bad URL, and refuses any URL without ConnectEntryPoint.
 	ConnectReturnURL string
 
-	// Auditor writes the server's audit events: today the token endpoint's
-	// auth_server.token.issue and auth_server.token.refresh events for the
-	// authorization_code and refresh_token grants. Nil, the default, writes
+	// Auditor writes the server's audit events, the auth_server.* types of
+	// pkg/authserver/authaudit: the token endpoint's grants, logins, user
+	// creation, authorization refusals, device approval, upstream token
+	// refresh and the refresh guard's revocations. Nil, the default, writes
 	// none; set it only to a non-nil value, since a nil pointer held in the
 	// interface is not nil. The server never closes it: the caller owns it.
 	// pkg/audit's AuthServerAuditor implements it; keep one per process
 	// across rebuilds of the server so that its refusal limiter holds one
 	// anonymous budget. It is Go-only and not part of RunConfig; the runner
 	// builds one from the run's audit config.
-	Auditor authaudit.TokenAuditor
+	Auditor authaudit.Auditor
 }
 
 // DelegateClient is the resolved form of DelegateClientRunConfig: the secret

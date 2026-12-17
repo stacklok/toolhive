@@ -62,3 +62,38 @@ func TestOwnsResourceParameter(t *testing.T) {
 		})
 	}
 }
+
+func TestIsRefreshTokenExchange(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		form url.Values
+		want bool
+	}{
+		{name: "refresh token requested", form: url.Values{"requested_token_type": {oauthproto.TokenTypeRefreshToken}}, want: true},
+		{name: "refresh token subject", form: url.Values{"subject_token_type": {oauthproto.TokenTypeRefreshToken}}, want: true},
+		{
+			name: "ID-JAG from a refresh token subject",
+			form: url.Values{
+				"subject_token_type":   {oauthproto.TokenTypeRefreshToken},
+				"requested_token_type": {oauthproto.TokenTypeIDJAG},
+			},
+			want: true,
+		},
+		{
+			name: "ID-JAG from an access token subject",
+			form: url.Values{
+				"subject_token_type":   {oauthproto.TokenTypeAccessToken},
+				"requested_token_type": {oauthproto.TokenTypeIDJAG},
+			},
+		},
+		{name: "plain exchange", form: url.Values{"subject_token_type": {oauthproto.TokenTypeAccessToken}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, IsRefreshTokenExchange(tt.form))
+		})
+	}
+}

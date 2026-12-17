@@ -13,6 +13,26 @@ const (
 	EventTypeAuthServerTokenIssue = authaudit.EventTypeTokenIssue
 	// EventTypeAuthServerTokenRefresh is authaudit.EventTypeTokenRefresh.
 	EventTypeAuthServerTokenRefresh = authaudit.EventTypeTokenRefresh
+	// EventTypeAuthServerTokenExchange is authaudit.EventTypeTokenExchange.
+	EventTypeAuthServerTokenExchange = authaudit.EventTypeTokenExchange
+	// EventTypeAuthServerUserCreate is authaudit.EventTypeUserCreate.
+	EventTypeAuthServerUserCreate = authaudit.EventTypeUserCreate
+	// EventTypeAuthServerUpstreamLoginComplete is
+	// authaudit.EventTypeUpstreamLoginComplete.
+	EventTypeAuthServerUpstreamLoginComplete = authaudit.EventTypeUpstreamLoginComplete
+	// EventTypeAuthServerAuthCodeIssue is authaudit.EventTypeAuthCodeIssue.
+	EventTypeAuthServerAuthCodeIssue = authaudit.EventTypeAuthCodeIssue
+	// EventTypeAuthServerAuthorizationRequest is
+	// authaudit.EventTypeAuthorizationRequest.
+	EventTypeAuthServerAuthorizationRequest = authaudit.EventTypeAuthorizationRequest
+	// EventTypeAuthServerDeviceAuthorizationApprove is
+	// authaudit.EventTypeDeviceAuthorizationApprove.
+	EventTypeAuthServerDeviceAuthorizationApprove = authaudit.EventTypeDeviceAuthorizationApprove
+	// EventTypeAuthServerUpstreamTokenRefresh is
+	// authaudit.EventTypeUpstreamTokenRefresh.
+	EventTypeAuthServerUpstreamTokenRefresh = authaudit.EventTypeUpstreamTokenRefresh
+	// EventTypeAuthServerGrantRevoke is authaudit.EventTypeGrantRevoke.
+	EventTypeAuthServerGrantRevoke = authaudit.EventTypeGrantRevoke
 )
 
 // ComponentAuthServer is the component an AuthServerAuditor names on its
@@ -26,14 +46,12 @@ const ComponentAuthServer = "toolhive-authserver"
 var authServerEventTypes = []string{
 	EventTypeAuthServerTokenIssue,
 	EventTypeAuthServerTokenRefresh,
+	EventTypeAuthServerTokenExchange,
+	EventTypeAuthServerUserCreate,
+	EventTypeAuthServerUpstreamLoginComplete,
+	EventTypeAuthServerAuthCodeIssue,
+	EventTypeAuthServerAuthorizationRequest,
+	EventTypeAuthServerDeviceAuthorizationApprove,
+	EventTypeAuthServerUpstreamTokenRefresh,
+	EventTypeAuthServerGrantRevoke,
 }
-
-// Target types of the auth server's events.
-const (
-	// targetTypeAccessToken is the target of a token the server issued. Its
-	// id is the access token's jti claim.
-	targetTypeAccessToken = "access_token"
-	// targetTypeTokenEndpoint is the target of a token request that issued
-	// no token.
-	targetTypeTokenEndpoint = "token_endpoint"
-)

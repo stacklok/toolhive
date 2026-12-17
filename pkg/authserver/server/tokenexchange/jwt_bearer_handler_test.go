@@ -113,7 +113,7 @@ func TestJWTBearerHandler_MatchingAndClientAuth(t *testing.T) {
 			wantSkipAuth: false,
 		},
 		{
-			// Routing compares the ID-JAG typ exactly (see assertionType), so a
+			// Routing compares the ID-JAG typ exactly (see server.AssertionType), so a
 			// spec-equivalent spelling stays here and is refused later by
 			// classifyAssertionType. Together with the matching case in
 			// TestIDJAGHandler_MatchingAndClientAuth this keeps the two

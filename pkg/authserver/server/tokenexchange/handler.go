@@ -157,10 +157,10 @@ type tokenExchangeConfig interface {
 // CanHandleTokenEndpointRequest returns true if the request's grant_type is
 // the RFC 8693 token exchange grant type and the request does not involve a
 // refresh-token type. RefreshTokenHandler claims the opposite, through the same
-// isRefreshTokenExchange predicate, so the two never both handle a request.
+// server.IsRefreshTokenExchange predicate, so the two never both handle a request.
 func (*Handler) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeTokenExchange) &&
-		!isRefreshTokenExchange(requester.GetRequestForm())
+		!server.IsRefreshTokenExchange(requester.GetRequestForm())
 }
 
 // CanSkipClientAuth always returns false: RFC 8693 token exchange requires

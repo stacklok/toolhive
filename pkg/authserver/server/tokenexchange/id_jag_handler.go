@@ -201,7 +201,7 @@ func newIDJAGIssuanceHandler(
 // jwt-bearer request at most one of the two handlers is responsible.
 func (*IDJAGHandler) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeJWTBearer) &&
-		assertionType(requester.GetRequestForm().Get("assertion")) == jose.JWTTypeIDJAG
+		server.AssertionType(requester.GetRequestForm().Get("assertion")) == jose.JWTTypeIDJAG
 }
 
 // CanSkipClientAuth permits skipping client authentication only for a request

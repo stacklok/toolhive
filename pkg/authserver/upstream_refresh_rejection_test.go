@@ -12,11 +12,16 @@ import (
 	"testing"
 	"time"
 
+	authoauth2 "authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive-core/audit/audittest"
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
+	"github.com/stacklok/toolhive/pkg/authserver/server/handlers"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/oauthproto/oautherr"
@@ -176,4 +181,94 @@ func assertRetrieveErrorInChain(t *testing.T, err error, wantStatus int) {
 	assert.Equal(t, wantStatus, got.Response.StatusCode)
 	assert.Nil(t, got.Response.Request)
 	assert.Empty(t, got.Body)
+}
+
+// TestUpstreamRefreshRejection_GuardAudit drives a refresh grant whose
+// upstream refresh token the IdP rejects through the real provider, refresher
+// and user-keyed refresh guard, and pins the audit trail of the refusal: the
+// rejected upstream refresh, and the guard's revocation of the grant.
+func TestUpstreamRefreshRejection_GuardAudit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"refresh token revoked"}`))
+	}))
+	t.Cleanup(idp.Close)
+	provider, err := upstream.NewOAuth2Provider(&upstream.OAuth2Config{
+		CommonOAuthConfig:     upstream.CommonOAuthConfig{ClientID: "client", RedirectURI: "http://localhost/callback"},
+		AuthorizationEndpoint: idp.URL + "/authorize",
+		TokenEndpoint:         idp.URL + "/token",
+	})
+	require.NoError(t, err)
+
+	base := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = base.Close() })
+	stor, err := storage.NewUserKeyedUpstreamStorage(base)
+	require.NoError(t, err)
+	const upstreamRefreshToken = "upstream-refresh-token-value"
+	require.NoError(t, stor.StoreUpstreamTokens(guardUserCtx(), guardTestTSID, "idp", &storage.UpstreamTokens{
+		ProviderID:       "idp",
+		AccessToken:      "expired-upstream-access-value",
+		RefreshToken:     upstreamRefreshToken,
+		ExpiresAt:        time.Now().Add(-time.Minute),
+		SessionExpiresAt: time.Now().Add(time.Hour),
+		UserID:           guardUserID,
+		UpstreamSubject:  "subject",
+		ClientID:         testClientID,
+	}))
+
+	auditor, log := newBufferedAuditAuditor(t)
+	audited := upstreamAudit{auditor: auditor, issuer: testIssuer}
+	refresher := newUpstreamTokenRefresher([]handlers.NamedUpstream{{Name: "idp", Provider: provider}}, stor, time.Hour)
+	refresher.audit = audited
+	guard, err := newUserKeyedUpstreamRefreshGuard(stor, refresher, []string{"idp"})
+	require.NoError(t, err)
+	guard.recheckDelay = 0
+	guard.audit = audited
+
+	grant := guardRequestFor(guardUserID, guardTestTSID)
+	require.NoError(t, base.CreateRefreshTokenSession(ctx, "rt-sig", "at-sig", grant))
+	require.NoError(t, base.CreateAccessTokenSession(ctx, "at-sig", grant))
+	tokenRequest := httptest.NewRequest(http.MethodPost, "/oauth/token", nil)
+	tokenRequest.RemoteAddr = "192.0.2.7:4242"
+	reqCtx := coreaudit.ContextWithRequestID(context.WithValue(ctx, authoauth2.RequestContextKey, tokenRequest), "guard-request")
+
+	err = guard.HandleTokenEndpointRequest(reqCtx, grant)
+	require.ErrorIs(t, err, authoauth2.ErrInvalidGrant)
+
+	events := log.events(t)
+	require.Len(t, events, 2, log.String())
+	refresh, revoke := events[0], events[1]
+	wantSubjects := map[string]any{
+		coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+		coreaudit.SubjectKeyUserID:        guardUserID,
+		coreaudit.SubjectKeyIssuer:        testIssuer,
+		coreaudit.SubjectKeyClientID:      testClientID,
+	}
+	reason := func(event map[string]any) any {
+		extra, _ := event["metadata"].(map[string]any)["extra"].(map[string]any)
+		return extra[coreaudit.MetadataExtraKeyReason]
+	}
+
+	assert.Equal(t, audit.EventTypeAuthServerUpstreamTokenRefresh, refresh["type"])
+	assert.Equal(t, audit.OutcomeFailure, refresh["outcome"])
+	assert.Equal(t, "invalid_grant", reason(refresh))
+	assert.Equal(t, wantSubjects, refresh["subjects"])
+	assert.Equal(t, map[string]any{"type": "upstream_session", "id": "", "upstream_provider": "idp"},
+		refresh["target"], "user-keyed rows belong to the user, not to a token session")
+
+	assert.Equal(t, audit.EventTypeAuthServerGrantRevoke, revoke["type"])
+	assert.Equal(t, audit.OutcomeSuccess, revoke["outcome"])
+	assert.Equal(t, "upstream_refresh_rejected", reason(revoke))
+	assert.Equal(t, wantSubjects, revoke["subjects"])
+	assert.Equal(t, map[string]any{"type": "grant", "id": guardTestRequestID, "upstream_provider": "idp"},
+		revoke["target"])
+	source, _ := revoke["source"].(map[string]any)
+	assert.Equal(t, "192.0.2.7", source["value"], "the revocation names the token request's connection")
+
+	audittest.NewChecker(audittest.WithSecrets(upstreamRefreshToken, "expired-upstream-access-value")).
+		AssertConforms(t, []byte(log.String()))
 }

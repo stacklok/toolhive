@@ -524,7 +524,11 @@ func TestRefreshGrantValidatorChain(t *testing.T) {
 			// into its backing array.
 			embedders := make([]oauth2.TokenEndpointHandler, 2, 4)
 			embedders[0], embedders[1] = first, second
-			cfg := Config{RefreshGrantHandlers: embedders, DisableUpstreamRefreshGuard: tt.disabled}
+			auditor, _ := newBufferedAuditAuditor(t)
+			cfg := Config{
+				RefreshGrantHandlers: embedders, DisableUpstreamRefreshGuard: tt.disabled,
+				Auditor: auditor, Issuer: testIssuer,
+			}
 			var chainStor storage.Storage = stor
 			if tt.userKeyed {
 				chainStor = userKeyedStor
@@ -543,6 +547,8 @@ func TestRefreshGrantValidatorChain(t *testing.T) {
 			guard, ok := chain[0].(*upstreamRefreshGuard)
 			require.True(t, ok, "the guard must run first")
 			assert.Equal(t, map[string]struct{}{"first": {}, "second": {}}, guard.providers)
+			assert.Same(t, auditor, guard.audit.auditor, "the guard writes through Config.Auditor")
+			assert.Equal(t, testIssuer, guard.audit.issuer, "the guard's user actors name Config.Issuer")
 			if tt.wantUserKeyed {
 				require.NotNil(t, guard.userKeyed)
 				assert.Equal(t, "first", guard.userKeyed.identityProvider)

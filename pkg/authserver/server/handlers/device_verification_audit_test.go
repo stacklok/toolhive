@@ -109,59 +109,72 @@ func TestDeviceVerification_Audit_Decision(t *testing.T) {
 }
 
 // TestDeviceVerification_Audit_LoginFailures drives the device-flow login's
-// failure call sites: each writes one refusal of the login leg, by an
-// anonymous actor, and no user or login event.
+// failure call sites: each writes one event of the login leg, by an anonymous
+// actor naming the device request's client, and no user or login success
+// event. A refusal is outcome denied and a server failure outcome error. A
+// login denied after an upstream error also writes the device request's
+// denial.
 func TestDeviceVerification_Audit_LoginFailures(t *testing.T) {
 	t.Parallel()
 
-	anonymous := map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)}
 	tests := []struct {
 		name string
 		// exchangeErr, when set, fails the upstream code exchange.
 		exchangeErr error
+		// otherCreator, when true, lets only another upstream create users,
+		// so resolving the new identity is refused.
+		otherCreator bool
 		// query is the callback query after state.
 		query string
 		// withCookie sends the binding cookie the verification page set.
-		withCookie   bool
-		wantCode     int
-		wantReason   string
-		wantSubjects map[string]any
+		withCookie  bool
+		wantCode    int
+		wantOutcome string
+		wantReason  string
+		// wantDeviceDenial expects the device request's denial event too.
+		wantDeviceDenial bool
 	}{
 		{
-			name:         "binding mismatch on the login callback",
-			query:        "code=upstream-code",
-			wantCode:     http.StatusBadRequest,
-			wantReason:   "state_mismatch",
-			wantSubjects: anonymous,
+			name:        "binding mismatch on the login callback",
+			query:       "code=upstream-code",
+			wantCode:    http.StatusBadRequest,
+			wantOutcome: audit.OutcomeDenied,
+			wantReason:  "state_mismatch",
 		},
 		{
-			name:         "binding mismatch on an upstream error",
-			query:        "error=access_denied",
-			wantCode:     http.StatusBadRequest,
-			wantReason:   "state_mismatch",
-			wantSubjects: anonymous,
+			name:        "binding mismatch on an upstream error",
+			query:       "error=access_denied",
+			wantCode:    http.StatusBadRequest,
+			wantOutcome: audit.OutcomeDenied,
+			wantReason:  "state_mismatch",
 		},
 		{
-			name:         "upstream error on a pending device login",
-			query:        "error=access_denied",
-			withCookie:   true,
-			wantCode:     http.StatusOK, // the denied page
-			wantReason:   "upstream_error",
-			wantSubjects: anonymous,
+			name:             "upstream error on a pending device login",
+			query:            "error=access_denied",
+			withCookie:       true,
+			wantCode:         http.StatusOK, // the denied page
+			wantOutcome:      audit.OutcomeDenied,
+			wantReason:       "upstream_error",
+			wantDeviceDenial: true,
 		},
 		{
-			// The device request is known by then, so the refusal names its
-			// client.
+			// The server answers 500, so the event is an error.
 			name:        "failed code exchange",
 			exchangeErr: errors.New("upstream token endpoint down"),
 			query:       "code=upstream-code",
 			withCookie:  true,
 			wantCode:    http.StatusInternalServerError,
+			wantOutcome: audit.OutcomeError,
 			wantReason:  "exchange_failed",
-			wantSubjects: map[string]any{
-				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
-				coreaudit.SubjectKeyClientID:      "device-client",
-			},
+		},
+		{
+			name:         "user resolution refused",
+			otherCreator: true,
+			query:        "code=upstream-code",
+			withCookie:   true,
+			wantCode:     http.StatusForbidden,
+			wantOutcome:  audit.OutcomeDenied,
+			wantReason:   "upstream_cannot_create_users",
 		},
 	}
 	for _, tt := range tests {
@@ -169,6 +182,9 @@ func TestDeviceVerification_Audit_LoginFailures(t *testing.T) {
 			t.Parallel()
 			h, mockUpstream := setupDeviceVerificationHandler(t)
 			mockUpstream.exchangeErr = tt.exchangeErr
+			if tt.otherCreator {
+				h.userResolver = NewUserResolver(h.storage, WithCreateOnlyFor("another-upstream"))
+			}
 			log := withTestAuditor(t, h, &audit.Config{})
 			deviceCode, userCode := issueDeviceCode(t, h)
 
@@ -181,15 +197,32 @@ func TestDeviceVerification_Audit_LoginFailures(t *testing.T) {
 			h.CallbackHandler(rec, newCallbackRequest(tt.query+"&state="+state, cookies...))
 			require.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
 
+			wantSubjects := map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+				coreaudit.SubjectKeyClientID:      "device-client",
+			}
 			events := log.events(t)
-			require.Len(t, events, 1, log.String())
+			wantEvents := 1
+			if tt.wantDeviceDenial {
+				wantEvents = 2
+			}
+			require.Len(t, events, wantEvents, log.String())
 			event := events[0]
 			assert.Equal(t, audit.EventTypeAuthServerUpstreamLoginComplete, event["type"])
-			assert.Equal(t, audit.OutcomeDenied, event["outcome"])
+			assert.Equal(t, tt.wantOutcome, event["outcome"])
 			assert.Equal(t, tt.wantReason, eventExtra(t, event)[coreaudit.MetadataExtraKeyReason])
-			assert.Equal(t, tt.wantSubjects, eventObject(t, event, "subjects"))
+			assert.Equal(t, wantSubjects, eventObject(t, event, "subjects"))
 			assert.Equal(t, map[string]any{"type": "upstream_login", "id": "", "upstream_provider": "test-upstream"},
 				eventObject(t, event, "target"))
+			if tt.wantDeviceDenial {
+				denial := events[1]
+				assert.Equal(t, audit.EventTypeAuthServerDeviceAuthorizationApprove, denial["type"])
+				assert.Equal(t, audit.OutcomeDenied, denial["outcome"])
+				assert.Equal(t, "upstream_error", eventExtra(t, denial)[coreaudit.MetadataExtraKeyReason])
+				assert.Equal(t, wantSubjects, eventObject(t, denial, "subjects"))
+				assert.Equal(t, map[string]any{"type": "device_request", "id": deviceRequestID(deviceCode)},
+					eventObject(t, denial, "target"))
+			}
 			audittest.NewChecker(audittest.WithSecrets(deviceCode, userCode)).AssertConforms(t, []byte(log.String()))
 		})
 	}

@@ -217,6 +217,23 @@ func TestCallbackHandler_Audit_Failures(t *testing.T) {
 			wantTarget:   map[string]any{"type": "upstream_login", "id": "", "upstream_provider": "test-upstream"},
 		},
 		{
+			// Only another upstream may create users, so the new identity is
+			// refused after its upstream login succeeded.
+			name: "user resolution refused on the first leg",
+			send: func(t *testing.T, h *Handler, s *testStorageState) *httptest.ResponseRecorder {
+				t.Helper()
+				h.userResolver = NewUserResolver(h.storage, WithCreateOnlyFor("another-upstream"))
+				cookie := bindPending(t, s, testInternalState, newSeededPending(testInternalState))
+				rec := httptest.NewRecorder()
+				h.CallbackHandler(rec, newCallbackRequest("code=upstream-code&state="+testInternalState, cookie))
+				return rec
+			},
+			wantOutcome:  audit.OutcomeDenied,
+			wantReason:   "upstream_cannot_create_users",
+			wantSubjects: anonymous,
+			wantTarget:   map[string]any{"type": "upstream_login", "id": "", "upstream_provider": "test-upstream"},
+		},
+		{
 			name:  "failed upstream code exchange on a later leg",
 			multi: true,
 			send: func(t *testing.T, h *Handler, s *testStorageState) *httptest.ResponseRecorder {

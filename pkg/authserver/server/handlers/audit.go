@@ -60,6 +60,15 @@ const (
 	// reasonAccessDenied is the reason of a device request the user declined,
 	// the OAuth error code the device then receives.
 	reasonAccessDenied = "access_denied"
+	// Reasons of a sign-in whose upstream login succeeded but whose ToolHive
+	// user could not be resolved: the user storage refuses to provision the
+	// identity, the upstream may not create users, or the identity's link was
+	// made under a different issuer or subject claim (all refusals), or the
+	// resolution failed (an error).
+	reasonUserNotProvisioned        = "user_not_provisioned"
+	reasonUpstreamCannotCreateUsers = "upstream_cannot_create_users"
+	reasonIdentityBindingMismatch   = "identity_binding_mismatch"
+	reasonUserResolutionFailed      = "user_resolution_failed"
 )
 
 // record writes event for req through the handler's auditor, if it has one.
@@ -119,13 +128,42 @@ func (h *Handler) auditUpstreamLogin(req *http.Request, userID, clientID, provid
 // login names no client. The target has no leg kind: nothing tells which leg
 // failed.
 func (h *Handler) auditLoginRefusal(req *http.Request, clientID, provider, reason string) {
+	h.auditAnonymousLoginFailure(req, clientID, provider, coreaudit.OutcomeDenied, reason)
+}
+
+// auditAnonymousLoginFailure writes the event of a login leg at provider whose
+// user is not known, with outcome (denied for a refusal, error when the server
+// failed) and reason, by the anonymous actor naming clientID. See
+// auditLoginRefusal.
+func (h *Handler) auditAnonymousLoginFailure(req *http.Request, clientID, provider, outcome, reason string) {
 	h.record(req, authaudit.Event{
 		Type:    authaudit.EventTypeUpstreamLoginComplete,
-		Outcome: coreaudit.OutcomeDenied,
+		Outcome: outcome,
 		Actor:   claimedClientActor(clientID),
 		Target:  upstreamLoginTarget(provider, ""),
 		Reason:  reason,
 	})
+}
+
+// auditUserResolveFailure writes the event of a sign-in at provider, through
+// clientID, whose upstream login succeeded but whose ToolHive user could not
+// be resolved with err: a refusal when the resolver deliberately refused the
+// identity, and an error otherwise. No user is known, so the actor is
+// anonymous.
+func (h *Handler) auditUserResolveFailure(req *http.Request, clientID, provider string, err error) {
+	outcome, reason := func() (string, string) {
+		switch {
+		case errors.Is(err, storage.ErrUserNotProvisioned):
+			return coreaudit.OutcomeDenied, reasonUserNotProvisioned
+		case errors.Is(err, ErrUpstreamCannotCreateUsers):
+			return coreaudit.OutcomeDenied, reasonUpstreamCannotCreateUsers
+		case errors.Is(err, ErrIdentityBindingMismatch):
+			return coreaudit.OutcomeDenied, reasonIdentityBindingMismatch
+		default:
+			return coreaudit.OutcomeError, reasonUserResolutionFailed
+		}
+	}()
+	h.auditAnonymousLoginFailure(req, clientID, provider, outcome, reason)
 }
 
 // auditLaterLegFailure writes outcome failure, with reason, for a login leg at
@@ -244,6 +282,21 @@ func (h *Handler) auditDeviceApproval(
 		event.Outcome, event.Reason = coreaudit.OutcomeDenied, reasonAccessDenied
 	}
 	h.record(req, event)
+}
+
+// auditDeviceDeniedOnUpstreamError writes the refusal of the device request
+// deviceCode names, which the server denied because the upstream login
+// started for it failed. No user signed in, so the actor is anonymous and
+// names clientID, the device request's client, when it is not empty. The
+// target names the request by deviceRequestID, never the code.
+func (h *Handler) auditDeviceDeniedOnUpstreamError(req *http.Request, deviceCode, clientID string) {
+	h.record(req, authaudit.Event{
+		Type:    authaudit.EventTypeDeviceAuthorizationApprove,
+		Outcome: coreaudit.OutcomeDenied,
+		Actor:   claimedClientActor(clientID),
+		Target:  coreaudit.Target{Type: targetTypeDeviceRequest, ID: deviceRequestID(deviceCode)},
+		Reason:  reasonUpstreamError,
+	})
 }
 
 // auditInvalidUserCode writes the refusal of a submitted user code that

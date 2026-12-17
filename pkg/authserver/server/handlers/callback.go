@@ -589,7 +589,8 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		if result.Synthetic {
 			subject = result.Subject
 		} else {
-			user, created, ok := h.resolveFirstLegUser(ctx, w, ar, providerID, providerSubject, rememberedUser)
+			user, created, ok := h.resolveFirstLegUser(ctx, w, req, ar, pending.ClientID, providerID, providerSubject,
+				rememberedUser)
 			if !ok {
 				return
 			}
@@ -1102,8 +1103,10 @@ func (h *Handler) callbackClient(ctx context.Context, id string) (oauth2.Client,
 }
 
 // resolveFirstLegUser resolves the local user for the first-leg login through
-// providerID. A non-nil remembered user, already verified by resolveRememberedUser,
-// is returned as is. On failure it writes the authorize error and returns false.
+// providerID, for the authorization request ar of the client clientID. A non-nil
+// remembered user, already verified by resolveRememberedUser, is returned as is.
+// On failure it writes the authorize error and its audit event, and returns
+// false.
 //
 // Only the first upstream creates users and identity links (see WithCreateOnlyFor).
 // A pending authorization that reaches user resolution through any other upstream,
@@ -1113,8 +1116,9 @@ func (h *Handler) callbackClient(ctx context.Context, id string) (oauth2.Client,
 func (h *Handler) resolveFirstLegUser(
 	ctx context.Context,
 	w http.ResponseWriter,
+	req *http.Request,
 	ar oauth2.AuthorizeRequester,
-	providerID, providerSubject string,
+	clientID, providerID, providerSubject string,
 	remembered *storage.User,
 ) (user *storage.User, created, ok bool) {
 	if remembered != nil {
@@ -1147,6 +1151,7 @@ func (h *Handler) resolveFirstLegUser(
 				"the account's identity link was created under a different issuer or subject claim")
 		}
 		h.provider.WriteAuthorizeError(ctx, w, ar, resolveErr)
+		h.auditUserResolveFailure(req, clientID, providerID, err)
 		return nil, false, false
 	}
 	return user, created, true

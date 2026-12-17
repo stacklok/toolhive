@@ -164,7 +164,9 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	}
 	if err := h.storage.StorePendingAuthorization(ctx, handle, pending); err != nil {
 		slog.Error("failed to store pending authorization", "error", err)
-		h.provider.WriteAuthorizeError(ctx, w, errAr, oauth2.ErrServerError.WithHint("failed to store authorization request"))
+		storeErr := oauth2.ErrServerError.WithHint("failed to store authorization request")
+		h.provider.WriteAuthorizeError(ctx, w, errAr, storeErr)
+		h.auditAuthorizeRefusal(req, storeErr)
 		return
 	}
 	h.setBrowserBindingCookie(w, handle, binding.value)
@@ -239,6 +241,7 @@ func (h *Handler) beginIfRemembered(ctx context.Context, w http.ResponseWriter, 
 	if err != nil {
 		slog.Error("failed to load remembered consent", "error", err)
 		h.provider.WriteAuthorizeError(ctx, w, errAr, oauth2.ErrServerError)
+		h.auditAuthorizeRefusal(req, oauth2.ErrServerError)
 		return true
 	}
 	if remembered == nil {

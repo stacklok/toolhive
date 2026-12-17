@@ -58,10 +58,12 @@ func TestAuthorizeHandler_Audit_Refusals(t *testing.T) {
 		opts []baseTestSetupOption
 		// prepare, when set, changes the handler before the request and
 		// returns the query to send instead of query.
-		prepare      func(t *testing.T, h *Handler, s *testStorageState) string
-		wantOutcome  string
-		wantReason   string
-		wantClientID string
+		prepare func(t *testing.T, h *Handler, s *testStorageState) string
+		// consentCookie sends a remembered-consent cookie.
+		consentCookie bool
+		wantOutcome   string
+		wantReason    string
+		wantClientID  string
 	}{
 		{
 			name:         "unregistered client",
@@ -138,6 +140,30 @@ func TestAuthorizeHandler_Audit_Refusals(t *testing.T) {
 			wantClientID: testAuthClientID,
 		},
 		{
+			// Storing the pending authorization fails, so nothing is stored
+			// and the request is answered server_error.
+			name:         "pending authorization store fails",
+			query:        validAuthorizeParams().Encode(),
+			opts:         []baseTestSetupOption{withStorePendingError(errors.New("storage unavailable"))},
+			wantOutcome:  audit.OutcomeError,
+			wantReason:   "server_error",
+			wantClientID: testAuthClientID,
+		},
+		{
+			// Reading the remembered consent the browser names fails, which
+			// is never read as a missing approval.
+			name: "remembered consent read fails",
+			prepare: func(t *testing.T, h *Handler, _ *testStorageState) string {
+				t.Helper()
+				h.rememberedStorage = &failingConsentReads{}
+				return validAuthorizeParams().Encode()
+			},
+			consentCookie: true,
+			wantOutcome:   audit.OutcomeError,
+			wantReason:    "server_error",
+			wantClientID:  testAuthClientID,
+		},
+		{
 			// The limiter's temporarily_unavailable is a 503, so the refusal
 			// is written as outcome error.
 			name: "authorize rate limit",
@@ -162,6 +188,9 @@ func TestAuthorizeHandler_Audit_Refusals(t *testing.T) {
 
 			req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+query, nil)
 			req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))
+			if tt.consentCookie {
+				req.AddCookie(&http.Cookie{Name: handler.consentCookieName(), Value: "remembered-session"})
+			}
 			rec := httptest.NewRecorder()
 			handler.AuthorizeHandler(rec, req)
 			require.GreaterOrEqual(t, rec.Code, http.StatusSeeOther)

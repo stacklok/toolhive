@@ -418,10 +418,20 @@ func TestTokenHandler_Audit_DelegatedSkipped(t *testing.T) {
 			wantEvent: audit.EventTypeAuthServerTokenIssue,
 		},
 		{
-			name: "ID-JAG issuance",
+			name: "ID-JAG issuance from a refresh token",
+			form: tokenExchange(func(f url.Values) {
+				f.Set("subject_token_type", "urn:ietf:params:oauth:token-type:refresh_token")
+				f.Set("requested_token_type", "urn:ietf:params:oauth:token-type:id-jag")
+			}),
+		},
+		{
+			// The router sends this to the RFC 8693 handler, which refuses
+			// the requested type, so the refusal is audited.
+			name: "ID-JAG asked for with an access token subject is audited",
 			form: tokenExchange(func(f url.Values) {
 				f.Set("requested_token_type", "urn:ietf:params:oauth:token-type:id-jag")
 			}),
+			wantEvent: audit.EventTypeAuthServerTokenExchange,
 		},
 		{
 			name: "exchange grant issuance",

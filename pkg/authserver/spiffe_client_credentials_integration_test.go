@@ -357,10 +357,15 @@ func TestSPIFFEClientCredentialsAudit(t *testing.T) {
 	event := events[0]
 	assert.Equal(t, audit.EventTypeAuthServerTokenIssue, event["type"])
 	assert.Equal(t, audit.OutcomeSuccess, event["outcome"])
+	// The workload is the service account, named by its SPIFFE ID (the
+	// issued token's sub), acting through its association's client id.
 	assert.Equal(t, map[string]any{
 		"principal_kind": "service_account",
-		"user_id":        ccJWTClientID,
+		"user_id":        ccJWTSPIFFEID,
+		"issuer":         testIssuer,
+		"client_id":      ccJWTClientID,
 	}, event["subjects"])
+	assert.Equal(t, ccJWTSPIFFEID, f.accessTokenClaims(t, accessToken)["sub"])
 	target, ok := event["target"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, f.accessTokenClaims(t, accessToken)["jti"], target["id"])

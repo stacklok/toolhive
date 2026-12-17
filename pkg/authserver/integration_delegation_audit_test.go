@@ -288,7 +288,8 @@ func TestIntegration_TokenExchange_AuthServerAuditEvent(t *testing.T) {
 	assert.Equal(t, agentClientID, hop["sub"])
 
 	// The token exchange handler refuses a subject token it cannot verify;
-	// the refusal names the exchange client the server authenticated.
+	// the refusal is the confidential exchange client's, which the server
+	// authenticated, as a service account.
 	refused := makeTokenRequest(t, ts.Server.URL, url.Values{
 		"grant_type":         {oauthproto.GrantTypeTokenExchange},
 		"subject_token":      {"not-a-jwt"},
@@ -303,7 +304,7 @@ func TestIntegration_TokenExchange_AuthServerAuditEvent(t *testing.T) {
 	require.Len(t, events, 2)
 	refusal := events[1]
 	assert.Equal(t, audit.OutcomeDenied, refusal["outcome"])
-	assert.Equal(t, map[string]any{"principal_kind": "anonymous", "client_id": agentClientID}, refusal["subjects"])
+	assert.Equal(t, map[string]any{"principal_kind": "service_account", "user_id": agentClientID}, refusal["subjects"])
 	refusalExtra, ok := refusal["metadata"].(map[string]any)["extra"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, refusedBody["error"], refusalExtra["reason"], "the reason is the OAuth error code of the response")

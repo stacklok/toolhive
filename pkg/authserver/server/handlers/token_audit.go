@@ -15,7 +15,9 @@ import (
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
+	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -133,9 +135,12 @@ func tokenEventType(form url.Values, grantType string) string {
 		}
 		return authaudit.EventTypeTokenIssue
 	case oauthproto.GrantTypeTokenExchange:
-		if form.Get("requested_token_type") == oauthproto.TokenTypeIDJAG ||
-			form.Get("requested_token_type") == oauthproto.TokenTypeRefreshToken ||
-			form.Get("subject_token_type") == oauthproto.TokenTypeRefreshToken {
+		// The router's own predicate: tokenexchange's RefreshTokenHandler,
+		// which the exchange-grant events will own, serves a request exactly
+		// when this holds. Every other exchange, including one asking for an
+		// ID-JAG with an access token as its subject, reaches the RFC 8693
+		// handler, and is audited here.
+		if server.IsRefreshTokenExchange(form) {
 			return ""
 		}
 		return authaudit.EventTypeTokenExchange
@@ -185,15 +190,19 @@ func (t *tokenAudit) issued(request oauth2.AccessRequester, response oauth2.Acce
 }
 
 // issuedActor returns the actor of the success event for request, which
-// issued a token with claims: the client itself, as a service account, for
-// client_credentials; the user the issued token's sub names for jwt-bearer and
-// token exchange, whose session the grant's handler built, acting through the
-// client the provider authenticated (see clientID); and otherwise the actor
-// of actor.
+// issued a token with claims. For jwt-bearer and token exchange it is the
+// subject the issued token's sub names, whose session the grant's handler
+// built, acting through the client the provider authenticated (see clientID):
+// a service account for a SPIFFE workload exchanging its own token (see
+// isSPIFFESelfExchange), and otherwise a user. For any other grant it is the
+// actor of actor.
 func (t *tokenAudit) issuedActor(request oauth2.AccessRequester, claims jwt.MapClaims) coreaudit.Actor {
 	switch t.grantType {
 	case oauthproto.GrantTypeJWTBearer, oauthproto.GrantTypeTokenExchange:
 		if sub, _ := claims["sub"].(string); sub != "" {
+			if t.isSPIFFESelfExchange(request, sub, claims) {
+				return t.serviceAccountActor(sub, t.clientID(request))
+			}
 			return authaudit.UserActor(sub, t.issuer, t.clientID(request))
 		}
 	}
@@ -207,56 +216,133 @@ func (t *tokenAudit) refused(reason string) {
 	if t.eventType == "" {
 		return
 	}
-	t.writeEvent(coreaudit.OutcomeDenied, t.anonymousActor(nil), reason)
+	t.writeEvent(coreaudit.OutcomeDenied, t.anonymousActor(nil), reason, nil)
 }
 
 // requestError writes the event for the error err that the provider's
-// NewAccessRequest returned with request, which may be nil.
-// The provider may have loaded the stored session into request before it refused,
-// but nothing has verified the user, so the actor is anonymous; it names the
-// client the provider authenticated, when it got that far.
+// NewAccessRequest returned with request, which may be nil. Its actor is the
+// caller the server had verified before it refused (see requestErrorActor).
 func (t *tokenAudit) requestError(request oauth2.AccessRequester, err error) {
 	if t.eventType == "" {
 		return
 	}
-	t.writeError(t.anonymousActor(request), err)
+	t.writeError(t.requestErrorActor(request), nil, err)
+}
+
+// requestErrorActor returns the actor of an event about request, which the
+// provider's NewAccessRequest refused, and which may be nil:
+//
+//   - for refresh_token, the user the session names: the provider sets the
+//     stored session only after the refresh token's signature and its client
+//     binding pass, so a refusal after that, such as the upstream refresh
+//     guard's, is the user's. Every other grant may load a stored session
+//     before it verifies the request (authorization_code loads it before
+//     PKCE), so its session is never read here;
+//   - when a grant handler replaced the request's client, the client it
+//     recorded as authenticated, as a service account, or the anonymous actor
+//     when it recorded none;
+//   - a SPIFFE client the provider authenticated, as the service account of
+//     its workload (see serviceAccountActor);
+//   - a confidential client the provider authenticated, as a service account.
+//     The provider sets the request's client only when it authenticated one,
+//     and a public client proves nothing;
+//   - otherwise the anonymous actor of anonymousActor.
+//
+// An authenticated actor's refusals are bounded per actor by the refusal
+// limiter, instead of sharing the anonymous budget.
+func (t *tokenAudit) requestErrorActor(request oauth2.AccessRequester) coreaudit.Actor {
+	if t.grantType == oauthproto.GrantTypeRefreshToken && request != nil {
+		if subject := sessionSubject(request); subject != "" {
+			return authaudit.UserActor(subject, t.issuer, t.clientID(request))
+		}
+	}
+	if id, replaced := t.replacedClient.AuthenticatedID(); replaced {
+		if id != "" {
+			return coreaudit.NewServiceAccountActor(id)
+		}
+		return t.anonymousActor(request)
+	}
+	if request != nil {
+		if actor, ok := t.authenticatedClientActor(request.GetClient()); ok {
+			return actor
+		}
+	}
+	return t.anonymousActor(request)
+}
+
+// authenticatedClientActor returns the service account actor of client, which
+// the provider authenticated, and true, or false when client is nil, public or
+// has no id. A SPIFFE client is its workload's service account (see
+// serviceAccountActor); any other client is a service account named by its id.
+func (t *tokenAudit) authenticatedClientActor(client oauth2.Client) (coreaudit.Actor, bool) {
+	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
+		return t.serviceAccountActor(spiffeClient.SPIFFEID().String(), spiffeClient.GetID()), true
+	}
+	if client == nil || client.IsPublic() || client.GetID() == "" {
+		return coreaudit.Actor{}, false
+	}
+	return coreaudit.NewServiceAccountActor(client.GetID()), true
 }
 
 // accessError writes the event for the error err the server answered the
 // access request request with, after NewAccessRequest accepted it. Its actor
-// is the user the session names.
+// is the subject the session names, and a token exchange's event carries the
+// delegation chain the grant handler built for the token it would have
+// issued.
 func (t *tokenAudit) accessError(request oauth2.AccessRequester, err error) {
 	if t.eventType == "" {
 		return
 	}
-	t.writeError(t.actor(request), err)
+	t.writeError(t.actor(request), t.sessionDelegation(request), err)
+}
+
+// sessionDelegation returns the delegation chain of the act claim the token
+// exchange handler put on request's session, or nil for any other event or a
+// session without one.
+func (t *tokenAudit) sessionDelegation(request oauth2.AccessRequester) *coreaudit.DelegationChain {
+	if t.eventType != authaudit.EventTypeTokenExchange || request == nil {
+		return nil
+	}
+	sess, ok := request.GetSession().(*session.Session)
+	if !ok || sess.JWTSession == nil || sess.JWTClaims == nil {
+		return nil
+	}
+	act, ok := sess.JWTClaims.Extra["act"]
+	if !ok || act == nil {
+		return nil
+	}
+	return coreaudit.ParseDelegationChain(act, coreaudit.DefaultMaxDelegationDepth)
 }
 
 // writeError writes the event for the error response err produced, by
 // actor: a refusal for a 4xx and an error for a 5xx, with the OAuth error
 // code as the reason. Callers check that the request is audited.
-func (t *tokenAudit) writeError(actor coreaudit.Actor, err error) {
+func (t *tokenAudit) writeError(actor coreaudit.Actor, delegation *coreaudit.DelegationChain, err error) {
 	rfcErr := oauth2.ErrorToRFC6749Error(err)
 	if isDevicePollAnswer(rfcErr) {
 		return
 	}
 	switch {
 	case rfcErr.CodeField >= http.StatusInternalServerError:
-		t.writeEvent(coreaudit.OutcomeError, actor, rfcErr.ErrorField)
+		t.writeEvent(coreaudit.OutcomeError, actor, rfcErr.ErrorField, delegation)
 	case rfcErr.CodeField >= http.StatusBadRequest:
-		t.writeEvent(coreaudit.OutcomeDenied, actor, rfcErr.ErrorField)
+		t.writeEvent(coreaudit.OutcomeDenied, actor, rfcErr.ErrorField, delegation)
 	}
 }
 
 // writeEvent writes a token endpoint event that issued no token: a refusal
-// (outcome denied) or an error, by actor, with reason.
-func (t *tokenAudit) writeEvent(outcome string, actor coreaudit.Actor, reason string) {
+// (outcome denied) or an error, by actor, with reason and the delegation
+// chain of the token the request would have issued, if any.
+func (t *tokenAudit) writeEvent(
+	outcome string, actor coreaudit.Actor, reason string, delegation *coreaudit.DelegationChain,
+) {
 	t.auditor.Record(t.req.Context(), t.req, authaudit.Event{
-		Type:    t.eventType,
-		Outcome: outcome,
-		Actor:   actor,
-		Target:  coreaudit.Target{Type: authaudit.TargetTypeTokenEndpoint},
-		Reason:  reason,
+		Type:       t.eventType,
+		Outcome:    outcome,
+		Actor:      actor,
+		Target:     coreaudit.Target{Type: authaudit.TargetTypeTokenEndpoint},
+		Reason:     reason,
+		Delegation: delegation,
 	})
 }
 
@@ -271,22 +357,72 @@ func isDevicePollAnswer(rfcErr *oauth2.RFC6749Error) bool {
 }
 
 // actor returns the actor of an event about request, which NewAccessRequest
-// accepted: for client_credentials the authenticated client as a service
-// account, otherwise the user its session names, issued by this server and
-// acting through its client, or, when the session names no user, the
-// anonymous actor of anonymousActor.
+// accepted. For client_credentials it is the authenticated client as a service
+// account: a SPIFFE client as its workload's (see serviceAccountActor). For
+// any other grant it is the subject its session names, acting through its
+// client: the service account of a SPIFFE self-exchange (see
+// isSPIFFESelfExchange), otherwise a user issued by this server. When the
+// session names no subject it is the anonymous actor of anonymousActor.
 func (t *tokenAudit) actor(request oauth2.AccessRequester) coreaudit.Actor {
 	if t.grantType == oauthproto.GrantTypeClientCredentials {
+		if spiffeClient, ok := request.GetClient().(*registration.AuthenticatedSPIFFEClient); ok {
+			return t.serviceAccountActor(spiffeClient.SPIFFEID().String(), spiffeClient.GetID())
+		}
 		if client := request.GetClient(); client != nil && client.GetID() != "" {
 			return coreaudit.NewServiceAccountActor(client.GetID())
 		}
 		return t.anonymousActor(request)
 	}
-	if sess, ok := request.GetSession().(*session.Session); ok && sess.JWTSession != nil &&
-		sess.JWTClaims != nil && sess.JWTClaims.Subject != "" {
-		return authaudit.UserActor(sess.JWTClaims.Subject, t.issuer, t.clientID(request))
+	if subject := sessionSubject(request); subject != "" {
+		sess, _ := request.GetSession().(*session.Session)
+		if t.isSPIFFESelfExchange(request, subject, sess.JWTClaims.Extra) {
+			return t.serviceAccountActor(subject, t.clientID(request))
+		}
+		return authaudit.UserActor(subject, t.issuer, t.clientID(request))
 	}
 	return t.anonymousActor(request)
+}
+
+// sessionSubject returns the subject the session of request names, or "".
+func sessionSubject(request oauth2.AccessRequester) string {
+	sess, ok := request.GetSession().(*session.Session)
+	if !ok || sess.JWTSession == nil || sess.JWTClaims == nil {
+		return ""
+	}
+	return sess.JWTClaims.Subject
+}
+
+// serviceAccountActor returns the service account actor of the workload id,
+// such as a SPIFFE ID, which is the sub of the tokens this server issues it,
+// acting through clientID when it is not empty. Under a wildcard SPIFFE
+// association many workloads share one client id, so naming the workload
+// keeps them apart and joins the event with the MCP events of its tokens.
+func (t *tokenAudit) serviceAccountActor(id, clientID string) coreaudit.Actor {
+	var opts []coreaudit.ActorOption
+	if t.issuer != "" {
+		opts = append(opts, coreaudit.WithActorIssuer(t.issuer))
+	}
+	if clientID != "" {
+		opts = append(opts, coreaudit.WithActorClientID(clientID))
+	}
+	return coreaudit.NewServiceAccountActor(id, opts...)
+}
+
+// isSPIFFESelfExchange reports whether request is a token exchange in which an
+// authenticated SPIFFE workload exchanged a token of its own: the token's sub
+// is the client's SPIFFE ID and its claims (extra) carry the no-upstream-session
+// marker, which tokenexchange keeps only on a self-exchange. Plain jwt-bearer
+// also sets the marker, so the grant type is checked first.
+func (t *tokenAudit) isSPIFFESelfExchange(request oauth2.AccessRequester, sub string, extra map[string]any) bool {
+	if t.grantType != oauthproto.GrantTypeTokenExchange || request == nil {
+		return false
+	}
+	spiffeClient, ok := request.GetClient().(*registration.AuthenticatedSPIFFEClient)
+	if !ok || sub != spiffeClient.SPIFFEID().String() {
+		return false
+	}
+	noUpstream, _ := extra[claimnames.NoUpstreamSessionKey].(bool)
+	return noUpstream
 }
 
 // anonymousActor returns an anonymous actor for an event about request. It

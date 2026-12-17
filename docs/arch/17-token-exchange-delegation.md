@@ -2461,7 +2461,8 @@ the plain path for it.
 - **Audit.** With audit enabled, an RFC 8693 token exchange that issues an
   access token writes `auth_server.token.exchange`: the actor is the issued
   token's `sub` acting through the authenticated exchange client
-  (`subjects.client_id`), the event's `delegation` chain is parsed from the
+  (`subjects.client_id`), as a service account for a SPIFFE workload
+  exchanging its own token and as a user otherwise, the event's `delegation` chain is parsed from the
   issued token's `act` claim, and the target is the access token's `jti` with
   the `grant_type`, `requested_token_type`, `scope` and `audience`. The
   upstream provider would be recorded for an exchange that releases upstream
@@ -2472,13 +2473,18 @@ the plain path for it.
   assertion was verified, and none for a credential-free assertion or a bare
   public `client_id`, which proves nothing. It is never the synthetic client
   the issued token names: the redemption records the authenticated client
-  before it installs the synthetic one. Refusals and errors carry the OAuth error code, with
-  the anonymous actor naming the authenticated client, or the claimed client
-  id before one was authenticated.
+  before it installs the synthetic one. Refusals and errors carry the OAuth error code. Their
+  actor is the verified caller when there is one (a confidential client or a
+  SPIFFE workload, as a service account), and otherwise the anonymous actor
+  naming the public client looked up, or the claimed client id before one
+  was. A token exchange refused after the server built the delegated token's
+  `act` claim keeps that chain as `delegation`.
   Neither event records the subject token, the actor token or the assertion.
   Requests the exchange-grant and ID-JAG events own write none of these: an
-  ID-JAG redemption, a token exchange asking for an ID-JAG, and a token
-  exchange that issues or redeems an exchange grant (see "Logging" under
+  ID-JAG redemption, and a token exchange with a refresh token as its
+  requested or subject token type, which issues or redeems an exchange grant
+  or mints an ID-JAG from one (the routing predicate
+  `server.IsRefreshTokenExchange`) (see "Logging" under
   "Minting ID-JAGs from a grant"). See `docs/middleware.md` for the event
   shape.
 - **Audience.** The requested audience is bounded by the subject token's own

@@ -4,6 +4,8 @@
 package server
 
 import (
+	"net/url"
+
 	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -30,4 +32,18 @@ const ReasonDPoPNotSupported = "dpop_not_supported"
 func OwnsResourceParameter(requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeTokenExchange) &&
 		requester.GetRequestForm().Get("requested_token_type") == oauthproto.TokenTypeIDJAG
+}
+
+// IsRefreshTokenExchange reports whether a token-exchange request with form
+// involves the refresh-token type, as the requested or the subject token type.
+// tokenexchange's RefreshTokenHandler claims these requests and its Handler
+// claims all others, so the two cannot both handle one request. A request that
+// names the refresh token as its subject and asks for an ID-JAG belongs to the
+// RefreshTokenHandler too.
+//
+// It lives in this package so the token endpoint's audit, which must not
+// import tokenexchange, routes requests by the same predicate.
+func IsRefreshTokenExchange(form url.Values) bool {
+	return form.Get("requested_token_type") == oauthproto.TokenTypeRefreshToken ||
+		form.Get("subject_token_type") == oauthproto.TokenTypeRefreshToken
 }

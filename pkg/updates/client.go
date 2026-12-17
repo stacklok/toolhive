@@ -91,10 +91,10 @@ var ciEnvVars = []string{
 // each role.
 var kindNodeName = regexp.MustCompile(`^.+-(control-plane|worker)([2-9]|[1-9][0-9]+)?$`)
 
-// IsKindNodeName reports whether nodeName follows kind's node naming scheme.
+// isKindNodeName reports whether nodeName follows kind's node naming scheme.
 // It only looks at the name, so a node in another cluster that happens to be
 // named the same way also matches.
-func IsKindNodeName(nodeName string) bool {
+func isKindNodeName(nodeName string) bool {
 	return kindNodeName.MatchString(nodeName)
 }
 
@@ -187,6 +187,12 @@ func (d *defaultVersionClient) GetComponent() string {
 // This includes CI environments, an explicit opt-out via TOOLHIVE_SKIP_UPDATE_CHECK,
 // a kind cluster (see EnvVarNodeName), and other scenarios where automated
 // update checking is undesirable.
+//
+// Kind detection reads only the name of the node the process runs on, so in a
+// cluster where some nodes match kind's naming and others do not, the answer
+// depends on which node the process lands on. Setting TOOLHIVE_SKIP_UPDATE_CHECK
+// to "false" turns kind detection off (CI variables still count), and "true"
+// turns it on; either fixes the answer for every node.
 func ShouldSkipUpdateChecks() bool {
 	if strings.EqualFold(os.Getenv(EnvVarSkipUpdateCheck), "true") {
 		return true
@@ -197,5 +203,10 @@ func ShouldSkipUpdateChecks() bool {
 			return true
 		}
 	}
-	return IsKindNodeName(os.Getenv(EnvVarNodeName))
+	// An explicit "false" opts out of kind detection, which can misfire on
+	// non-kind nodes that happen to be named like kind's.
+	if strings.EqualFold(os.Getenv(EnvVarSkipUpdateCheck), "false") {
+		return false
+	}
+	return isKindNodeName(os.Getenv(EnvVarNodeName))
 }

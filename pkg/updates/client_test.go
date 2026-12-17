@@ -128,7 +128,7 @@ func TestShouldSkipUpdateChecks_CIEnvVars(t *testing.T) {
 	}
 }
 
-func TestIsKindNodeName(t *testing.T) {
+func TestKindNodeName(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name     string
@@ -153,7 +153,7 @@ func TestIsKindNodeName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.want, IsKindNodeName(tt.nodeName))
+			assert.Equal(t, tt.want, isKindNodeName(tt.nodeName))
 		})
 	}
 }
@@ -176,4 +176,17 @@ func TestShouldSkipUpdateChecks_KindNode(t *testing.T) {
 			assert.Equal(t, tt.want, ShouldSkipUpdateChecks())
 		})
 	}
+}
+
+func TestShouldSkipUpdateChecks_ExplicitFalseTurnsKindDetectionOff(t *testing.T) {
+	// Not parallel: mutates process environment via t.Setenv.
+	clearCIDetectionEnv(t)
+	t.Setenv(EnvVarNodeName, "kind-control-plane")
+	assert.True(t, ShouldSkipUpdateChecks(), "kind node skips by default")
+
+	t.Setenv(EnvVarSkipUpdateCheck, "false")
+	assert.False(t, ShouldSkipUpdateChecks(), "explicit false turns kind detection off")
+
+	t.Setenv("CI", "true")
+	assert.True(t, ShouldSkipUpdateChecks(), "CI variables still count")
 }

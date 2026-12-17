@@ -129,6 +129,12 @@ type AuthorizationProbeRequest struct {
 	// server, or any untrusted/non-operator source.
 	ServerSuppliedEndpoint bool
 
+	// ProxyFromEnvironment routes the probe through the forward proxy named by
+	// HTTP(S)_PROXY / NO_PROXY. It has no effect when ServerSuppliedEndpoint is
+	// true: a proxy resolves the destination itself, so it is never used for
+	// an endpoint the operator did not configure.
+	ProxyFromEnvironment bool
+
 	// CAFilePath is an optional path to a PEM CA bundle added to system roots.
 	CAFilePath string
 
@@ -176,6 +182,12 @@ type TokenProbeRequest struct {
 	// whenever TokenEndpoint came from discovery metadata, a remote MCP server,
 	// or any untrusted/non-operator source.
 	ServerSuppliedEndpoint bool
+
+	// ProxyFromEnvironment routes the probe through the forward proxy named by
+	// HTTP(S)_PROXY / NO_PROXY. It has no effect when ServerSuppliedEndpoint is
+	// true: a proxy resolves the destination itself, so it is never used for
+	// an endpoint the operator did not configure.
+	ProxyFromEnvironment bool
 
 	// CAFilePath is an optional path to a PEM CA bundle added to system roots.
 	CAFilePath string
@@ -225,6 +237,7 @@ func ProbeClientAuthorizationEndpoint(ctx context.Context, req *AuthorizationPro
 		"authorization_endpoint",
 		req.AllowPrivateIPs,
 		req.ServerSuppliedEndpoint,
+		req.ProxyFromEnvironment,
 		req.CAFilePath,
 	)
 	if err != nil {
@@ -336,6 +349,7 @@ func ProbeClientTokenEndpoint(ctx context.Context, req *TokenProbeRequest) (Clie
 		"token_endpoint",
 		req.AllowPrivateIPs,
 		req.ServerSuppliedEndpoint,
+		req.ProxyFromEnvironment,
 		req.CAFilePath,
 	)
 	if err != nil {
@@ -443,6 +457,7 @@ func verifyViaTokenEndpoint(ctx context.Context, req *Request, cached *Resolutio
 		TokenEndpointAuthMethod: cached.TokenEndpointAuthMethod,
 		AllowPrivateIPs:         req.AllowPrivateIPs,
 		ServerSuppliedEndpoint:  req.ServerSuppliedEndpoints || !operatorSupplied,
+		ProxyFromEnvironment:    req.ProxyFromEnvironment,
 		CAFilePath:              req.CAFilePath,
 	})
 }
@@ -470,6 +485,7 @@ func verifyViaAuthorizationEndpoint(ctx context.Context, req *Request, cached *R
 		Scopes:                 req.Scopes,
 		AllowPrivateIPs:        req.AllowPrivateIPs,
 		ServerSuppliedEndpoint: req.ServerSuppliedEndpoints || !operatorSupplied,
+		ProxyFromEnvironment:   req.ProxyFromEnvironment,
 		CAFilePath:             req.CAFilePath,
 	})
 }
@@ -567,7 +583,9 @@ func probeAuthStyle(authMethod, clientSecret string) (oauth2.AuthStyle, bool) {
 // newProbeHTTPClient builds the guarded client for a probe against endpoint,
 // validated under label. It reuses the resolver's SSRF policy
 // (newGuardedDCRClient); callers set CheckRedirect for their strategy.
-func newProbeHTTPClient(endpoint, label string, allowPrivateIPs, serverSupplied bool, caFilePath string) (*http.Client, error) {
+func newProbeHTTPClient(
+	endpoint, label string, allowPrivateIPs, serverSupplied, proxyFromEnvironment bool, caFilePath string,
+) (*http.Client, error) {
 	if err := validateUpstreamEndpointURL(endpoint, label); err != nil {
 		return nil, err
 	}
@@ -575,7 +593,7 @@ func newProbeHTTPClient(endpoint, label string, allowPrivateIPs, serverSupplied 
 	if err != nil {
 		return nil, err
 	}
-	return newGuardedDCRClient(host, allowPrivateIPs, serverSupplied, caFilePath)
+	return newGuardedDCRClient(host, allowPrivateIPs, serverSupplied, proxyFromEnvironment, caFilePath)
 }
 
 // classifyProbe turns the token-endpoint probe's exchange error into a

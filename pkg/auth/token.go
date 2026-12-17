@@ -260,6 +260,7 @@ func NewRFC7662ProviderWithAuth(
 		WithCABundle(caCertPath).
 		WithTokenFromFile(authTokenFile).
 		WithPrivateIPs(allowPrivateIP).
+		WithProxyFromEnvironment(true).
 		Build()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP client: %w", err)
@@ -815,12 +816,15 @@ func NewTokenValidator(ctx context.Context, config TokenValidatorConfig, opts ..
 		return nil, err
 	}
 
-	// Create HTTP client with CA bundle and auth token support for JWKS
+	// Create HTTP client with CA bundle and auth token support for JWKS and
+	// OIDC discovery. The issuer and JWKS URL are operator-configured, so the
+	// client honors HTTP(S)_PROXY / NO_PROXY.
 	httpClient, err := networking.NewHttpClientBuilder().
 		WithCABundle(config.CACertPath).
 		WithPrivateIPs(config.AllowPrivateIP).
 		WithTokenFromFile(config.AuthTokenFile).
 		WithInsecureAllowHTTP(config.InsecureAllowHTTP).
+		WithProxyFromEnvironment(true).
 		Build()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP client: %w", err)

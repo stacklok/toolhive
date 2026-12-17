@@ -103,6 +103,8 @@ func newDCRRequest(rc *authserver.UpstreamRunConfig, localIssuer string) (*dcr.R
 		TokenEndpointAuthMethod: authMethod,
 		AuthorizationEndpoint:   authorizationEndpoint, TokenEndpoint: tokenEndpoint,
 		InitialAccessToken: initialAccessToken, CAFilePath: caFilePath, AllowPrivateIPs: allowPrivateIPs,
+		// The upstream and its DCR endpoints are operator-configured.
+		ProxyFromEnvironment: true,
 	}, nil
 }
 

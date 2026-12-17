@@ -196,6 +196,20 @@ Cloudflare Access service-token JWTs (for non-interactive clients) have an empty
 
 Outgoing token exchange, OBO and AWS STS strategies use the incoming token as their subject token, so with `tokenHeader` set they send the proxy's JWT to the configured token service.
 
+**Outbound forward proxy**: the clients that fetch OIDC discovery documents and JWKS, call token introspection (RFC 7662 or GitHub), and the embedded auth server's clients for its upstream identity provider (discovery, token, userinfo and DCR on the configured host) and for trusted token-exchange issuers honor `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` (either case). Before, they ignored those variables and dialed directly. Other outbound HTTP clients are unchanged. In Kubernetes, set the variables for the proxy runner with `spec.resourceOverrides.proxyDeployment.env`. With private IPs not allowed (the default; see `jwksAllowPrivateIP`):
+
+| Request | Behavior |
+|---|---|
+| Dial to the configured proxy host and port | Allowed, even when the proxy is on a private address. Reaching a private proxy no longer needs `jwksAllowPrivateIP` |
+| Proxied request to a hostname | Sent to the proxy without resolving the hostname locally. The proxy resolves it and owns the egress policy, so it should deny internal ranges itself |
+| Proxied request to a private IP literal (such as `https://10.0.0.5/`), a loopback name (such as `foo.localhost`) or a numeric host (such as `127.1`) | Refused before it reaches the proxy, with `destination is a private address`. This is checked again on every redirect |
+| Request matching `NO_PROXY`, or to `localhost` or a loopback address | Dialed directly under the private-IP guard. A refusal names the requested and the resolved address (`refusing direct dial to "host:443": dial tcp 10.0.0.5:443: ...`) |
+| Request that is not proxied but names the proxy's own host and port | Refused, so the proxy exemption covers only proxied requests |
+
+A token or registration endpoint that an OAuth 2.0 upstream's metadata names on a host the operator did not configure (for example a token endpoint on another domain) is still dialed directly, because sending it through the proxy would hand the private-IP decision to the proxy. Two exceptions send such hosts through the proxy, so the proxy's egress policy decides: an OIDC upstream uses one client for every endpoint its discovery document names (token, userinfo, JWKS), and a trusted token-exchange issuer's `jwks_uri` is taken from its discovery document without being limited to the issuer host.
+
+For `thv` remote MCP authentication, dynamic client registration and the other requests of the flow still dial directly, so the flow is not split between proxied and direct requests.
+
 **Backend challenges**: when the proxy validates client tokens (OIDC is configured with the `Authorization` header, so it serves `/.well-known/oauth-protected-resource`), the transparent proxy removes the `WWW-Authenticate` header, and a `WWW-Authenticate` trailer, from the final response of every backend request, for both the SSE and streamable HTTP transports. This filter does not touch the response body. On a backend 401 the proxy sets its own challenge in place of the backend's: the same realm, `resource_metadata` and scope the token validator sends when it refuses a token, with `error="invalid_token"`, so the client signs in to the proxy again. Other statuses, 403 included, go out without a challenge. Step-up with `insufficient_scope` does not work through a proxy with OIDC: a backend's request for more scopes does not reach the client. Without OIDC (local-user identity), the backend's challenge is passed through as before.
 
 **Context Data Added**:

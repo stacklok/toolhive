@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/spiffetest"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
@@ -107,7 +108,7 @@ func TestJWTBearerHandler_MatchingAndClientAuth(t *testing.T) {
 		{
 			name:         "ID-JAG assertion is left for its bound handler",
 			grantTypes:   oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
-			assertion:    signAssertionWithType(t, tj, oauthproto.JWTTypeIDJAG),
+			assertion:    signAssertionWithType(t, tj, corejose.JWTTypeIDJAG),
 			wantHandles:  false,
 			wantSkipAuth: false,
 		},
@@ -119,14 +120,14 @@ func TestJWTBearerHandler_MatchingAndClientAuth(t *testing.T) {
 			// matchers exact complements.
 			name:         "media-type ID-JAG assertion stays with the plain handler",
 			grantTypes:   oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
-			assertion:    signAssertionWithType(t, tj, "application/"+oauthproto.JWTTypeIDJAG),
+			assertion:    signAssertionWithType(t, tj, "application/"+corejose.JWTTypeIDJAG),
 			wantHandles:  true,
 			wantSkipAuth: true,
 		},
 		{
 			name:         "WAG assertion matches and skips client authentication",
 			grantTypes:   oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
-			assertion:    signAssertionWithType(t, tj, oauthproto.JWTTypeWAG),
+			assertion:    signAssertionWithType(t, tj, corejose.JWTTypeWAG),
 			wantHandles:  true,
 			wantSkipAuth: true,
 		},
@@ -161,7 +162,7 @@ func TestMediaTypeWAGRoutesToJWTBearerHandler(t *testing.T) {
 	plain := newTestJWTBearerHandler(t, testIssuanceDeps(&testJWTBearerAssertionValidator{}, nil))
 	idJAG := newIDJAGTestHandler(t, &testJWTBearerAssertionValidator{}, &recordingAssertionConsumer{})
 
-	assertion := signAssertionWithType(t, tj, "application/"+oauthproto.JWTTypeWAG)
+	assertion := signAssertionWithType(t, tj, "application/"+corejose.JWTTypeWAG)
 	req := newJWTBearerRequest(map[string][]string{"assertion": {assertion}})
 	ctx := contextWithHTTPRequest(t, "", "")
 
@@ -329,7 +330,7 @@ func TestJWTBearerHandler_CanSkipClientAuthRejectsFormCredentials(t *testing.T) 
 		{name: "credential-free assertion", form: url.Values{"assertion": {signAssertionWithType(t, tj, nil)}}, want: true},
 		{name: "client ID", form: url.Values{"assertion": {signAssertionWithType(t, tj, nil)}, "client_id": {"client"}}},
 		// A bare client_id forces client authentication for a WAG too.
-		{name: "WAG with client ID", form: url.Values{"assertion": {signAssertionWithType(t, tj, oauthproto.JWTTypeWAG)}, "client_id": {"client"}}},
+		{name: "WAG with client ID", form: url.Values{"assertion": {signAssertionWithType(t, tj, corejose.JWTTypeWAG)}, "client_id": {"client"}}},
 		{name: "client secret", form: url.Values{"assertion": {signAssertionWithType(t, tj, nil)}, "client_secret": {"secret"}}},
 		{name: "client assertion", form: url.Values{"assertion": {signAssertionWithType(t, tj, nil)}, "client_assertion": {"credential"}}},
 		{name: "client assertion type", form: url.Values{"assertion": {signAssertionWithType(t, tj, nil)}, "client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"}}},
@@ -461,11 +462,11 @@ func TestClassifyAssertionType_Typ(t *testing.T) {
 		{name: "absent typ is accepted", typ: nil, wantAccept: true, wantForm: JWTBearerAssertionTypeJWTBearer},
 		{name: "empty typ is accepted", typ: "", wantAccept: true, wantForm: JWTBearerAssertionTypeJWTBearer},
 		{name: "JWT typ is accepted", typ: "JWT", wantAccept: true, wantForm: JWTBearerAssertionTypeJWTBearer},
-		{name: "exact WAG typ is a WAG", typ: oauthproto.JWTTypeWAG, wantAccept: true, wantForm: JWTBearerAssertionTypeWAG},
+		{name: "exact WAG typ is a WAG", typ: corejose.JWTTypeWAG, wantAccept: true, wantForm: JWTBearerAssertionTypeWAG},
 		// A WAG typ is matched per RFC 7515 Section 4.1.9, so a spec-equivalent
 		// spelling is a WAG; anything that is not the same type is refused.
 		{
-			name: "media-type WAG typ is a WAG", typ: "application/" + oauthproto.JWTTypeWAG,
+			name: "media-type WAG typ is a WAG", typ: "application/" + corejose.JWTTypeWAG,
 			wantAccept: true, wantForm: JWTBearerAssertionTypeWAG,
 		},
 		{name: "upper-case WAG typ is a WAG", typ: "OAUTH-WAG+JWT", wantAccept: true, wantForm: JWTBearerAssertionTypeWAG},
@@ -473,17 +474,17 @@ func TestClassifyAssertionType_Typ(t *testing.T) {
 			name: "mixed-case media-type WAG typ is a WAG", typ: "Application/OAuth-WAG+JWT",
 			wantAccept: true, wantForm: JWTBearerAssertionTypeWAG,
 		},
-		{name: "WAG typ with a suffix is refused", typ: oauthproto.JWTTypeWAG + "x", wantAccept: false},
-		{name: "WAG typ under another media-type prefix is refused", typ: "text/" + oauthproto.JWTTypeWAG, wantAccept: false},
+		{name: "WAG typ with a suffix is refused", typ: corejose.JWTTypeWAG + "x", wantAccept: false},
+		{name: "WAG typ under another media-type prefix is refused", typ: "text/" + corejose.JWTTypeWAG, wantAccept: false},
 		{name: "bare application/ prefix is refused", typ: "application/", wantAccept: false},
-		{name: "doubled application/ prefix is refused", typ: "application/application/" + oauthproto.JWTTypeWAG, wantAccept: false},
+		{name: "doubled application/ prefix is refused", typ: "application/application/" + corejose.JWTTypeWAG, wantAccept: false},
 		// IDJAGHandler claims the exact ID-JAG typ, so the plain handler never
 		// sees one. If it did, redeeming it here would skip the client
 		// authentication IDJAGHandler requires.
-		{name: "ID-JAG typ is refused", typ: oauthproto.JWTTypeIDJAG, wantAccept: false},
+		{name: "ID-JAG typ is refused", typ: corejose.JWTTypeIDJAG, wantAccept: false},
 		// Redemption compares the ID-JAG typ exactly: a spec-equivalent
 		// spelling is not routed to IDJAGHandler and must not be redeemed here.
-		{name: "media-type ID-JAG typ is refused", typ: "application/" + oauthproto.JWTTypeIDJAG, wantAccept: false},
+		{name: "media-type ID-JAG typ is refused", typ: "application/" + corejose.JWTTypeIDJAG, wantAccept: false},
 		{name: "upper-case ID-JAG typ is refused", typ: "OAUTH-ID-JAG+JWT", wantAccept: false},
 		// An access token from this server must not be accepted as a JWT-bearer assertion.
 		{name: "at+jwt typ is refused", typ: "at+jwt", wantAccept: false},

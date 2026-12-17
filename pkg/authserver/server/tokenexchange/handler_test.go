@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/spiffetest"
@@ -152,7 +153,7 @@ func TestTokenExchangeHandler_IDJAGActorToken(t *testing.T) {
 		typ     string
 		wantErr bool
 	}{
-		{name: "ID-JAG actor rejected", typ: oauthproto.JWTTypeIDJAG, wantErr: true},
+		{name: "ID-JAG actor rejected", typ: jose.JWTTypeIDJAG, wantErr: true},
 		{name: "ordinary actor accepted", typ: "JWT"},
 	}
 	for _, tt := range tests {

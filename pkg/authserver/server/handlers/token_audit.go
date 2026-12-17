@@ -14,6 +14,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
@@ -112,11 +113,11 @@ func (t *tokenAudit) clientID(request oauth2.AccessRequester) string {
 //
 // A request the exchange-grant and ID-JAG events own is not audited here
 // (#7375, #7187): a jwt-bearer grant the token endpoint routes to the ID-JAG
-// handler (server.AssertionType is oauthproto.JWTTypeIDJAG), a token exchange
-// asking for an ID-JAG, and a token exchange that issues or redeems an
-// exchange grant, which names the refresh-token type as its requested or
-// subject token type. Each form value is read as its first value, as the
-// handlers that serve these grants read it.
+// handler (server.AssertionType is corejose.JWTTypeIDJAG), and a token
+// exchange that names the refresh-token type as its requested or subject token
+// type (server.IsRefreshTokenExchange), which issues or redeems an exchange
+// grant or mints an ID-JAG from one. Each form value is read as its first
+// value, as the handlers that serve these grants read it.
 func tokenEventType(form url.Values, grantType string) string {
 	switch grantType {
 	case oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeDeviceCode,
@@ -130,7 +131,7 @@ func tokenEventType(form url.Values, grantType string) string {
 		// another spelling of the ID-JAG type or one signed with an algorithm
 		// the parser refuses, reaches the plain JWT-bearer handler, and its
 		// refusal is audited here.
-		if server.AssertionType(form.Get("assertion")) == oauthproto.JWTTypeIDJAG {
+		if server.AssertionType(form.Get("assertion")) == corejose.JWTTypeIDJAG {
 			return ""
 		}
 		return authaudit.EventTypeTokenIssue

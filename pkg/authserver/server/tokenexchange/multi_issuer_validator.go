@@ -584,27 +584,32 @@ func NewMultiIssuerTokenValidator(
 		if err := validateTrustedIssuer(ti, selfIssuer, issuers, allowedAudiences); err != nil {
 			return nil, err
 		}
-		if len(ti.AllowedActors) == 0 && ti.ActorMatcher == "" {
-			message := func() string {
-				if ti.AllowMayAct {
+		// RFC 8693 delegation startup warnings apply only when the issuer has a
+		// delegation policy (ExpectedAudience != ""); grant-only issuers
+		// (JWT-bearer / ID-JAG / WAG) legitimately leave ExpectedAudience empty.
+		if ti.ExpectedAudience != "" {
+			if len(ti.AllowedActors) == 0 && ti.ActorMatcher == "" {
+				message := func() string {
+					if ti.AllowMayAct {
+						return "Trusted issuer has no allowed actors or actor matcher configured; " +
+							"only may_act-bearing subject tokens from it will be accepted"
+					}
 					return "Trusted issuer has no allowed actors or actor matcher configured; " +
-						"only may_act-bearing subject tokens from it will be accepted"
-				}
-				return "Trusted issuer has no allowed actors or actor matcher configured; " +
-					"no subject tokens from it will be accepted"
-			}()
-			slog.Warn(message, "issuer", ti.IssuerURL)
+						"no subject tokens from it will be accepted"
+				}()
+				slog.Warn(message, "issuer", ti.IssuerURL)
+			}
+			if !looksLikeResourceIdentifier(ti.ExpectedAudience) {
+				slog.Warn("Trusted issuer's expected_audience does not look like a resource identifier "+
+					"(no URI scheme, e.g. \"https://\" or \"api://\"); it may actually be a client ID. "+
+					"rejectIDTokenClaims only catches an ID token that carries at_hash/c_hash, which OIDC "+
+					"does not require, so this issuer's audience check may not distinguish an ID token "+
+					"from an access token",
+					"issuer", ti.IssuerURL, "expected_audience", ti.ExpectedAudience,
+				)
+			}
 		}
 		warnSingleTenantClaimBindings(ti)
-		if !looksLikeResourceIdentifier(ti.ExpectedAudience) {
-			slog.Warn("Trusted issuer's expected_audience does not look like a resource identifier "+
-				"(no URI scheme, e.g. \"https://\" or \"api://\"); it may actually be a client ID. "+
-				"rejectIDTokenClaims only catches an ID token that carries at_hash/c_hash, which OIDC "+
-				"does not require, so this issuer's audience check may not distinguish an ID token "+
-				"from an access token",
-				"issuer", ti.IssuerURL, "expected_audience", ti.ExpectedAudience,
-			)
-		}
 
 		issuerConfig, err := newExternalIssuerConfig(ctx, ti)
 		if err != nil {

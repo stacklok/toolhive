@@ -21,6 +21,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive-core/env/mocks"
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -612,7 +613,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG, testTargetAudience, testTargetResource)
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG, testTargetAudience, testTargetResource)
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := createXAATargetServer(t, idJAG)
 				return idpServer, targetServer
@@ -673,7 +674,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG, testTargetAudience, testTargetResource)
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG, testTargetAudience, testTargetResource)
 				idpServer := createXAAIdPServer(t, "valid-id-token", idJAG)
 				targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.WriteHeader(http.StatusUnauthorized)
@@ -847,7 +848,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				correctTypJWT := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG, testTargetAudience, testTargetResource)
+				correctTypJWT := buildIDJAGJWT(t, jose.JWTTypeIDJAG, testTargetAudience, testTargetResource)
 				idpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.Header().Set("Content-Type", "application/json")
 					err := json.NewEncoder(w).Encode(map[string]any{
@@ -885,7 +886,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG, nil, testTargetResource)
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG, nil, testTargetResource)
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := mustNotBeCalledTargetServer(t)
 				return idpServer, targetServer
@@ -902,7 +903,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG, "https://wrong.example.com", testTargetResource)
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG, "https://wrong.example.com", testTargetResource)
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := mustNotBeCalledTargetServer(t)
 				return idpServer, targetServer
@@ -919,7 +920,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG,
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG,
 					[]string{"https://wrong.example.com", "https://other.example.com"}, testTargetResource)
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := mustNotBeCalledTargetServer(t)
@@ -937,7 +938,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG,
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG,
 					[]string{testTargetAudience, "https://extra.example.com"}, testTargetResource)
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := mustNotBeCalledTargetServer(t)
@@ -955,7 +956,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG,
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG,
 					[]string{testTargetAudience}, testTargetResource)
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := createXAATargetServer(t, idJAG)
@@ -978,7 +979,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG, testTargetAudience, "https://wrong.example.com")
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG, testTargetAudience, "https://wrong.example.com")
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := mustNotBeCalledTargetServer(t)
 				return idpServer, targetServer
@@ -996,7 +997,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
 				// resource omitted (empty string) while config requests one.
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG, testTargetAudience, "")
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG, testTargetAudience, "")
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := mustNotBeCalledTargetServer(t)
 				return idpServer, targetServer
@@ -1013,7 +1014,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG,
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG,
 					testTargetAudience, []string{testTargetResource})
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := createXAATargetServer(t, idJAG)
@@ -1034,7 +1035,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG,
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG,
 					testTargetAudience, []interface{}{float64(123), testTargetResource})
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := createXAATargetServer(t, idJAG)
@@ -1055,7 +1056,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG,
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG,
 					testTargetAudience, []interface{}{float64(123)})
 				idpServer := createXAAIdPServer(t, "user-id-token-jwt", idJAG)
 				targetServer := mustNotBeCalledTargetServer(t)
@@ -1075,7 +1076,7 @@ func TestXAAStrategy_Authenticate(t *testing.T) {
 			},
 			setupServers: func(t *testing.T) (*httptest.Server, *httptest.Server) {
 				t.Helper()
-				idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG, testTargetAudience, nil)
+				idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG, testTargetAudience, nil)
 				// TargetResource is unset, so the exchange request carries no
 				// resource parameter; use an IdP mock that does not assert it.
 				idpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1243,7 +1244,7 @@ func TestXAAStrategy_AuthenticateAdmissionRoutes(t *testing.T) {
 				return
 			}
 
-			idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG, testTargetAudience, testTargetResource)
+			idJAG := buildIDJAGJWT(t, jose.JWTTypeIDJAG, testTargetAudience, testTargetResource)
 			wantSubjectType := tt.subjectType
 			if wantSubjectType == "" {
 				wantSubjectType = oauthproto.TokenTypeIDToken

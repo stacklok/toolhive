@@ -305,8 +305,8 @@ type ConfigOptions struct {
 	// When set, a non-nil identity.UpstreamTokens map must contain a non-empty
 	// token for this provider; otherwise authorization fails closed. The sole
 	// exception is a nil map with identity.SessionlessGrant set by AdmissionPolicy.Identity
-	// for a token verified for the configured embedded authorization server; then
-	// request-token claims are used.
+	// for a token signed by the embedded authorization server's in-process key and
+	// minted for the configured audience; then request-token claims are used.
 	//
 	// Any claim that access token omits falls back to the SAME provider's id_token,
 	// apart from those named in idTokenClaimsNeverSupplemented (token-describing
@@ -724,11 +724,12 @@ func (a *Authorizer) evaluate(
 // meaning two different identities.)
 //
 // The sole exception is a session-less grant proven by
-// Identity.SessionlessGrant. AdmissionPolicy.Identity sets that internal runtime fact
-// only for a token verified for the configured embedded authorization-server
-// issuer. Any non-nil map without a non-empty token for the configured provider,
-// including an empty map or a map for another provider, remains an error so request
-// claims never substitute for a missing provider's credentials.
+// Identity.SessionlessGrant. AdmissionPolicy.Identity sets that internal
+// runtime fact only for a token signed with the embedded authorization server's
+// in-process key for the configured issuer and audience. Any non-nil map
+// without a non-empty token for the configured provider, including an empty
+// map or a map for another provider, remains an error so request claims never
+// substitute for a missing provider's credentials.
 //
 // The ToolHive-issued token the client presented is otherwise deliberately NOT a
 // claim source here, even though it mirrors a name/email — in a multi-upstream chain

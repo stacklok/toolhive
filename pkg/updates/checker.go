@@ -20,7 +20,6 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/desktop"
 	"github.com/stacklok/toolhive/pkg/fileutils"
-	"github.com/stacklok/toolhive/pkg/lockfile"
 	"github.com/stacklok/toolhive/pkg/versions"
 )
 
@@ -189,20 +188,15 @@ func (d *defaultUpdateChecker) CheckLatestVersion() error {
 		return fmt.Errorf("failed to marshal updated data: %w", err)
 	}
 
-	// Acquire lock just before writing to minimize lock time
-	lockPath := d.updateFilePath + ".lock"
-	lockFile := lockfile.NewTrackedLock(lockPath)
-	if err := lockFile.Lock(); err != nil {
-		return fmt.Errorf("failed to acquire lock on update file: %w", err)
-	}
-	defer lockfile.ReleaseTrackedLock(lockPath, lockFile)
-
-	// Write atomically, so a reader without the lock never sees a torn file.
-	if err := fileutils.AtomicWriteFile(d.updateFilePath, updatedData, 0600); err != nil {
-		return fmt.Errorf("failed to write updated file: %w", err)
-	}
-
-	return nil
+	// Take the lock just before writing to minimize lock time. WithFileLock also
+	// serializes the callers in this process and bounds the wait for the lock.
+	return fileutils.WithFileLock(d.updateFilePath, func() error {
+		// Write atomically, so a reader without the lock never sees a torn file.
+		if err := fileutils.AtomicWriteFile(d.updateFilePath, updatedData, 0600); err != nil {
+			return fmt.Errorf("failed to write updated file: %w", err)
+		}
+		return nil
+	})
 }
 
 // newUpdateChecker creates an update checker for the update file at path.
@@ -289,13 +283,20 @@ func processInstanceID(path, fromFile string) string {
 // keeping the rest of the file. If another process saved an ID first, that ID
 // is kept and returned instead.
 func saveInstanceID(path, id string) (string, error) {
-	lockPath := path + ".lock"
-	lockFile := lockfile.NewTrackedLock(lockPath)
-	if err := lockFile.Lock(); err != nil {
-		return "", fmt.Errorf("failed to acquire lock on update file: %w", err)
+	var saved string
+	err := fileutils.WithFileLock(path, func() (err error) {
+		saved, err = saveInstanceIDLocked(path, id)
+		return err
+	})
+	if err != nil {
+		return "", err
 	}
-	defer lockfile.ReleaseTrackedLock(lockPath, lockFile)
+	return saved, nil
+}
 
+// saveInstanceIDLocked does the work of saveInstanceID. The caller holds the
+// file lock for path.
+func saveInstanceIDLocked(path, id string) (string, error) {
 	var contents updateFile
 	// #nosec G304: File path is not configurable at this time.
 	rawContents, err := os.ReadFile(path)

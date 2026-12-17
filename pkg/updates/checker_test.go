@@ -620,6 +620,20 @@ func TestNewUpdateChecker_UnwritableFileReusesInstanceID(t *testing.T) {
 	assert.Equal(t, []string{first.instanceID}, client.sentIDs)
 }
 
+func TestNewUpdateChecker_EmptyFileGetsInstanceID(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "updates.json")
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	client := &fileCheckingVersionClient{path: path}
+
+	checker, err := newUpdateChecker(path, client, WithoutNotice())
+	require.NoError(t, err, "an empty update file is not corrupted")
+	require.NotEmpty(t, checker.instanceID)
+	assert.Empty(t, checker.previousAPIResponse)
+	assert.Equal(t, checker.instanceID, readInstanceID(path), "the new ID must be saved to the empty file")
+}
+
 func TestNewUpdateChecker_KeepsInstanceIDFromFile(t *testing.T) {
 	t.Parallel()
 

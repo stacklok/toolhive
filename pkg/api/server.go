@@ -618,15 +618,18 @@ func updateCheckMiddleware(scheduler *updateCheckScheduler) func(next http.Handl
 }
 
 // updateCheckScheduler starts at most one update check per component per
-// updates.CheckInterval, counted from the last attempt. The update file
-// throttles checks too, but it cannot when the file cannot be written, and a
-// failed check writes nothing, so without this every API request could send a
-// check.
+// updates.CheckInterval, counted from when the last check finished, and never
+// starts one while another for the same component is still running. Counting
+// from the end keeps the interval in step with the update file, which records
+// its time after the check returns. The update file throttles checks too, but
+// it cannot when the file cannot be written, and a failed check writes
+// nothing, so without this every API request could send a check.
 type updateCheckScheduler struct {
 	mu sync.Mutex
-	// lastAttempt is keyed by component, which getComponentAndVersionFromRequest
-	// limits to "API" and "UI".
+	// lastAttempt and inFlight are keyed by component, which
+	// getComponentAndVersionFromRequest limits to "API" and "UI".
 	lastAttempt map[string]time.Time
+	inFlight    map[string]bool
 	now         func() time.Time
 	skip        func() bool
 	check       func(component, version string, uiReleaseBuild bool)
@@ -642,6 +645,7 @@ func newUpdateCheckScheduler(
 ) *updateCheckScheduler {
 	return &updateCheckScheduler{
 		lastAttempt: make(map[string]time.Time),
+		inFlight:    make(map[string]bool),
 		now:         now,
 		skip:        skip,
 		check:       check,
@@ -649,8 +653,8 @@ func newUpdateCheckScheduler(
 }
 
 // maybeCheck starts an update check in the background for the request's
-// component, unless update checks are disabled or one was started within the
-// last updates.CheckInterval.
+// component, unless update checks are disabled, one is already running, or
+// one finished within the last updates.CheckInterval.
 func (s *updateCheckScheduler) maybeCheck(r *http.Request) {
 	if s.skip() {
 		return
@@ -659,20 +663,34 @@ func (s *updateCheckScheduler) maybeCheck(r *http.Request) {
 	if !s.claim(component) {
 		return
 	}
-	go s.check(component, version, uiReleaseBuild)
+	go func() {
+		defer s.finish(component)
+		s.check(component, version, uiReleaseBuild)
+	}()
 }
 
-// claim reports whether a check for component is due and, if so, records the
-// attempt, so concurrent requests start one check between them.
+// claim reports whether a check for component is due and, if so, marks it as
+// running, so concurrent requests start one check between them.
 func (s *updateCheckScheduler) claim(component string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
-	if last, ok := s.lastAttempt[component]; ok && now.Sub(last) < updates.CheckInterval {
+	if s.inFlight[component] {
 		return false
 	}
-	s.lastAttempt[component] = now
+	if last, ok := s.lastAttempt[component]; ok && s.now().Sub(last) < updates.CheckInterval {
+		return false
+	}
+	s.inFlight[component] = true
 	return true
+}
+
+// finish marks the check for component as done and starts the interval from
+// now, whether the check succeeded or failed.
+func (s *updateCheckScheduler) finish(component string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.inFlight, component)
+	s.lastAttempt[component] = s.now()
 }
 
 // runUpdateCheck sends an update check for component, which the update file

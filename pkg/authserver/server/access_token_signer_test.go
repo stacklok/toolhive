@@ -24,7 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive-core/jose"
 )
 
 func decodeJOSEHeader(t *testing.T, token string) map[string]any {
@@ -63,8 +63,8 @@ func TestATJWTAccessTokenStrategy_Headers(t *testing.T) {
 		},
 		{
 			name:    "non-access JWT keeps its typ",
-			header:  &jwt.Headers{Extra: map[string]any{"typ": oauthproto.JWTTypeIDJAG}},
-			wantTyp: oauthproto.JWTTypeIDJAG,
+			header:  &jwt.Headers{Extra: map[string]any{"typ": jose.JWTTypeIDJAG}},
+			wantTyp: jose.JWTTypeIDJAG,
 		},
 		{
 			name:    "nil header",
@@ -145,7 +145,7 @@ func TestSigner_SignIDJAG(t *testing.T) {
 
 	t.Run("typ is oauth-id-jag+jwt", func(t *testing.T) {
 		t.Parallel()
-		assert.Equal(t, oauthproto.JWTTypeIDJAG, header["typ"])
+		assert.Equal(t, jose.JWTTypeIDJAG, header["typ"])
 	})
 
 	t.Run("kid is a key in the served JWKS and the signature verifies", func(t *testing.T) {

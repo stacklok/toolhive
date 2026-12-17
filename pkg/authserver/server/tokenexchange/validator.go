@@ -16,6 +16,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -308,7 +309,7 @@ func rejectAuthorizationGrantType(token *jwt.JSONWebToken) error {
 		return errors.New("token must contain exactly one JOSE signature")
 	}
 	typ, _ := token.Headers[0].ExtraHeaders[jose.HeaderType].(string)
-	if oauthproto.IsAuthorizationGrantJWT(typ) {
+	if corejose.IsAuthorizationGrant(typ) {
 		return errors.New("token is an authorization grant (ID-JAG or WAG), which is not accepted in place of an access token")
 	}
 	return nil

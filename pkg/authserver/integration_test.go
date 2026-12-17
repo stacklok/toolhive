@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
@@ -660,7 +661,7 @@ func setupJWTBearerGrantTestServer(t *testing.T, opts ...testServerOption) (*tes
 	require.NoError(t, err)
 	idjagSigner, err := jose.NewSigner(
 		jose.SigningKey{Algorithm: jose.RS256, Key: externalKey},
-		(&jose.SignerOptions{}).WithHeader("kid", "external-key").WithType(oauthproto.JWTTypeIDJAG),
+		(&jose.SignerOptions{}).WithHeader("kid", "external-key").WithType(corejose.JWTTypeIDJAG),
 	)
 	require.NoError(t, err)
 

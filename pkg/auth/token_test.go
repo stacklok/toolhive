@@ -540,7 +540,7 @@ func TestTokenValidator_AuthorizationGrantTypeWithoutAudience(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "ID-JAG typ", typ: "Application/OAuth-ID-JAG+JWT", wantErr: true},
-		{name: "WAG typ", typ: "Application/OAuth-WAG+JWT", wantErr: true},
+		{name: "WAG typ", typ: "OAUTH-WAG+JWT", wantErr: true},
 		{name: "absent typ", omitTyp: true},
 	}
 	for _, lookup := range lookups {

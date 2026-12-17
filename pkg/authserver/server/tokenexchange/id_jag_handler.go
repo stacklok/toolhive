@@ -16,6 +16,7 @@ import (
 	"authelia.com/provider/oauth2"
 	"authelia.com/provider/oauth2/x/errorsx"
 
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/actor"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
@@ -37,7 +38,7 @@ const idJAGReplayPurpose = "id-jag"
 // half of Cross App Access; the requesting half is
 // pkg/vmcp/auth/strategies/xaa.go). It claims exactly the assertions
 // JWTBearerHandler declines: those whose JOSE typ header is
-// "oauth-id-jag+jwt" (oauthproto.JWTTypeIDJAG).
+// "oauth-id-jag+jwt" (jose.JWTTypeIDJAG).
 //
 // "Bound" is the trust-model difference from the plain handler. An ID-JAG
 // names the OAuth client that may redeem it — the IdP mints the draft
@@ -200,7 +201,7 @@ func newIDJAGIssuanceHandler(
 // jwt-bearer request at most one of the two handlers is responsible.
 func (*IDJAGHandler) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeJWTBearer) &&
-		assertionType(requester.GetRequestForm().Get("assertion")) == oauthproto.JWTTypeIDJAG
+		assertionType(requester.GetRequestForm().Get("assertion")) == jose.JWTTypeIDJAG
 }
 
 // CanSkipClientAuth permits skipping client authentication only for a request

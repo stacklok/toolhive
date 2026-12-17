@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
@@ -108,7 +109,7 @@ func newIDJAGRequest(t *testing.T, tj *testJWKS, clientID string) *oauth2.Access
 	req := oauth2.NewAccessRequest(&session.Session{})
 	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 	req.Form = url.Values{
-		"assertion": {signAssertionWithType(t, tj, oauthproto.JWTTypeIDJAG)},
+		"assertion": {signAssertionWithType(t, tj, corejose.JWTTypeIDJAG)},
 		"resource":  {idJAGTestResource},
 	}
 	if clientID != "" {
@@ -132,7 +133,7 @@ func TestIDJAGHandler_MatchingAndClientAuth(t *testing.T) {
 		{
 			name:        "ID-JAG assertion matches",
 			grantTypes:  oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
-			assertion:   signAssertionWithType(t, tj, oauthproto.JWTTypeIDJAG),
+			assertion:   signAssertionWithType(t, tj, corejose.JWTTypeIDJAG),
 			wantHandles: true,
 		},
 		{
@@ -148,12 +149,12 @@ func TestIDJAGHandler_MatchingAndClientAuth(t *testing.T) {
 		{
 			name:       "media-type ID-JAG typ is left for the unbound handler",
 			grantTypes: oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
-			assertion:  signAssertionWithType(t, tj, "application/"+oauthproto.JWTTypeIDJAG),
+			assertion:  signAssertionWithType(t, tj, "application/"+corejose.JWTTypeIDJAG),
 		},
 		{
 			name:       "other grant does not match",
 			grantTypes: oauth2.Arguments{"client_credentials"},
-			assertion:  signAssertionWithType(t, tj, oauthproto.JWTTypeIDJAG),
+			assertion:  signAssertionWithType(t, tj, corejose.JWTTypeIDJAG),
 		},
 	}
 	for _, tt := range tests {
@@ -968,7 +969,7 @@ func TestIDJAGHandler_RealValidatorAudience(t *testing.T) {
 			h := newTestIDJAGHandler(t, deps)
 
 			signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: externalJWKS.jwk},
-				(&jose.SignerOptions{}).WithHeader(jose.HeaderType, oauthproto.JWTTypeIDJAG))
+				(&jose.SignerOptions{}).WithHeader(jose.HeaderType, corejose.JWTTypeIDJAG))
 			require.NoError(t, err)
 			claims := jwtBearerExternalClaims()
 			claims.Audience = tt.audience

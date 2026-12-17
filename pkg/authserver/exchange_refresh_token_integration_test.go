@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
@@ -610,7 +611,7 @@ func runExchangeRefreshTokenRefusals(t *testing.T, env *xrtEnv) {
 			requireError(t, env.requestRefreshToken(t, env.broker, "garbage", nil), "invalid_request", "subject_token_invalid")
 		})
 
-		for name, typ := range map[string]string{"JWT-bearer-issued token": "JWT", "ID-JAG-issued token": oauthproto.JWTTypeIDJAG} {
+		for name, typ := range map[string]string{"JWT-bearer-issued token": "JWT", "ID-JAG-issued token": corejose.JWTTypeIDJAG} {
 			t.Run(name, func(t *testing.T) {
 				assertion := signAssertionOfType(t, env.idpKey, typ, env.issuer, cfgNoCodeID, "jti-"+strings.ReplaceAll(typ, "+", "-")+"-"+t.Name())
 				issued := postToken(t, env.srv.URL, env.noCode, url.Values{

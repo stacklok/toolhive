@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive-core/jose"
 )
 
 const clientAuthRequiredDescription = "client_authentication_required: The ID-JAG grant requires client authentication."
@@ -93,7 +93,7 @@ func TestIDJAGHandler_CanSkipClientAuth(t *testing.T) {
 	t.Parallel()
 
 	tj := newTestJWKS(t)
-	idJAG := signAssertionWithType(t, tj, oauthproto.JWTTypeIDJAG)
+	idJAG := signAssertionWithType(t, tj, jose.JWTTypeIDJAG)
 	plain := signAssertionWithType(t, tj, nil)
 	idJAGHandler := newIDJAGTestHandler(t, &testJWTBearerAssertionValidator{}, &recordingAssertionConsumer{})
 	plainHandler := newTestJWTBearerHandler(t, testIssuanceDeps(&testJWTBearerAssertionValidator{}, nil))

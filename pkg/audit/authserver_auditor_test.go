@@ -68,11 +68,11 @@ func tokenRefused(a *AuthServerAuditor, r *http.Request, eventType string, actor
 	})
 }
 
-// tokenFailed records the error the token endpoint writes.
-func tokenFailed(a *AuthServerAuditor, r *http.Request, eventType string, actor coreaudit.Actor, reason string) {
+// tokenFailed records the server_error the token endpoint writes.
+func tokenFailed(a *AuthServerAuditor, r *http.Request, eventType string, actor coreaudit.Actor) {
 	a.Record(r.Context(), r, authaudit.Event{
 		Type: eventType, Outcome: OutcomeError, Actor: actor,
-		Target: coreaudit.Target{Type: authaudit.TargetTypeTokenEndpoint}, Reason: reason,
+		Target: coreaudit.Target{Type: authaudit.TargetTypeTokenEndpoint}, Reason: "server_error",
 	})
 }
 
@@ -154,7 +154,7 @@ func TestAuthServerAuditor_NilWritesNothing(t *testing.T) {
 	assert.NotPanics(t, func() {
 		tokenIssued(auditor, req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "jti", nil)
 		tokenRefused(auditor, req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor(), "invalid_grant")
-		tokenFailed(auditor, req, EventTypeAuthServerTokenIssue, authServerTestUserActor(), "server_error")
+		tokenFailed(auditor, req, EventTypeAuthServerTokenIssue, authServerTestUserActor())
 		auditor.Record(req.Context(), nil, authaudit.Event{Type: EventTypeAuthServerUserCreate})
 	})
 	assert.NoError(t, auditor.Close())
@@ -209,7 +209,7 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 		{
 			name: "failed for a user",
 			log: func(a *AuthServerAuditor, r *http.Request) {
-				tokenFailed(a, r, EventTypeAuthServerTokenRefresh, authServerTestUserActor(), "server_error")
+				tokenFailed(a, r, EventTypeAuthServerTokenRefresh, authServerTestUserActor())
 			},
 			wantOutcome: OutcomeError,
 			wantReason:  "server_error",
@@ -228,7 +228,7 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 			name: "failed anonymously",
 			log: func(a *AuthServerAuditor, r *http.Request) {
 				tokenFailed(a, r, EventTypeAuthServerTokenRefresh,
-					coreaudit.NewAnonymousActor(coreaudit.WithActorClientID("claimed")), "server_error")
+					coreaudit.NewAnonymousActor(coreaudit.WithActorClientID("claimed")))
 			},
 			wantOutcome: OutcomeError,
 			wantReason:  "server_error",
@@ -362,7 +362,7 @@ func TestAuthServerAuditor_Filtering(t *testing.T) {
 				req := authServerTestRequest()
 				tokenIssued(auditor, req, eventType, authServerTestUserActor(), "jti", nil)
 				tokenRefused(auditor, req, eventType, coreaudit.NewAnonymousActor(), "invalid_grant")
-				tokenFailed(auditor, req, eventType, authServerTestUserActor(), "server_error")
+				tokenFailed(auditor, req, eventType, authServerTestUserActor())
 			}
 
 			var got []string
@@ -561,7 +561,7 @@ func TestAuthServerAuditor_AnonymousEventsAreBounded(t *testing.T) {
 	const flood = 3 * coreaudit.AnonymousRefusalBudget
 	for range flood {
 		tokenRefused(auditor, req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor(), "invalid_client")
-		tokenFailed(auditor, req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor(), "server_error")
+		tokenFailed(auditor, req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor())
 	}
 	// The budget counts lines, the overflow summary the limiter writes when
 	// the window closes included.

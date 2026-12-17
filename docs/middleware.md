@@ -416,7 +416,7 @@ The client is taken from `clientInfo.name`: from `_meta` on each request for sta
 
 Server names, image references, URLs, hostnames, namespaces, tool, prompt and resource names, raw client names and error messages are never sent. A server from a custom registry is reported as `catalog_server: custom` even if its entry has a name. The one exception is a local registry file entry that reuses the name of a built-in entry: it cannot be told apart from the built-in entry, so it is reported as `registry_source: builtin` with that name, which is already public. `catalog_server` is only reported by servers that `thv` runs; Kubernetes workloads and vMCP never send it.
 
-**vMCP and the operator**: vMCP reports with the `vmcp` component and the same opt-outs. As in `thv`, its version check has its own opt-out (`TOOLHIVE_SKIP_UPDATE_CHECK=true`, or CI), so turning usage metrics off does not stop it. vMCP only reads the thv config file for the opt-out: it never creates or rewrites it, a missing file means no opt-out, and a file it cannot read or parse means it sends no usage reports. The operator passes its instance ID to the workloads it deploys (`TOOLHIVE_ANONYMOUS_ID`), so reports from one installation share an anonymous ID. The ID is read from the operator's telemetry ConfigMap at startup and does not change workload pod templates on later restarts. Errors that may be transient are retried for about 15 seconds; if they persist, the operator exits and its pod restarts, so that no replica runs without the ID and later rolls every workload when it becomes the leader. An error a retry cannot fix (forbidden, unauthorized, invalid) is not retried: the operator starts without the ID, which rolls out every workload that carries it. The ID stored in the ConfigMap is never replaced; if the ConfigMap is deleted, the leader stores the same ID again. Opting the operator out opts the workloads it deploys out as well. Instead of the ID it passes the same setting: `TOOLHIVE_SKIP_UPDATE_CHECK=true` stops their update checks and usage reports, and `TOOLHIVE_USAGE_METRICS_ENABLED=false` stops their usage reports only. Turning either on or off rolls out those workloads once. A value set on the workload itself wins.
+**vMCP and the operator**: vMCP reports with the `vmcp` component and the same opt-outs. As in `thv`, its version check has its own opt-out (`TOOLHIVE_SKIP_UPDATE_CHECK=true`, or CI), so turning usage metrics off does not stop it. vMCP only reads the thv config file for the opt-out: it never creates or rewrites it, a missing file means no opt-out, and a file it cannot read or parse means it sends no usage reports. The operator passes its instance ID to the workloads it deploys (`TOOLHIVE_ANONYMOUS_ID`), so reports from one installation share an anonymous ID. The ID is read from the operator's telemetry ConfigMap at startup and does not change workload pod templates on later restarts. Errors that may be transient are retried for about 15 seconds; if they persist, the operator exits and its pod restarts, so that no replica runs without the ID and later rolls every workload when it becomes the leader. An error a retry cannot fix (forbidden, unauthorized, invalid) is not retried: the operator starts without the ID, which rolls out every workload that carries it. The ID stored in the ConfigMap is never replaced; if the ConfigMap is deleted, the leader stores the same ID again. Opting the operator out, including by [CI detection](#ci-detection) of the operator's own environment or of a kind cluster, opts the workloads it deploys out as well. Instead of the ID it passes the same setting: `TOOLHIVE_SKIP_UPDATE_CHECK=true` stops their update checks and usage reports, and `TOOLHIVE_USAGE_METRICS_ENABLED=false` stops their usage reports only. Turning either on or off rolls out those workloads once. A value set on the workload itself wins.
 
 **Skill and plugin inventory (`thv serve`)**: the API server, which handles every skill and plugin install, reports what is installed. It is not middleware and counts no requests: about a minute after startup and then once an hour, it sends a snapshot to its own endpoint (`/api/v1/inventory` on the update service, with the same anonymous and instance ID headers). The User-Agent component is `UI` once a request with `X-Client-Type: toolhive-studio` has passed the browser guards, authentication and any middleware an embedder adds with `ServerBuilder.WithMiddleware`, which tells ToolHive Studio users apart from people who run `thv serve` themselves, and `serve` otherwise; it matches the `UI` component the update check already reports for Studio requests. A caller that sends the header can only change that label. Inventory reports never go to the tool count endpoint, so they cannot change proxy, user or tool call figures. A snapshot is the full state, so the latest report of a day is that day's inventory, and a missed or repeated report loses or double-counts nothing. Only installs in the installed state count, across all scopes and projects. Skill and plugin names, references, versions, project paths and file paths are never sent. ToolHive cannot see when an AI client loads a skill, so the inventory measures adoption, not invocations. It follows the same opt-outs as the other reports and reads the config file before every report, so `thv config usage-metrics disable` stops it without restarting the server. If the config cannot be read cleanly (locked by a write in progress, empty, or unparsable), that report is skipped. As in vMCP, it only reads the file and never creates or rewrites it: a missing file sets no opt-out, and a file it cannot read or parse means no report. Embedders of `pkg/api` opt in with `ServerBuilder.WithUsageInventory(true)`.
 
@@ -432,7 +432,7 @@ Server names, image references, URLs, hostnames, namespaces, tool, prompt and re
 - Can be disabled via config: `thv config usage-metrics disable`
 - Can be disabled via environment variable: `TOOLHIVE_USAGE_METRICS_ENABLED=false`
 - Disabled, together with update checks, by `TOOLHIVE_SKIP_UPDATE_CHECK=true`
-- Automatically disabled in CI environments
+- Automatically disabled, together with update checks, in CI environments and kind clusters (see [CI detection](#ci-detection))
 
 **Dependencies**:
 - Requires parsed MCP data from MCP Parsing middleware
@@ -455,6 +455,51 @@ export TOOLHIVE_SKIP_UPDATE_CHECK=true
 To re-enable:
 ```bash
 thv config usage-metrics enable
+```
+
+#### CI detection
+
+Update checks and usage metrics are skipped in CI, so that short-lived CI runs are not counted as users or installations. `thv`, the operator, the proxy runner and vMCP all treat the process as running in CI when any of these environment variables is set to a non-empty value:
+
+| Variable | Set by |
+|----------|--------|
+| `CI`, `CONTINUOUS_INTEGRATION` | Most CI systems |
+| `GITHUB_ACTIONS` | GitHub Actions |
+| `GITLAB_CI` | GitLab CI/CD |
+| `CIRCLECI` | CircleCI |
+| `TRAVIS` | Travis CI |
+| `BUILDKITE` | Buildkite |
+| `DRONE` | Drone |
+| `TF_BUILD` | Azure Pipelines |
+| `JENKINS_URL` | Jenkins |
+| `CODEBUILD_BUILD_ID` | AWS CodeBuild |
+| `BITBUCKET_BUILD_NUMBER` | Bitbucket Pipelines |
+| `TEAMCITY_VERSION` | TeamCity |
+
+Pods in a Kubernetes cluster that a CI job starts, such as a kind cluster, do not inherit the job's environment, so these variables do not reach the operator or its workloads. The operator therefore also treats a kind cluster as CI. Its Helm chart sets `TOOLHIVE_NODE_NAME` to the name of the node the operator pod runs on, and a node named the way kind names its nodes (`<cluster>-control-plane` or `<cluster>-worker`, optionally followed by `2`, `3`, ...) counts as CI. The check reads only the node name, so it needs no extra RBAC and works with namespace-scoped installations. A node in another cluster that happens to be named the same way is also treated as CI. That turns reporting off, and if only some of a cluster's nodes are named that way, the answer changes with the node the operator pod runs on, which rolls out the workloads it deploys each time. To fix the answer for every node, set `TOOLHIVE_SKIP_UPDATE_CHECK` on the operator (`operator.env` in the Helm chart): `false` turns kind detection off (CI variables still count) and `true` opts out everywhere. A vMCP or proxy runner deployed by the operator is opted out by the operator, as described below; one deployed some other way does the same check when `TOOLHIVE_NODE_NAME` is set on it from the downward API (`spec.nodeName`).
+
+Anything that sets `TOOLHIVE_SKIP_UPDATE_CHECK=true` has the same effect, and is the way to opt out where none of the above applies.
+
+**Releases before v0.66.0**: the operator does not pass its opt-out to the workloads it deploys, and has no kind detection. To keep a test cluster from reporting, set `TOOLHIVE_SKIP_UPDATE_CHECK=true` on the operator (`operator.env` in the Helm chart) and on each workload:
+
+```yaml
+# MCPServer and MCPRemoteProxy: the proxy runner container
+spec:
+  resourceOverrides:
+    proxyDeployment:
+      env:
+        - name: TOOLHIVE_SKIP_UPDATE_CHECK
+          value: "true"
+---
+# VirtualMCPServer: the vmcp container
+spec:
+  podTemplateSpec:
+    spec:
+      containers:
+        - name: vmcp
+          env:
+            - name: TOOLHIVE_SKIP_UPDATE_CHECK
+              value: "true"
 ```
 
 **Note**: This middleware collects anonymous usage metrics for ToolHive development. Failures do not break request processing.

@@ -98,7 +98,8 @@ operator:
   # anonymous usage metrics, or `TOOLHIVE_USAGE_METRICS_ENABLED` to `"false"`
   # to disable usage metrics only. The operator passes either setting to every
   # MCPServer, MCPRemoteProxy and VirtualMCPServer it deploys; changing it rolls
-  # out those workloads once.
+  # out those workloads once. Both are also turned off, for the operator and its
+  # workloads, when the operator runs in a kind cluster or sees a CI variable.
   env: []
 
   # -- Ports declared on the operator container. The default `metrics` and

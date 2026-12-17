@@ -47,7 +47,7 @@ notarize:
     # A flag rather than `isEnvSet "APPLE_CERTIFICATE"`, because an absent GitHub
     # secret still sets the variable, to the empty string. Unset means ad-hoc
     # binaries, not a failed release.
-    - enabled: '{{ .Env.MACOS_SIGN_ENABLED }}'
+    - enabled: '{{ envOrDefault "MACOS_SIGN_ENABLED" "false" }}'
       ids:
         - toolhive
       sign:

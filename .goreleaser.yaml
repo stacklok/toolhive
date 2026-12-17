@@ -32,12 +32,16 @@ builds:
 #
 # Notarization is opt-in on the App Store Connect API key secrets: GoReleaser
 # signs and skips notarizing when any of the three `notarize` values is empty,
-# so a repo without them keeps shipping sign-only binaries. With them, the
-# release waits for Apple's verdict so a rejected binary fails the release
-# rather than shipping one Gatekeeper refuses. A verdict that has not arrived by
-# `timeout` is logged and the release continues; Apple finishes notarizing on
-# its side. A bare Mach-O cannot have a ticket stapled, so Gatekeeper fetches
-# it online on first launch.
+# so a repo without them keeps shipping sign-only binaries. envOrDefault on the
+# optional values keeps sign-only working outside Actions, where unset secrets
+# are not exported as empty variables. With the API key, the release waits for
+# Apple's verdict. A rejected or invalid binary fails the release, and so does
+# a verdict that has not arrived within `timeout`: quill returns an error on
+# timeout, which GoReleaser treats as fatal. Apple keeps working on the
+# submission, so re-running the release is safe. The two darwin binaries
+# (amd64 and arm64) are notarized one at a time, so the worst case is 2 x 15m.
+# A bare Mach-O cannot have a ticket stapled, so Gatekeeper fetches it online
+# on first launch.
 notarize:
   macos:
     # A flag rather than `isEnvSet "APPLE_CERTIFICATE"`, because an absent GitHub
@@ -48,12 +52,12 @@ notarize:
         - toolhive
       sign:
         certificate: "{{ .Env.APPLE_CERTIFICATE }}"
-        password: "{{ .Env.APPLE_CERTIFICATE_PASSWORD }}"
+        password: '{{ envOrDefault "APPLE_CERTIFICATE_PASSWORD" "" }}'
       notarize:
-        issuer_id: "{{ .Env.APPLE_ISSUER_ID }}"
-        key_id: "{{ .Env.APPLE_KEY_ID }}"
+        issuer_id: '{{ envOrDefault "APPLE_ISSUER_ID" "" }}'
+        key_id: '{{ envOrDefault "APPLE_KEY_ID" "" }}'
         # Base64 of the .p8 file, the same format toolhive-studio stores.
-        key: "{{ .Env.APPLE_API_KEY }}"
+        key: '{{ envOrDefault "APPLE_API_KEY" "" }}'
         wait: true
         timeout: 15m
 # This section defines the release format.

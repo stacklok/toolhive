@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
@@ -244,7 +245,7 @@ func TestEmbeddedAuthServer_SPIFFEClientCannotRedeemIDJAG(t *testing.T) {
 	signIDJAG := func(t *testing.T, clientID, jti string) string {
 		t.Helper()
 		signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: idpKey},
-			(&jose.SignerOptions{}).WithType(jose.ContentType(oauthproto.JWTTypeIDJAG)).WithHeader("kid", "idp-key"))
+			(&jose.SignerOptions{}).WithType(jose.ContentType(corejose.JWTTypeIDJAG)).WithHeader("kid", "idp-key"))
 		require.NoError(t, err)
 		now := time.Now()
 		assertion, err := jwt.Signed(signer).Claims(jwt.Claims{
@@ -391,7 +392,7 @@ func TestEmbeddedAuthServer_SPIFFEClientCredentialsOnlyDoesNotEnableTokenExchang
 				}
 			},
 			wantCode:  http.StatusBadRequest,
-			wantError: "invalid_request",
+			wantError: "unsupported_grant_type",
 		},
 	}
 	for _, tt := range tests {

@@ -18,10 +18,11 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
@@ -2063,12 +2064,12 @@ type Config struct {
 	//
 	// Returning an error from HandleTokenEndpointRequest refuses the grant
 	// before any tokens are issued and before the refresh token is rotated;
-	// later handlers do not run. Return a fosite RFC 6749 error:
-	// fosite.ErrInvalidGrant answers HTTP 400 invalid_grant, which sends the
+	// later handlers do not run. Return an oauth2 RFC 6749 error:
+	// oauth2.ErrInvalidGrant answers HTTP 400 invalid_grant, which sends the
 	// client to a full authorization instead of looping on refresh. Another
-	// fosite error answers with its own status and code. A plain Go error
-	// answers HTTP 500 with fosite's generic "error" code, which clients treat
-	// as a server failure and may retry. fosite.ErrUnknownRequest is treated as no objection,
+	// oauth2 error answers with its own status and code. A plain Go error
+	// answers HTTP 500 with oauth2's generic "error" code, which clients treat
+	// as a server failure and may retry. oauth2.ErrUnknownRequest is treated as no objection,
 	// not a refusal, so returning it lets the grant through. The built-in
 	// upstream refresh guard already refuses a refresh whose upstream
 	// credential is dead; use the seam for checks of your own. When deciding
@@ -2093,7 +2094,7 @@ type Config struct {
 	//
 	// These handlers run after the built-in upstream refresh guard (see
 	// DisableUpstreamRefreshGuard), so they see only grants it accepted.
-	RefreshGrantHandlers []fosite.TokenEndpointHandler
+	RefreshGrantHandlers []oauth2.TokenEndpointHandler
 
 	// ActorTokenValidators are the validators an embedder registers for ID-JAG
 	// issuance, keyed by name. Each entry also carries the issuer ToolHive
@@ -2383,6 +2384,17 @@ type Config struct {
 	// host, no userinfo, no fragment and a query that parses. Validate refuses
 	// a bad URL, and refuses any URL without ConnectEntryPoint.
 	ConnectReturnURL string
+
+	// Auditor writes the server's audit events: today the token endpoint's
+	// auth_server.token.issue and auth_server.token.refresh events for the
+	// authorization_code and refresh_token grants. Nil, the default, writes
+	// none; set it only to a non-nil value, since a nil pointer held in the
+	// interface is not nil. The server never closes it: the caller owns it.
+	// pkg/audit's AuthServerAuditor implements it; keep one per process
+	// across rebuilds of the server so that its refusal limiter holds one
+	// anonymous budget. It is Go-only and not part of RunConfig; the runner
+	// builds one from the run's audit config.
+	Auditor authaudit.TokenAuditor
 }
 
 // DelegateClient is the resolved form of DelegateClientRunConfig: the secret
@@ -2962,7 +2974,8 @@ func validateTrustedIssuers(
 	return nil
 }
 
-// warnTrustedIssuerAudiences logs a warning for each TrustedIssuer whose
+// warnTrustedIssuerAudiences logs a warning for each TrustedIssuer with an
+// RFC 8693 delegation policy (non-empty ExpectedAudience) whose
 // ExpectedAudience is absent from AllowedAudiences. This is not a hard
 // error: a subject token may carry additional audiences beyond
 // ExpectedAudience, so the mismatch is sufficient-but-not-necessary for
@@ -2971,8 +2984,18 @@ func validateTrustedIssuers(
 // itself is not in AllowedAudiences. But when it's not intentional, this is
 // the invalid_target footgun documented on the TrustedIssuers field: warn so
 // it surfaces at startup instead of at the first exchange attempt.
+//
+// When RFC 8693 token exchange is disabled or an issuer has no delegation
+// policy (JWT-bearer / ID-JAG / WAG only, where ExpectedAudience is empty),
+// the warning is skipped.
 func (c *Config) warnTrustedIssuerAudiences() {
+	if c.DisableTokenExchange {
+		return
+	}
 	for _, ti := range c.TrustedIssuers {
+		if ti.ExpectedAudience == "" {
+			continue
+		}
 		if !slices.Contains(c.AllowedAudiences, ti.ExpectedAudience) {
 			slog.Warn("trusted issuer's expected_audience is not in allowed_audiences; "+
 				"token exchange will fail with invalid_target unless subject tokens from it "+
@@ -3906,7 +3929,7 @@ func validateIDJAGTargetResources(resources []string) error {
 			// The RFC 6749 error's Error() is only the error code; the hint
 			// says what is wrong with the URI.
 			reason := err.Error()
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			if errors.As(err, &rfcErr) && rfcErr.HintField != "" {
 				reason = rfcErr.HintField
 			}

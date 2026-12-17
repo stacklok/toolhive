@@ -135,6 +135,21 @@ vmcp uses a YAML configuration file to define:
 
 See [examples/vmcp-config.yaml](../../examples/vmcp-config.yaml) for a complete example.
 
+### Incoming Scope Authorization
+
+For OIDC-authenticated gateways, optional `incomingAuth.scopeAuthorization` adds
+per-tool incoming-token scope requirements. The default insufficient-scope
+response is HTTP 403. Use `responseMode: auto` with tested exact client name/version
+pairs to also serve clients that require tool-result authentication metadata on
+the same gateway URL; unknown clients fall back to HTTP 403.
+Clients must send bearer tokens directly in `Authorization`; custom proxy token
+headers are unsupported with this policy.
+
+See [incoming scope authorization](../../docs/authz.md#incoming-scope-authorization-for-vmcp)
+for YAML and operator examples, the required explicit OIDC resource URL, and
+unsupported execution modes. Configure it in YAML and use the existing validate
+and serve commands; no additional CLI flags are required.
+
 ### Redis Session Storage
 
 Add `sessionStorage` to the vMCP YAML configuration to share session data

@@ -167,12 +167,9 @@ var rsaAlgorithmsForSigningKeys = []string{"RS256", "RS384", "RS512"}
 // (as happened when EdDSA was previously missing from a hand-maintained copy
 // of this list).
 //
-// EdDSA is deliberately excluded even though validateAlgorithmForPublicKeyValue
-// and ValidateAlgorithmForKey both support Ed25519 keys structurally: fosite
-// v0.49.0's client-assertion verification (client_authentication.go) only
-// switches on the RS*/ES*/PS*/HS* families, so an EdDSA client could register
-// successfully and then never be able to authenticate. Revisit when fosite
-// adds EdDSA support or this pins a version that has it.
+// EdDSA is currently excluded from the private_key_jwt client allowlist to
+// preserve compatibility with existing registrations and validation policies.
+// Revisit when EdDSA client assertions are explicitly enabled and tested.
 func SupportedClientKeyAlgorithms() []string {
 	algs := make([]string, 0, len(rsaAlgorithmsForClientKeys)+3)
 	algs = append(algs, rsaAlgorithmsForClientKeys...)

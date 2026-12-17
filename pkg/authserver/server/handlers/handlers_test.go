@@ -26,8 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -114,9 +114,9 @@ func testSetupWithOptions(t *testing.T, opts testSetupOptions) *Handler {
 
 	stor := mocks.NewMockStorage(ctrl)
 	// Setup minimal mock expectations for GetClient (needed by fosite)
-	stor.EXPECT().GetClient(gomock.Any(), gomock.Any()).Return(nil, fosite.ErrNotFound).AnyTimes()
+	stor.EXPECT().GetClient(gomock.Any(), gomock.Any()).Return(nil, oauth2.ErrNotFound).AnyTimes()
 
-	provider := fosite.NewOAuth2Provider(stor, oauth2Config.Config)
+	provider := oauth2.New(stor, oauth2Config.Config)
 
 	// Use a dummy upstream for basic handler tests that don't need IDP functionality
 	dummyUpstream := &mockIDPProvider{}
@@ -168,13 +168,13 @@ func TestJWKSHandler_NilJWKS(t *testing.T) {
 
 	// Create a handler with nil JWKS to test error handling
 	cfg := &server.AuthorizationServerConfig{
-		Config:      &fosite.Config{},
+		Config:      &oauth2.Config{},
 		SigningKey:  nil,
 		SigningJWKS: nil,
 	}
 
 	stor := mocks.NewMockStorage(ctrl)
-	provider := fosite.NewOAuth2Provider(stor, cfg.Config)
+	provider := oauth2.New(stor, cfg.Config)
 	dummyUpstream := &mockIDPProvider{}
 	handler, err := NewHandler(provider, cfg, stor,
 		[]NamedUpstream{{Name: "default", Provider: dummyUpstream}})

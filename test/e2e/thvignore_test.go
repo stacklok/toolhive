@@ -393,7 +393,7 @@ node_modules/
 
 	Describe("Error handling and edge cases", func() {
 		Context("when .thvignore file has invalid patterns", func() {
-			It("should handle malformed patterns gracefully", func() {
+			It("should fail the run when a pattern is malformed", func() {
 				By("Creating .thvignore with various pattern types")
 				thvignoreContent := `# Valid patterns
 .env
@@ -431,7 +431,7 @@ node_modules/
 					Expect(err).ToNot(HaveOccurred())
 				}
 
-				By("Starting MCP server - should handle invalid patterns gracefully")
+				By("Starting MCP server - the malformed pattern cannot be hidden, so the run must fail")
 				volumeMount := fmt.Sprintf("%s:/workspace", tempDir)
 				e2e.NewTHVCommand(config, "run",
 					"--name", serverName,
@@ -439,9 +439,12 @@ node_modules/
 					"--ignore-globally=false",
 					"fetch").ExpectSuccess()
 
-				By("Waiting for the server to be running")
+				By("Waiting for the workload to report the pattern error")
+				// The workload must not start with the ignored paths visible, so it
+				// ends in the error state and the message names the bad pattern.
 				err = e2e.WaitForMCPServer(config, serverName, 60*time.Second)
-				Expect(err).ToNot(HaveOccurred(), "Server should start despite invalid patterns")
+				Expect(err).To(HaveOccurred(), "Server should not start with a malformed pattern")
+				Expect(err.Error()).To(ContainSubstring(`invalid ignore pattern "[invalid-bracket"`))
 			})
 		})
 

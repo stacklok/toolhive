@@ -110,10 +110,19 @@ func ExecuteWithStats(
 // The script becomes the body of __main__(), and its return value is captured
 // in __result__.
 //
+// The Starlark scanner ends a line at "\r\n", "\r" or "\n", so the script's
+// line endings are normalized to "\n" before it is split and indented.
+// Otherwise a line ending the split missed would leave the text after it
+// unindented, outside __main__().
+//
 // Known limitation: the 4-space indentation changes the content of multi-line
-// string literals (triple-quoted strings). This is acceptable for tool
-// orchestration scripts where triple-quoted strings are uncommon.
+// string literals (triple-quoted strings), as does the line-ending
+// normalization. This is acceptable for tool orchestration scripts where
+// triple-quoted strings are uncommon.
 func wrapScript(script string) string {
+	script = strings.ReplaceAll(script, "\r\n", "\n")
+	script = strings.ReplaceAll(script, "\r", "\n")
+
 	var b strings.Builder
 	b.WriteString("def __main__():\n")
 	for _, line := range strings.Split(script, "\n") {

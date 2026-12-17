@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -30,8 +31,50 @@ import (
 	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/telemetry"
+	vmcptypes "github.com/stacklok/toolhive/pkg/vmcp"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 )
+
+func TestConverter_ScopeAuthorization(t *testing.T) {
+	t.Parallel()
+
+	for _, configured := range []bool{false, true} {
+		t.Run(fmt.Sprint(configured), func(t *testing.T) {
+			t.Parallel()
+			server := newTestVMCPServer(nil)
+			if configured {
+				server.Spec.IncomingAuth.ScopeAuthorization = &vmcpconfig.ScopeAuthorizationConfig{
+					ScopeAuthorizationConfig: vmcptypes.ScopeAuthorizationConfig{
+						ClaimName:         "scp",
+						Tools:             map[string]vmcptypes.OAuthScopeSet{"backend_write": {"write"}},
+						ScopeImplications: map[string]vmcptypes.OAuthScopeSet{"admin": {"write"}},
+					},
+					ResponseMode:      "auto",
+					ToolResultClients: []vmcpconfig.ScopeClientProfile{{Name: "verified-client", Version: "1.0"}},
+				}
+			}
+			original := server.Spec.IncomingAuth.ScopeAuthorization.DeepCopy()
+			converted, _, err := newTestConverter(t, newNoOpMockResolver(t)).Convert(context.Background(), server, nil)
+			require.NoError(t, err)
+			assert.Equal(t, original, converted.IncomingAuth.ScopeAuthorization)
+
+			// Exercise the serialized ConfigMap shape, including the flattened core policy.
+			encoded, err := json.Marshal(converted.IncomingAuth)
+			require.NoError(t, err)
+			var decoded vmcpconfig.IncomingAuthConfig
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			assert.Equal(t, original, decoded.ScopeAuthorization)
+			if !configured {
+				assert.NotContains(t, string(encoded), "scopeAuthorization")
+				return
+			}
+			converted.IncomingAuth.ScopeAuthorization.Tools["backend_write"][0] = "changed"
+			converted.IncomingAuth.ScopeAuthorization.ScopeImplications["admin"][0] = "changed"
+			converted.IncomingAuth.ScopeAuthorization.ToolResultClients[0].Version = "changed"
+			assert.Equal(t, original, server.Spec.IncomingAuth.ScopeAuthorization)
+		})
+	}
+}
 
 // newNoOpMockResolver creates a mock resolver that returns (nil, nil) for all calls.
 // Use this in tests that don't care about OIDC configuration.
@@ -2586,4 +2629,38 @@ func TestConvertExternalAuthConfigToStrategy_OBOUsesPerConfigSecretEnv(t *testin
 	assert.Equal(t, controllerutil.GenerateUniqueOBOSecretEnvVarName("obo-b"), second.OBO.ClientSecretEnv)
 	assert.NotEqual(t, first.OBO.ClientSecretEnv, second.OBO.ClientSecretEnv)
 	assert.Empty(t, first.OBO.ClientSecret)
+}
+
+// TestConvertExternalAuthConfigToStrategy_XAAUsesMountedSecretEnv verifies the
+// converter names the same per-config env vars for an xaa override that the
+// Deployment mounts, so a discovered-mode per-backend override can read its
+// client secrets at runtime.
+func TestConvertExternalAuthConfigToStrategy_XAAUsesMountedSecretEnv(t *testing.T) {
+	t.Parallel()
+
+	xaa := &mcpv1beta1.MCPExternalAuthConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "xaa-auth", Namespace: "default"},
+		Spec: mcpv1beta1.MCPExternalAuthConfigSpec{
+			Type: mcpv1beta1.ExternalAuthTypeXAA,
+			XAA: &mcpv1beta1.XAASpec{
+				IDPTokenURL:           "https://idp.example.com/token",
+				IDPClientID:           "idp-client",
+				IDPClientSecretRef:    &mcpv1beta1.SecretKeyRef{Name: "idp-secret", Key: "client-secret"},
+				TargetTokenURL:        "https://target.example.com/token",
+				TargetClientID:        "target-client",
+				TargetClientSecretRef: &mcpv1beta1.SecretKeyRef{Name: "target-secret", Key: "client-secret"},
+				TargetAudience:        "https://target.example.com",
+			},
+		},
+	}
+
+	converter := newTestConverter(t, newNoOpMockResolver(t))
+	strategy, err := converter.convertExternalAuthConfigToStrategy(t.Context(), xaa)
+	require.NoError(t, err)
+
+	require.NotNil(t, strategy.XAA)
+	assert.Equal(t, controllerutil.GenerateUniqueXAAIDPSecretEnvVarName("xaa-auth"), strategy.XAA.IDPClientSecretEnv)
+	assert.Equal(t, controllerutil.GenerateUniqueXAATargetSecretEnvVarName("xaa-auth"), strategy.XAA.TargetClientSecretEnv)
+	assert.Empty(t, strategy.XAA.IDPClientSecret)
+	assert.Empty(t, strategy.XAA.TargetClientSecret)
 }

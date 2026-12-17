@@ -186,7 +186,7 @@ const claimSourceAttr = "thv_claim_source"
 // calling" once a provider is pinned. Under primaryUpstreamProvider the claim_*
 // attributes come from the pinned upstream's tokens, which never carry the
 // ToolHive-issued token's `client_id` (session.New in
-// pkg/authserver/server/session) or its fosite `scp`, so a
+// pkg/authserver/server/session) or its `scp` claim, so a
 // `forbid ... when { principal has claim_client_id && ... }` silently stops
 // firing and lifts the restriction. Worse, on the JWT branch claim_client_id
 // can be present with a different meaning: the upstream access token's own
@@ -305,8 +305,8 @@ type ConfigOptions struct {
 	// When set, a non-nil identity.UpstreamTokens map must contain a non-empty
 	// token for this provider; otherwise authorization fails closed. The sole
 	// exception is a nil map with identity.SessionlessGrant set by AdmissionPolicy.Identity
-	// for a token verified for the configured embedded authorization server; then
-	// request-token claims are used.
+	// for a token signed by the embedded authorization server's in-process key and
+	// minted for the configured audience; then request-token claims are used.
 	//
 	// Any claim that access token omits falls back to the SAME provider's id_token,
 	// apart from those named in idTokenClaimsNeverSupplemented (token-describing
@@ -724,11 +724,12 @@ func (a *Authorizer) evaluate(
 // meaning two different identities.)
 //
 // The sole exception is a session-less grant proven by
-// Identity.SessionlessGrant. AdmissionPolicy.Identity sets that internal runtime fact
-// only for a token verified for the configured embedded authorization-server
-// issuer. Any non-nil map without a non-empty token for the configured provider,
-// including an empty map or a map for another provider, remains an error so request
-// claims never substitute for a missing provider's credentials.
+// Identity.SessionlessGrant. AdmissionPolicy.Identity sets that internal
+// runtime fact only for a token signed with the embedded authorization server's
+// in-process key for the configured issuer and audience. Any non-nil map
+// without a non-empty token for the configured provider, including an empty
+// map or a map for another provider, remains an error so request claims never
+// substitute for a missing provider's credentials.
 //
 // The ToolHive-issued token the client presented is otherwise deliberately NOT a
 // claim source here, even though it mirrors a name/email — in a multi-upstream chain
@@ -750,7 +751,7 @@ func (a *Authorizer) evaluate(
 //
 // A deliberate trade-off: the claims only the ToolHive-issued token carries are no
 // longer visible to policies on this path. Those are `client_id` (session.New in
-// pkg/authserver/server/session), fosite's `scp` (the granted scopes) and its
+// pkg/authserver/server/session), the OAuth2 provider's `scp` (the granted scopes) and its
 // `iss`/`aud`/`exp`/`iat`/`jti`, and — when the subject-identifier audience
 // opt-in applies (applySubjectIdentifier in pkg/authserver/server/handlers) —
 // `sub_id` and `https://toolhive.dev/upstream_subject`. (`tsid` never reached
@@ -1455,9 +1456,9 @@ func addPresentedTokenAttrs(processed map[string]interface{}, presented map[stri
 }
 
 // presentedScopes returns the granted scopes of the presented token's claims,
-// read from RFC 8693/9068 `scope` (a space-delimited string) or fosite's `scp`
+// read from RFC 8693/9068 `scope` (a space-delimited string) or the OAuth2 provider's `scp`
 // (a JSON array — what ToolHive's embedded auth server emits, since it leaves
-// fosite's JWTScopeClaimKey at its list default). Either name is accepted in
+// JWTScopeField at its list default). Either name is accepted in
 // either shape, through the same decoder as the claimset_ Sets. ok is false when
 // neither claim is present in a recognized shape. A recognized but empty claim
 // yields an empty Set and does not fall through to the other name: the token
@@ -1468,7 +1469,7 @@ func addPresentedTokenAttrs(processed map[string]interface{}, presented map[stri
 // their union. A union is a set that neither claim asserted, so a permit on
 // thv_scopes.contains(...) could match authority the token never stated in one
 // place; preferring one claim keeps the Set to a single assertion, and a token
-// that emits both from one grant (fosite's JWTScopeFieldBoth) carries the same
+// that emits both from one grant (jwt.JWTScopeFieldBoth) carries the same
 // scopes in each, so nothing is lost. `scope` is the one preferred because it
 // is the RFC 9068 name and because the token-exchange validator
 // (buildValidatedClaims in pkg/authserver/server/tokenexchange) already prefers

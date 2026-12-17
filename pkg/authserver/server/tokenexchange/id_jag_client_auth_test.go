@@ -9,11 +9,11 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive-core/jose"
 )
 
 const clientAuthRequiredDescription = "client_authentication_required: The ID-JAG grant requires client authentication."
@@ -23,11 +23,11 @@ func TestIDJAGHandler_RefusesUnauthenticatedClient(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		client fosite.Client
+		client oauth2.Client
 	}{
-		{name: "public client", client: &fosite.DefaultClient{ID: idJAGTestClientID, Public: true}},
+		{name: "public client", client: &oauth2.DefaultClient{ID: idJAGTestClientID, Public: true}},
 		{name: "nil client"},
-		{name: "placeholder client with an empty ID", client: &fosite.DefaultClient{}},
+		{name: "placeholder client with an empty ID", client: &oauth2.DefaultClient{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -52,18 +52,18 @@ func TestIDJAGHandler_checkClientBinding(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		client  fosite.Client
+		client  oauth2.Client
 		wantErr string
 	}{
 		{name: "nil client fails closed", wantErr: "invalid_client"},
-		{name: "placeholder client with an empty ID fails closed", client: &fosite.DefaultClient{}, wantErr: "invalid_client"},
-		{name: "public client fails closed", client: &fosite.DefaultClient{ID: idJAGTestClientID, Public: true}, wantErr: "invalid_client"},
+		{name: "placeholder client with an empty ID fails closed", client: &oauth2.DefaultClient{}, wantErr: "invalid_client"},
+		{name: "public client fails closed", client: &oauth2.DefaultClient{ID: idJAGTestClientID, Public: true}, wantErr: "invalid_client"},
 		{
 			name:    "client other than the assertion's",
-			client:  &fosite.DefaultClient{ID: "some-other-client"},
+			client:  &oauth2.DefaultClient{ID: "some-other-client"},
 			wantErr: "invalid_grant",
 		},
-		{name: "matching client", client: &fosite.DefaultClient{ID: idJAGTestClientID}},
+		{name: "matching client", client: &oauth2.DefaultClient{ID: idJAGTestClientID}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -78,7 +78,7 @@ func TestIDJAGHandler_checkClientBinding(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
 			assert.Equal(t, tt.wantErr, rfcErr.ErrorField)
 			if tt.wantErr == "invalid_client" {
@@ -93,7 +93,7 @@ func TestIDJAGHandler_CanSkipClientAuth(t *testing.T) {
 	t.Parallel()
 
 	tj := newTestJWKS(t)
-	idJAG := signAssertionWithType(t, tj, oauthproto.JWTTypeIDJAG)
+	idJAG := signAssertionWithType(t, tj, jose.JWTTypeIDJAG)
 	plain := signAssertionWithType(t, tj, nil)
 	idJAGHandler := newIDJAGTestHandler(t, &testJWTBearerAssertionValidator{}, &recordingAssertionConsumer{})
 	plainHandler := newTestJWTBearerHandler(t, testIssuanceDeps(&testJWTBearerAssertionValidator{}, nil))

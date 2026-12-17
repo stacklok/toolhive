@@ -27,6 +27,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	"github.com/stacklok/toolhive-core/env"
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
@@ -697,8 +698,11 @@ func WithUpstreamTokenReader(reader upstreamtoken.TokenReader) TokenValidatorOpt
 // admission route (Identity.AdmissionRoute) to tokens validated for this
 // embedded authorization server. A bound validator assigns a route only to
 // tokens verified with the in-process key provider (WithKeyProvider), so one
-// bound without WithKeyProvider never assigns a route, and its Middleware
-// rejects every token carrying the delegated-access marker. This runtime-only value
+// bound without WithKeyProvider never assigns a route or a SessionlessGrant,
+// and its Middleware rejects every token carrying the delegated-access marker.
+// WithKeyProvider, together with this option and a configured audience, is
+// needed for both the admission route and SessionlessGrant; a token verified
+// through the HTTP JWKS fallback gets neither. This runtime-only value
 // is deliberately separate from TokenValidatorConfig, which is user
 // configuration.
 func WithEmbeddedAuthServerIssuer(issuer string) TokenValidatorOption {
@@ -715,10 +719,10 @@ func WithEmbeddedAuthServerIssuer(issuer string) TokenValidatorOption {
 //
 // Only PublicKeyProvider is required — the validator never signs tokens.
 //
-// Together with WithEmbeddedAuthServerIssuer, this is what lets the validator
-// assign an admission route: a token verified only through the HTTP JWKS
-// fallback gets no route, and on a bound validator Middleware rejects it with
-// 401 if it carries the delegated-access marker.
+// Together with WithEmbeddedAuthServerIssuer and a configured audience, this is
+// needed for both the admission route and SessionlessGrant: a token verified
+// only through the HTTP JWKS fallback gets neither, and on a bound validator
+// Middleware rejects it with 401 if it carries the delegated-access marker.
 func WithKeyProvider(provider keys.PublicKeyProvider) TokenValidatorOption {
 	return func(o *tokenValidatorOptions) {
 		o.keyProvider = provider
@@ -1102,7 +1106,7 @@ func validateTokenHeader(token *jwt.Token) (string, error) {
 	// get one accepted here when no audience is configured. This runs in the
 	// key function, before the signature is verified; that is safe because the
 	// check can only refuse a token.
-	if typ, _ := token.Header["typ"].(string); oauthproto.IsAuthorizationGrantJWT(typ) {
+	if typ, _ := token.Header["typ"].(string); jose.IsAuthorizationGrant(typ) {
 		return "", errors.New("an authorization grant (ID-JAG or WAG) is not accepted as an access token")
 	}
 
@@ -1531,9 +1535,13 @@ func (v *TokenValidator) admitExpiredToken(r *http.Request, tokenString string) 
 // WWW-Authenticate header from the validator's issuer, resource URL and scopes.
 // See BearerChallenge.Header and BearerChallenge.ForTokenHeader.
 func (v *TokenValidator) buildWWWAuthenticate(errorCode string, errDescription string) string {
+	return v.challenge().Header(errorCode, errDescription)
+}
+
+// challenge returns the parameters of the validator's own challenges.
+func (v *TokenValidator) challenge() BearerChallenge {
 	return BearerChallenge{Realm: v.issuer, ResourceURL: v.resourceURL, Scopes: v.scopes}.
-		ForTokenHeader(v.tokenHeader).
-		Header(errorCode, errDescription)
+		ForTokenHeader(v.tokenHeader)
 }
 
 // BearerChallenge holds the parameters a protected resource puts on its Bearer
@@ -1820,8 +1828,9 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// Add the fully-populated Identity to the request context and serve.
-		ctx := WithIdentity(r.Context(), identity)
+		// Add the fully-populated Identity and the validator's challenge to the
+		// request context and serve.
+		ctx := WithBearerChallenge(WithIdentity(r.Context(), identity), v.challenge())
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

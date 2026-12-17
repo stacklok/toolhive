@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/google/uuid"
-	"github.com/ory/fosite"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -349,7 +349,7 @@ func buildDCRClient(
 	validated *oauthproto.DynamicClientRegistrationRequest,
 	scopes, allowedAudiences []string,
 	jwks *jose.JSONWebKeySet, signingAlgorithm string,
-) (fositeClient fosite.Client, clientSecret string, err error) {
+) (client oauth2.Client, clientSecret string, err error) {
 	if effectiveAuthMethod != oauthproto.TokenEndpointAuthMethodNone &&
 		effectiveAuthMethod != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		clientSecret, err = registration.GenerateClientSecret()
@@ -359,7 +359,7 @@ func buildDCRClient(
 	}
 
 	if forced {
-		fositeClient, err = registration.NewConfidentialPlain(registration.Config{
+		client, err = registration.NewConfidentialPlain(registration.Config{
 			ID:            clientID,
 			ClientName:    validated.ClientName,
 			Secret:        clientSecret,
@@ -370,7 +370,7 @@ func buildDCRClient(
 			Audience:      allowedAudiences,
 		})
 	} else {
-		fositeClient, err = registration.New(registration.Config{
+		client, err = registration.New(registration.Config{
 			ID:                                clientID,
 			ClientName:                        validated.ClientName,
 			Secret:                            clientSecret,
@@ -387,7 +387,7 @@ func buildDCRClient(
 	if err != nil {
 		return nil, "", err
 	}
-	return fositeClient, clientSecret, nil
+	return client, clientSecret, nil
 }
 
 // matchForceConfidentialRedirectURI returns the first entry in redirectURIs

@@ -241,7 +241,8 @@ func createSquidContainer(
 // before any http_access allow rules: Squid evaluates access control in
 // first-match-wins order, so a deny placed after an allow is never reached.
 //
-// gatewayIPs contains every bridge gateway and discovered Podman host-alias IP.
+// gatewayIPs contains every bridge gateway, every discovered runtime host-alias
+// IP and the host's own interface addresses.
 // hostGatewayNames covers hostname-based access; the dst rule also covers direct
 // IPs and other names resolving to a protected address.
 //
@@ -252,7 +253,7 @@ func writeDockerGatewayDenyRules(sb *strings.Builder, gatewayIPs []netip.Addr) {
 		"# Block Docker gateway addresses — opt in with --allow-docker-gateway\n" +
 			"acl docker_gateway_hosts dstdomain " +
 			strings.Join(hostGatewayNames[:], " ") + "\n" +
-			"acl docker_gateway_ip dst " + gatewayAddrList(gatewayIPs) + "\n" +
+			gatewayAddrACL(gatewayDenyEntries(gatewayIPs)) +
 			"http_access deny docker_gateway_hosts\n" +
 			"http_access deny docker_gateway_ip\n\n",
 	)
@@ -286,7 +287,7 @@ func writeDockerGatewayAllowRules(sb *strings.Builder, gatewayIPs []netip.Addr) 
 		"# Grant Docker gateway access — enabled via --allow-docker-gateway\n" +
 			"acl docker_gateway_hosts dstdomain -n " +
 			strings.Join(hostGatewayNames[:], " ") + "\n" +
-			"acl docker_gateway_ip dst " + gatewayAddrList(gatewayIPs) + "\n" +
+			gatewayAddrACL(gatewayAddrEntries(gatewayIPs)) +
 			"http_access allow docker_gateway_hosts\n" +
 			"http_access allow docker_gateway_ip\n\n",
 	)
@@ -394,7 +395,7 @@ func writeBlockedDestinationRules(
 }
 
 // squidACLEntriesPerLine is how many addresses writeBlockedDestinationRules
-// puts on one acl line.
+// and gatewayAddrACL put on one acl line.
 const squidACLEntriesPerLine = 16
 
 // squidEmbeddedIPv4Forms returns the IPv6 forms that embed the IPv4 prefixes
@@ -442,12 +443,41 @@ func squidDomains(hosts []string) []string {
 	return domains
 }
 
-func gatewayAddrList(gateways []netip.Addr) string {
-	parts := make([]string, len(gateways))
-	for i, gateway := range gateways {
-		parts[i] = gateway.String()
+// gatewayAddrACL returns the docker_gateway_ip acl lines, a few entries per
+// line for the reason given in writeBlockedDestinationRules.
+func gatewayAddrACL(entries []string) string {
+	var sb strings.Builder
+	for chunk := range slices.Chunk(entries, squidACLEntriesPerLine) {
+		sb.WriteString("acl docker_gateway_ip dst " + strings.Join(chunk, " ") + "\n")
 	}
-	return strings.Join(parts, " ")
+	return sb.String()
+}
+
+// gatewayAddrEntries returns the gateway addresses as acl entries.
+func gatewayAddrEntries(gateways []netip.Addr) []string {
+	entries := make([]string, len(gateways))
+	for i, gateway := range gateways {
+		entries[i] = gateway.String()
+	}
+	return entries
+}
+
+// gatewayDenyEntries returns the gateway addresses and the IPv6 forms that
+// embed the IPv4 ones (see squidEmbeddedIPv4Forms), as Envoy refuses them.
+// Only the deny side lists the embedded forms: the allow side grants the
+// plain addresses and nothing that reaches them through a translator.
+func gatewayDenyEntries(gateways []netip.Addr) []string {
+	var v4 []netip.Prefix
+	for _, gateway := range gateways {
+		if gateway.Is4() {
+			v4 = append(v4, netip.PrefixFrom(gateway, gateway.BitLen()))
+		}
+	}
+	entries := gatewayAddrEntries(gateways)
+	for _, form := range squidEmbeddedIPv4Forms(v4) {
+		entries = append(entries, form.String())
+	}
+	return entries
 }
 
 func createTempEgressSquidConf(

@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
@@ -27,8 +27,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
-// Compile-time check that RefreshTokenHandler implements fosite.TokenEndpointHandler.
-var _ fosite.TokenEndpointHandler = (*RefreshTokenHandler)(nil)
+// Compile-time check that RefreshTokenHandler implements oauth2.TokenEndpointHandler.
+var _ oauth2.TokenEndpointHandler = (*RefreshTokenHandler)(nil)
 
 // Reasons logged with a refusal. They are fixed strings; the
 // authorization_details reasons are the ones returned to the client.
@@ -61,7 +61,7 @@ const (
 // fails its HMAC check, is not found, belongs to another client, has expired, or
 // is not an exchange grant at all (a login refresh token). Its error_description
 // is the same code for all of these, so a caller cannot tell the cases apart.
-var errUnknownGrant = exactReason(fosite.ErrInvalidRequest.ErrorField, reasonGrantInvalid)
+var errUnknownGrant = exactReason(oauth2.ErrInvalidRequest.ErrorField, reasonGrantInvalid)
 
 // Reasons for a refused subject token that are also sent to the client, as the
 // error_description. reasonSubjectInvalid is the one logged and sent for every
@@ -148,7 +148,7 @@ type selfIssuedValidator interface {
 // The exchange grant is the only profile this handler issues today; a later
 // profile would be chosen where decide checks the client's exchange_refresh_tokens.
 type RefreshTokenHandler struct {
-	strategy      oauth2.RefreshTokenStrategy
+	strategy      hoauth2.RefreshTokenStrategy
 	store         storage.ExchangeGrantStorage   // nil when no client enables the feature
 	selfValidator selfIssuedValidator            // validates self-issued login tokens at grant opening; refuses marked actor tokens
 	registry      *authorizationdetails.Registry // the private exchange-grant registry
@@ -156,7 +156,7 @@ type RefreshTokenHandler struct {
 	// authorization_details an ID-JAG is minted with. nil when none was given.
 	detailsRegistry *authorizationdetails.Registry
 	clientPolicies  map[string]ConfiguredClientPolicy
-	refreshScopes   fosite.RefreshTokenScopesProvider
+	refreshScopes   oauth2.RefreshTokenScopesProvider
 	signer          idJAGSigner   // signs ID-JAGs with typ oauth-id-jag+jwt; *server.Signer in production
 	issuer          string        // the access-token issuer
 	actorLimiter    *actorLimiter // one per server, shared by every actor validation
@@ -251,10 +251,10 @@ func RefreshTokenFactory(
 			}
 		}
 	}
-	return func(config *server.AuthorizationServerConfig, _ fosite.Storage, strategy any) (any, error) {
-		refreshStrategy, ok := strategy.(oauth2.RefreshTokenStrategy)
+	return func(config *server.AuthorizationServerConfig, _ oauth2.Storage, strategy any) (any, error) {
+		refreshStrategy, ok := strategy.(hoauth2.RefreshTokenStrategy)
 		if !ok {
-			return nil, fmt.Errorf("tokenexchange: strategy does not implement oauth2.RefreshTokenStrategy (got %T)", strategy)
+			return nil, fmt.Errorf("tokenexchange: strategy does not implement hoauth2.RefreshTokenStrategy (got %T)", strategy)
 		}
 		selfValidator, err := NewSelfIssuedTokenValidator(
 			config.PublicJWKS(), config.GetAccessTokenIssuer(), config.AllowedAudiences)
@@ -280,23 +280,37 @@ func RefreshTokenFactory(
 
 // CanHandleTokenEndpointRequest claims token-exchange requests that involve the
 // refresh-token type; see isRefreshTokenExchange.
-func (*RefreshTokenHandler) CanHandleTokenEndpointRequest(_ context.Context, requester fosite.AccessRequester) bool {
+func (*RefreshTokenHandler) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeTokenExchange) &&
 		isRefreshTokenExchange(requester.GetRequestForm())
 }
 
 // CanSkipClientAuth always returns false: token exchange requires client
 // authentication.
-func (*RefreshTokenHandler) CanSkipClientAuth(_ context.Context, _ fosite.AccessRequester) bool {
+func (*RefreshTokenHandler) CanSkipClientAuth(_ context.Context, _ oauth2.AccessRequester) bool {
 	return false
 }
+
+// GrantTypesSupported returns the grant types supported by this handler.
+func (*RefreshTokenHandler) GrantTypesSupported(_ context.Context) []string {
+	return []string{oauthproto.GrantTypeTokenExchange}
+}
+
+// CodeChallengeMethodsSupported returns nil because this handler does not use PKCE.
+func (*RefreshTokenHandler) CodeChallengeMethodsSupported(_ context.Context) []string { return nil }
+
+// IDTokenSigningAlgValuesSupported returns nil because this handler does not issue ID tokens.
+func (*RefreshTokenHandler) IDTokenSigningAlgValuesSupported(_ context.Context) []string { return nil }
+
+// RFC8693TokenTypesSupported returns nil because this handler does not advertise RFC 8693 provider token types.
+func (*RefreshTokenHandler) RFC8693TokenTypesSupported(_ context.Context) []string { return nil }
 
 // HandleTokenEndpointRequest decides the request only to fail early. Nothing is
 // written and nothing is carried over: PopulateTokenEndpointResponse decides
 // again, so the subject token is verified right before it is consumed.
-func (h *RefreshTokenHandler) HandleTokenEndpointRequest(ctx context.Context, requester fosite.AccessRequester) error {
+func (h *RefreshTokenHandler) HandleTokenEndpointRequest(ctx context.Context, requester oauth2.AccessRequester) error {
 	if !h.CanHandleTokenEndpointRequest(ctx, requester) {
-		return errorsx.WithStack(fosite.ErrUnknownRequest)
+		return errorsx.WithStack(oauth2.ErrUnknownRequest)
 	}
 	_, err := h.decide(ctx, requester, h.clock())
 	return err
@@ -309,13 +323,13 @@ func (h *RefreshTokenHandler) HandleTokenEndpointRequest(ctx context.Context, re
 // between, and the grant is not read again after it. The grant carries the subject token's (iss, jti), so a reused
 // subject token fails in issue with token_used. A child grant has no (iss, jti)
 // marker, so token_used applies only to top-level grants. The response is the RFC 8693
-// shape with token_type N_A and no refresh_token member; fosite writes
+// shape with token_type N_A and no refresh_token member; the provider writes
 // Cache-Control: no-store and Pragma: no-cache.
 func (h *RefreshTokenHandler) PopulateTokenEndpointResponse(
-	ctx context.Context, requester fosite.AccessRequester, responder fosite.AccessResponder,
+	ctx context.Context, requester oauth2.AccessRequester, responder oauth2.AccessResponder,
 ) error {
 	if !h.CanHandleTokenEndpointRequest(ctx, requester) {
-		return errorsx.WithStack(fosite.ErrUnknownRequest)
+		return errorsx.WithStack(oauth2.ErrUnknownRequest)
 	}
 	decided, err := h.decide(ctx, requester, h.clock())
 	if err != nil {
@@ -329,7 +343,7 @@ func (h *RefreshTokenHandler) PopulateTokenEndpointResponse(
 	default:
 		// Unreachable: decide sets exactly one field or returns an error. Kept so a
 		// future decision kind fails closed instead of issuing nothing.
-		return errorsx.WithStack(fosite.ErrServerError.WithHint("The token could not be issued."))
+		return errorsx.WithStack(oauth2.ErrServerError.WithHint("The token could not be issued."))
 	}
 }
 
@@ -376,18 +390,18 @@ type decision struct {
 // allows, not what it is derived from. A refresh-token subject asking for an
 // ID-JAG goes to decideIDJAG instead, whose decision issueIDJAG mints.
 func (h *RefreshTokenHandler) decide(
-	ctx context.Context, requester fosite.AccessRequester, now time.Time,
+	ctx context.Context, requester oauth2.AccessRequester, now time.Time,
 ) (decision, error) {
 	client := requester.GetClient()
 	form := requester.GetRequestForm()
 	log := slog.With("client_id", client.GetID())
 
 	if client.IsPublic() {
-		return decision{}, errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+		return decision{}, errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 			"The OAuth 2.0 Client is marked as public and is thus not allowed to use authorization grant 'token-exchange'."))
 	}
 	if !client.GetGrantTypes().Has(oauthproto.GrantTypeTokenExchange) {
-		return decision{}, errorsx.WithStack(fosite.ErrUnauthorizedClient.WithHint(
+		return decision{}, errorsx.WithStack(oauth2.ErrUnauthorizedClient.WithHint(
 			"The OAuth 2.0 Client is not allowed to use authorization grant 'token-exchange'."))
 	}
 
@@ -407,7 +421,7 @@ func (h *RefreshTokenHandler) decide(
 	_, idJAGCap := policy.ExchangeRefreshTokens[oauthproto.TokenTypeIDJAG]
 	idJAGAllowed := requestedType == oauthproto.TokenTypeIDJAG && idJAGCap
 	if derive && !deriveAllowed && !idJAGAllowed {
-		return decision{}, refuse(ctx, log, refuseUnsupportedType, errorsx.WithStack(fosite.ErrInvalidRequest.WithHintf(
+		return decision{}, refuse(ctx, log, refuseUnsupportedType, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHintf(
 			"The 'subject_token_type' value %q is not supported. Use %q or %q.",
 			subjectType, oauthproto.TokenTypeAccessToken, oauthproto.TokenTypeJWT)))
 	}
@@ -450,7 +464,7 @@ func (h *RefreshTokenHandler) decide(
 // decideTopLevel decides a request that exchanges a login access token for a
 // grant with no parent.
 func (h *RefreshTokenHandler) decideTopLevel(
-	ctx context.Context, requester fosite.AccessRequester, policy ConfiguredClientPolicy,
+	ctx context.Context, requester oauth2.AccessRequester, policy ConfiguredClientPolicy,
 	log *slog.Logger, now time.Time,
 ) (*exchangeGrantDecision, error) {
 	clientID := requester.GetClient().GetID()
@@ -468,7 +482,7 @@ func (h *RefreshTokenHandler) decideTopLevel(
 	if err != nil {
 		slog.Debug("Subject token validation failed", "error", err, "actor", clientID)
 		return nil, refuse(ctx, log, refuseSubjectToken,
-			errorsx.WithStack(exactReason(fosite.ErrInvalidRequest.ErrorField, reasonSubjectInvalid)))
+			errorsx.WithStack(exactReason(oauth2.ErrInvalidRequest.ErrorField, reasonSubjectInvalid)))
 	}
 	// A terminal token is refused before any other claim is read, the log
 	// fields included. The marker is checked first, so a token that carries
@@ -542,7 +556,7 @@ func claimJSON(extra map[string]any, key string) (string, error) {
 // grant is refused here: depth is 1. The presented grant is the source: it
 // becomes the parent of the new child.
 func (h *RefreshTokenHandler) decideChild(
-	ctx context.Context, requester fosite.AccessRequester, policy ConfiguredClientPolicy,
+	ctx context.Context, requester oauth2.AccessRequester, policy ConfiguredClientPolicy,
 	log *slog.Logger, now time.Time,
 ) (*exchangeGrantDecision, error) {
 	clientID := requester.GetClient().GetID()
@@ -602,7 +616,7 @@ func (h *RefreshTokenHandler) presentedGrant(
 	if h.store == nil {
 		return nil, log, refuse(ctx, log, refuseInternal, serverFailure(hintIssueFailed, errNoGrantStore))
 	}
-	hmacOnly := &fosite.Request{Session: &fosite.DefaultSession{}}
+	hmacOnly := &oauth2.Request{Session: &oauth2.DefaultSession{}}
 	if err := h.strategy.ValidateRefreshToken(ctx, hmacOnly, token); err != nil {
 		return nil, log, refuse(ctx, log, refuseBadToken, errorsx.WithStack(errUnknownGrant))
 	}
@@ -646,7 +660,7 @@ func checkPresentedGrant(ctx context.Context, liveErr error, log *slog.Logger) e
 // refuseWithReason logs the refusal and returns invalid_request whose whole
 // error_description is reason.
 func refuseWithReason(ctx context.Context, log *slog.Logger, reason string) error {
-	return refuse(ctx, log, reason, errorsx.WithStack(exactReason(fosite.ErrInvalidRequest.ErrorField, reason)))
+	return refuse(ctx, log, reason, errorsx.WithStack(exactReason(oauth2.ErrInvalidRequest.ErrorField, reason)))
 }
 
 // decideChildEntry is decideEntry for a child: the shape hook returns the one
@@ -720,35 +734,35 @@ func decideEntry(
 // serves every kind of decision. The token comes from the refresh-token
 // strategy, which needs no store.
 func (h *RefreshTokenHandler) issue(
-	ctx context.Context, requester fosite.AccessRequester, d *exchangeGrantDecision, responder fosite.AccessResponder,
+	ctx context.Context, requester oauth2.AccessRequester, d *exchangeGrantDecision, responder oauth2.AccessResponder,
 ) error {
 	log := d.log
 	if h.store == nil {
 		return refuse(ctx, log, refuseInternal, serverFailure(hintIssueFailed, errNoGrantStore))
 	}
-	// The token uses fosite's refresh-token format and key, so it looks like an
+	// The token uses the provider's refresh-token format and key, so it looks like an
 	// ordinary refresh token. The format prefix is not covered by the signature
 	// and is not a boundary. A distinct prefix is a follow-up to decide before
 	// release. The server has no revocation or introspection endpoint today; one
 	// added later must look these tokens up in ExchangeGrantStorage, because
-	// fosite's store does not hold them.
+	// the provider's store does not hold them.
 	token, signature, err := h.strategy.GenerateRefreshToken(ctx, requester)
 	if err != nil {
 		return refuse(ctx, log, refuseInternal, serverFailure(hintIssueFailed, err))
 	}
 	grant := d.grant
 	grant.Signature = signature
-	// The grant goes only to ExchangeGrantStorage, never to fosite's store: which
+	// The grant goes only to ExchangeGrantStorage, never to the provider's store: which
 	// store holds a token is what makes it non-redeemable at
 	// grant_type=refresh_token. A profile field on the record is not the way to
-	// tell kinds apart. A redeemable profile would live in fosite's store and
+	// tell kinds apart. A redeemable profile would live in the provider's store and
 	// needs the single-use marker as its own store operation, written before the
 	// session.
 	err = h.store.CreateExchangeGrant(ctx, &grant)
 	switch {
-	case errors.Is(err, fosite.ErrJTIKnown):
+	case errors.Is(err, oauth2.ErrJTIKnown):
 		return refuse(ctx, log, refuseReplay, errorsx.WithStack(exactReason(
-			fosite.ErrInvalidRequest.ErrorField, reasonTokenUsed)))
+			oauth2.ErrInvalidRequest.ErrorField, reasonTokenUsed)))
 	case err != nil:
 		return refuse(ctx, log, refuseStore, serverFailure(hintIssueFailed, err))
 	}
@@ -768,11 +782,11 @@ func (h *RefreshTokenHandler) issue(
 }
 
 // exactReason builds an OAuth error whose error_description is exactly reason.
-// It is a literal with no hint on purpose: fosite.ErrInvalidRequest carries a
+// It is a literal with no hint on purpose: oauth2.ErrInvalidRequest carries a
 // default HintField, so ErrInvalidRequest.WithDescription(reason) would append
 // that hint to the reason. Use it for every stable client-visible reason.
-func exactReason(code, reason string) *fosite.RFC6749Error {
-	return &fosite.RFC6749Error{ErrorField: code, DescriptionField: reason, CodeField: http.StatusBadRequest}
+func exactReason(code, reason string) *oauth2.RFC6749Error {
+	return &oauth2.RFC6749Error{ErrorField: code, DescriptionField: reason, CodeField: http.StatusBadRequest}
 }
 
 // hintIssueFailed is the client-visible hint when a refresh token could not be
@@ -784,22 +798,22 @@ var errNoGrantStore = errors.New("exchange grant store not configured")
 // serverFailure is the server_error for a failure the client cannot act on. The
 // client sees only hint. The cause is wrapped and set as the debug field, which
 // the token endpoint logs on its ERROR line for every 5xx (logAccessError) and
-// fosite never sends, because SendDebugMessagesToClients is off. Callers do not
+// the provider never sends, because SendDebugMessagesToClients is off. Callers do not
 // log the cause themselves.
 func serverFailure(hint string, cause error) error {
-	return errorsx.WithStack(fosite.ErrServerError.WithHint(hint).WithWrap(cause).WithDebug(cause.Error()))
+	return errorsx.WithStack(oauth2.ErrServerError.WithHint(hint).WithWrap(cause).WithDebug(cause.Error()))
 }
 
 // checkRefreshTokenRequest checks the request parameters of an access-token
 // subject exchanged for a refresh token: the subject token is present and is an
 // access token, then the shared checks of checkRefreshTokenParams. It returns the
 // refusal reason to log with the error for the client.
-func checkRefreshTokenRequest(requester fosite.AccessRequester, form url.Values) (string, error) {
+func checkRefreshTokenRequest(requester oauth2.AccessRequester, form url.Values) (string, error) {
 	if reason, err := checkSubjectTokenPresent(form); err != nil {
 		return reason, err
 	}
 	if got := form.Get("subject_token_type"); got != oauthproto.TokenTypeAccessToken {
-		return refuseRequestParam, fosite.ErrInvalidRequest.WithHintf(
+		return refuseRequestParam, oauth2.ErrInvalidRequest.WithHintf(
 			"The 'subject_token_type' value %q is not supported when requesting a refresh token. Use %q.",
 			got, oauthproto.TokenTypeAccessToken)
 	}
@@ -809,7 +823,7 @@ func checkRefreshTokenRequest(requester fosite.AccessRequester, form url.Values)
 // checkDeriveRequest checks the request parameters of a refresh-token subject
 // exchanged for a child. decide has already checked the subject and requested
 // token types.
-func checkDeriveRequest(requester fosite.AccessRequester, form url.Values) (string, error) {
+func checkDeriveRequest(requester oauth2.AccessRequester, form url.Values) (string, error) {
 	if reason, err := checkSubjectTokenPresent(form); err != nil {
 		return reason, err
 	}
@@ -818,7 +832,7 @@ func checkDeriveRequest(requester fosite.AccessRequester, form url.Values) (stri
 
 func checkSubjectTokenPresent(form url.Values) (string, error) {
 	if form.Get("subject_token") == "" {
-		return refuseRequestParam, fosite.ErrInvalidRequest.WithHint(
+		return refuseRequestParam, oauth2.ErrInvalidRequest.WithHint(
 			"The 'subject_token' parameter is required for token exchange.")
 	}
 	return "", nil
@@ -826,13 +840,13 @@ func checkSubjectTokenPresent(form url.Values) (string, error) {
 
 // checkRefreshTokenParams checks the parameters that no request for a refresh
 // token may carry: an actor token, scope, resource or audience.
-func checkRefreshTokenParams(requester fosite.AccessRequester, form url.Values) (string, error) {
+func checkRefreshTokenParams(requester oauth2.AccessRequester, form url.Values) (string, error) {
 	if form.Has("actor_token") || form.Has("actor_token_type") {
-		return refuseRequestParam, fosite.ErrInvalidRequest.WithHint(
+		return refuseRequestParam, oauth2.ErrInvalidRequest.WithHint(
 			"The 'actor_token' parameter is not supported when requesting a refresh token.")
 	}
 	if len(requester.GetRequestedScopes()) > 0 {
-		return refuseRequestParam, fosite.ErrInvalidScope.WithHint(
+		return refuseRequestParam, oauth2.ErrInvalidScope.WithHint(
 			"The 'scope' parameter is not supported when requesting a refresh token.")
 	}
 	if form.Has("resource") || form.Has("audience") {
@@ -864,9 +878,9 @@ func loginSubjectError(reason string) error {
 	switch reason {
 	case reasonSubjectAudience, reasonSubjectSourceClient, reasonSubjectOfflineAccess, reasonSubjectDelegatedAccess,
 		reasonSubjectAuthorizationDetails:
-		return exactReason(fosite.ErrInvalidRequest.ErrorField, reason)
+		return exactReason(oauth2.ErrInvalidRequest.ErrorField, reason)
 	}
-	return exactReason(fosite.ErrInvalidRequest.ErrorField, reasonSubjectInvalid)
+	return exactReason(oauth2.ErrInvalidRequest.ErrorField, reasonSubjectInvalid)
 }
 
 // terminalSubjectReason returns the reason a subject token that opens an
@@ -969,14 +983,14 @@ func checkOfflineAccess(claims *ValidatedClaims, refreshScopes []string) string 
 // never sent to the client.
 func exchangeGrantDetailsError(err error) (string, error) {
 	var typed authorizationdetails.Error
-	var oauthErr *fosite.RFC6749Error
+	var oauthErr *oauth2.RFC6749Error
 	switch {
 	case errors.As(err, &typed):
 		return typed.Reason, errorsx.WithStack(exactReason(string(typed.Code), typed.Reason))
 	case errors.As(err, &oauthErr):
 		return refuseDetailsInvalid, errorsx.WithStack(err)
 	default:
-		return refuseInternal, errorsx.WithStack(fosite.ErrServerError.WithDescription(
+		return refuseInternal, errorsx.WithStack(oauth2.ErrServerError.WithDescription(
 			"The authorization_details could not be processed."))
 	}
 }

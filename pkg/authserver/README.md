@@ -4,7 +4,7 @@
 services that sit between AI agents (or MCP clients) and the systems they act
 on. Workload identity systems such as SPIFFE answer *who is this agent?*;
 `pkg/authserver` answers *what may it do, and for whom?* Based on
-[Ory Fosite](https://github.com/ory/fosite), it provides the ready-to-use
+[Authelia OAuth2 Provider](https://github.com/authelia/oauth2-provider), it provides the ready-to-use
 server that ToolHive's MCP proxy and vMCP run in production, along with the
 handlers, grant factories, upstream clients, and storage backends to compose
 your own. It also works as a general-purpose embedded OAuth 2.0 server for any
@@ -87,7 +87,7 @@ registration storage, and an OIDC relying party for your IdP.
 ## Capabilities at a glance
 
 - **Ready-to-use server with composable building blocks.** Out of the box you
-  get the OAuth and discovery HTTP endpoints, Fosite grant wiring, upstream
+  get the OAuth and discovery HTTP endpoints, OAuth2 grant wiring, upstream
   OAuth/OIDC clients, consent UI (with optional remembered consent and
   consent-exempt clients), and storage backends. Mount the complete server on an
   existing HTTP router, or wire individual subpackages and extension hooks when
@@ -167,6 +167,49 @@ For YAML/JSON-driven deployments that resolve secrets from files or environment
 variables, use `runner.NewEmbeddedAuthServer` (or
 `runner.NewEmbeddedAuthServerWithStorage`) with an `authserver.RunConfig`.
 
+### Audit events
+
+Set `Config.Auditor` (or pass `runner.WithAuditor` to the embedded server) to
+an `authaudit.TokenAuditor`, such as `audit.AuthServerAuditor`, and the token
+endpoint writes an
+`auth_server.token.issue` event for each `authorization_code` request and an
+`auth_server.token.refresh` event for each `refresh_token` request: outcome
+`success` when it issues a token, `denied` when it refuses the request, and
+`error` when it fails. A nil `Auditor`, the default, writes no events; set it
+only to a non-nil value, since a nil pointer held in the interface is not nil.
+Other grants and endpoints write none yet. The interface and the event types
+live in `pkg/authserver/authaudit`, which imports only toolhive-core and
+`net/http`, so an embedder can supply its own implementation.
+
+```go
+auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: "/var/log/audit.log"})
+if err != nil {
+	return nil, err
+}
+// Close it after the server: the server does not own it.
+srv, err := authserver.New(ctx, authserver.Config{ /* ... */ Auditor: auditor }, stor)
+```
+
+`NewAuthServerAuditor` takes an `audit.Config` for its event filter, its
+component name (`toolhive-authserver` when empty) and its log destination, and
+two options:
+
+- `audit.WithLogger` sends the events through your own `*slog.Logger`, such as
+  one built with toolhive-core's `audit.HandlerMiddleware`, instead of stdout
+  or `LogFile`. A config that also sets `LogFile` is rejected.
+- `audit.WithRefusalLimiter` writes refusals and anonymous events through your
+  own toolhive-core `audit.RefusalLimiter`, which you close. Without it the
+  auditor builds a limiter on its own logger and closes it on `Close`. Every
+  anonymous auth server event shares the limiter's one budget per minute, so
+  keep one auditor per process, across rebuilds of the server.
+
+To select these events in a log, match the `auth_server.` prefix of the event
+`type` rather than the component, which the audit config can change (the vMCP
+sets its own). Events carry identifiers only, never a token, code, verifier or
+secret. See
+"Embedded auth server events" in [docs/middleware.md](../../docs/middleware.md)
+for the event shape.
+
 ## Architecture and components
 
 ### Server entry points and HTTP handlers
@@ -242,9 +285,9 @@ rotation.
 
 Supporting packages (`storage`, `upstream`, `upstreamfilter`,
 `authorizationdetails`) can be imported independently. The grant packages under
-`server/` are Fosite grant factories wired through `pkg/authserver/server`, so
-you can compose a custom subset of grants on top of Fosite, though they are not
-framework-agnostic standalone handlers.
+`server/` are Authelia OAuth2 grant factories wired through `pkg/authserver/server`, so
+you can compose a custom subset of grants on top of `authelia.com/provider/oauth2`,
+though they are not framework-agnostic standalone handlers.
 
 | Package | Role |
 | --- | --- |
@@ -254,10 +297,10 @@ framework-agnostic standalone handlers.
 | `pkg/authserver/upstream` | OIDC and OAuth 2.0 upstream provider clients and token refresh. |
 | `pkg/authserver/upstreamfilter` | `UpstreamFilter` interface and group-based multi-upstream chain filter. |
 | `pkg/authserver/authorizationdetails` | RFC 9396 `authorization_details` parser and policy hook registry. |
-| `pkg/authserver/server` | Fosite provider wiring, JWT signing (`server/keys`, `server/crypto`), client registration (`server/registration`), and HTTP handlers (`server/handlers`). |
-| `pkg/authserver/server/tokenexchange` | Fosite grant factories for RFC 8693 token exchange, RFC 7523 JWT-bearer, and ID-JAG issuance/redemption. |
-| `pkg/authserver/server/clientcredentials` | Fosite grant factory for SPIFFE `client_credentials`. |
-| `pkg/authserver/server/deviceflow` | Fosite grant factory for RFC 8628 device authorization. |
+| `pkg/authserver/server` | OAuth2 provider wiring, JWT signing (`server/keys`, `server/crypto`), client registration (`server/registration`), and HTTP handlers (`server/handlers`). |
+| `pkg/authserver/server/tokenexchange` | OAuth2 grant factories for RFC 8693 token exchange, RFC 7523 JWT-bearer, and ID-JAG issuance/redemption. |
+| `pkg/authserver/server/clientcredentials` | OAuth2 grant factory for SPIFFE `client_credentials`. |
+| `pkg/authserver/server/deviceflow` | OAuth2 grant factory for RFC 8628 device authorization. |
 
 ## How applications use it
 
@@ -327,6 +370,8 @@ All Internet-Drafts listed above are works in progress, not RFCs.
 | `GET /.well-known/oauth-authorization-server` | OAuth authorization-server metadata (plus path-based issuer variants). |
 | `GET /.well-known/openid-configuration` | Discovery metadata alias (plus path-based issuer variants). |
 | `GET /.well-known/jwks.json` | Public JWT signing keys. |
+
+A panic in any of these handlers, before it has written a response, returns HTTP 500 with the body `Internal Server Error` and is logged once at ERROR. Each request's context carries a request ID (`audit.RequestIDFromContext` in `github.com/stacklok/toolhive-core/audit`) for audit events: the server mints one, unless the host already put one on the context; a client-sent `X-Request-Id` is not used as that ID, and the ID is not returned in a response header.
 
 `/oauth/connect` is off by default. It is served only when `Config.ConnectEntryPoint` (runner `WithConnectEntryPoint()`) and user-keyed upstream storage are both on. Upgrade every replica that serves callbacks before handing out connect links: a replica from before this route refuses a connect callback with a plain 400, and answers the link itself with 404. See [Connecting one provider](../../docs/arch/11-auth-server-storage.md#connecting-one-provider-oauthconnect).
 

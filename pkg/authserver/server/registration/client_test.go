@@ -24,12 +24,12 @@ import (
 	"math/big"
 	"testing"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
+	"github.com/stacklok/toolhive/pkg/authserver/internal/oauth2jose"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -301,8 +301,8 @@ func TestRegisteredLoopbackRedirectURI(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			client := &fosite.DefaultOpenIDConnectClient{
-				DefaultClient: &fosite.DefaultClient{
+			client := &oauth2.DefaultJARClient{
+				DefaultClient: &oauth2.DefaultClient{
 					ID:           "test-client",
 					RedirectURIs: tt.registeredURIs,
 					Public:       true,
@@ -324,8 +324,8 @@ func TestRegisteredLoopbackRedirectURI(t *testing.T) {
 func TestRegisteredLoopbackRedirectURI_ConfidentialClientNeverMatches(t *testing.T) {
 	t.Parallel()
 
-	client := &fosite.DefaultOpenIDConnectClient{
-		DefaultClient: &fosite.DefaultClient{
+	client := &oauth2.DefaultJARClient{
+		DefaultClient: &oauth2.DefaultClient{
 			ID:           "test-client",
 			RedirectURIs: []string{"http://localhost/callback"},
 			Public:       false,
@@ -361,8 +361,8 @@ func TestRegisteredLoopbackRedirectURI_ExactMatchPrecedesLoopbackMatch(t *testin
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			client := &fosite.DefaultOpenIDConnectClient{
-				DefaultClient: &fosite.DefaultClient{
+			client := &oauth2.DefaultJARClient{
+				DefaultClient: &oauth2.DefaultClient{
 					ID:           "test-client",
 					RedirectURIs: tt.registeredURIs,
 					Public:       true,
@@ -398,10 +398,10 @@ func TestNewClient_PublicClient(t *testing.T) {
 	assert.True(t, client.IsPublic())
 	assert.Equal(t, []string{"http://127.0.0.1:8080/callback"}, client.GetRedirectURIs())
 
-	// The OIDC shape is what activates fosite's method enforcement.
-	oidc, ok := client.(fosite.OpenIDConnectClient)
-	require.True(t, ok, "public client must satisfy fosite.OpenIDConnectClient")
-	assert.Equal(t, "none", oidc.GetTokenEndpointAuthMethod())
+	// The JAR shape is what activates the provider's method enforcement.
+	authClient, ok := client.(oauth2.AuthenticationMethodClient)
+	require.True(t, ok, "public client must satisfy oauth2.AuthenticationMethodClient")
+	assert.Equal(t, "none", authClient.GetTokenEndpointAuthMethod())
 
 	// Check defaults are applied (use ElementsMatch since fosite returns fosite.Arguments type)
 	assert.ElementsMatch(t, defaultGrantTypes, client.GetGrantTypes())
@@ -429,13 +429,13 @@ func TestNewClient_PrivateKeyJWT(t *testing.T) {
 
 	assert.False(t, client.IsPublic())
 	assert.True(t, DCRIssued(client))
-	assert.Empty(t, client.GetHashedSecret())
+	assert.Nil(t, client.GetClientSecret())
 	assert.Empty(t, client.GetResponseTypes())
-	oidc, ok := client.(fosite.OpenIDConnectClient)
+	authClient, ok := client.(oauth2.AuthenticationMethodClient)
 	require.True(t, ok)
-	assert.Equal(t, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT, oidc.GetTokenEndpointAuthMethod())
-	assert.Equal(t, string(jose.RS256), oidc.GetTokenEndpointAuthSigningAlgorithm())
-	assert.Equal(t, jwks, fositejose.FromFositeKeySet(oidc.GetJSONWebKeys()))
+	assert.Equal(t, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT, authClient.GetTokenEndpointAuthMethod())
+	assert.Equal(t, string(jose.RS256), authClient.GetTokenEndpointAuthSigningAlg())
+	assert.Equal(t, jwks, oauth2jose.FromProviderKeySet(authClient.GetJSONWebKeys()))
 }
 
 func TestNewClient_ConfidentialClient(t *testing.T) {
@@ -462,14 +462,15 @@ func TestNewClient_ConfidentialClient(t *testing.T) {
 	assert.False(t, client.IsPublic())
 	assert.Equal(t, []string{"https://example.com/callback"}, client.GetRedirectURIs())
 
-	oidc, ok := client.(fosite.OpenIDConnectClient)
-	require.True(t, ok, "confidential client must satisfy fosite.OpenIDConnectClient")
-	assert.Equal(t, "client_secret_basic", oidc.GetTokenEndpointAuthMethod())
+	authClient, ok := client.(oauth2.AuthenticationMethodClient)
+	require.True(t, ok, "confidential client must satisfy oauth2.AuthenticationMethodClient")
+	assert.Equal(t, "client_secret_basic", authClient.GetTokenEndpointAuthMethod())
 
-	// Verify the secret is hashed with SHA256Hasher, not stored as plaintext
-	err = SHA256Hasher.Compare(context.Background(), defaultClient.Secret, []byte("my-secret"))
+	// Verify the secret is hashed with SHA256ClientSecret, not stored as plaintext
+	require.NotNil(t, defaultClient.ClientSecret)
+	err = defaultClient.ClientSecret.Compare(context.Background(), []byte("my-secret"))
 	assert.NoError(t, err, "stored secret should be a SHA-256 hash of the plaintext")
-	assert.NotContains(t, string(defaultClient.Secret), "my-secret")
+	assert.NotContains(t, string(ClientSecretHash(defaultClient.ClientSecret)), "my-secret")
 
 	// Check defaults are applied (use ElementsMatch since fosite returns fosite.Arguments type)
 	assert.ElementsMatch(t, defaultGrantTypes, client.GetGrantTypes())
@@ -517,13 +518,14 @@ func TestNewConfidentialPlain(t *testing.T) {
 		assert.Equal(t, []string{"https://example.com/callback"}, client.GetRedirectURIs())
 		assert.True(t, DCRIssued(client), "must carry the DCRIssued marker so storage retention applies")
 
-		_, isOIDC := client.(fosite.OpenIDConnectClient)
-		assert.False(t, isOIDC,
-			"must NOT implement fosite.OpenIDConnectClient: fosite only enforces "+
+		_, isAuthMethod := client.(oauth2.AuthenticationMethodClient)
+		assert.False(t, isAuthMethod,
+			"must NOT implement oauth2.AuthenticationMethodClient: the provider only enforces "+
 				"token_endpoint_auth_method on that interface, and this shape must accept "+
 				"either Basic or form-body credential presentation")
 
-		err = SHA256Hasher.Compare(context.Background(), client.GetHashedSecret(), []byte("my-secret"))
+		require.NotNil(t, client.GetClientSecret())
+		err = client.GetClientSecret().Compare(context.Background(), []byte("my-secret"))
 		assert.NoError(t, err, "stored secret must be a SHA-256 hash of the plaintext")
 
 		assert.ElementsMatch(t, defaultGrantTypes, client.GetGrantTypes())
@@ -637,19 +639,17 @@ func TestNewStaticDelegateClient_DefaultInputsKeepTodaysClient(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	hashed, err := SHA256Hasher.Hash(context.Background(), []byte("test-secret"))
-	require.NoError(t, err)
-	assert.Equal(t, &fosite.DefaultClient{
-		ID:         "delegate",
-		Secret:     hashed,
-		GrantTypes: []string{oauthproto.GrantTypeTokenExchange},
-		Scopes:     []string{"openid"},
-		Audience:   []string{"https://mcp.example"},
+	assert.Equal(t, &oauth2.DefaultClient{
+		ID:           "delegate",
+		ClientSecret: NewSHA256ClientSecretFromPlaintext([]byte("test-secret")),
+		GrantTypes:   []string{oauthproto.GrantTypeTokenExchange},
+		Scopes:       []string{"openid"},
+		Audience:     []string{"https://mcp.example"},
 	}, client)
 	assert.False(t, DCRIssued(client))
 	assert.False(t, client.IsPublic())
-	_, isOIDC := client.(fosite.OpenIDConnectClient)
-	assert.False(t, isOIDC, "an unpinned client must not enforce a token endpoint auth method")
+	_, isAuthMethod := client.(oauth2.AuthenticationMethodClient)
+	assert.False(t, isAuthMethod, "an unpinned client must not enforce a token endpoint auth method")
 }
 
 func TestNewStaticDelegateClient_Shape(t *testing.T) {
@@ -723,22 +723,21 @@ func TestNewStaticDelegateClient_Shape(t *testing.T) {
 			assert.False(t, DCRIssued(client))
 			assert.False(t, client.IsPublic())
 			assert.Equal(t, tt.wantGrants, []string(client.GetGrantTypes()))
-			assert.Equal(t, tt.wantSecret, len(client.GetHashedSecret()) > 0)
+			assert.Equal(t, tt.wantSecret, client.GetClientSecret() != nil && client.GetClientSecret().Valid())
 			assert.Equal(t, cfg.RedirectURIs, client.GetRedirectURIs())
 			if tt.wantMethod == "" {
 				return
 			}
-			oidc, ok := client.(fosite.OpenIDConnectClient)
+			authClient, ok := client.(oauth2.AuthenticationMethodClient)
 			require.True(t, ok)
-			assert.Equal(t, tt.wantMethod, oidc.GetTokenEndpointAuthMethod())
+			assert.Equal(t, tt.wantMethod, authClient.GetTokenEndpointAuthMethod())
 			if tt.wantMethod == oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
-				assert.Equal(t, defaultConfiguredSigningAlgorithm, oidc.GetTokenEndpointAuthSigningAlgorithm())
-				assert.Equal(t, jwks, fositejose.FromFositeKeySet(oidc.GetJSONWebKeys()))
+				assert.Equal(t, defaultConfiguredSigningAlgorithm, authClient.GetTokenEndpointAuthSigningAlg())
+				assert.Equal(t, jwks, oauth2jose.FromProviderKeySet(authClient.GetJSONWebKeys()))
 				return
 			}
-			assert.Nil(t, oidc.GetJSONWebKeys())
-			// The getter defaults an empty algorithm to RS256, so check the field.
-			assert.Empty(t, oidc.(*fosite.DefaultOpenIDConnectClient).TokenEndpointAuthSigningAlgorithm)
+			assert.Nil(t, authClient.GetJSONWebKeys())
+			assert.Empty(t, authClient.(*oauth2.DefaultJARClient).TokenEndpointAuthSigningAlg)
 		})
 	}
 }

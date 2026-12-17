@@ -24,10 +24,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 
-	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
+	"github.com/stacklok/toolhive/pkg/authserver/internal/oauth2jose"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -238,9 +238,11 @@ func ValidateDCRRequest(
 		clientSigningAlgorithm = ""
 	}
 
-	// Return validated request with defaults applied
+	// Return validated request with defaults applied. redirect_uris is
+	// copied: encoding/json reuses a slice's backing array when a member
+	// repeats, so the decoded slice can hold more strings past its length.
 	return &oauthproto.DynamicClientRegistrationRequest{
-		RedirectURIs:                req.RedirectURIs,
+		RedirectURIs:                slices.Clone(req.RedirectURIs),
 		ClientName:                  req.ClientName,
 		TokenEndpointAuthMethod:     authMethod,
 		GrantTypes:                  grantTypes,
@@ -382,17 +384,17 @@ func ValidateConfidentialRedirectURIs(redirectURIs []string, authMethod string) 
 }
 
 // ValidatePrivateKeyJWTClientKeys checks persisted private_key_jwt metadata before
-// fosite can use it for signature verification. This also rejects registrations
-// made before the key-size and JWKS limits were introduced. It returns nil for
-// clients that do not use private_key_jwt.
-func ValidatePrivateKeyJWTClientKeys(client fosite.Client) *DCRError {
-	c, ok := client.(fosite.OpenIDConnectClient)
+// the OAuth2 provider can use it for signature verification. This also rejects
+// registrations made before the key-size and JWKS limits were introduced. It
+// returns nil for clients that do not use private_key_jwt.
+func ValidatePrivateKeyJWTClientKeys(client oauth2.Client) *DCRError {
+	c, ok := client.(oauth2.AuthenticationMethodClient)
 	if !ok || c.GetTokenEndpointAuthMethod() != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		return nil
 	}
 	return validatePrivateKeyJWTMetadata(&oauthproto.DynamicClientRegistrationRequest{
-		JWKS:                        fositejose.FromFositeKeySet(c.GetJSONWebKeys()),
-		TokenEndpointAuthSigningAlg: c.GetTokenEndpointAuthSigningAlgorithm(),
+		JWKS:                        oauth2jose.FromProviderKeySet(c.GetJSONWebKeys()),
+		TokenEndpointAuthSigningAlg: c.GetTokenEndpointAuthSigningAlg(),
 	}, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT)
 }
 
@@ -627,10 +629,13 @@ func ValidateRedirectURI(uri string) *DCRError {
 // droppedDefaults is non-nil only on the default-fallback path; requested
 // scopes are validated strictly and never dropped.
 func ValidateScopes(requestedScopes, allowedScopes []string) (scopes, droppedDefaults []string, dcrErr *DCRError) {
-	// Build allowed scope set for O(1) lookup
-	allowed := make(map[string]bool, len(allowedScopes))
+	// Build allowed scope set for O(1) lookup. The values are the allowlist's
+	// own strings, which are returned in place of the requested ones: a
+	// requested scope can be a substring of a much larger request value, and
+	// the result is stored with the client.
+	allowed := make(map[string]string, len(allowedScopes))
 	for _, s := range allowedScopes {
-		allowed[s] = true
+		allowed[s] = s
 	}
 
 	// Deduplicate while validating each requested scope against the
@@ -638,7 +643,8 @@ func ValidateScopes(requestedScopes, allowedScopes []string) (scopes, droppedDef
 	if len(requestedScopes) > 0 {
 		seen := make(map[string]bool)
 		for _, s := range requestedScopes {
-			if !allowed[s] {
+			canonical, ok := allowed[s]
+			if !ok {
 				return nil, nil, &DCRError{
 					Error:            DCRErrorInvalidClientMetadata,
 					ErrorDescription: "unsupported scope: " + s,
@@ -646,7 +652,7 @@ func ValidateScopes(requestedScopes, allowedScopes []string) (scopes, droppedDef
 			}
 			if !seen[s] {
 				seen[s] = true
-				scopes = append(scopes, s)
+				scopes = append(scopes, canonical)
 			}
 		}
 		return scopes, nil, nil
@@ -670,7 +676,7 @@ func ValidateScopes(requestedScopes, allowedScopes []string) (scopes, droppedDef
 	// decision; the explicit opt-in for it is
 	// baseline_client_scopes = scopes_supported.
 	for _, s := range DefaultScopes {
-		if allowed[s] {
+		if _, ok := allowed[s]; ok {
 			scopes = append(scopes, s)
 		} else {
 			droppedDefaults = append(droppedDefaults, s)

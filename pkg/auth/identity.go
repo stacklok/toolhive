@@ -87,13 +87,14 @@ const (
 	// classified route (neither interactive, delegated, nor direct).
 	AdmissionRouteUnspecified AdmissionRoute = ""
 	// AdmissionRouteInteractive is a token minted from an interactive login
-	// session: it carries a token session ID and neither the delegated-access
-	// marker nor proof of a session-less mint, and it was validated with a
-	// configured audience (so its "aud" was checked).
-	AdmissionRouteInteractive AdmissionRoute = "interactive"
-	// AdmissionRouteDelegated is a token carrying the delegated-access marker and
-	// no usable tsid, validated with a configured audience (so its "aud" was
+	// session: it carries a token session ID, no delegated-access marker, no
+	// act claim at all (whatever its value) and no no_upstream_session claim set
+	// to true, and it was validated with a configured audience (so its "aud" was
 	// checked).
+	AdmissionRouteInteractive AdmissionRoute = "interactive"
+	// AdmissionRouteDelegated is a token carrying the delegated-access marker set
+	// to true and no usable tsid, validated with a configured audience (so its
+	// "aud" was checked).
 	AdmissionRouteDelegated AdmissionRoute = "delegated"
 	// AdmissionRouteDirect marks an identity whose bearer token is a third-party
 	// access token verified by an embedder. It is set only through
@@ -139,17 +140,23 @@ type Identity struct {
 	Metadata map[string]string
 
 	// SessionlessGrant is set by AdmissionPolicy.Identity (which TokenValidator
-	// uses). It is true only when the token was verified as a signed JWT (never
-	// an introspection response), the policy is bound to the embedded
-	// authorization-server issuer and the token's iss claim matches it, the aud
-	// claim matches the policy's audience when the policy has one, and the token
-	// affirmatively proves that it was minted by a session-less grant. Whoever
-	// loads upstream credentials into UpstreamTokens must clear it.
+	// uses). It is true only when the JWT signature was verified with the
+	// embedded authorization server's in-process key (KeySourceEmbedded; never an
+	// introspection response or a key found only through the HTTP JWKS), the
+	// policy is bound to the embedded authorization-server issuer and the token's
+	// iss claim matches it, the policy has an audience and the aud claim matches
+	// it, the token has no usable tsid (a non-empty string tsid in the raw
+	// verified claims, not in Identity.Claims), and the token affirmatively proves
+	// that it was minted by a session-less grant: a well-formed, untruncated act
+	// chain whose current actor names a sub and whose every hop names an issuer or
+	// a subject (an empty act object is not proof), or no_upstream_session set
+	// to true.
+	// Whoever loads upstream credentials into UpstreamTokens must clear it.
 	// With a reader, AdmissionPolicy.LoadUpstreamTokens clears it for a
-	// filled UpstreamTokens and for a token with a usable tsid (a non-empty string
-	// tsid in the raw verified claims, not in Identity.Claims), even when it skips
+	// filled UpstreamTokens and for a token with a usable tsid, even when it skips
 	// the load, and it is final when the function returns, whatever the error. A
-	// caller that loads credentials another way must do both itself. It is
+	// caller that loads credentials another way must clear it when it fills
+	// UpstreamTokens, and for a caller-built identity next to a tsid. It is
 	// internal runtime provenance and is intentionally not included in
 	// PrincipalInfo or MarshalJSON.
 	SessionlessGrant bool
@@ -211,9 +218,11 @@ type Identity struct {
 	// interactive, delegated, or SessionlessGrant only for a signed
 	// embedded-auth-server token, from the claims it carries; AdmitDirect sets
 	// AdmissionRouteDirect. Whoever loads credentials into this map must clear
-	// SessionlessGrant when it does, and also for a token with a usable tsid even
-	// when it skips the load. With a reader, AdmissionPolicy.LoadUpstreamTokens
-	// does both; a caller that loads credentials another way must do them itself.
+	// SessionlessGrant when it does. Identity never sets it for a token with a
+	// usable tsid. With a reader, AdmissionPolicy.LoadUpstreamTokens clears it
+	// for a filled map (and for a caller-built identity next to a usable tsid);
+	// a caller that loads credentials another way must clear it when it fills
+	// UpstreamTokens.
 	//
 	// MUST NOT be mutated after the Identity is placed in the publicly-reachable
 	// request context. It MAY be mutated while the Identity is reachable only via

@@ -62,7 +62,7 @@ var listerBackends = slices.Concat(runtimeBackends, []string{
 var leafExtras = []string{
 	"github.com/1password/onepassword-sdk-go/",
 	"github.com/tetratelabs/wazero/",
-	"github.com/ory/fosite/",
+	"authelia.com/provider/oauth2/",
 	"go.opentelemetry.io/otel/sdk/",
 }
 

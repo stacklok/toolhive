@@ -74,7 +74,8 @@ type proxySpec struct {
 	// on any port, replacing the default deny rules, and lifts the refusal of
 	// BridgeSubnets (see blockedDestinations).
 	AllowDockerGateway bool
-	// GatewayIPs is the canonical set of bridge gateways and runtime host-alias addresses.
+	// GatewayIPs is the canonical set of bridge gateways, runtime host-alias
+	// addresses and the host's own interface addresses (see hostInterfaceAddrs).
 	GatewayIPs []netip.Addr
 	// BridgeSubnets are the subnets of every bridge network of the container
 	// runtime (toolhive-external, the workloads' internal networks, the

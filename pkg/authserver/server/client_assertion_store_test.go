@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,12 +18,12 @@ import (
 // recordingAssertionStore is hand-written rather than gomock: storage/mocks
 // imports storage, which imports server, so using it here is an import cycle.
 type recordingAssertionStore struct {
-	fosite.Storage // unused methods panic if reached
+	oauth2.Storage // unused methods panic if reached
 	setCalls       int
 	deadline       time.Time // the deadline of the last SetClientAssertionJWT call
 }
 
-func (s *recordingAssertionStore) SetClientAssertionJWT(_ context.Context, _ string, deadline time.Time) error {
+func (s *recordingAssertionStore) SetClientAssertionJWT(_ context.Context, _, _ string, deadline time.Time) error {
 	s.setCalls++
 	s.deadline = deadline
 	return nil
@@ -31,7 +31,7 @@ func (s *recordingAssertionStore) SetClientAssertionJWT(_ context.Context, _ str
 
 type recordingPARStore struct {
 	recordingAssertionStore
-	fosite.PARStorage // unused methods panic if reached
+	oauth2.PARStorage // unused methods panic if reached
 }
 
 func TestClientAssertionExpiryStore_SetClientAssertionJWT(t *testing.T) {
@@ -68,7 +68,7 @@ func TestClientAssertionExpiryStore_SetClientAssertionJWT(t *testing.T) {
 			inner := &recordingAssertionStore{}
 			store := newClientAssertionExpiryStore(inner, func() time.Time { return now })
 
-			err := store.SetClientAssertionJWT(context.Background(), "jti", tt.exp)
+			err := store.SetClientAssertionJWT(context.Background(), "client-1", "jti", tt.exp)
 
 			if tt.wantHint == "" {
 				require.NoError(t, err)
@@ -77,9 +77,9 @@ func TestClientAssertionExpiryStore_SetClientAssertionJWT(t *testing.T) {
 					"the backend must get the marker deadline, not the exp: got %s", inner.deadline)
 				return
 			}
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
-			assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+			assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 			assert.Equal(t, http.StatusUnauthorized, rfcErr.CodeField)
 			assert.Contains(t, rfcErr.HintField, tt.wantHint)
 			assert.Zero(t, inner.setCalls, "a refused marker must not reach the backend")
@@ -94,13 +94,13 @@ func TestClientAssertionExpiryStore_Capabilities(t *testing.T) {
 
 	t.Run("PARStorage is forwarded when the backend has it", func(t *testing.T) {
 		t.Parallel()
-		_, ok := newClientAssertionExpiryStore(&recordingPARStore{}, clock).(fosite.PARStorage)
+		_, ok := newClientAssertionExpiryStore(&recordingPARStore{}, clock).(oauth2.PARStorage)
 		assert.True(t, ok)
 	})
 
 	t.Run("PARStorage is absent when the backend lacks it", func(t *testing.T) {
 		t.Parallel()
-		_, ok := newClientAssertionExpiryStore(&recordingAssertionStore{}, clock).(fosite.PARStorage)
+		_, ok := newClientAssertionExpiryStore(&recordingAssertionStore{}, clock).(oauth2.PARStorage)
 		assert.False(t, ok)
 	})
 
@@ -108,7 +108,7 @@ func TestClientAssertionExpiryStore_Capabilities(t *testing.T) {
 		t.Parallel()
 		inner := &recordingPARStore{}
 		store := newClientAssertionExpiryStore(inner, clock)
-		require.Error(t, store.SetClientAssertionJWT(context.Background(), "jti", time.Unix(0, 0)))
+		require.Error(t, store.SetClientAssertionJWT(context.Background(), "client-1", "jti", time.Unix(0, 0)))
 		assert.Zero(t, inner.setCalls)
 	})
 }

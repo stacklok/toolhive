@@ -16,9 +16,12 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
+	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
+	keysmocks "github.com/stacklok/toolhive/pkg/authserver/server/keys/mocks"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 )
 
@@ -88,6 +91,13 @@ func TestDelegatedTokenEndToEnd(t *testing.T) {
 	}))
 	t.Cleanup(jwksServer.Close)
 
+	// The embedded server's in-process key provider: a session-less grant needs
+	// a signature made with a key from it, not one found through the JWKS URL.
+	keyProvider := keysmocks.NewMockPublicKeyProvider(gomock.NewController(t))
+	keyProvider.EXPECT().PublicKeys(gomock.Any()).
+		Return([]*keys.PublicKeyData{{KeyID: keyID, Algorithm: "RS256", PublicKey: &privateKey.PublicKey}}, nil).
+		AnyTimes()
+
 	signToken := func(t *testing.T, claims jwt.MapClaims) string {
 		t.Helper()
 		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
@@ -101,7 +111,7 @@ func TestDelegatedTokenEndToEnd(t *testing.T) {
 	// oidcIssuer is what the vMCP OIDC config pins, embeddedIssuer names the
 	// local embedded authorization server. They coincide only when the embedded
 	// server is the deployment's own front door.
-	validatorFor := func(t *testing.T, oidcIssuer string) *auth.TokenValidator {
+	validatorFor := func(t *testing.T, oidcIssuer string, opts ...auth.TokenValidatorOption) *auth.TokenValidator {
 		t.Helper()
 		v, vErr := auth.NewTokenValidator(t.Context(), auth.TokenValidatorConfig{
 			Issuer:            oidcIssuer,
@@ -110,7 +120,7 @@ func TestDelegatedTokenEndToEnd(t *testing.T) {
 			ClientID:          "vmcp",
 			AllowPrivateIP:    true,
 			InsecureAllowHTTP: true,
-		}, auth.WithEmbeddedAuthServerIssuer(embeddedIssuer))
+		}, append([]auth.TokenValidatorOption{auth.WithEmbeddedAuthServerIssuer(embeddedIssuer)}, opts...)...)
 		require.NoError(t, vErr)
 		return v
 	}
@@ -149,7 +159,7 @@ func TestDelegatedTokenEndToEnd(t *testing.T) {
 	t.Run("delegated token from the embedded auth server authorizes under a pinned provider", func(t *testing.T) {
 		t.Parallel()
 
-		v := validatorFor(t, embeddedIssuer)
+		v := validatorFor(t, embeddedIssuer, auth.WithKeyProvider(keyProvider))
 		identity := identityThroughMiddleware(t, v, signToken(t, delegatedClaims(embeddedIssuer)))
 		require.True(t, identity.SessionlessGrant,
 			"the validator must derive provenance for its own embedded auth server")
@@ -160,6 +170,23 @@ func TestDelegatedTokenEndToEnd(t *testing.T) {
 		)
 		require.NoError(t, aErr, "a proven session-less grant must reach policy evaluation")
 		assert.True(t, authorized, "the policy permits this actor under request:no-upstream-session")
+	})
+
+	t.Run("embedded issuer verified through the JWKS only is denied", func(t *testing.T) {
+		t.Parallel()
+
+		// Without an in-process key provider the signature proves nothing about
+		// who minted the token, so no session-less grant is derived.
+		v := validatorFor(t, embeddedIssuer)
+		identity := identityThroughMiddleware(t, v, signToken(t, delegatedClaims(embeddedIssuer)))
+		require.False(t, identity.SessionlessGrant)
+
+		_, aErr := authorizer.AuthorizeWithJWTClaims(
+			auth.WithIdentity(t.Context(), identity),
+			authorizers.MCPFeatureTool, authorizers.MCPOperationCall, "deploy", nil,
+		)
+		require.Error(t, aErr)
+		assert.Contains(t, aErr.Error(), "no session-less grant provenance")
 	})
 
 	t.Run("foreign issuer asserting act and the marker is denied", func(t *testing.T) {

@@ -141,7 +141,8 @@ var serveCmd = &cobra.Command{
 			WithKeySigningCapability(keySigningCapability).
 			WithOIDCConfig(oidcConfig).
 			WithAllowedOrigins(serveAllowedOrigins).
-			WithOtelEnabled(otelEnabled)
+			WithOtelEnabled(otelEnabled).
+			WithUsageInventory(true)
 
 		if ApplyServerExtensions != nil {
 			ApplyServerExtensions(builder)
@@ -163,7 +164,7 @@ func init() {
 			"replaces the loopback defaults a loopback bind derives, so re-add http://localhost:PORT if you use "+
 			"/api/doc. Without it, non-loopback binds reject every browser request that carries an Origin. "+
 			"The host name of each entry is also accepted in the Host header, which is how a client reaching "+
-			"the API by another DNS name is admitted. Example: https://toolhive.example.com")
+			"the API by another DNS name or a non-loopback IP address is admitted. Example: https://toolhive.example.com")
 	serveCmd.Flags().BoolVar(&enableDocs, "openapi", false,
 		"Enable OpenAPI documentation endpoints (/api/openapi.json and /api/doc)")
 	serveCmd.Flags().StringVar(&socketPath, "socket", "",

@@ -51,7 +51,7 @@ func TestPendingAuthorization_ClientNoLongerServed(t *testing.T) {
 			h, state, upstream := handlerTestSetup(t)
 			cookie := bindPending(t, state, testInternalState, &storage.PendingAuthorization{
 				ClientID: testAuthClientID, RedirectURI: testAuthRedirectURI, State: "client-state",
-				PKCEChallenge: "challenge123", PKCEMethod: "S256", Scopes: []string{"openid"},
+				PKCEChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", PKCEMethod: "S256", Scopes: []string{"openid"},
 				InternalState: testInternalState, SessionID: "session-removed",
 				UpstreamProviderName: "test-upstream", CreatedAt: time.Now(),
 			})

@@ -12,10 +12,11 @@ import (
 )
 
 // errAmbiguousArgumentNames rejects tool arguments with two member names in one
-// object that are equal ignoring letter case, such as "Path" and "path". The
+// object that a decoder may read as one, such as "Path" and "path", or with a
+// member name that contains U+0000 (see mcpparser.HasAmbiguousJSONMembers). The
 // message names no member, matching the generic rejection on the HTTP path.
 var errAmbiguousArgumentNames = errors.New(
-	"tool arguments: member names differ only in letter case; use one spelling per name")
+	"tool arguments contain ambiguous or invalid member names")
 
 // normalizeArguments returns the arguments a script passed to a tool as a
 // tools/call request over HTTP would deliver them, so authorization evaluates,
@@ -26,8 +27,8 @@ var errAmbiguousArgumentNames = errors.New(
 // decimal a policy compares a JSON number with), and nested values become
 // map[string]any and []any.
 //
-// It rejects member names in one object that are equal ignoring letter case,
-// with the checker the HTTP parser uses (Cedar would read one of them, and a
+// It rejects member names in one object that a decoder may read as one, and
+// member names that contain U+0000, with the checker the HTTP parser uses (Cedar would read one of them, and a
 // backend that matches names case-insensitively could act on the other), and
 // values that have no JSON form, such as NaN. Encoding replaces invalid UTF-8
 // with U+FFFD, so authorization and the backend get the same replaced text. Two

@@ -18,12 +18,13 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
-	"github.com/ory/x/errorsx"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -93,27 +94,41 @@ func newJWTBearerIssuanceHandler(deps issuanceDeps) (*JWTBearerHandler, error) {
 // CanHandleTokenEndpointRequest only claims plain assertions. A recognized ID-JAG
 // assertion belongs to the bound handler (IDJAGHandler); malformed and
 // unsupported typ values remain this handler's responsibility to reject.
-func (*JWTBearerHandler) CanHandleTokenEndpointRequest(_ context.Context, requester fosite.AccessRequester) bool {
+func (*JWTBearerHandler) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeJWTBearer) &&
-		assertionType(requester.GetRequestForm().Get("assertion")) != oauthproto.JWTTypeIDJAG
+		assertionType(requester.GetRequestForm().Get("assertion")) != corejose.JWTTypeIDJAG
 }
 
 // CanSkipClientAuth permits a credential-free plain JWT-bearer assertion.
-// fosite.NewAccessRequest always calls AuthenticateClient first and only
+// oauth2.NewAccessRequest always calls AuthenticateClient first and only
 // discards its error when this returns true (access_request_handler.go),
 // and AuthenticateClient falls back to reading HTTP Basic credentials off
 // the raw request when no form-based client_assertion is present
 // (client_authentication.go). If this only inspected the form, a request
 // carrying a valid assertion plus a wrong HTTP Basic password would be
 // silently accepted, since the resulting clientErr would be discarded
-// without ever being looked at. So the raw *http.Request that fosite stashes
+// without ever being looked at. So the raw *http.Request that oauth2 stashes
 // under RequestContextKey must be checked for Basic credentials too; treat a
 // missing/malformed request as "credentials might be present" so this fails
 // closed rather than open.
-func (*JWTBearerHandler) CanSkipClientAuth(ctx context.Context, requester fosite.AccessRequester) bool {
+func (*JWTBearerHandler) CanSkipClientAuth(ctx context.Context, requester oauth2.AccessRequester) bool {
 	form := requester.GetRequestForm()
-	return assertionType(form.Get("assertion")) != oauthproto.JWTTypeIDJAG && !mayCarryClientCredentials(ctx, form)
+	return assertionType(form.Get("assertion")) != corejose.JWTTypeIDJAG && !mayCarryClientCredentials(ctx, form)
 }
+
+// GrantTypesSupported returns the grant types supported by this handler.
+func (*JWTBearerHandler) GrantTypesSupported(_ context.Context) []string {
+	return []string{oauthproto.GrantTypeJWTBearer}
+}
+
+// CodeChallengeMethodsSupported returns nil because this handler does not use PKCE.
+func (*JWTBearerHandler) CodeChallengeMethodsSupported(_ context.Context) []string { return nil }
+
+// IDTokenSigningAlgValuesSupported returns nil because this handler does not issue ID tokens.
+func (*JWTBearerHandler) IDTokenSigningAlgValuesSupported(_ context.Context) []string { return nil }
+
+// RFC8693TokenTypesSupported returns nil because this handler does not issue RFC 8693 tokens.
+func (*JWTBearerHandler) RFC8693TokenTypesSupported(_ context.Context) []string { return nil }
 
 // mayCarryClientCredentials reports whether a token request might carry client
 // credentials: a client_id, client_secret, client_assertion or
@@ -127,7 +142,7 @@ func mayCarryClientCredentials(ctx context.Context, form url.Values) bool {
 			return true
 		}
 	}
-	req, ok := ctx.Value(fosite.RequestContextKey).(*http.Request)
+	req, ok := ctx.Value(oauth2.RequestContextKey).(*http.Request)
 	if !ok || req == nil {
 		return true
 	}
@@ -136,9 +151,9 @@ func mayCarryClientCredentials(ctx context.Context, form url.Values) bool {
 }
 
 // HandleTokenEndpointRequest validates policy and prepares a bounded access-token session.
-func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, requester fosite.AccessRequester) error {
+func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, requester oauth2.AccessRequester) error {
 	if !h.CanHandleTokenEndpointRequest(ctx, requester) {
-		return errorsx.WithStack(fosite.ErrUnknownRequest)
+		return errorsx.WithStack(oauth2.ErrUnknownRequest)
 	}
 	assertion, err := validateJWTBearerAssertionForm(requester.GetRequestForm())
 	if err != nil {
@@ -173,6 +188,13 @@ func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, reque
 		return err
 	}
 	isWAG := form == JWTBearerAssertionTypeWAG
+	// A WAG token gets a short fixed lifetime; see redemption.lifetimeCap.
+	lifetimeCap := func() time.Duration {
+		if isWAG {
+			return wagAccessTokenLifetime
+		}
+		return 0
+	}()
 	granted, err := bindAndGrantScopes(requester, claims, policy, resource, isWAG)
 	if err != nil {
 		return err
@@ -194,6 +216,7 @@ func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, reque
 		replayKey:         assertionReplayKey(segments, claims.JWTID),
 		syntheticClientID: clientID,
 		scopes:            granted,
+		lifetimeCap:       lifetimeCap,
 	}); err != nil {
 		return err
 	}
@@ -266,7 +289,7 @@ func checkAssertionMaxAge(claims *ValidatedClaims, policy *JWTBearerGrantPolicy)
 func requestedResource(form url.Values) (string, error) {
 	resources, present := form["resource"]
 	if !present || len(resources) != 1 || resources[0] == "" {
-		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return "", errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"Exactly one resource parameter is required for the JWT-bearer grant."))
 	}
 	if err := server.ValidateAudienceURI(resources[0]); err != nil {
@@ -371,7 +394,7 @@ func wagGrantedScopes(requested, ceiling, asserted []string, assertedPresent boo
 	}
 	if len(requested) == 0 {
 		if len(ceiling) > 0 && len(permitted) == 0 {
-			return nil, errorsx.WithStack(fosite.ErrInvalidScope.WithHint(
+			return nil, errorsx.WithStack(oauth2.ErrInvalidScope.WithHint(
 				"The WAG scope claim leaves no scope to grant."))
 		}
 		return permitted, nil
@@ -379,7 +402,7 @@ func wagGrantedScopes(requested, ceiling, asserted []string, assertedPresent boo
 	granted := make([]string, 0, len(requested))
 	for _, scope := range requested {
 		if !slices.Contains(permitted, scope) {
-			return nil, errorsx.WithStack(fosite.ErrInvalidScope.WithHintf(
+			return nil, errorsx.WithStack(oauth2.ErrInvalidScope.WithHintf(
 				"The requested scope '%s' is not permitted for this grant.", scope))
 		}
 		if !slices.Contains(granted, scope) {
@@ -403,9 +426,9 @@ func bindingRefusal(isWAG bool, err error) error {
 func plainBindingRefusal(err error) error {
 	switch {
 	case errors.Is(err, errResourceUnbound):
-		return errorsx.WithStack(&fosite.RFC6749Error{ErrorField: "invalid_target", CodeField: http.StatusBadRequest})
+		return errorsx.WithStack(&oauth2.RFC6749Error{ErrorField: "invalid_target", CodeField: http.StatusBadRequest})
 	case errors.Is(err, errSubjectUnbound):
-		return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
+		return errorsx.WithStack(oauth2.ErrInvalidGrant.WithHint(
 			"The JWT bearer assertion subject is not configured for this grant."))
 	}
 	return err
@@ -416,15 +439,15 @@ func plainBindingRefusal(err error) error {
 // is refused before the bindings are evaluated. Plain assertions grant no
 // scopes.
 func bindAndGrantScopes(
-	requester fosite.AccessRequester, claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, isWAG bool,
+	requester oauth2.AccessRequester, claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, isWAG bool,
 ) ([]string, error) {
 	var asserted []string
 	var assertedPresent bool
 	if isWAG {
-		// fosite reads only the first scope value, so a repeated parameter
+		// oauth2 reads only the first scope value, so a repeated parameter
 		// would silently drop the rest and could widen the grant.
 		if len(requester.GetRequestForm()["scope"]) > 1 {
-			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			return nil, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 				"The scope parameter must not be repeated."))
 		}
 		var err error
@@ -487,7 +510,7 @@ func wagBindingRefusal(err error) error {
 func idJAGBindingRefusal(err error) error {
 	switch {
 	case errors.Is(err, errResourceUnbound):
-		return errorsx.WithStack(redemptionRefusal(fosite.ErrAccessDenied.ErrorField, reasonResourceDenied, ""))
+		return errorsx.WithStack(redemptionRefusal(oauth2.ErrAccessDenied.ErrorField, reasonResourceDenied, ""))
 	case errors.Is(err, errSubjectUnbound):
 		return refuseSubjectUnknown()
 	}
@@ -496,10 +519,10 @@ func idJAGBindingRefusal(err error) error {
 
 // PopulateTokenEndpointResponse issues only an access token.
 func (h *JWTBearerHandler) PopulateTokenEndpointResponse(
-	ctx context.Context, requester fosite.AccessRequester, responder fosite.AccessResponder,
+	ctx context.Context, requester oauth2.AccessRequester, responder oauth2.AccessResponder,
 ) error {
 	if !h.CanHandleTokenEndpointRequest(ctx, requester) {
-		return errorsx.WithStack(fosite.ErrUnknownRequest)
+		return errorsx.WithStack(oauth2.ErrUnknownRequest)
 	}
 	return h.redeemer.populate(ctx, requester, responder)
 }
@@ -548,7 +571,7 @@ func assertionReplayKey(segments [2][]byte, jti string) string {
 func validateJWTBearerAssertionForm(form url.Values) (string, error) {
 	assertions, ok := form["assertion"]
 	if !ok || len(assertions) != 1 || assertions[0] == "" {
-		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return "", errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'assertion' parameter is required exactly once for the JWT-bearer grant."))
 	}
 	return assertions[0], nil
@@ -556,7 +579,7 @@ func validateJWTBearerAssertionForm(form url.Values) (string, error) {
 
 // classifyAssertionType returns the assertion form named by the JOSE typ
 // header. Absent, "" or "JWT" is a plain assertion; a typ that matches
-// oauthproto.JWTTypeWAG per RFC 7515 Section 4.1.9 (case-insensitive, optional
+// corejose.JWTTypeWAG per RFC 7515 Section 4.1.9 (case-insensitive, optional
 // "application/" prefix) is a WAG. Every other value is refused, including
 // every spelling of the ID-JAG type.
 func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
@@ -576,14 +599,14 @@ func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
 		return "", invalidAssertion("The assertion JOSE typ header must be a string.")
 	}
 	// An ID-JAG is not accepted here. Routing sends only the exact
-	// oauthproto.JWTTypeIDJAG type to IDJAGHandler, so this handler never sees
+	// corejose.JWTTypeIDJAG type to IDJAGHandler, so this handler never sees
 	// that spelling, and any other spelling of the ID-JAG type must stay
 	// refused: it has not been through the client authentication IDJAGHandler
 	// requires.
 	switch {
 	case value == "" || value == "JWT":
 		return JWTBearerAssertionTypeJWTBearer, nil
-	case oauthproto.IsJOSEType(value, oauthproto.JWTTypeWAG):
+	case corejose.IsWAG(value):
 		return JWTBearerAssertionTypeWAG, nil
 	}
 	return "", invalidAssertion("The assertion JOSE typ header is not supported.")
@@ -601,8 +624,8 @@ func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
 // the deny side uses, which is safe because a WAG needs no client
 // authentication and so every spelling lands in the plain handler either way.
 // The deny side is the opposite for ID-JAG: rejectAuthorizationGrantType and
-// pkg/auth call oauthproto.IsAuthorizationGrantJWT, which compares with
-// oauthproto.IsJOSEType, so no spelling of the ID-JAG or WAG type passes as an
+// pkg/auth call corejose.IsAuthorizationGrant, which compares with
+// corejose.IsJOSEType, so no spelling of the ID-JAG or WAG type passes as an
 // access token. Revisit the ID-JAG exactness if an issuer is found to emit a
 // variant spelling.
 func assertionType(assertion string) string {
@@ -723,18 +746,18 @@ func jwtBearerGrantFactory(
 				"build the validator and the factory from the same trusted issuers", issuer.IssuerURL)
 		}
 	}
-	return func(config *server.AuthorizationServerConfig, rawStorage fosite.Storage, strategy any) (any, error) {
+	return func(config *server.AuthorizationServerConfig, rawStorage oauth2.Storage, strategy any) (any, error) {
 		consumer, err := assertionJWTConsumer(rawStorage)
 		if err != nil {
 			return nil, err
 		}
-		atStrategy, ok := strategy.(oauth2.AccessTokenStrategy)
+		atStrategy, ok := strategy.(hoauth2.AccessTokenStrategy)
 		if !ok {
-			return nil, fmt.Errorf("JWT-bearer strategy does not implement oauth2.AccessTokenStrategy (got %T)", strategy)
+			return nil, fmt.Errorf("JWT-bearer strategy does not implement hoauth2.AccessTokenStrategy (got %T)", strategy)
 		}
-		atStorage, ok := rawStorage.(oauth2.AccessTokenStorage)
+		atStorage, ok := rawStorage.(hoauth2.AccessTokenStorage)
 		if !ok {
-			return nil, fmt.Errorf("JWT-bearer storage does not implement oauth2.AccessTokenStorage (got %T)", rawStorage)
+			return nil, fmt.Errorf("JWT-bearer storage does not implement hoauth2.AccessTokenStorage (got %T)", rawStorage)
 		}
 		if err := ValidateTrustedIssuers(
 			resolvedIssuers, config.GetAccessTokenIssuer(), config.AllowedAudiences,
@@ -750,7 +773,7 @@ func jwtBearerGrantFactory(
 		var validator JWTBearerAssertionValidator = shared
 		return build(issuanceDeps{
 			validator:        validator,
-			tokenEndpoint:    config.TokenURL,
+			tokenEndpoint:    config.EndpointURLs.Token,
 			consumer:         consumer,
 			config:           config.Config,
 			asIssuer:         config.GetAccessTokenIssuer(),
@@ -806,7 +829,7 @@ func checkPolicyAudiences(issuers []TrustedIssuer, allowedAudiences []string) er
 // that forward it today. A future decorator that omits this method
 // breaks visibly, right here, with an error naming the offending type -- not
 // silently, by having its ConsumeAssertionJWT logic (if any) never run.
-func assertionJWTConsumer(rawStorage fosite.Storage) (storage.AssertionJWTConsumer, error) {
+func assertionJWTConsumer(rawStorage oauth2.Storage) (storage.AssertionJWTConsumer, error) {
 	consumer, ok := rawStorage.(storage.AssertionJWTConsumer)
 	if !ok {
 		return nil, fmt.Errorf("JWT-bearer storage %T does not implement storage.AssertionJWTConsumer", rawStorage)
@@ -814,7 +837,7 @@ func assertionJWTConsumer(rawStorage fosite.Storage) (storage.AssertionJWTConsum
 	return consumer, nil
 }
 
-var _ fosite.TokenEndpointHandler = (*JWTBearerHandler)(nil)
+var _ oauth2.TokenEndpointHandler = (*JWTBearerHandler)(nil)
 
 // enabledPolicy returns the issuer's policy from policies, the map of the
 // assertion's form; noun names that form in the refusal. It refuses an issuer

@@ -6,6 +6,8 @@ package transparent
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -118,8 +120,15 @@ func TestIngressTokenReachesTargetFromPingers(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{testIngressToken, testIngressToken}, backend.seen())
-	assert.Same(t, http.DefaultTransport, (&TransparentProxy{}).upstreamTransport(),
-		"without a token requests use the default transport unchanged")
+	noTokenTransport := (&TransparentProxy{}).upstreamTransport()
+	cloned, ok := noTokenTransport.(*http.Transport)
+	require.True(t, ok, "without a token requests use a plain *http.Transport, not ingressTokenTransport")
+	assert.NotSame(t, http.DefaultTransport, cloned,
+		"each proxy must own a cloned transport isolated from http.DefaultTransport")
+	defaultTransport, ok := http.DefaultTransport.(*http.Transport)
+	require.True(t, ok)
+	assert.NotNil(t, cloned.Proxy, "without a token the cloned transport keeps HTTP_PROXY support")
+	assert.Equal(t, defaultTransport.IdleConnTimeout, cloned.IdleConnTimeout)
 }
 
 // TestIngressTokenTransportIgnoresEnvironmentProxy verifies that requests
@@ -162,6 +171,94 @@ func TestIngressTokenTransportWithWrappedDefault(t *testing.T) {
 	base, ok := tokenTransport.base.(*http.Transport)
 	require.True(t, ok)
 	assert.Nil(t, base.Proxy, "the token transport must not use HTTP_PROXY")
+
+	assert.Equal(t, http.DefaultTransport, (&TransparentProxy{}).upstreamTransport(),
+		"without a token a custom http.DefaultTransport wrapper is preserved unchanged")
+}
+
+// TestUpstreamTransportIsolatedFromDefaultTransport verifies that TransparentProxy
+// owns an isolated upstream connection pool: calling CloseIdleConnections on the
+// process-global http.DefaultTransport (as httptest.Server.Close does in parallel
+// tests) does not close pooled upstream connections held by the proxy, while
+// proxy.Stop() drains them.
+func TestUpstreamTransportIsolatedFromDefaultTransport(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu          sync.Mutex
+		remoteAddrs []string
+		closedCh    = make(chan struct{}, 4)
+	)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	backend := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			remoteAddrs = append(remoteAddrs, r.RemoteAddr)
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		}),
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed {
+				select {
+				case closedCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	}
+	go func() { _ = backend.Serve(ln) }()
+	t.Cleanup(func() { _ = backend.Close() })
+
+	proxy := NewTransparentProxy(
+		"127.0.0.1", 0, "http://"+ln.Addr().String(),
+		nil, nil, nil, false, false, "sse", nil, nil, "", false,
+	)
+	require.NoError(t, proxy.Start(t.Context()))
+	t.Cleanup(func() { _ = proxy.Stop(context.Background()) })
+
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+
+	postPing := func() {
+		t.Helper()
+		req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodPost,
+			"http://"+proxy.ListenerAddr()+"/messages",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}`))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := client.Do(req)
+		require.NoError(t, doErr)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusAccepted, resp.StatusCode)
+	}
+
+	postPing()
+
+	// Closing idle connections on http.DefaultTransport must not evict the
+	// proxy's pooled upstream connection, so the next POST reuses it.
+	if dt, ok := http.DefaultTransport.(interface{ CloseIdleConnections() }); ok {
+		dt.CloseIdleConnections()
+	}
+
+	postPing()
+
+	mu.Lock()
+	addrs := append([]string(nil), remoteAddrs...)
+	mu.Unlock()
+	require.Len(t, addrs, 2)
+	assert.Equal(t, addrs[0], addrs[1],
+		"http.DefaultTransport.CloseIdleConnections must not close TransparentProxy's pooled upstream connection")
+
+	// Stopping the proxy drains its own upstream transport's idle connections.
+	require.NoError(t, proxy.Stop(context.Background()))
+	select {
+	case <-closedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for proxy.Stop to close idle upstream connection")
+	}
 }
 
 // TestPingersFailOnIngressRefusal verifies that a pinger sending the ingress

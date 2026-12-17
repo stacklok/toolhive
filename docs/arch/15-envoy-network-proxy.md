@@ -133,6 +133,10 @@ blocks direct IPv4 and IPv6 gateway literals, including IPv4-mapped IPv6 forms:
   plus every host-alias address discovered from the running DNS sidecar on
   Docker and Podman. Aliases can resolve to non-bridge addresses, such as
   Docker Desktop's VM host address; no fixed IP is assumed.
+- The non-loopback, non-link-local addresses of the host's own network
+  interfaces, read when the workload is deployed. They are deny-only: with
+  `--allow-docker-gateway` they are left out of the gateway set, and the
+  profile decides about them.
 - The hostnames `host.docker.internal`, `gateway.docker.internal`, and
   `host.containers.internal`, with an optional port.
 

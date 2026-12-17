@@ -10,7 +10,8 @@ import (
 	"errors"
 	"io"
 	"strconv"
-	"strings"
+
+	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 )
 
 var errInvalidCallParams = errors.New("call binding: invalid params")
@@ -83,9 +84,9 @@ func requestIDKey(id any) (string, bool) {
 
 // paramMembers decodes params as one JSON object and returns its members
 // whose names are exactly one of names. It refuses invalid UTF-8, duplicate
-// names, and a member whose name differs from one of names but matches it
-// under Unicode case folding, with or without '-' and '_': encoding/json
-// matches struct fields that way. Empty params has no members.
+// names, and a member whose name differs from one of names but that a
+// case-insensitive decoder may still bind to it (mcpparser.MemberNameAliases).
+// Empty params has no members.
 func paramMembers(params json.RawMessage, names ...string) (map[string]json.RawMessage, error) {
 	members := make(map[string]json.RawMessage, len(names))
 	if len(bytes.Trim(params, " \t\r\n")) == 0 {
@@ -109,7 +110,7 @@ func paramMembers(params json.RawMessage, names ...string) (map[string]json.RawM
 			switch {
 			case member == name:
 				members[name] = json.RawMessage(bytes.Clone(value))
-			case foldsTo(member, name):
+			case mcpparser.MemberNameAliases(member, name):
 				return nil, errInvalidCallParams
 			}
 		}
@@ -121,15 +122,4 @@ func paramMembers(params json.RawMessage, names ...string) (map[string]json.RawM
 		return nil, errInvalidCallParams
 	}
 	return members, nil
-}
-
-// memberDelimiters are the characters a case-insensitive decoder may ignore
-// when it matches a member name to a field.
-var memberDelimiters = strings.NewReplacer("_", "", "-", "")
-
-// foldsTo reports whether member could be decoded into a field named name by
-// a case-insensitive decoder. '_' and '-' fold only to themselves, so
-// comparing with them removed also covers plain case folding.
-func foldsTo(member, name string) bool {
-	return strings.EqualFold(memberDelimiters.Replace(member), memberDelimiters.Replace(name))
 }

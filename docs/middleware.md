@@ -178,9 +178,9 @@ sequenceDiagram
 - Add claims to request context for downstream middleware
 - When the validator is bound to the embedded auth server's issuer, return HTTP 401 `invalid_token` in the Bearer challenge and JSON body if validated claims carry the delegated-access marker but do not qualify for [delegated admission](arch/17-token-exchange-delegation.md#delegated-access-marker). These requests no longer fall back to ordinary admission and are rejected before upstream credentials are loaded. Unmarked tokens and validators not bound to the embedded issuer retain their existing behavior.
 - With the embedded auth server, load the token session's upstream provider credentials (the `tsid` claim) into `Identity.UpstreamTokens` and `Identity.UpstreamIDTokens`, refreshing expired access tokens, except for a token accepted after it expired
-- Return 401 Unauthorized with a `WWW-Authenticate: Bearer error="invalid_token"` challenge when a provider's access token can no longer be refreshed, or when the token session holds no usable upstream access token at all (every stored row has expired or been deleted), so the client signs in again instead of receiving a policy denial from a later middleware; the answer does not depend on whether a later middleware reads the credential. A client that answers this 401 by redeeming its refresh token gets HTTP 400 `invalid_grant` from the embedded auth server when the upstream credential is definitively dead (for example, no row is stored or the IdP rejected its refresh; see [Upstream refresh guard](arch/11-auth-server-storage.md#upstream-refresh-guard) for the full list), which sends it to a full authorization instead of looping on refresh. With user-keyed storage the guard checks only the identity provider, so a dead connector other than the identity provider keeps the bearer at 401 even though the refresh is granted; see [Upstream refresh guard under user-keyed storage](arch/11-auth-server-storage.md#upstream-refresh-guard-under-user-keyed-storage). These 401 answers apply to a load that names the session's user. With session-keyed storage every load with a `tsid` names it. With user-keyed storage only a token admitted as an interactive session of the embedded auth server does. On a validator bound to the embedded issuer, any other token with a `tsid` (for example a delegated token, or any token when the validator has no audience) loads no upstream tokens and gets no 401 here: the request continues without them. A validator not bound to the embedded issuer cannot load a user's tokens at all, so the request gets a 503. A validator whose upstream token reader reports user-keyed storage is refused at startup instead unless it is bound to the embedded issuer, has an audience and uses the in-process key provider. See [Validator rule for embedded-issuer tokens](arch/11-auth-server-storage.md#validator-rule-for-embedded-issuer-tokens)
+- Return 401 Unauthorized with a `WWW-Authenticate: Bearer error="invalid_token"` challenge when a provider's access token can no longer be refreshed, or when the token session holds no usable upstream access token at all (every stored row has expired or been deleted), so the client signs in again instead of receiving a policy denial from a later middleware; the answer does not depend on whether a later middleware reads the credential. A client that answers this 401 by redeeming its refresh token gets HTTP 400 `invalid_grant` from the embedded auth server when the upstream credential is definitively dead (for example, no row is stored or the IdP rejected its refresh with `invalid_grant`, Slack's `invalid_refresh_token` or GitHub's `bad_refresh_token`; see [Upstream refresh guard](arch/11-auth-server-storage.md#upstream-refresh-guard) for the full list), which sends it to a full authorization instead of looping on refresh. With user-keyed storage the guard checks only the identity provider, so a dead connector other than the identity provider keeps the bearer at 401 even though the refresh is granted; see [Upstream refresh guard under user-keyed storage](arch/11-auth-server-storage.md#upstream-refresh-guard-under-user-keyed-storage). These 401 answers apply to a load that names the session's user. With session-keyed storage every load with a `tsid` names it. With user-keyed storage only a token admitted as an interactive session of the embedded auth server does. On a validator bound to the embedded issuer, any other unmarked token with a `tsid` (for example a token with a `tsid` plus an `act` claim, or any token when the validator has no audience) loads no upstream tokens and gets no 401 here: the request continues without them. A validator not bound to the embedded issuer cannot load a user's tokens at all, so the request gets a 503. A validator whose upstream token reader reports user-keyed storage is refused at startup instead unless it is bound to the embedded issuer, has an audience and uses the in-process key provider. See [Validator rule for embedded-issuer tokens](arch/11-auth-server-storage.md#validator-rule-for-embedded-issuer-tokens)
 
-  The embedded auth server remembers a refresh token its IdP rejected with `invalid_grant` for up to 5 minutes. After an administrator clears an IdP-side block (a disabled account or a Conditional Access block, for example), bearer requests on the same replica can keep getting 401 for up to 5 minutes. A refresh grant asks the IdP again instead of using that memory, so a client that answers the 401 with a refresh grant recovers as soon as the IdP accepts. Only if the IdP still rejects does the server answer 400 `invalid_grant`, and only then is a new sign-in needed. With session-keyed storage that rejection drops the session's upstream data. With user-keyed storage the server revokes the refresh token and clears the rejected upstream refresh token from the user's shared row, but keeps the row, because it belongs to all of the user's clients.
+  The embedded auth server remembers a refresh token its IdP rejected with `invalid_grant` (or Slack's `invalid_refresh_token` or GitHub's `bad_refresh_token`) for up to 5 minutes. After an administrator clears an IdP-side block (a disabled account or a Conditional Access block, for example), bearer requests on the same replica can keep getting 401 for up to 5 minutes. A refresh grant asks the IdP again instead of using that memory, so a client that answers the 401 with a refresh grant recovers as soon as the IdP accepts. Only if the IdP still rejects does the server answer 400 `invalid_grant`, and only then is a new sign-in needed. With session-keyed storage that rejection drops the session's upstream data. With user-keyed storage the server revokes the refresh token and clears the rejected upstream refresh token from the user's shared row, but keeps the row, because it belongs to all of the user's clients.
 
 **Reading tokens from a proxy header**: behind an identity-aware proxy such as Cloudflare Access, Google IAP or Pomerium, `tokenHeader` (`TokenValidatorConfig.TokenHeader`) names the request header the proxy forwards its signed JWT in, for example `Cf-Access-Jwt-Assertion`. The header holds the raw JWT with no `Bearer ` prefix, and the token gets the same signature, issuer, audience and expiry checks as a bearer token. An audience is required, and introspection cannot be combined with it. Only vMCP supports it for now: `thv run` refuses a config that sets it. Clients see different behaviour from the default:
 
@@ -195,6 +195,8 @@ sequenceDiagram
 Cloudflare Access service-token JWTs (for non-interactive clients) have an empty `sub` and carry the identity in `common_name`. The validator requires a non-empty `sub`, so these get 401 for now.
 
 Outgoing token exchange, OBO and AWS STS strategies use the incoming token as their subject token, so with `tokenHeader` set they send the proxy's JWT to the configured token service.
+
+**Backend challenges**: when the proxy validates client tokens (OIDC is configured with the `Authorization` header, so it serves `/.well-known/oauth-protected-resource`), the transparent proxy removes the `WWW-Authenticate` header, and a `WWW-Authenticate` trailer, from the final response of every backend request, for both the SSE and streamable HTTP transports. This filter does not touch the response body. On a backend 401 the proxy sets its own challenge in place of the backend's: the same realm, `resource_metadata` and scope the token validator sends when it refuses a token, with `error="invalid_token"`, so the client signs in to the proxy again. Other statuses, 403 included, go out without a challenge. Step-up with `insufficient_scope` does not work through a proxy with OIDC: a backend's request for more scopes does not reach the client. Without OIDC (local-user identity), the backend's challenge is passed through as before.
 
 **Context Data Added**:
 - JWT claims with `claim_` prefix (e.g., `claim_sub`, `claim_name`)
@@ -271,6 +273,8 @@ This order is critical because:
 **Responsibilities**:
 - Validate every POST on any path in the MCP chain, regardless of Content-Type
 - Reject malformed, trailing, batched, ambiguous, or mixed JSON-RPC envelopes
+- Reject, with `400` and JSON-RPC error `-32600`, a body with two member names in one object that are equal ignoring letter case (with `İ` and `ı` read as `i`), or with a member name that contains `\u0000`, at any depth
+- Reject, with `400` and JSON-RPC error `-32600` carrying the request id, a request whose `params` hold a member that is not spelled as one the parser or authorization reads (such as `name`, `arguments`, `uri`, `_meta` or `notifications`) but is equal to it ignoring letter case (with `İ` and `ı` read as `i`), `_` and `-`, such as `Arguments`, `argu-ments` or `meta`; the same applies to `name`, `type` and `uri` inside `params.ref`, to `name` inside `params.clientInfo`, to `name` and `hints` inside `params.modelPreferences`, and to `name` inside each `params.modelPreferences.hints` element. The parser reads only the exact spelling, while some backend decoders accept these variants too, so authorization would not see the value the backend acts on. The same rule (with `_`, `-` and a `\u0000` suffix) applies to the envelope members of a client message; it is checked before `params` are decoded, so such a message is refused without the id even when its `params` cannot be decoded. The rejection is logged as a warning with the reason `ambiguous_params`. Messages from the backend are not held to these two checks: their envelope members are refused only for another letter case, so a backend notification with an oddly spelled member it does not need is still read
 - Reject, with `400` and JSON-RPC error `-32600`, a POST whose `Content-Type` declares a charset other than UTF-8 or US-ASCII (an empty `charset=""` included), names its charset ambiguously (two charsets, a malformed parameter, or the RFC 2231 `charset*=` form), or whose `Content-Encoding` is not `identity`; log the rejection as a warning with the reason `charset` or `content_coding`
 - Reject a body that is not well-formed UTF-8 as a JSON-RPC parse error (`-32700`)
 - Strip a leading UTF-8 BOM from the forwarded body and refresh its length/replay body, without relabeling Content-Type
@@ -413,6 +417,15 @@ The client is taken from `clientInfo.name`: from `_meta` on each request for sta
 Server names, image references, URLs, hostnames, namespaces, tool, prompt and resource names, raw client names and error messages are never sent. A server from a custom registry is reported as `catalog_server: custom` even if its entry has a name. The one exception is a local registry file entry that reuses the name of a built-in entry: it cannot be told apart from the built-in entry, so it is reported as `registry_source: builtin` with that name, which is already public. `catalog_server` is only reported by servers that `thv` runs; Kubernetes workloads and vMCP never send it.
 
 **vMCP and the operator**: vMCP reports with the `vmcp` component and the same opt-outs. As in `thv`, its version check has its own opt-out (`TOOLHIVE_SKIP_UPDATE_CHECK=true`, or CI), so turning usage metrics off does not stop it. vMCP only reads the thv config file for the opt-out: it never creates or rewrites it, a missing file means no opt-out, and a file it cannot read or parse means it sends no usage reports. The operator passes its instance ID to the workloads it deploys (`TOOLHIVE_ANONYMOUS_ID`), so reports from one installation share an anonymous ID. The ID is read from the operator's telemetry ConfigMap at startup and does not change workload pod templates on later restarts. Errors that may be transient are retried for about 15 seconds; if they persist, the operator exits and its pod restarts, so that no replica runs without the ID and later rolls every workload when it becomes the leader. An error a retry cannot fix (forbidden, unauthorized, invalid) is not retried: the operator starts without the ID, which rolls out every workload that carries it. The ID stored in the ConfigMap is never replaced; if the ConfigMap is deleted, the leader stores the same ID again. Opting the operator out opts the workloads it deploys out as well. Instead of the ID it passes the same setting: `TOOLHIVE_SKIP_UPDATE_CHECK=true` stops their update checks and usage reports, and `TOOLHIVE_USAGE_METRICS_ENABLED=false` stops their usage reports only. Turning either on or off rolls out those workloads once. A value set on the workload itself wins.
+
+**Skill and plugin inventory (`thv serve`)**: the API server, which handles every skill and plugin install, reports what is installed. It is not middleware and counts no requests: about a minute after startup and then once an hour, it sends a snapshot to its own endpoint (`/api/v1/inventory` on the update service, with the same anonymous and instance ID headers). The User-Agent component is `UI` once a request with `X-Client-Type: toolhive-studio` has passed the browser guards, authentication and any middleware an embedder adds with `ServerBuilder.WithMiddleware`, which tells ToolHive Studio users apart from people who run `thv serve` themselves, and `serve` otherwise; it matches the `UI` component the update check already reports for Studio requests. A caller that sends the header can only change that label. Inventory reports never go to the tool count endpoint, so they cannot change proxy, user or tool call figures. A snapshot is the full state, so the latest report of a day is that day's inventory, and a missed or repeated report loses or double-counts nothing. Only installs in the installed state count, across all scopes and projects. Skill and plugin names, references, versions, project paths and file paths are never sent. ToolHive cannot see when an AI client loads a skill, so the inventory measures adoption, not invocations. It follows the same opt-outs as the other reports and reads the config file before every report, so `thv config usage-metrics disable` stops it without restarting the server. If the config cannot be read cleanly (locked by a write in progress, empty, or unparsable), that report is skipped. As in vMCP, it only reads the file and never creates or rewrites it: a missing file sets no opt-out, and a file it cannot read or parse means no report. Embedders of `pkg/api` opt in with `ServerBuilder.WithUsageInventory(true)`.
+
+| Field | Values |
+|-------|--------|
+| `skill_count` | Installed skills |
+| `plugin_count` | Installed plugins |
+| `skills_by_client` | Installed skills per AI client, keyed by ToolHive client identifier (`claude-code`, `cursor`, `codex`, ...) or `other`; a skill installed for two clients counts once under each. Omitted when empty |
+| `plugins_by_client` | Installed plugins per AI client, keyed like `skills_by_client`. Omitted when empty |
 
 **Configuration**:
 - Enabled by default
@@ -624,6 +637,31 @@ request fails with 403 and the decision is audited.
 - `sse_connection` - SSE connection events (for SSE transport)
 - `http_request` - General HTTP request events (fallback)
 - `obo_token_exchange` - On-Behalf-Of token exchange denials (written by the OBO middleware and strategy, not by the audit middleware)
+- `auth_server.token.issue` - The embedded auth server redeemed, refused, or failed to redeem an authorization code (written by the auth server, not by the audit middleware; see [Embedded auth server events](#embedded-auth-server-events))
+- `auth_server.token.refresh` - The embedded auth server handled a `refresh_token` grant, with the same outcomes
+
+#### Embedded auth server events
+
+When audit is enabled for a server that runs ToolHive's embedded authorization server (`thv run` and the proxy runner with an `embedded_auth_server_config`, which includes operator-managed `MCPServer`s and `MCPRemoteProxy`s, and `thv vmcp serve` with an auth server config, which includes operator-managed `VirtualMCPServer`s), the auth server writes its own events to the same audit log as the MCP events, under the same `eventTypes` and `excludeEventTypes` filter. Without audit enabled it writes none.
+
+Today only the token endpoint writes events, and only for two grants:
+
+| Type | Grant | Outcomes |
+|------|-------|----------|
+| `auth_server.token.issue` | `authorization_code` | `success` (a token was issued), `denied` (the request was refused), `error` (the server failed) |
+| `auth_server.token.refresh` | `refresh_token` | the same |
+
+Other grants (`device_code`, `client_credentials`, token exchange, JWT bearer) and other endpoints write no event yet.
+
+- **Component**: `toolhive-authserver`, unless the audit config sets `component`, which then names these events too. `thv vmcp serve --enable-audit` sets `vmcp-server`, and for a `VirtualMCPServer` the operator sets the resource's name, so a filter on `toolhive-authserver` does not see those events. To select the auth server's events wherever it runs, match the `auth_server.` prefix of the event `type`, which every one of them carries whatever the component.
+- **Actor**: `subjects` holds `principal_kind`, and for a user `user_id`, `issuer` and `client_id`. `user_id` is the `sub` of the tokens the server issues, which is also the `user_id` the audit middleware records for MCP calls made with those tokens, so the two join on it. `issuer` is the auth server's issuer.
+- **Anonymous refusals**: a request refused before the server tied it to a session (a bad code or PKCE verifier, an unknown or unauthenticated client, a replayed or rejected refresh token) has `principal_kind` `anonymous`. Its `subjects.client_id` names the client the server authenticated before it refused the request (for a public client, that only means it looked the client up by its id), as for a bad code or PKCE verifier or a rejected refresh token. When the server refused the request before authenticating a client, it is the client id the request *claims*: its `client_id` form value, else the user name of its HTTP Basic credentials, the order in which the server reads them (it refuses a request whose two ids differ, and does not read the id inside a client assertion).
+- **Target**: a `success` event targets `{"type": "access_token", "id": <the token's jti>}`, with `grant_type`, plus `scope`, `audience` and `tsid` (the upstream session id) when set, and `upstream_issuer` when the session records a verified upstream login. A `denied` or `error` event targets `{"type": "token_endpoint"}`.
+- **Reason**: `denied` and `error` events carry the OAuth error code (`invalid_grant`, `invalid_client`, `invalid_request`, `unauthorized_client`, `invalid_scope`, `invalid_target`, `server_error`, ...) or `cimd_rate_limited` in `metadata.extra.reason`.
+- **Source**: `success` events, and `error` events for a known user, record the connection address (`RemoteAddr`); `X-Forwarded-For` is kept only as the client's claim in `source.extra.forwarded_for`. Refusals, and `error` events for an anonymous actor, go through the refusal limiter and record the server's local source.
+- **Request id**: `metadata.extra.request_id` is the id the auth server mints for each request.
+- **Bounded refusals**: refusals and anonymous events go through a refusal limiter. Every anonymous auth server event in the process shares one budget of 100 lines a minute; past it they are counted in one `audit.anonymous_refusal.overflow` summary. Repeated refusals of one user for one reason are written once a minute and then summarized.
+- Events never contain a token, an authorization code, a PKCE verifier, or a client secret.
 
 #### Configuration
 
@@ -663,6 +701,7 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 **Important Notes**:
 - `excludeEventTypes` takes precedence over `eventTypes`
 - Requests rejected before the MCP parser runs (e.g. authentication failures) are typed `http_request`, not `mcp_*`. An `eventTypes` allowlist containing only `mcp_*` types will drop those rejection events — include `http_request` to keep them.
+- The `auth_server.*` events of the embedded auth server follow the same filter, and `Validate` accepts their types in both lists. An `eventTypes` allowlist that omits them drops them.
 - The `obo_token_exchange` events of the On-Behalf-Of exchange follow the same filter. An `eventTypes` allowlist that omits `obo_token_exchange` drops them; list it in `eventTypes` to keep them, or in `excludeEventTypes` to drop them.
 - When `includeRequestData` or `includeResponseData` is enabled, **`maxDataSize` must be set** (non-zero) for data capture to work
 - The limit applies separately to each logged body. A body exactly at the limit is captured. If it exceeds the limit, audit omits the entire body and records the reason in `metadata.extra`. For example, an oversized request with a small response produces these event fields:
@@ -877,7 +916,10 @@ mode writes the differences described in
       bytes, starting at the first whole entry within them
 - `subjects`: Information about the authenticated user/client
   - `user_id`: User subject identifier from JWT
-  - `user`: User display name (from `name` claim, `preferred_username`, or `email`)
+  - `user`: User display name or identifier, falling back in order: `name`,
+    `preferred_username`, `email`, `sub` (subject); defaults to `anonymous`
+    only when unauthenticated (no identity present) or none of those fields
+    are populated
   - `client_name`: MCP client name (from JWT claims)
   - `client_version`: MCP client version (from JWT claims)
   - Additional keys from a subject enricher, when a vMCP embedder sets one
@@ -1007,9 +1049,10 @@ and the composite-tool workflow auditor through its own `*slog.Logger`, for
 example one whose handler is built with toolhive-core's
 `audit.HandlerMiddleware`, so that ToolHive's audit events and its own reach
 the same audit handler. Pass `audit.WithLogger(logger)` to
-`audit.NewAuditorWithTransport` or `audit.NewWorkflowAuditor`, or, for the
-vMCP, set `AuditLogger` on `server.Config`, or on both `server.ServerConfig`
-and `core.Config` when it calls `core.New` and `server.Serve` directly.
+`audit.NewAuditorWithTransport`, `audit.NewWorkflowAuditor` or
+`audit.NewAuthServerAuditor`, or, for the vMCP, set `AuditLogger` on
+`server.Config`, or on both `server.ServerConfig` and `core.Config` when it
+calls `core.New` and `server.Serve` directly.
 
 - It is set from Go only. It has no key in the audit configuration file.
 - Every event of those auditors, including the `sse_connection` event of a
@@ -1157,6 +1200,13 @@ Setting up the limiter:
   refusals, so `audit.NewAuditorWithTransport`, and the vMCP's handler, refuse
   a limiter without one. The workflow auditor writes no refusals and ignores
   it.
+- The embedded auth server's auditor (`audit.NewAuthServerAuditor`) also
+  takes `audit.WithRefusalLimiter`, and needs no actor resolver, since each
+  call names its actor. It writes its refusals and every anonymous event
+  through the limiter. Its component defaults to `toolhive-authserver`, so a
+  shared limiter's summaries name the component it was built with. Without a
+  limiter it builds its own on its logger and closes it when the auditor is
+  closed, so its refusals are bounded either way.
 
 #### CLI Usage
 
@@ -1198,7 +1248,10 @@ thv run --transport sse --name my-server --audit-config <(echo '{"component":"my
 
 **Behavior**:
 - On the `vmcp` path it is applied explicitly as the outermost wrapper and catches panics from the entire chain. On the `thv`/`thv-proxyrunner` path it is appended last to the config slice, which makes it the innermost wrapper: it catches panics from the proxy handler, but not from middleware that wrap it
-- Logs error with stack trace using `logger.Errorf`
+- The embedded authorization server's routes (`/oauth/*` and the authorization server's `/.well-known/*` endpoints) are mounted outside the MCP chain: on vMCP's mux, on the proxy runner's prefix handlers, and on the auth server's own TLS listener. `authserver.New` therefore wraps its handler in a per-request ID, its own recovery middleware and the body-size limit, in that order, so a panic in an auth server handler, before it has written a response, also returns 500 and logs one ERROR line instead of dropping the connection
+- Logs one ERROR line (`panic recovered`) with the panic value, request method, path and stack trace, through the `slog` default logger in effect when the panic is recovered
+- Records the panic on the request's OTel span (with a generic message) and reports it to Sentry when Sentry is configured
+- Re-panics `http.ErrAbortHandler` without logging it, so `net/http` closes the connection as designed
 - Returns generic "Internal Server Error" message (no sensitive details exposed)
 
 **Configuration**: None required. This middleware is always present and has no configurable parameters.

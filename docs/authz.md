@@ -55,9 +55,17 @@ MCP parsing validates every POST in an MCP middleware chain, on any path and
 regardless of Content-Type. Missing or non-JSON media types do not bypass
 request-level controls. Malformed, trailing, batched, ambiguous, or mixed
 JSON-RPC envelopes are rejected before dispatch (HTTP 400; body-size failures
-remain 413). Valid client responses do not populate `ParsedMCPRequest`; their
-handling remains transport-specific. Authorization middleware still refuses
-POSTs without a parsed request, including client responses.
+remain 413). So is a request whose `params` spell a member the parser reads in
+another form that some decoders accept, such as `Arguments` or `argu-ments` for
+`arguments`: the policy would otherwise see no arguments while the backend
+reads them (see the parsing middleware in [middleware.md](middleware.md)).
+Two member names in one object that differ only by Turkish dotted or dotless i
+(`kır` and `kir`) are refused like a case variant, because Java and .NET
+upper-casing merge them, so such a pair can no longer both be keys in tool
+arguments or in an elicitation schema.
+Valid client responses do not populate `ParsedMCPRequest`; their handling
+remains transport-specific. Authorization middleware still refuses POSTs
+without a parsed request, including client responses.
 
 ### What authorization decides on
 
@@ -280,13 +288,135 @@ for the binding rules and upgrade requirements.
 See the [Virtual MCP architecture](arch/10-virtual-mcp-architecture.md#authorization-enforcement-core-admission-seam--pre-dispatch-gate)
 for details.
 
+### Incoming scope authorization for vMCP
+
+Configure `incomingAuth.scopeAuthorization` to require incoming-token scopes for
+individual direct tools. Omitting the field preserves existing authorization
+behavior. The feature requires OIDC incoming authentication with the client's
+bearer token in the `Authorization` header. Leave `oidc.tokenHeader` unset or set
+it to `Authorization` (case insensitive). Custom token headers used by an
+authenticating proxy are unsupported because the proxy owns sign-in in that mode.
+Configurations without scope authorization can still use custom token headers.
+Scope authorization cannot be combined with optimizer, embedding optimization,
+enabled code mode, composite tools, or composite tool references.
+
+Add the following to an existing standalone vMCP YAML configuration, then validate
+and serve it with `thv vmcp validate --config vmcp.yaml` and
+`thv vmcp serve --config vmcp.yaml` (or the corresponding `vmcp` commands):
+
+```yaml
+incomingAuth:
+  type: oidc
+  oidc:
+    issuer: https://auth.example.com
+    audience: vmcp-api
+    resource: https://gateway.example/mcp
+    scopes: [issues.read]
+  scopeAuthorization:
+    claimName: scope
+    tools:
+      github_create_issue: [issues.write]
+    scopeImplications:
+      issues.admin: [issues.read, issues.write]
+    responseMode: auto
+    toolResultClients:
+      - name: example-client
+        version: "1.2.3"
+```
+
+Use exact final advertised tool names, including any aggregation prefix or rename.
+Every scope listed for a tool is required. `claimName` defaults to `scope` and
+selects a validated incoming-token claim containing an OAuth scope string or an
+array of scope tokens. `scopeImplications` explicitly defines the issuer's scope
+hierarchy: in this example `issues.admin` satisfies `issues.write`. Implications
+are transitive, must be acyclic, and never follow naming prefixes automatically.
+Configure only implications guaranteed by your issuer.
+
+After an aggregation refresh, vMCP logs at most one grouped warning per server
+instance for configured tool names absent from the current view. Later missing
+views are logged at DEBUG, so different callers and cache refreshes cannot amplify
+WARN output. Check prefixes, renames, backend availability, and caller access:
+the view can be filtered by identity or health, so absence does not prove a typo.
+Known pending backends or failed tool listings suppress the diagnostic without
+consuming the warning. Cache hits stay quiet. The diagnostic does not change
+authorization or fail the deployment.
+
+`oidc.scopes` supplies the scopes advertised in protected-resource metadata and
+the initial HTTP 401 authentication challenge. Set it to baseline scopes such as
+`issues.read`; including write or admin scopes requests those permissions up front.
+The per-tool requirements in `scopeAuthorization.tools` are checked against the
+scopes actually granted on the token presented to the gateway.
+
+Configure the external issuer to support `issues.write` and `issues.admin` and
+grant them when requested and permitted. In this example, a client first signs in
+with `issues.read`. Calling `github_create_issue` then produces an insufficient-scope
+challenge requesting `issues.write`; the client can reauthorize and retry with a
+new token containing that scope. These incoming-token requirements do not change
+outgoing backend credentials or forward backend authentication challenges.
+
+Set `oidc.resource` explicitly to the exact external HTTP(S) gateway resource
+identifier used by clients, including the public path when a reverse proxy is
+involved. It must not contain credentials, query, fragment, or decoded `.` or `..`
+path segments. The configured identifier is not automatically normalized; valid
+root URLs, uppercase hosts, and explicit default ports are accepted. Choose a URL
+your clients can reach; an internal URL is valid when those clients can access
+it. URL validation cannot establish reachability or infer the external identifier.
+There is no audience fallback for this feature.
+Authentication metadata and both the HTTP 401 and scope-refusal challenges use
+this same resource, so clients can discover the gateway's authorization server.
+
+`responseMode` defaults to `http`, returning HTTP 403 for insufficient scope.
+`tool-result` always uses an HTTP 200 error tool result with authentication
+metadata. In `auto`, only exact, case-sensitive configured client name/version
+pairs receive tool-result challenges; missing, malformed, or unknown client
+information falls back to HTTP 403. This supports clients with different response
+requirements on one gateway URL. There are no built-in client profiles. The
+example pair is illustrative; configure releases whose sign-in, scope upgrade,
+and retry behavior you have tested. See the [response contracts below](#incoming-scope-challenges-for-vmcp-embedders)
+for wire formats, profile limits, and session behavior.
+
+For Kubernetes, place the policy at `spec.incomingAuth.scopeAuthorization` and
+explicitly set the gateway resource on `oidcConfigRef.resourceUrl`:
+
+```yaml
+apiVersion: toolhive.stacklok.dev/v1beta1
+kind: VirtualMCPServer
+metadata:
+  name: scoped-gateway
+spec:
+  groupRef:
+    name: my-services
+  incomingAuth:
+    type: oidc
+    oidcConfigRef:
+      name: corporate-idp
+      audience: vmcp-api
+      resourceUrl: https://gateway.example/mcp
+      scopes: [issues.read]
+    scopeAuthorization:
+      tools:
+        github_create_issue: [issues.write]
+      responseMode: http
+  outgoingAuth:
+    source: discovered
+```
+
+This example references an existing `MCPOIDCConfig` and `MCPGroup`. All policy and
+response fields are shared with standalone YAML. The operator resolves the OIDC
+reference, validates the assembled policy, and writes the runtime configuration
+consumed by vMCP. Scope authorization requires an explicit
+`oidcConfigRef.resourceUrl`; it does not use the operator's default service URL.
+The URL must be reachable by the intended clients. Setting
+`spec.config.incomingAuth.scopeAuthorization` is rejected:
+the authoritative operator field is `spec.incomingAuth.scopeAuthorization`.
+
 ### Incoming scope challenges for vMCP embedders
 
 Go applications embedding vMCP can require incoming-token scopes for individual
 direct tools through `server.Config.ScopeAuthorization` and configure refusal
-encoding through the separate `ScopeChallenge` field. Existing deployments leave
-these fields unset. Standalone YAML, CLI, and operator configuration do not expose
-this feature yet.
+encoding through the separate `ScopeChallenge` field. Standalone and operator
+configuration expose the same behavior through
+[`incomingAuth.scopeAuthorization`](#incoming-scope-authorization-for-vmcp).
 
 Rules use exact final advertised tool names. All configured scopes are required;
 unmapped tools retain their existing behavior. Scopes come from the current
@@ -315,13 +445,14 @@ cfg.ScopeChallenge = &server.ScopeChallengeConfig{
 The example client name and version are illustrative, not a verified product
 profile. Add only client versions whose authentication behavior you have tested.
 Matching is case sensitive. The table accepts at most 64 distinct name/version
-pairs, with each name and version containing 1–128 bytes and not being blank.
-`ResourceURL` must be the canonical public HTTP(S) gateway resource URL, without
-credentials, query, or fragment. Authentication middleware and a protected-resource
-metadata handler must also be configured. `server.New` wires the policy into the
-core; applications using `core.New` and `server.Serve` separately must supply the
-same policy to both. Composite workflows, optimizer, and code mode cannot be
-combined with this feature.
+pairs, with each name and version containing 1–128 Unicode characters (code points)
+and not being blank. Runtime client information uses the same bounds.
+`ResourceURL` has the same exact-identifier and URL-validation requirements as
+`oidc.resource` above. Authentication middleware and a protected-resource
+metadata handler must also be configured. `server.New` wires
+the policy into the core; applications using `core.New` and `server.Serve`
+separately must supply the same policy to both. Composite workflows, optimizer,
+and code mode cannot be combined with this feature.
 
 | `ResponseMode` | Insufficient-scope response |
 | --- | --- |
@@ -1395,6 +1526,14 @@ upstream credential can ever exist for it:
 Under a pinned `primaryUpstreamProvider`, both are evaluated against their own
 claims and labelled `request:no-upstream-session` only after the incoming token
 has been validated for the configured embedded authorization-server issuer.
+That validation includes a signature made with the embedded server's in-process
+key and a configured audience. A validator that verifies the token with a key
+from the HTTP JWKS, or has no audience configured, treats the token as having an
+upstream session, so a pinned `primaryUpstreamProvider` finds no upstream token
+and the request is denied. The runner (`thv run --from-config` and the proxy
+runner) therefore refuses to start an embedded auth server unless
+`oidc_config.audience` is set; the operator and vMCP already refuse the same
+configuration.
 
 ##### What these tokens can and cannot express
 
@@ -1488,7 +1627,9 @@ the authorizer: the authentication middleware answers it with 401 and a
 **Upgrading:** JWT-bearer tokens minted by an authorization server running a
 version before this marker existed carry no marker, so a pinned deployment
 denies them until those tokens turn over. Delegated tokens are unaffected — the
-`act` claim they already carry needs no new plumbing. Roll the authorization
+`act` claim they already carry needs no new plumbing — provided the validator
+has an audience configured and verifies tokens with the embedded server's
+in-process key. Roll the authorization
 server before pinning `primaryUpstreamProvider` on a deployment that uses the
 JWT-bearer grant.
 
@@ -1543,7 +1684,8 @@ that decoded value. An integer the script passes, such as `amount=100`, is
 therefore a decimal, and `context.arg_amount == decimal("100.0")` matches it as
 it matches `"amount": 100` sent over HTTP. A call whose arguments hold two
 member names in one object that are equal ignoring letter case (`Path` and
-`path`), at any depth, is refused before authorization, as the HTTP path
+`path`, with `İ` and `ı` read as `i`), or a member name that contains
+`\u0000`, at any depth, is refused before authorization, as the HTTP path
 refuses such a request, and the script gets an error. A string that is not
 valid UTF-8 is not refused, unlike over HTTP: JSON encoding replaces each
 invalid byte with U+FFFD, so the policy and the backend both see the replaced
@@ -1557,6 +1699,41 @@ to the backend, so it refuses such a request (see
 Pass large integer IDs from a script as strings. An integer
 beyond the 64-bit integer range is passed as a string, so a decimal method or
 `<` comparison on it is an evaluation error, and the request is denied.
+
+A call to a vMCP composite tool is authorized on the arguments its workflow
+runs with. Before the call is authorized, vMCP prepares the arguments against
+the composite tool's `parameters` schema:
+
+1. A string sent for a parameter whose `type` does not include `string` is
+   decoded as JSON, and the decoded value is used when it has one of the
+   declared types. For example, `"5"` becomes `5` for an `integer` parameter,
+   `"false"` becomes `false` for a `boolean` parameter, `"{\"a\":1}"` becomes
+   an object for an `object` parameter, and `"null"` becomes `null` for a
+   parameter whose `type` includes `null`. Clients built on language models
+   often send values this way. A parameter whose `type` includes `string` keeps
+   a string as sent, so a policy over it must handle the string form too.
+2. Every parameter declared with a `default` that the call omits, or sends as
+   `null` (including a `"null"` decoded in step 1), is set to that default. A
+   policy therefore sees `arg_<name>` with the default value, and
+   `context has arg_<name>` is true, as if the client had sent it.
+
+A policy sees every prepared number as a decimal, as it sees a number a client
+sends, including an integer default from a YAML configuration. Compare such
+arguments with `decimal(...)`.
+
+The policy decides on the prepared arguments, and the workflow runs with the
+same values. Then each argument the call sent must have the JSON type its
+parameter declares in `type` (one type name or a list of them). An `integer`
+parameter accepts a number with no fractional part, such as `5` or `5.0`. An
+argument that still has the wrong type, such as `0` for a `boolean`, `2.5` or
+`"2.5"` for an `integer`, or a number for a `string`, fails the call with an
+invalid-input error, and vMCP logs a warning that names the tool and the
+parameter. The type is checked after the policy allows the call, so a denied
+call gets the denial. A `null` the call sends is treated as an omitted
+argument and is not checked, whether or not a default replaces it. Only
+top-level arguments are prepared and checked, not the members of an object or
+the elements of an array, and a parameter with no `type` accepts any value
+unchanged. Defaults are not type-checked: they come from the configuration.
 
 A decimal holds at most four fractional digits and values up to about
 +/-922337203685477.5. A number within that range and with at most four
@@ -1592,8 +1769,10 @@ does not set `_present` (except one literally named `<name>_present`), so
 Use it only as a deny signal, never as a permit condition.
 
 A `forbid` guarded by `context has arg_x` is skipped for such a call, because
-`context has arg_x` is false. Do not use a `forbid` on an argument value as your
-only control. If a backend might coerce an array into a scalar (for example
+`context has arg_x` is false. It is also skipped when the call omits the
+argument, except for a composite tool parameter with a declared default, which
+a policy sees as sent (see above). Do not use a `forbid` on an argument value as
+your only control. If a backend might coerce an array into a scalar (for example
 `["rm"]` into `"rm"` or `[5000]` into 5000), add a rule that rejects non-scalar
 values:
 

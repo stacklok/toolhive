@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -109,7 +109,7 @@ func TestValidateSubjectIdentifierAudiences(t *testing.T) {
 
 // resourceClient keeps a resource allowlist independent of its audiences.
 type resourceClient struct {
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 	resources []string
 }
 
@@ -130,8 +130,8 @@ func TestValidateClientAudience_AuthenticatedSPIFFEClient(t *testing.T) {
 	)
 
 	assert.Equal(t, []string{resource}, ClientResources(client))
-	assert.NoError(t, ValidateClientAudience(resource, client, fosite.DefaultAudienceMatchingStrategy))
-	assert.ErrorIs(t, ValidateClientAudience(other, client, fosite.DefaultAudienceMatchingStrategy), ErrInvalidTarget)
+	assert.NoError(t, ValidateClientAudience(resource, client, oauth2.PrefixResourceStrategy))
+	assert.ErrorIs(t, ValidateClientAudience(other, client, oauth2.PrefixResourceStrategy), ErrInvalidTarget)
 }
 
 func TestGrantSingleResource(t *testing.T) {
@@ -204,7 +204,7 @@ func TestGrantSingleResource(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			req := fosite.NewAccessRequest(nil)
+			req := oauth2.NewAccessRequest(nil)
 			req.Form = tt.form
 
 			err := GrantSingleResource(req, tt.permitted, tt.allowed)
@@ -215,7 +215,7 @@ func TestGrantSingleResource(t *testing.T) {
 				return
 			}
 			require.ErrorIs(t, err, ErrInvalidTarget)
-			assert.Contains(t, fosite.ErrorToRFC6749Error(err).HintField, tt.wantHint)
+			assert.Contains(t, oauth2.ErrorToRFC6749Error(err).HintField, tt.wantHint)
 			assert.Empty(t, req.GetGrantedAudience())
 		})
 	}
@@ -224,14 +224,14 @@ func TestGrantSingleResource(t *testing.T) {
 func TestValidateClientAudience(t *testing.T) {
 	t.Parallel()
 
-	plain := func(audiences ...string) fosite.Client { return &fosite.DefaultClient{Audience: audiences} }
-	scoped := func(resources ...string) fosite.Client {
-		return resourceClient{DefaultClient: &fosite.DefaultClient{}, resources: resources}
+	plain := func(audiences ...string) oauth2.Client { return &oauth2.DefaultClient{Audience: audiences} }
+	scoped := func(resources ...string) oauth2.Client {
+		return resourceClient{DefaultClient: &oauth2.DefaultClient{}, resources: resources}
 	}
 	tests := []struct {
 		name     string
 		resource string
-		client   fosite.Client
+		client   oauth2.Client
 		wantErr  bool
 	}{
 		{"empty resource always valid", "", plain(), false},
@@ -246,19 +246,19 @@ func TestValidateClientAudience(t *testing.T) {
 		{"different port", "https://a.com:8443", plain("https://a.com"), true},
 		{"different scheme", "http://a.com", plain("https://a.com"), true},
 		{"resource allowlist replaces audiences", "https://a.com",
-			resourceClient{DefaultClient: &fosite.DefaultClient{Audience: []string{"https://a.com"}}, resources: []string{"https://b.com"}}, true},
+			resourceClient{DefaultClient: &oauth2.DefaultClient{Audience: []string{"https://a.com"}}, resources: []string{"https://b.com"}}, true},
 		{"resource allowlist permits its resource", "https://b.com", scoped("https://b.com"), false},
 		{"empty resource allowlist permits nothing", "https://b.com", scoped(), true},
 		{"DCR client is checked like any other", "https://new.com",
-			registration.MarkDCRIssued(&fosite.DefaultClient{Audience: []string{"https://old.com"}}), true},
+			registration.MarkDCRIssued(&oauth2.DefaultClient{Audience: []string{"https://old.com"}}), true},
 		{"DCR client with a matching audience", "https://old.com",
-			registration.MarkDCRIssued(&fosite.DefaultClient{Audience: []string{"https://old.com"}}), false},
+			registration.MarkDCRIssued(&oauth2.DefaultClient{Audience: []string{"https://old.com"}}), false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			err := ValidateClientAudience(tt.resource, tt.client, fosite.DefaultAudienceMatchingStrategy)
+			err := ValidateClientAudience(tt.resource, tt.client, oauth2.PrefixResourceStrategy)
 			if tt.wantErr {
 				assert.ErrorIs(t, err, ErrInvalidTarget)
 			} else {
@@ -275,20 +275,20 @@ func TestAudienceRefusalsAreIndistinguishable(t *testing.T) {
 	t.Parallel()
 
 	const resource = "https://c.com"
-	client := &fosite.DefaultClient{Audience: []string{"https://a.com"}}
+	client := &oauth2.DefaultClient{Audience: []string{"https://a.com"}}
 	tests := []struct {
 		name string
 		err  error
 	}{
 		{"not on the server's list", ValidateAudienceAllowed(resource, []string{"https://a.com"})},
 		{"server has no audiences", ValidateAudienceAllowed(resource, nil)},
-		{"outside the client's audiences", ValidateClientAudience(resource, client, fosite.DefaultAudienceMatchingStrategy)},
+		{"outside the client's audiences", ValidateClientAudience(resource, client, oauth2.PrefixResourceStrategy)},
 	}
 
-	var want *fosite.RFC6749Error
+	var want *oauth2.RFC6749Error
 	for _, tt := range tests {
 		require.ErrorIs(t, tt.err, ErrInvalidTarget, tt.name)
-		var got *fosite.RFC6749Error
+		var got *oauth2.RFC6749Error
 		require.ErrorAs(t, tt.err, &got, tt.name)
 		if want == nil {
 			want = got
@@ -306,26 +306,26 @@ func TestValidateIDJAGClientAudience(t *testing.T) {
 	tests := []struct {
 		name     string
 		resource string
-		client   fosite.Client
+		client   oauth2.Client
 		wantErr  bool
 	}{
-		{"client without audiences may request nothing", "https://a.com", &fosite.DefaultClient{}, true},
-		{"bare client with a prefix match", "https://a.com/x", &fosite.DefaultClient{Audience: []string{"https://a.com"}}, false},
-		{"client with audiences and a mismatch", "https://b.com", &fosite.DefaultClient{Audience: []string{"https://a.com"}}, true},
+		{"client without audiences may request nothing", "https://a.com", &oauth2.DefaultClient{}, true},
+		{"bare client with a prefix match", "https://a.com/x", &oauth2.DefaultClient{Audience: []string{"https://a.com"}}, false},
+		{"client with audiences and a mismatch", "https://b.com", &oauth2.DefaultClient{Audience: []string{"https://a.com"}}, true},
 		{"stale DCR client is not narrowed", "https://new.com",
-			registration.MarkDCRIssued(&fosite.DefaultClient{Audience: []string{"https://old.com"}}), false},
+			registration.MarkDCRIssued(&oauth2.DefaultClient{Audience: []string{"https://old.com"}}), false},
 		{"resource allowlist client with an empty allowlist", "https://a.com",
-			resourceClient{DefaultClient: &fosite.DefaultClient{}}, true},
+			resourceClient{DefaultClient: &oauth2.DefaultClient{}}, true},
 		{"resource allowlist client with a match", "https://a.com/x",
-			resourceClient{DefaultClient: &fosite.DefaultClient{}, resources: []string{"https://a.com"}}, false},
+			resourceClient{DefaultClient: &oauth2.DefaultClient{}, resources: []string{"https://a.com"}}, false},
 		{"resource allowlist client with a mismatch", "https://b.com",
-			resourceClient{DefaultClient: &fosite.DefaultClient{}, resources: []string{"https://a.com"}}, true},
+			resourceClient{DefaultClient: &oauth2.DefaultClient{}, resources: []string{"https://a.com"}}, true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			err := ValidateIDJAGClientAudience(tt.resource, tt.client, fosite.DefaultAudienceMatchingStrategy)
+			err := ValidateIDJAGClientAudience(tt.resource, tt.client, oauth2.PrefixResourceStrategy)
 			if tt.wantErr {
 				assert.ErrorIs(t, err, ErrInvalidTarget)
 			} else {
@@ -340,12 +340,12 @@ func TestIsUnscopedDCRClient(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		client fosite.Client
+		client oauth2.Client
 		want   bool
 	}{
-		{"DCR client without a resource allowlist", registration.MarkDCRIssued(&fosite.DefaultClient{}), true},
-		{"pre-provisioned client", &fosite.DefaultClient{Audience: []string{"https://a.com"}}, false},
-		{"resource-scoped client", resourceClient{DefaultClient: &fosite.DefaultClient{}, resources: []string{"https://a.com"}}, false},
+		{"DCR client without a resource allowlist", registration.MarkDCRIssued(&oauth2.DefaultClient{}), true},
+		{"pre-provisioned client", &oauth2.DefaultClient{Audience: []string{"https://a.com"}}, false},
+		{"resource-scoped client", resourceClient{DefaultClient: &oauth2.DefaultClient{}, resources: []string{"https://a.com"}}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

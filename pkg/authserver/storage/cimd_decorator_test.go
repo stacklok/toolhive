@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
@@ -135,7 +135,7 @@ func TestCIMDStorageDecorator_ConsumeAssertionJWTDelegatesToBase(t *testing.T) {
 
 	exp := time.Now().Add(time.Hour)
 	require.NoError(t, consumer.ConsumeAssertionJWT(context.Background(), "jwt-bearer", "https://issuer.example", "jti", exp))
-	require.ErrorIs(t, consumer.ConsumeAssertionJWT(context.Background(), "jwt-bearer", "https://issuer.example", "jti", exp), fosite.ErrJTIKnown)
+	require.ErrorIs(t, consumer.ConsumeAssertionJWT(context.Background(), "jwt-bearer", "https://issuer.example", "jti", exp), oauth2.ErrJTIKnown)
 }
 
 type storageWithoutAssertionJWTConsumer struct{ Storage }
@@ -160,7 +160,7 @@ func TestCIMDStorageDecorator_GetClient_OpaqueIDDelegatesToBase(t *testing.T) {
 	base := newTestBase(t)
 	ctx := context.Background()
 
-	dc := &fosite.DefaultClient{ID: "opaque-client-id"}
+	dc := &oauth2.DefaultClient{ID: "opaque-client-id"}
 	require.NoError(t, base.RegisterClient(ctx, dc))
 
 	dec := newEnabledDecorator(t, base, 10, time.Minute)
@@ -191,7 +191,7 @@ func TestCIMDShapeGuardStorage_URLShapedIDNotFoundEvenWhenRowExists(t *testing.T
 	ctx := context.Background()
 
 	const cimdID = "https://example.com/meta.json"
-	stale := &fosite.DefaultClient{ID: cimdID, Public: true}
+	stale := &oauth2.DefaultClient{ID: cimdID, Public: true}
 	require.NoError(t, base.RegisterClient(ctx, stale))
 
 	// Sanity: the row really is resolvable through the bare (unwrapped) base,
@@ -203,7 +203,7 @@ func TestCIMDShapeGuardStorage_URLShapedIDNotFoundEvenWhenRowExists(t *testing.T
 	guarded := NewCIMDShapeGuardStorage(base)
 	_, err = guarded.GetClient(ctx, cimdID)
 	require.Error(t, err, "a URL-shaped id must never resolve while CIMD is disabled")
-	assert.ErrorIs(t, err, fosite.ErrNotFound)
+	assert.ErrorIs(t, err, oauth2.ErrNotFound)
 }
 
 // TestCIMDShapeGuardStorage_OpaqueIDDelegatesToBase verifies the guard only
@@ -214,7 +214,7 @@ func TestCIMDShapeGuardStorage_OpaqueIDDelegatesToBase(t *testing.T) {
 	base := newTestBase(t)
 	ctx := context.Background()
 
-	dc := &fosite.DefaultClient{ID: "opaque-client-id"}
+	dc := &oauth2.DefaultClient{ID: "opaque-client-id"}
 	require.NoError(t, base.RegisterClient(ctx, dc))
 
 	guarded := NewCIMDShapeGuardStorage(base)
@@ -251,7 +251,7 @@ func TestCIMDShapeGuardStorage_ConsumeAssertionJWTDelegatesToBase(t *testing.T) 
 	ctx := context.Background()
 	require.NoError(t, consumer.ConsumeAssertionJWT(ctx, "jwt-bearer", "https://issuer.example", "jti", exp))
 	require.ErrorIs(t, consumer.ConsumeAssertionJWT(ctx, "jwt-bearer", "https://issuer.example", "jti", exp),
-		fosite.ErrJTIKnown)
+		oauth2.ErrJTIKnown)
 }
 
 // TestCIMDShapeGuardStorage_DecoratorActiveStillWorks is the "decorator
@@ -332,7 +332,7 @@ func TestCIMDStorageDecorator_GetClient_HTTPLoopbackFollowsConfig(t *testing.T) 
 				require.NoError(t, err)
 				assert.Equal(t, id, client.GetID())
 			} else {
-				require.ErrorIs(t, err, fosite.ErrNotFound)
+				require.ErrorIs(t, err, oauth2.ErrNotFound)
 				assert.Nil(t, client)
 			}
 			assert.Equal(t, tt.wantFetches, fetchCount.Load(), "requests received by the document host")
@@ -510,11 +510,11 @@ func TestCIMDStorageDecorator_FetchLimiter(t *testing.T) {
 				switch {
 				case st.wantLimited:
 					require.ErrorIs(t, err, ErrCIMDRateLimited)
-					require.ErrorIs(t, err, fosite.ErrNotFound)
+					require.ErrorIs(t, err, oauth2.ErrNotFound)
 					_, baseErr := base.GetClient(context.Background(), id)
 					assert.Error(t, baseErr, "a denied id must not be persisted")
 				case strings.HasPrefix(st.path, "/missing"):
-					require.ErrorIs(t, err, fosite.ErrNotFound)
+					require.ErrorIs(t, err, oauth2.ErrNotFound)
 					require.NotErrorIs(t, err, ErrCIMDRateLimited)
 				default:
 					require.NoError(t, err)
@@ -544,7 +544,7 @@ type staleFixture struct {
 	// answer, when set, replaces the document server's handler for every
 	// later request; the default handler serves the document.
 	answer  *atomic.Pointer[http.HandlerFunc]
-	stale   fosite.Client
+	stale   oauth2.Client
 	expires time.Time // the seeded (expired) expiry
 }
 
@@ -649,7 +649,7 @@ func TestCIMDStorageDecorator_StaleServing(t *testing.T) {
 
 		_, err := f.dec.GetClient(context.Background(), f.id)
 		require.ErrorIs(t, err, ErrCIMDRateLimited)
-		require.ErrorIs(t, err, fosite.ErrNotFound)
+		require.ErrorIs(t, err, oauth2.ErrNotFound)
 		assert.Equal(t, int32(1), f.fetches.Load())
 	})
 
@@ -678,7 +678,7 @@ func TestCIMDStorageDecorator_StaleServing(t *testing.T) {
 		f.respond(respondStatus(http.StatusNotFound))
 
 		_, err := f.dec.GetClient(context.Background(), f.id)
-		require.ErrorIs(t, err, fosite.ErrNotFound)
+		require.ErrorIs(t, err, oauth2.ErrNotFound)
 		require.NotErrorIs(t, err, ErrCIMDRateLimited)
 		require.Equal(t, int32(2), f.fetches.Load())
 		_, ok := f.dec.cache.Peek(f.id)
@@ -706,7 +706,7 @@ func TestCIMDStorageDecorator_StaleServing(t *testing.T) {
 		f.dec.fetchLimiter = refuseAll()
 
 		const goroutines = 8
-		results := make([]fosite.Client, goroutines)
+		results := make([]oauth2.Client, goroutines)
 		errs := make([]error, goroutines)
 		var wg sync.WaitGroup
 		wg.Add(goroutines)
@@ -765,19 +765,19 @@ func TestCIMDStorageDecorator_TransientFetchFailure(t *testing.T) {
 		{name: "408 within window serves the expired entry", maxStale: time.Hour, expiredFor: time.Minute,
 			refetch: serve(respondStatus(http.StatusRequestTimeout)), wantFetches: 2},
 		{name: "host closed past window fails closed", maxStale: time.Hour, expiredFor: 2 * time.Hour,
-			refetch: (*staleFixture).closeHost, wantErr: fosite.ErrNotFound, wantFetches: 1},
+			refetch: (*staleFixture).closeHost, wantErr: oauth2.ErrNotFound, wantFetches: 1},
 		{name: "zero maxStale fails closed", maxStale: 0, expiredFor: time.Minute,
-			refetch: serve(respondStatus(http.StatusServiceUnavailable)), wantErr: fosite.ErrNotFound, wantFetches: 2},
+			refetch: serve(respondStatus(http.StatusServiceUnavailable)), wantErr: oauth2.ErrNotFound, wantFetches: 2},
 		{name: "404 fails closed", maxStale: time.Hour, expiredFor: time.Minute,
-			refetch: serve(respondStatus(http.StatusNotFound)), wantErr: fosite.ErrNotFound, wantFetches: 2},
+			refetch: serve(respondStatus(http.StatusNotFound)), wantErr: oauth2.ErrNotFound, wantFetches: 2},
 		{name: "mismatched client_id fails closed", maxStale: time.Hour, expiredFor: time.Minute,
 			refetch: serve(respondDoc(func(doc *cimd.ClientMetadataDocument) {
 				doc.ClientID = "https://other.example.com/metadata.json"
-			})), wantErr: fosite.ErrNotFound, wantFetches: 2},
+			})), wantErr: oauth2.ErrNotFound, wantFetches: 2},
 		{name: "private_key_jwt is rejected", maxStale: time.Hour, expiredFor: time.Minute,
 			refetch: serve(respondDoc(func(doc *cimd.ClientMetadataDocument) {
 				doc.TokenEndpointAuthMethod = "private_key_jwt"
-			})), wantErr: fosite.ErrInvalidClient, wantFetches: 2},
+			})), wantErr: oauth2.ErrInvalidClient, wantFetches: 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -821,30 +821,30 @@ func TestCIMDStorageDecorator_DefinitiveFailureEndsStaleEligibility(t *testing.T
 		answer    http.HandlerFunc
 		wantErr   error
 	}{
-		{name: "404", answer: respondStatus(http.StatusNotFound), wantErr: fosite.ErrNotFound},
-		{name: "410", answer: respondStatus(http.StatusGone), wantErr: fosite.ErrNotFound},
+		{name: "404", answer: respondStatus(http.StatusNotFound), wantErr: oauth2.ErrNotFound},
+		{name: "410", answer: respondStatus(http.StatusGone), wantErr: oauth2.ErrNotFound},
 		{name: "302 redirect", answer: func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "https://other.example.com/metadata.json", http.StatusFound)
-		}, wantErr: fosite.ErrNotFound},
+		}, wantErr: oauth2.ErrNotFound},
 		{name: "text/html body", answer: func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/html")
 			_, _ = w.Write([]byte("<html></html>"))
-		}, wantErr: fosite.ErrNotFound},
+		}, wantErr: oauth2.ErrNotFound},
 		{name: "malformed body", answer: func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte("not json"))
-		}, wantErr: fosite.ErrNotFound},
+		}, wantErr: oauth2.ErrNotFound},
 		{name: "mismatched client_id", answer: respondDoc(func(doc *cimd.ClientMetadataDocument) {
 			doc.ClientID = "https://other.example.com/metadata.json"
-		}), wantErr: fosite.ErrNotFound},
+		}), wantErr: oauth2.ErrNotFound},
 		{name: "private_key_jwt", answer: respondDoc(func(doc *cimd.ClientMetadataDocument) {
 			doc.TokenEndpointAuthMethod = "private_key_jwt"
-		}), wantErr: fosite.ErrInvalidClient},
+		}), wantErr: oauth2.ErrInvalidClient},
 		{name: "scope outside scopes_supported", configure: func(f *staleFixture) { f.dec.scopesSupported = []string{"openid"} },
-			answer: respondDoc(func(doc *cimd.ClientMetadataDocument) { doc.Scope = "openid admin" }), wantErr: fosite.ErrInvalidClient},
+			answer: respondDoc(func(doc *cimd.ClientMetadataDocument) { doc.Scope = "openid admin" }), wantErr: oauth2.ErrInvalidClient},
 		{name: "grant_types without authorization_code", answer: respondDoc(func(doc *cimd.ClientMetadataDocument) {
 			doc.GrantTypes = []string{oauthproto.GrantTypeRefreshToken}
-		}), wantErr: fosite.ErrInvalidClient},
+		}), wantErr: oauth2.ErrInvalidClient},
 	}
 	then := []struct {
 		name        string
@@ -880,7 +880,7 @@ func TestCIMDStorageDecorator_DefinitiveFailureEndsStaleEligibility(t *testing.T
 
 				n.apply(f)
 				_, err = f.dec.GetClient(context.Background(), f.id)
-				require.ErrorIs(t, err, fosite.ErrNotFound, "the pre-failure client must not be served")
+				require.ErrorIs(t, err, oauth2.ErrNotFound, "the pre-failure client must not be served")
 				if n.rateLimited {
 					require.ErrorIs(t, err, ErrCIMDRateLimited)
 				} else {
@@ -1026,7 +1026,7 @@ func TestCIMDStorageDecorator_FetchFailureWarnsOnceWithCause(t *testing.T) {
 		f.respond(respondDoc(func(doc *cimd.ClientMetadataDocument) { doc.TokenEndpointAuthMethod = "private_key_jwt" }))
 
 		_, err := f.dec.GetClient(context.Background(), f.id)
-		require.ErrorIs(t, err, fosite.ErrInvalidClient)
+		require.ErrorIs(t, err, oauth2.ErrInvalidClient)
 
 		assert.Empty(t, linesWithMsg(lines(), "CIMD document fetch failed"), "a rejection is logged once, by fetch")
 		assert.Len(t, linesWithMsg(lines(), "CIMD client rejected: unsupported token_endpoint_auth_method"), 1)
@@ -1058,7 +1058,7 @@ func TestCIMDStorageDecorator_FetchFailureWarnsOnceWithCause(t *testing.T) {
 			})
 
 			const goroutines = 8
-			results := make([]fosite.Client, goroutines)
+			results := make([]oauth2.Client, goroutines)
 			errs := make([]error, goroutines)
 			startBarrier := make(chan struct{}, goroutines)
 			var wg sync.WaitGroup
@@ -1088,7 +1088,7 @@ func TestCIMDStorageDecorator_FetchFailureWarnsOnceWithCause(t *testing.T) {
 					assert.Same(t, f.stale, results[i], "caller %d", i)
 					continue
 				}
-				require.ErrorIs(t, errs[i], fosite.ErrNotFound, "caller %d", i)
+				require.ErrorIs(t, errs[i], oauth2.ErrNotFound, "caller %d", i)
 			}
 			assert.Equal(t, int32(2), f.fetches.Load(), "callers sharing the flight share one re-fetch")
 			got := linesWithMsg(lines(), "CIMD document fetch failed")
@@ -1109,7 +1109,7 @@ type recordingStorage struct {
 	getErr  error // when set, GetClient returns it
 }
 
-func (r *recordingStorage) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (r *recordingStorage) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	r.gets.Add(1)
 	if r.getErr != nil {
 		return nil, r.getErr
@@ -1117,12 +1117,12 @@ func (r *recordingStorage) GetClient(ctx context.Context, id string) (fosite.Cli
 	return r.MemoryStorage.GetClient(ctx, id)
 }
 
-func (r *recordingStorage) UpsertDCRIssuedClient(ctx context.Context, c fosite.Client) error {
+func (r *recordingStorage) UpsertDCRIssuedClient(ctx context.Context, c oauth2.Client) error {
 	r.upserts.Add(1)
 	return r.MemoryStorage.UpsertDCRIssuedClient(ctx, c)
 }
 
-func (r *recordingStorage) RenewClientTTL(ctx context.Context, c fosite.Client) error {
+func (r *recordingStorage) RenewClientTTL(ctx context.Context, c oauth2.Client) error {
 	r.renews.Add(1)
 	return r.MemoryStorage.RenewClientTTL(ctx, c)
 }
@@ -1144,12 +1144,12 @@ func newRowDecorator(t *testing.T, cfg CIMDDecoratorConfig) (*CIMDStorageDecorat
 
 // putRow persists a DCR-issued row for rowTestID directly in the base, bypassing
 // the recording counters.
-func putRow(t *testing.T, rec *recordingStorage, audience, scopes []string) fosite.Client {
+func putRow(t *testing.T, rec *recordingStorage, audience, scopes []string) oauth2.Client {
 	t.Helper()
 	return putRowFor(t, rec, rowTestID, audience, scopes)
 }
 
-func putRowFor(t *testing.T, rec *recordingStorage, id string, audience, scopes []string) fosite.Client {
+func putRowFor(t *testing.T, rec *recordingStorage, id string, audience, scopes []string) oauth2.Client {
 	t.Helper()
 	c := rowClient(id, audience, scopes, defaultRowGrants(), true, true)
 	require.NoError(t, rec.MemoryStorage.UpsertDCRIssuedClient(context.Background(), c))
@@ -1162,8 +1162,8 @@ func defaultRowGrants() []string {
 
 // rowClient builds a client the way a persisted CIMD row looks, with knobs for
 // the properties the persisted-row guard checks.
-func rowClient(id string, audience, scopes, grants []string, public, marked bool) fosite.Client {
-	var c fosite.Client = &fosite.DefaultClient{
+func rowClient(id string, audience, scopes, grants []string, public, marked bool) oauth2.Client {
+	var c oauth2.Client = &oauth2.DefaultClient{
 		ID: id, RedirectURIs: []string{"https://example.com/callback"},
 		Scopes: scopes, Audience: audience, GrantTypes: grants, Public: public,
 	}
@@ -1198,7 +1198,7 @@ func TestCIMDStorageDecorator_PersistedRowFallback(t *testing.T) {
 
 		_, err := dec.GetClient(markedCtx, rowTestID)
 		require.ErrorIs(t, err, ErrCIMDRateLimited)
-		require.ErrorIs(t, err, fosite.ErrNotFound)
+		require.ErrorIs(t, err, oauth2.ErrNotFound)
 	})
 
 	t.Run("unmarked context with a row is rate limited", func(t *testing.T) {
@@ -1208,7 +1208,7 @@ func TestCIMDStorageDecorator_PersistedRowFallback(t *testing.T) {
 
 		_, err := dec.GetClient(context.Background(), rowTestID)
 		require.ErrorIs(t, err, ErrCIMDRateLimited)
-		require.ErrorIs(t, err, fosite.ErrNotFound)
+		require.ErrorIs(t, err, oauth2.ErrNotFound)
 		assert.Equal(t, int32(0), rec.gets.Load(), "an unmarked lookup must not read the row")
 		assert.False(t, dec.cache.Contains(rowTestID), "a refused lookup must not populate the cache")
 	})
@@ -1353,8 +1353,8 @@ func TestCIMDStorageDecorator_PersistedRowFallback(t *testing.T) {
 			path    string
 			wantErr error
 		}{
-			{"document not found", "/gone.json", fosite.ErrNotFound},
-			{"document rejected by policy", "/policy.json", fosite.ErrInvalidClient},
+			{"document not found", "/gone.json", oauth2.ErrNotFound},
+			{"document rejected by policy", "/policy.json", oauth2.ErrInvalidClient},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -1377,7 +1377,7 @@ func TestCIMDStorageDecorator_PersistedRowFallback(t *testing.T) {
 		dec, rec := newRowDecorator(t, CIMDDecoratorConfig{MaxStale: time.Hour})
 		putRow(t, rec, nil, []string{"openid"})
 		rec.gets.Store(0)
-		stale := &fosite.DefaultClient{ID: rowTestID}
+		stale := &oauth2.DefaultClient{ID: rowTestID}
 		dec.cache.Add(rowTestID, &cimdCacheEntry{client: stale, expires: time.Now().Add(-time.Minute)})
 
 		got, err := dec.GetClient(markedCtx, rowTestID)
@@ -1392,7 +1392,7 @@ func TestCIMDStorageDecorator_PersistedRowFallback(t *testing.T) {
 		row := putRow(t, rec, nil, []string{"openid"})
 
 		var wg sync.WaitGroup
-		var markedGot, plainGot fosite.Client
+		var markedGot, plainGot oauth2.Client
 		var markedErr, plainErr error
 		start := make(chan struct{})
 		wg.Add(2)
@@ -1427,10 +1427,10 @@ func TestCIMDStorageDecorator_RenewClientTTL(t *testing.T) {
 	dec, rec := newRowDecorator(t, CIMDDecoratorConfig{})
 	ctx := context.Background()
 
-	require.NoError(t, dec.RenewClientTTL(ctx, &fosite.DefaultClient{ID: rowTestID}))
+	require.NoError(t, dec.RenewClientTTL(ctx, &oauth2.DefaultClient{ID: rowTestID}))
 	assert.Equal(t, int32(0), rec.renews.Load(), "CIMD ids must not be renewed")
 
-	require.NoError(t, dec.RenewClientTTL(ctx, &fosite.DefaultClient{ID: "opaque-dcr-id"}))
+	require.NoError(t, dec.RenewClientTTL(ctx, &oauth2.DefaultClient{ID: "opaque-dcr-id"}))
 	assert.Equal(t, int32(1), rec.renews.Load(), "opaque ids must be delegated")
 }
 
@@ -1454,7 +1454,7 @@ func TestCIMDStorageDecorator_RenewClientTTL_RedisRowTTL(t *testing.T) {
 	// The CIMD row is persisted through the decorator's own fetch path.
 	cimdClient, err := dec.GetClient(ctx, cimdID)
 	require.NoError(t, err)
-	opaque := registration.MarkDCRIssued(&fosite.DefaultClient{ID: "opaque-dcr-id", Public: true})
+	opaque := registration.MarkDCRIssued(&oauth2.DefaultClient{ID: "opaque-dcr-id", Public: true})
 	require.NoError(t, redisStore.RegisterClient(ctx, opaque))
 
 	cimdKey := redisTestKey(KeyTypeClient, cimdID)
@@ -1484,7 +1484,7 @@ func TestCIMDStorageDecorator_FetchOrCached_FetchFailureReturnsNotFound(t *testi
 	dec := newEnabledDecorator(t, newTestBase(t), 10, time.Minute)
 	_, err := dec.fetchOrCached(context.Background(), srv.URL+"/meta.json")
 	require.Error(t, err)
-	assert.ErrorIs(t, err, fosite.ErrNotFound, "fetch failure must be wrapped as fosite.ErrNotFound")
+	assert.ErrorIs(t, err, oauth2.ErrNotFound, "fetch failure must be wrapped as oauth2.ErrNotFound")
 }
 
 func TestCIMDStorageDecorator_FetchOrCached_ExpiredCacheEntryRefetches(t *testing.T) {
@@ -1519,7 +1519,7 @@ func TestCIMDStorageDecorator_GetClient_CIMDURLHitsCacheDirectly(t *testing.T) {
 	dec := newEnabledDecorator(t, base, 10, time.Minute)
 
 	const httpsID = "https://example.com/meta.json"
-	fakeClient := &fosite.DefaultClient{ID: httpsID}
+	fakeClient := &oauth2.DefaultClient{ID: httpsID}
 
 	// Pre-populate the cache so no real HTTP fetch is needed.
 	dec.cache.Add(httpsID, &cimdCacheEntry{
@@ -1532,14 +1532,14 @@ func TestCIMDStorageDecorator_GetClient_CIMDURLHitsCacheDirectly(t *testing.T) {
 	assert.Equal(t, httpsID, got.GetID())
 }
 
-// --- buildFositeClient ---
+// --- buildOAuth2Client ---
 
-// buildFositeClientWithDefaults calls buildFositeClient with the standard
+// buildOAuth2ClientWithDefaults calls buildOAuth2Client with the standard
 // filtered grant/response types (what FilterPublicGrantTypes /
 // FilterPublicResponseTypes return for an omitted declaration) and the
 // default negotiated auth method, for tests that don't exercise those fields.
-func buildFositeClientWithDefaults(doc *cimd.ClientMetadataDocument, scopes []string) fosite.Client {
-	return buildFositeClient(fositeClientParams{
+func buildOAuth2ClientWithDefaults(doc *cimd.ClientMetadataDocument, scopes []string) oauth2.Client {
+	return buildOAuth2Client(oauth2ClientParams{
 		doc:                     doc,
 		resolvedScopes:          scopes,
 		grantTypes:              []string{"authorization_code", "refresh_token"},
@@ -1559,7 +1559,7 @@ func TestBuildFositeClient_PassesThroughGrantAndResponseTypes(t *testing.T) {
 		GrantTypes: []string{"authorization_code", "urn:ietf:params:oauth:grant-type:device_code"},
 	}
 
-	got := buildFositeClient(fositeClientParams{
+	got := buildOAuth2Client(oauth2ClientParams{
 		doc:                     doc,
 		grantTypes:              []string{"authorization_code"},
 		responseTypes:           []string{"code"},
@@ -1581,8 +1581,8 @@ func TestBuildFositeClient_ScopeParsing(t *testing.T) {
 		Scope:        "openid profile email",
 	}
 
-	// Scope parsing is done by fetch() before buildFositeClient.
-	got := buildFositeClientWithDefaults(doc, strings.Fields(doc.Scope))
+	// Scope parsing is done by fetch() before buildOAuth2Client.
+	got := buildOAuth2ClientWithDefaults(doc, strings.Fields(doc.Scope))
 	assert.ElementsMatch(t, []string{"openid", "profile", "email"}, []string(got.GetScopes()))
 }
 
@@ -1594,14 +1594,14 @@ func TestBuildFositeClient_LoopbackRedirectGetsDynamicPortMatching(t *testing.T)
 		RedirectURIs: []string{"http://localhost/callback"},
 	}
 
-	got := buildFositeClientWithDefaults(doc, nil)
+	got := buildOAuth2ClientWithDefaults(doc, nil)
 
 	uri, ok := registration.RegisteredLoopbackRedirectURI(got, "http://localhost:54321/callback")
 	require.True(t, ok, "loopback redirect URI must get dynamic-port matching")
 	assert.Equal(t, "http://localhost/callback", uri)
 
-	oidc, ok := got.(fosite.OpenIDConnectClient)
-	require.True(t, ok, "got must implement fosite.OpenIDConnectClient")
+	oidc, ok := got.(oauth2.AuthenticationMethodClient)
+	require.True(t, ok, "got must implement oauth2.AuthenticationMethodClient")
 	assert.Equal(t, "none", oidc.GetTokenEndpointAuthMethod())
 }
 
@@ -1613,8 +1613,8 @@ func TestBuildFositeClient_NonLoopbackRedirectReturnsOpenIDConnectClient(t *test
 		RedirectURIs: []string{"https://example.com/callback"},
 	}
 
-	got := buildFositeClientWithDefaults(doc, nil)
-	_, ok := got.(*fosite.DefaultOpenIDConnectClient)
+	got := buildOAuth2ClientWithDefaults(doc, nil)
+	_, ok := got.(*oauth2.DefaultJARClient)
 	assert.True(t, ok, "non-loopback redirect URI must produce a DefaultOpenIDConnectClient")
 }
 
@@ -1626,8 +1626,8 @@ func TestBuildFositeClient_NonLoopbackRedirectReturnsOpenIDConnectClient(t *test
 // TokenEndpointAuthMethodsSupported list, even when that list is present and
 // names something else entirely. This was previously exercised indirectly by
 // TestBuildFositeClient_TokenEndpointAuthMethodDefault against a fallback
-// buildFositeClient no longer applies internally (the negotiation moved to
-// fetch(), and buildFositeClient now takes the already-negotiated method as a
+// buildOAuth2Client no longer applies internally (the negotiation moved to
+// fetch(), and buildOAuth2Client now takes the already-negotiated method as a
 // parameter) — this test targets negotiateTokenEndpointAuthMethod directly
 // instead, alongside the equivalent-but-distinct branches already covered by
 // TestFetch_TokenEndpointAuthMethodNegotiation.
@@ -1666,9 +1666,9 @@ func TestFetch_RejectsUnsupportedTokenEndpointAuthMethod(t *testing.T) {
 	dec := newEnabledDecorator(t, newTestBase(t), 10, time.Minute)
 	_, err := dec.fetchOrCached(context.Background(), srv.URL+"/meta.json")
 	require.Error(t, err, "fetch must fail when token_endpoint_auth_method is not \"none\"")
-	assert.ErrorIs(t, err, fosite.ErrInvalidClient,
+	assert.ErrorIs(t, err, oauth2.ErrInvalidClient,
 		"CIMD policy rejections must use ErrInvalidClient, not ErrNotFound")
-	assert.NotErrorIs(t, err, fosite.ErrNotFound)
+	assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 }
 
 // TestFetch_TokenEndpointAuthMethodNegotiation exercises the negotiation
@@ -1719,15 +1719,15 @@ func TestFetch_TokenEndpointAuthMethodNegotiation(t *testing.T) {
 			client, err := dec.fetchOrCached(context.Background(), srv.URL+"/meta.json")
 			if tt.wantErr {
 				require.Error(t, err)
-				assert.ErrorIs(t, err, fosite.ErrInvalidClient,
+				assert.ErrorIs(t, err, oauth2.ErrInvalidClient,
 					"CIMD policy rejections must use ErrInvalidClient, not ErrNotFound")
-				assert.NotErrorIs(t, err, fosite.ErrNotFound)
+				assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 				return
 			}
 			require.NoError(t, err)
 			assert.True(t, client.IsPublic())
-			oidc, ok := client.(fosite.OpenIDConnectClient)
-			require.True(t, ok, "client must implement fosite.OpenIDConnectClient")
+			oidc, ok := client.(oauth2.AuthenticationMethodClient)
+			require.True(t, ok, "client must implement oauth2.AuthenticationMethodClient")
 			assert.Equal(t, tt.wantAuthMethod, oidc.GetTokenEndpointAuthMethod())
 		})
 	}
@@ -1801,9 +1801,9 @@ func TestFetch_GrantTypeValidation(t *testing.T) {
 			client, err := dec.fetchOrCached(context.Background(), srv.URL+"/meta.json")
 			if tt.wantErr {
 				require.Error(t, err)
-				assert.ErrorIs(t, err, fosite.ErrInvalidClient,
+				assert.ErrorIs(t, err, oauth2.ErrInvalidClient,
 					"grant_type policy rejections must use ErrInvalidClient")
-				assert.NotErrorIs(t, err, fosite.ErrNotFound)
+				assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 			} else {
 				require.NoError(t, err)
 				assert.ElementsMatch(t, tt.wantGrantTypes, []string(client.GetGrantTypes()),
@@ -1872,9 +1872,9 @@ func TestFetch_ResponseTypeValidation(t *testing.T) {
 			client, err := dec.fetchOrCached(context.Background(), srv.URL+"/meta.json")
 			if tt.wantErr {
 				require.Error(t, err)
-				assert.ErrorIs(t, err, fosite.ErrInvalidClient,
+				assert.ErrorIs(t, err, oauth2.ErrInvalidClient,
 					"response_type policy rejections must use ErrInvalidClient")
-				assert.NotErrorIs(t, err, fosite.ErrNotFound)
+				assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 			} else {
 				require.NoError(t, err)
 				assert.ElementsMatch(t, tt.wantResponseTypes, []string(client.GetResponseTypes()),
@@ -1970,8 +1970,8 @@ func TestFetch_ScopeResolution(t *testing.T) {
 			client, err := dec.fetchOrCached(context.Background(), srv.URL+"/meta.json")
 			if tt.wantErr {
 				require.Error(t, err)
-				assert.ErrorIs(t, err, fosite.ErrInvalidClient)
-				assert.NotErrorIs(t, err, fosite.ErrNotFound)
+				assert.ErrorIs(t, err, oauth2.ErrInvalidClient)
+				assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 				return
 			}
 			require.NoError(t, err)
@@ -1981,14 +1981,14 @@ func TestFetch_ScopeResolution(t *testing.T) {
 }
 
 // TestBuildFositeClient_ScopeDefaultsToDefaultScopesWhenNoScopesSupported verifies the
-// fallback branch in buildFositeClient: nil resolvedScopes → DefaultScopes.
+// fallback branch in buildOAuth2Client: nil resolvedScopes → DefaultScopes.
 func TestBuildFositeClient_ScopeDefaultsToDefaultScopesWhenNoScopesSupported(t *testing.T) {
 	t.Parallel()
 	doc := &cimd.ClientMetadataDocument{
 		ClientID:     "https://example.com/meta.json",
 		RedirectURIs: []string{"https://example.com/callback"},
 	}
-	got := buildFositeClientWithDefaults(doc, nil)
+	got := buildOAuth2ClientWithDefaults(doc, nil)
 	assert.ElementsMatch(t, registration.DefaultScopes, []string(got.GetScopes()))
 }
 
@@ -2015,8 +2015,8 @@ func TestCIMDStorageDecorator_PersistsResolvedClient(t *testing.T) {
 }
 
 // TestCIMDStorageDecorator_PersistsLoopbackResolvedClient covers a document
-// with loopback redirect URIs: buildFositeClient gives it the same
-// *fosite.DefaultOpenIDConnectClient shape as any other CIMD client (RFC 8252
+// with loopback redirect URIs: buildOAuth2Client gives it the same
+// *oauth2.DefaultJARClient shape as any other CIMD client (RFC 8252
 // dynamic-port matching is applied separately, by
 // registration.RegisteredLoopbackRedirectURI, not by a distinct wrapper
 // type), and the DCR-issued marker (and with it the TTL on the persisted
@@ -2048,7 +2048,7 @@ type registerFailingStorage struct {
 	Storage
 }
 
-func (*registerFailingStorage) UpsertDCRIssuedClient(context.Context, fosite.Client) error {
+func (*registerFailingStorage) UpsertDCRIssuedClient(context.Context, oauth2.Client) error {
 	return errors.New("register failed")
 }
 
@@ -2072,7 +2072,7 @@ func TestCIMDStorageDecorator_PersistFailureDoesNotFailResolution(t *testing.T) 
 
 // --- Audience (#6489) ---
 
-// TestBuildFositeClient_GrantsConfiguredAudience verifies that buildFositeClient
+// TestBuildFositeClient_GrantsConfiguredAudience verifies that buildOAuth2Client
 // carries the decorator's configured allowedAudiences onto the built client,
 // mirroring how registration.New() grants DCR clients the server's
 // AllowedAudiences (#3796). Without this, fosite's refresh handler rejects
@@ -2086,7 +2086,7 @@ func TestBuildFositeClient_GrantsConfiguredAudience(t *testing.T) {
 	}
 	allowed := []string{"https://mcp.example.com"}
 
-	got := buildFositeClient(fositeClientParams{
+	got := buildOAuth2Client(oauth2ClientParams{
 		doc:                     doc,
 		grantTypes:              []string{"authorization_code"},
 		responseTypes:           []string{"code"},
@@ -2094,7 +2094,7 @@ func TestBuildFositeClient_GrantsConfiguredAudience(t *testing.T) {
 		allowedAudiences:        allowed,
 	})
 
-	assert.Equal(t, fosite.Arguments(allowed), got.GetAudience(),
+	assert.Equal(t, oauth2.Arguments(allowed), got.GetAudience(),
 		"CIMD client must inherit the server's AllowedAudiences so refresh token requests succeed")
 }
 
@@ -2109,7 +2109,7 @@ func TestBuildFositeClient_EmptyAudienceConfigKeepsPriorNilBehaviour(t *testing.
 		RedirectURIs: []string{"https://example.com/callback"},
 	}
 
-	got := buildFositeClient(fositeClientParams{
+	got := buildOAuth2Client(oauth2ClientParams{
 		doc:                     doc,
 		grantTypes:              []string{"authorization_code"},
 		responseTypes:           []string{"code"},
@@ -2123,7 +2123,7 @@ func TestBuildFositeClient_EmptyAudienceConfigKeepsPriorNilBehaviour(t *testing.
 // red-green regression test for #6489 at the decorator level: it drives the
 // real fetch() path (CIMD document fetch, caching) through a decorator
 // constructed with AllowedAudiences configured, and asserts the resulting
-// fosite.Client carries those audiences. Before the fix, this client's
+// oauth2.Client carries those audiences. Before the fix, this client's
 // GetAudience() was always empty regardless of configuration.
 //
 // The same audiences must reach the snapshot fetch() persists in the
@@ -2149,12 +2149,12 @@ func TestCIMDStorageDecorator_FetchOrCached_ClientCarriesConfiguredAudience(t *t
 
 	client, err := dec.fetchOrCached(context.Background(), cimdURL(srv, "/meta.json"))
 	require.NoError(t, err)
-	assert.Equal(t, fosite.Arguments(allowed), client.GetAudience(),
+	assert.Equal(t, oauth2.Arguments(allowed), client.GetAudience(),
 		"a CIMD client resolved through the decorator must carry the configured AllowedAudiences")
 
 	persisted, err := base.GetClient(context.Background(), cimdURL(srv, "/meta.json"))
 	require.NoError(t, err)
-	assert.Equal(t, fosite.Arguments(allowed), persisted.GetAudience(),
+	assert.Equal(t, oauth2.Arguments(allowed), persisted.GetAudience(),
 		"the persisted snapshot that session rehydration resolves must carry the same audiences")
 }
 
@@ -2175,13 +2175,13 @@ func TestCIMDStorageDecorator_FetchOrCached_UnsetAudienceConfigKeepsClientAudien
 
 // TestCIMDStorageDecorator_RefreshGrantAudienceMatch is the #6489 regression
 // test at the boundary that actually decides a refresh_token grant's outcome:
-// fosite's RefreshTokenGrantHandler calls
+// the OAuth2 provider's RefreshTokenGrantHandler calls
 //
 //	Config.GetAudienceStrategy(ctx)(request.GetClient().GetAudience(), originalRequest.GetGrantedAudience())
 //
-// (github.com/ory/fosite/handler/oauth2/flow_refresh.go, HandleTokenEndpointRequest)
-// with fosite.DefaultAudienceMatchingStrategy as the default strategy
-// (fosite/config_default.go). This test drives that exact call with a
+// (authelia.com/provider/oauth2/handler/oauth2/flow_refresh.go, HandleTokenEndpointRequest)
+// with oauth2.PrefixResourceStrategy as the default strategy
+// (config_default.go). This test drives that exact call with a
 // client built by the real decorator fetch() path and a granted audience
 // matching what the token handler grants for an authorization_code exchange
 // (see pkg/authserver/server/handlers/token.go, GrantAudience(AllowedAudiences[0])).
@@ -2214,7 +2214,7 @@ func TestCIMDStorageDecorator_RefreshGrantAudienceMatch(t *testing.T) {
 	// audience list on every refresh_token grant.
 	grantedAudience := []string{allowedAudiences[0]}
 
-	err = fosite.DefaultAudienceMatchingStrategy(client.GetAudience(), grantedAudience)
+	err = oauth2.PrefixResourceStrategy(client.GetAudience(), grantedAudience)
 	require.NoError(t, err,
 		"a CIMD client must pass fosite's refresh-grant audience check against its own previously granted audience")
 }
@@ -2274,7 +2274,7 @@ func TestCIMDStorageDecorator_RepeatFetchRenewsPersistedClient(t *testing.T) {
 func TestRedisStorage_CIMDBuiltClientRoundTrip(t *testing.T) {
 	withRedisStorage(t, func(ctx context.Context, s Storage, _ *miniredis.Miniredis) {
 		id := "https://client.example.com/metadata.json"
-		built := registration.MarkDCRIssued(buildFositeClient(fositeClientParams{
+		built := registration.MarkDCRIssued(buildOAuth2Client(oauth2ClientParams{
 			doc: &cimd.ClientMetadataDocument{
 				ClientID:     id,
 				RedirectURIs: []string{"https://client.example.com/cb", "http://localhost/cb"},
@@ -2296,7 +2296,7 @@ func TestRedisStorage_CIMDBuiltClientRoundTrip(t *testing.T) {
 		assert.ElementsMatch(t, built.GetResponseTypes(), got.GetResponseTypes())
 		assert.ElementsMatch(t, built.GetScopes(), got.GetScopes())
 		assert.ElementsMatch(t, built.GetAudience(), got.GetAudience())
-		oidc, ok := got.(fosite.OpenIDConnectClient)
+		oidc, ok := got.(oauth2.AuthenticationMethodClient)
 		require.True(t, ok)
 		assert.Equal(t, oauthproto.TokenEndpointAuthMethodNone, oidc.GetTokenEndpointAuthMethod())
 		_, ok = registration.RegisteredLoopbackRedirectURI(got, "http://localhost:54321/cb")
@@ -2347,15 +2347,15 @@ func TestRedisStorage_CIMDClientSessionRehydration(t *testing.T) {
 	})
 }
 
-func newSerializableRequester(id string, client fosite.Client) fosite.Requester {
-	return &fosite.Request{
+func newSerializableRequester(id string, client oauth2.Client) oauth2.Requester {
+	return &oauth2.Request{
 		ID:                id,
 		RequestedAt:       time.Now(),
 		Client:            client,
-		RequestedScope:    fosite.Arguments{"openid", "profile"},
-		GrantedScope:      fosite.Arguments{"openid"},
-		RequestedAudience: fosite.Arguments{},
-		GrantedAudience:   fosite.Arguments{},
+		RequestedScope:    oauth2.Arguments{"openid", "profile"},
+		GrantedScope:      oauth2.Arguments{"openid"},
+		RequestedAudience: oauth2.Arguments{},
+		GrantedAudience:   oauth2.Arguments{},
 		Form:              make(url.Values),
 		Session:           session.New("test-subject", "", "", session.UserClaims{}),
 	}

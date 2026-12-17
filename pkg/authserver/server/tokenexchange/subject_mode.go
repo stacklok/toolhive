@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 )
 
 // SubjectMode selects how an ID-JAG's subject becomes the issued token's sub.
@@ -31,7 +31,7 @@ func HasResolveIssuer(trustedIssuers []TrustedIssuer) bool {
 // refuseSubjectUnknown is the refusal for a valid ID-JAG whose subject is not
 // allowed here.
 func refuseSubjectUnknown() error {
-	return errorsx.WithStack(redemptionRefusal(fosite.ErrAccessDenied.ErrorField, reasonSubjectUnknown, ""))
+	return errorsx.WithStack(redemptionRefusal(oauth2.ErrAccessDenied.ErrorField, reasonSubjectUnknown, ""))
 }
 
 // validateSubjectMode checks the subject_mode and actor_issuers settings of

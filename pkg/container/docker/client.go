@@ -128,6 +128,7 @@ type deployOps interface {
 	) error
 	getContainerNetworkIP(ctx context.Context, containerName, networkName string) (string, error)
 	discoverBridgeGateways(ctx context.Context) ([]netip.Addr, []netip.Prefix, error)
+	hostInterfaceAddrs() ([]netip.Addr, error)
 	networkSubnets(ctx context.Context, name string) ([]netip.Prefix, error)
 	// cleanupFailedIsolation best-effort removes the given sidecars and the
 	// internal network of a workload whose setup failed.
@@ -332,7 +333,8 @@ func (c *Client) DeployWorkload(
 		additionalDNS = dnsContainerIP
 
 		// Snapshot after DNS startup, which may recreate a missing network.
-		// Bridges or host mappings changed later require a workload redeploy.
+		// Bridges, host mappings or host addresses changed later require a
+		// workload redeploy.
 		gatewayIPs, bridgeSubnets, err := c.ops.discoverBridgeGateways(ctx)
 		if err != nil {
 			return 0, fmt.Errorf("failed to discover Docker bridge gateways: %w", err)
@@ -341,9 +343,24 @@ func (c *Client) DeployWorkload(
 		if err != nil {
 			return 0, fmt.Errorf("failed to discover runtime host addresses: %w", err)
 		}
-		gatewayIPs = append(slices.Clone(gatewayIPs), aliases...)
+		gatewayIPs = slices.Concat(gatewayIPs, aliases)
+		allowDockerGateway := options != nil && options.AllowDockerGateway
+		// The host's own interface addresses are refused with the gateways,
+		// but never allowed with them: with --allow-docker-gateway the gateway
+		// set is allowed on any port ahead of the profile, so they are left
+		// out and the profile decides about them.
+		if !allowDockerGateway {
+			hostAddrs, err := c.ops.hostInterfaceAddrs()
+			if err != nil {
+				return 0, fmt.Errorf("failed to discover host interface addresses: %w", err)
+			}
+			gatewayIPs = append(gatewayIPs, hostAddrs...)
+		}
 		slices.SortFunc(gatewayIPs, netip.Addr.Compare)
 		gatewayIPs = slices.Compact(gatewayIPs)
+		//nolint:gosec // G706: workload name from config
+		slog.Debug("egress proxy host addresses",
+			"workload", name, "addresses", gatewayIPs, "allow_docker_gateway", allowDockerGateway)
 
 		// The running DNS sidecar pins the internal network.
 		internalSubnets, err := c.ops.networkSubnets(ctx, networkName)
@@ -354,7 +371,7 @@ func (c *Client) DeployWorkload(
 		pspec = proxySpec{
 			WorkloadName:       name,
 			Permissions:        permissionProfile.Network,
-			AllowDockerGateway: options != nil && options.AllowDockerGateway,
+			AllowDockerGateway: allowDockerGateway,
 			GatewayIPs:         gatewayIPs,
 			BridgeSubnets:      bridgeSubnets,
 			InternalSubnets:    internalSubnets,
@@ -792,7 +809,8 @@ func (*Client) addReadOnlyMounts(
 	config *runtime.PermissionConfig,
 	mounts []permissions.MountDeclaration,
 	ignoreConfig *ignore.Config,
-) {
+	processors *[]*ignore.Processor,
+) error {
 	for _, mountDecl := range mounts {
 		source, target, err := mountDecl.Parse()
 		if err != nil {
@@ -821,8 +839,11 @@ func (*Client) addReadOnlyMounts(
 		})
 
 		// Process ignore patterns and add tmpfs overlays
-		addIgnoreOverlays(config, absPath, target, ignoreConfig)
+		if err := addIgnoreOverlays(config, absPath, target, ignoreConfig, processors); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // addReadWriteMounts adds read-write mounts to the permission config
@@ -830,7 +851,8 @@ func (*Client) addReadWriteMounts(
 	config *runtime.PermissionConfig,
 	mounts []permissions.MountDeclaration,
 	ignoreConfig *ignore.Config,
-) {
+	processors *[]*ignore.Processor,
+) error {
 	for _, mountDecl := range mounts {
 		source, target, err := mountDecl.Parse()
 		if err != nil {
@@ -873,37 +895,50 @@ func (*Client) addReadWriteMounts(
 		}
 
 		// Process ignore patterns and add tmpfs overlays
-		addIgnoreOverlays(config, absPath, target, ignoreConfig)
+		if err := addIgnoreOverlays(config, absPath, target, ignoreConfig, processors); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-// addIgnoreOverlays processes ignore patterns for a mount and adds overlay mounts
-func addIgnoreOverlays(config *runtime.PermissionConfig, sourceDir, containerPath string, ignoreConfig *ignore.Config) {
+// addIgnoreOverlays processes ignore patterns for a mount and adds overlay mounts.
+// It returns an error when an ignore file exists but cannot be read, or when a
+// path it names cannot be hidden, so the container is not started with that
+// path visible. A missing ignore file is not an error.
+func addIgnoreOverlays(
+	config *runtime.PermissionConfig, sourceDir, containerPath string, ignoreConfig *ignore.Config,
+	processors *[]*ignore.Processor,
+) error {
 	// Skip if no ignore configuration is provided
 	if ignoreConfig == nil {
-		return
+		return nil
 	}
 
 	// Create ignore processor with configuration
 	ignoreProcessor := ignore.NewProcessor(ignoreConfig)
+	// Record the processor so the caller can remove its artifacts if a later
+	// step of building the permission config fails.
+	*processors = append(*processors, ignoreProcessor)
 
 	// Load global ignore patterns if enabled
 	if ignoreConfig.LoadGlobal {
 		if err := ignoreProcessor.LoadGlobal(); err != nil {
-			slog.Debug("failed to load global ignore patterns", "error", err)
-			// Continue without global patterns
+			return fmt.Errorf("failed to load global ignore patterns "+
+				"(fix the file, or disable global patterns with thv run --ignore-globally=false): %w", err)
 		}
 	}
 
 	// Load local ignore patterns from the source directory
 	if err := ignoreProcessor.LoadLocal(sourceDir); err != nil {
-		//nolint:gosec // G706: source directory from mount config
-		slog.Debug("failed to load local ignore patterns", "dir", sourceDir, "error", err)
-		// Continue without local patterns
+		return fmt.Errorf("failed to load ignore patterns for mount %s: %w", sourceDir, err)
 	}
 
 	// Get overlay mounts (all using bind mounts now)
-	overlayMounts := ignoreProcessor.GetOverlayMounts(sourceDir, containerPath)
+	overlayMounts, err := ignoreProcessor.GetOverlayMounts(sourceDir, containerPath)
+	if err != nil {
+		return fmt.Errorf("failed to set up .thvignore overlays for mount %s: %w", sourceDir, err)
+	}
 
 	// Add overlay mounts to the configuration
 	for _, overlayMount := range overlayMounts {
@@ -919,6 +954,7 @@ func addIgnoreOverlays(config *runtime.PermissionConfig, sourceDir, containerPat
 			"host_path", overlayMount.HostPath,
 			"container_path", overlayMount.ContainerPath)
 	}
+	return nil
 }
 
 // convertRelativePathToAbsolute converts a relative path to an absolute path
@@ -951,7 +987,21 @@ func (c *Client) getPermissionConfigFromProfile(
 	profile *permissions.Profile,
 	transportType string,
 	ignoreConfig *ignore.Config,
-) (*runtime.PermissionConfig, error) {
+) (_ *runtime.PermissionConfig, err error) {
+	// Overlay artifacts are created per mount. When building the config fails
+	// after some exist, remove them all so a failed run leaves nothing behind.
+	var processors []*ignore.Processor
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, processor := range processors {
+			if cleanupErr := processor.Cleanup(); cleanupErr != nil {
+				slog.Warn("failed to clean up ignore overlay artifacts", "error", cleanupErr)
+			}
+		}
+	}()
+
 	// Get network mode from permission profile
 	networkMode := ""
 	if profile.Network != nil && profile.Network.Mode != "" {
@@ -969,8 +1019,12 @@ func (c *Client) getPermissionConfigFromProfile(
 	}
 
 	// Add mounts
-	c.addReadOnlyMounts(config, profile.Read, ignoreConfig)
-	c.addReadWriteMounts(config, profile.Write, ignoreConfig)
+	if err := c.addReadOnlyMounts(config, profile.Read, ignoreConfig, &processors); err != nil {
+		return nil, err
+	}
+	if err := c.addReadWriteMounts(config, profile.Write, ignoreConfig, &processors); err != nil {
+		return nil, err
+	}
 
 	// Validate transport type
 	switch transportType {

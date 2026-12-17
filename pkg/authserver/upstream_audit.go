@@ -44,6 +44,9 @@ const (
 	// reasonUpstreamError is a refresh that failed in any other way, such as
 	// a 4xx answer without an OAuth error code.
 	reasonUpstreamError = "upstream_error"
+	// reasonStorageError is an upstream refresh the IdP answered whose new
+	// tokens could not be stored, leaving the session without usable tokens.
+	reasonStorageError = "storage_error"
 	// reasonUpstreamRefreshRejected is why the refresh guard revokes a grant:
 	// the session's upstream credential can no longer be used.
 	reasonUpstreamRefreshRejected = "upstream_refresh_rejected"
@@ -59,14 +62,48 @@ type upstreamAudit struct {
 
 // refreshed writes the event of one upstream refresh of row, the token
 // session sessionID's tokens (empty when the rows belong to the user, not to
-// a session), that reached the IdP: outcome success when err is nil,
+// a session), that reached the IdP: outcome success when err is nil, which
+// the refresher writes only once the session holds usable refreshed tokens,
 // otherwise failure with the reason refreshFailureReason gives err. A row
 // with no user writes nothing, since there is no actor to name.
 func (a upstreamAudit) refreshed(ctx context.Context, sessionID string, row *storage.UpstreamTokens, err error) {
-	if a.auditor == nil || row.UserID == "" {
+	event, ok := a.refreshEvent(sessionID, row)
+	if !ok {
 		return
 	}
-	event := authaudit.Event{
+	if err != nil {
+		event.Outcome, event.Reason = coreaudit.OutcomeFailure, refreshFailureReason(err)
+	}
+	a.record(ctx, event)
+}
+
+// refreshStoreFailed writes outcome error with reason storage_error for an
+// upstream refresh of row, the token session sessionID's tokens, that the IdP
+// answered but whose new tokens the server could not store, so the session
+// holds no usable tokens. See refreshed.
+func (a upstreamAudit) refreshStoreFailed(ctx context.Context, sessionID string, row *storage.UpstreamTokens) {
+	event, ok := a.refreshEvent(sessionID, row)
+	if !ok {
+		return
+	}
+	event.Outcome, event.Reason = coreaudit.OutcomeError, reasonStorageError
+	a.record(ctx, event)
+}
+
+// record writes event, which has no request: the refresh runs detached from
+// the request that started it, and other callers may share it.
+func (a upstreamAudit) record(ctx context.Context, event authaudit.Event) {
+	a.auditor.Record(ctx, nil, event)
+}
+
+// refreshEvent returns the success event of an upstream refresh of row, the
+// token session sessionID's tokens, and true, or false when nothing is
+// written: there is no auditor, or row names no user to be the actor.
+func (a upstreamAudit) refreshEvent(sessionID string, row *storage.UpstreamTokens) (authaudit.Event, bool) {
+	if a.auditor == nil || row.UserID == "" {
+		return authaudit.Event{}, false
+	}
+	return authaudit.Event{
 		Type:    authaudit.EventTypeUpstreamTokenRefresh,
 		Outcome: coreaudit.OutcomeSuccess,
 		Actor:   authaudit.UserActor(row.UserID, a.issuer, row.ClientID),
@@ -75,13 +112,7 @@ func (a upstreamAudit) refreshed(ctx context.Context, sessionID string, row *sto
 			ID:    sessionID,
 			Extra: map[string]string{authaudit.KeyUpstreamProvider: row.ProviderID},
 		},
-	}
-	if err != nil {
-		event.Outcome, event.Reason = coreaudit.OutcomeFailure, refreshFailureReason(err)
-	}
-	// The refresh runs detached from the request that started it, and other
-	// callers may share it, so no request is its source.
-	a.auditor.Record(ctx, nil, event)
+	}, true
 }
 
 // revoked writes the event of the refresh guard revoking requester's grant

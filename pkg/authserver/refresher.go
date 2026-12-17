@@ -282,7 +282,9 @@ func (r *upstreamTokenRefresher) refreshAndStore(
 
 	// Refresh tokens via the upstream provider. This runs once per real
 	// refresh: deduplicated callers wait on the singleflight leader, and a
-	// remembered rejection never gets here, so each call writes one event.
+	// remembered rejection never gets here, so each call writes at most one
+	// event: a failure here, or, once the outcome of storing the new tokens is
+	// known, a success or a storage error below.
 	newTokens, err := provider.RefreshTokens(ctx, expired.RefreshToken, expired.UpstreamSubject)
 	if err != nil {
 		if errors.Is(err, upstream.ErrGrantRejected) {
@@ -295,7 +297,6 @@ func (r *upstreamTokenRefresher) refreshAndStore(
 		r.audit.refreshed(ctx, r.auditSessionID(sessionID), expired, err)
 		return nil, fmt.Errorf("upstream token refresh failed: %w", err)
 	}
-	r.audit.refreshed(ctx, r.auditSessionID(sessionID), expired, nil)
 
 	// Defensive re-anchor of SessionExpiresAt: the post-PR callback write sets
 	// SessionExpiresAt unconditionally so it can be carried forward here as a
@@ -367,7 +368,13 @@ func (r *upstreamTokenRefresher) refreshAndStore(
 
 	if err := r.compareAndSwapWithRetry(ctx, sessionID, expired.ProviderID, expectedRefreshToken, updated); err != nil {
 		if errors.Is(err, storage.ErrConcurrentRefresh) {
-			return r.resolveConcurrentRefreshConflict(ctx, sessionID, expired.ProviderID)
+			winner, conflictErr := r.resolveConcurrentRefreshConflict(ctx, sessionID, expired.ProviderID)
+			if conflictErr != nil {
+				r.audit.refreshStoreFailed(ctx, r.auditSessionID(sessionID), expired)
+				return nil, conflictErr
+			}
+			// Another replica's refresh won the race and wrote its own event.
+			return winner, nil
 		}
 
 		if !rotated {
@@ -379,11 +386,15 @@ func (r *upstreamTokenRefresher) refreshAndStore(
 			)
 			// Log session_id at DEBUG only; it is credential-adjacent.
 			slog.Debug("upstream token persist failure session", "session_id", sessionID)
+			r.audit.refreshed(ctx, r.auditSessionID(sessionID), expired, nil)
 			return updated, nil
 		}
 
-		return nil, r.cleanupAfterRotatedPersistFailure(ctx, sessionID, expired, err)
+		cleanupErr := r.cleanupAfterRotatedPersistFailure(ctx, sessionID, expired, err)
+		r.audit.refreshStoreFailed(ctx, r.auditSessionID(sessionID), expired)
+		return nil, cleanupErr
 	}
+	r.audit.refreshed(ctx, r.auditSessionID(sessionID), expired, nil)
 
 	slog.Debug("upstream tokens refreshed successfully",
 		"session_id", sessionID,

@@ -487,3 +487,115 @@ func retrieveError(status int, code string) error {
 		ErrorCode: code,
 	})
 }
+
+// casOverrideStorage is upstream token storage whose compare-and-swap is cas.
+type casOverrideStorage struct {
+	storage.UpstreamTokenStorage
+	cas func(inner storage.UpstreamTokenStorage, sessionID, providerID string) error
+}
+
+func (s *casOverrideStorage) CompareAndSwapUpstreamTokens(
+	_ context.Context, sessionID, providerID, _ string, _ *storage.UpstreamTokens,
+) error {
+	return s.cas(s.UpstreamTokenStorage, sessionID, providerID)
+}
+
+// TestRefresher_Audit_StoreOutcomes pins that a refresh the IdP answered is
+// written as a success only when the session then holds usable refreshed
+// tokens: stored, or not stored while the old refresh token is still valid.
+// A rotated refresh token that cannot be stored, or a lost race with no usable
+// winner, is an error with reason storage_error, and a race another replica
+// won writes nothing here, since the winner wrote its own event.
+func TestRefresher_Audit_StoreOutcomes(t *testing.T) {
+	t.Parallel()
+
+	storeErr := errors.New("storage unavailable")
+	tests := []struct {
+		name string
+		// rotate makes the IdP rotate the refresh token.
+		rotate bool
+		cas    func(inner storage.UpstreamTokenStorage, sessionID, providerID string) error
+		// wantOutcome is the event's outcome, or empty for no event.
+		wantOutcome string
+		wantReason  any
+		wantErr     bool
+	}{
+		{
+			name:        "stored",
+			rotate:      true,
+			cas:         func(storage.UpstreamTokenStorage, string, string) error { return nil },
+			wantOutcome: audit.OutcomeSuccess,
+		},
+		{
+			name:        "not stored, old refresh token still valid",
+			cas:         func(storage.UpstreamTokenStorage, string, string) error { return storeErr },
+			wantOutcome: audit.OutcomeSuccess,
+		},
+		{
+			name:        "rotated refresh token not stored",
+			rotate:      true,
+			cas:         func(storage.UpstreamTokenStorage, string, string) error { return storeErr },
+			wantOutcome: audit.OutcomeError,
+			wantReason:  "storage_error",
+			wantErr:     true,
+		},
+		{
+			name:   "another replica won the race",
+			rotate: true,
+			cas: func(inner storage.UpstreamTokenStorage, sessionID, providerID string) error {
+				winner := &storage.UpstreamTokens{
+					ProviderID: providerID, AccessToken: "winner-access-token-value", RefreshToken: "winner-refresh-token-value",
+					ExpiresAt: time.Now().Add(time.Hour), SessionExpiresAt: time.Now().Add(time.Hour),
+					UserID: refreshAuditUser, UpstreamSubject: "upstream-subject", ClientID: testClientID,
+				}
+				if err := inner.StoreUpstreamTokens(context.Background(), sessionID, providerID, winner); err != nil {
+					return err
+				}
+				return storage.ErrConcurrentRefresh
+			},
+		},
+		{
+			// The re-read finds the old, still expired row.
+			name:        "lost race with no usable winner",
+			rotate:      true,
+			cas:         func(storage.UpstreamTokenStorage, string, string) error { return storage.ErrConcurrentRefresh },
+			wantOutcome: audit.OutcomeError,
+			wantReason:  "storage_error",
+			wantErr:     true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := newAuditedRefresherFixture(t)
+			f.refresher.storage = &casOverrideStorage{UpstreamTokenStorage: f.refresher.storage, cas: tt.cas}
+			newTokens := &upstream.Tokens{AccessToken: "new-access-token-value", ExpiresAt: time.Now().Add(time.Hour)}
+			if tt.rotate {
+				newTokens.RefreshToken = "new-refresh-token-value"
+			}
+			f.provider.EXPECT().RefreshTokens(gomock.Any(), f.row.RefreshToken, f.row.UpstreamSubject).Return(newTokens, nil)
+
+			ctx := coreaudit.ContextWithRequestID(context.Background(), "refresh-request")
+			_, err := f.refresher.RefreshAndStore(ctx, refreshAuditSession, f.row)
+			assert.Equal(t, tt.wantErr, err != nil, "refresh error: %v", err)
+
+			events := f.log.events(t)
+			if tt.wantOutcome == "" {
+				assert.Empty(t, events, f.log.String())
+				return
+			}
+			require.Len(t, events, 1, f.log.String())
+			event := events[0]
+			assert.Equal(t, audit.EventTypeAuthServerUpstreamTokenRefresh, event["type"])
+			assert.Equal(t, tt.wantOutcome, event["outcome"])
+			extra, ok := event["metadata"].(map[string]any)["extra"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantReason, extra[coreaudit.MetadataExtraKeyReason])
+			assert.Equal(t, map[string]any{"type": "upstream_session", "id": refreshAuditSession, "upstream_provider": "github"},
+				event["target"])
+			audittest.NewChecker(audittest.WithSecrets(
+				"old-access-token-value", "old-refresh-token-value", "new-access-token-value", "new-refresh-token-value",
+			)).AssertConforms(t, []byte(f.log.String()))
+		})
+	}
+}

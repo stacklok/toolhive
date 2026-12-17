@@ -1342,7 +1342,10 @@ func (e *tokenRequestError) Unwrap() []error { return []error{e.msg, e.cause} }
 //
 // The host is operator-configured, so the client honors HTTP(S)_PROXY and
 // NO_PROXY (see networking.HttpClientBuilder.WithProxyFromEnvironment).
-// newHTTPClientForServerSuppliedHost does not.
+// newHTTPClientForServerSuppliedHost does not. The OIDC provider also uses this
+// one client for the token, userinfo and JWKS endpoints its discovery document
+// names, so on another host they reach the proxy too, and the proxy's egress
+// policy decides whether they may go.
 func newHTTPClientForHost(host string, allowPrivateIPs, insecureAllowHTTP bool, caFilePath string) (*http.Client, error) {
 	builder := networking.NewHostScopedClientBuilder(host, allowPrivateIPs, insecureAllowHTTP).
 		WithResponseHeaderTimeout(0).

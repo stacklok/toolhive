@@ -81,8 +81,9 @@ func buildWithProxyEnv(t *testing.T, b *HttpClientBuilder, cfg *httpproxy.Config
 	for name, value := range map[string]string{
 		"HTTP_PROXY": cfg.HTTPProxy, "HTTPS_PROXY": cfg.HTTPSProxy, "NO_PROXY": cfg.NoProxy,
 	} {
-		// Set both spellings: httpproxy prefers the uppercase one but falls
-		// back to a lowercase one the runner may have set.
+		// Set both spellings: httpproxy prefers the lowercase one but falls
+		// back to the uppercase one, so a lowercase variable the runner has
+		// set must not leak into the test.
 		t.Setenv(name, value)
 		t.Setenv(strings.ToLower(name), value)
 	}
@@ -281,6 +282,23 @@ func TestProxyDialAddrs(t *testing.T) {
 			cfg:   httpproxy.Config{HTTPSProxy: "http://[fd00::1]:3128"},
 			wants: []string{"[fd00::1]:3128"},
 		},
+		{
+			name:  "Unicode host is stored in its IDNA ASCII form",
+			cfg:   httpproxy.Config{HTTPSProxy: "http://bücher.internal:3128"},
+			wants: []string{"xn--bcher-kva.internal:3128"},
+		},
+		{
+			name:  "punycode host is stored unchanged",
+			cfg:   httpproxy.Config{HTTPSProxy: "http://xn--bcher-kva.internal:3128"},
+			wants: []string{"xn--bcher-kva.internal:3128"},
+		},
+		{
+			// httpproxy ignores these values, so they are left out and their
+			// dial stays guarded (fail closed).
+			name:  "malformed values are left out",
+			cfg:   httpproxy.Config{HTTPProxy: "%zz", HTTPSProxy: "/path"},
+			wants: []string{},
+		},
 	}
 
 	for _, tt := range tests {
@@ -292,5 +310,23 @@ func TestProxyDialAddrs(t *testing.T) {
 				assert.Contains(t, got, want)
 			}
 		})
+	}
+}
+
+// TestProxyDialAddr_IDNA pins that a Unicode and a punycode spelling of the
+// same host give the same dial address, matching what net/http passes to
+// DialContext. Without it a direct request to one spelling of the proxy host
+// would miss the exemption lookup in proxyFunc while still reaching the
+// exempt dial.
+func TestProxyDialAddr_IDNA(t *testing.T) {
+	t.Parallel()
+
+	for _, rawURL := range []string{
+		"https://bücher.internal:3128/",
+		"https://xn--bcher-kva.internal:3128/",
+	} {
+		u, err := url.Parse(rawURL)
+		require.NoError(t, err)
+		assert.Equal(t, "xn--bcher-kva.internal:3128", proxyDialAddr(u), rawURL)
 	}
 }

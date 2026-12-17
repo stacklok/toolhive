@@ -12,8 +12,10 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/http/httpproxy"
+	"golang.org/x/net/idna"
 )
 
 // proxyFunc builds the Transport.Proxy function for cfg. exempt holds the
@@ -114,11 +116,16 @@ func parseProxyURL(raw string) *url.URL {
 	return u
 }
 
-// proxyDialAddr mirrors net/http's canonicalAddr for a URL: the host with the
-// scheme's default port when none is given. A host that net/http
-// would convert to its IDNA ASCII form will not match, which leaves that
-// proxy's dial guarded rather than exempting a different address.
+// proxyDialAddr mirrors net/http's canonicalAddr for a URL: the host in its
+// IDNA ASCII form (a host that does not convert is kept as is) with the
+// scheme's default port when none is given. Converting here keeps the address
+// Transport passes to DialContext and the addresses in the exemption map in the
+// same form, whether the proxy URL or the request URL is the Unicode one.
 func proxyDialAddr(u *url.URL) string {
+	host := u.Hostname()
+	if ascii, err := idnaASCII(host); err == nil {
+		host = ascii
+	}
 	port := u.Port()
 	if port == "" {
 		switch u.Scheme {
@@ -130,7 +137,25 @@ func proxyDialAddr(u *url.URL) string {
 			port = "80"
 		}
 	}
-	return net.JoinHostPort(u.Hostname(), port)
+	return net.JoinHostPort(host, port)
+}
+
+// idnaASCII converts a host to its IDNA ASCII form the way net/http does: a
+// host that is already ASCII is returned unchanged.
+func idnaASCII(host string) (string, error) {
+	if isASCII(host) {
+		return host, nil
+	}
+	return idna.Lookup.ToASCII(host)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // isPrivateDestination reports whether a proxied request's hostname names a

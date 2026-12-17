@@ -47,15 +47,20 @@ var errDeleteAllUnsupported = fmt.Errorf(
 // before the wrapper was enabled. The wrapper adds no check against the context
 // user; the backends check the row's UserID against the userID argument.
 //
-// DeleteUser deletes the user through the wrapped storage, which removes the
-// user's upstream rows: the memory backend deletes every row whose UserID
-// matches, and Redis deletes the rows listed in the user's reverse-lookup set. The
-// wrapper then deletes the per-user index set "upstream:idx:user:{escaped user
-// ID}" in Redis, including entries for providers no longer configured. That
-// cleanup is best-effort and logged at WARN on failure. Both backends return
-// ErrNotFound without removing anything when the user record does not exist, so
-// the rows of a synthetic user (which has no user record) are not removed this
-// way; they expire by their TTL and keep the session bound.
+// DeleteUser deletes the user through the wrapped storage and removes the
+// user's upstream rows and per-user index. A missing user record from the
+// wrapped storage (ErrNotFound) is not an error here: the rows are still
+// removed, so an embedder whose user storage keeps records outside ToolHive
+// can delete them. A failure to remove the rows or index is returned.
+// DeleteUser returns ErrNotFound only when there was neither a user record nor
+// any rows; any other error from the wrapped DeleteUser is returned unchanged.
+//
+// The wrapped DeleteUser removes rows itself: the memory backend deletes every
+// row whose UserID matches, and Redis deletes the rows listed in the user's
+// reverse-lookup set. The wrapper then calls DeleteUpstreamTokens with the
+// user-prefixed session ID, which removes any rows left and the Redis per-user
+// index set "upstream:idx:user:{escaped user ID}", including entries for
+// providers no longer configured.
 //
 // The wrapper is meant to be applied by the authorization server itself, around
 // its own storage. Callers outside the auth server do not set the canonical user,
@@ -224,17 +229,27 @@ func (s *UserKeyedUpstreamStorage) DeleteUpstreamTokensForProvider(
 	return s.Storage.DeleteUpstreamTokensForProvider(ctx, userRowSessionID(userID), providerName)
 }
 
-// DeleteUser deletes the user through the wrapped storage, then removes what is
-// left of the user's upstream rows: the per-user index. That cleanup is
-// best-effort; a failure is logged and never fails the call.
+// DeleteUser removes the user record through the wrapped storage, treating
+// ErrNotFound as no record, then removes the user's upstream rows and per-user
+// index. It returns ErrNotFound only when neither the user record nor any rows
+// existed, and returns an error if removing the rows fails. Other errors from
+// the wrapped DeleteUser are returned unchanged.
 func (s *UserKeyedUpstreamStorage) DeleteUser(ctx context.Context, id string) error {
-	if err := s.Storage.DeleteUser(ctx, id); err != nil {
-		return err
+	deleteErr := s.Storage.DeleteUser(ctx, id)
+	if deleteErr != nil && !errors.Is(deleteErr, ErrNotFound) {
+		return deleteErr
 	}
-	if err := s.Storage.DeleteUpstreamTokens(ctx, userRowSessionID(id)); err != nil && !errors.Is(err, ErrNotFound) {
-		s.log().WarnContext(ctx, "best-effort upstream token index cleanup failed after deleting user", "error", err)
+	rowErr := s.Storage.DeleteUpstreamTokens(ctx, userRowSessionID(id))
+	switch {
+	case rowErr == nil:
+		return nil
+	case !errors.Is(rowErr, ErrNotFound):
+		return rowErr
+	case deleteErr != nil:
+		return deleteErr
+	default:
+		return nil
 	}
-	return nil
 }
 
 func (s *UserKeyedUpstreamStorage) log() *slog.Logger {

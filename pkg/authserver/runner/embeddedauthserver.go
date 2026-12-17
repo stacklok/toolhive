@@ -104,9 +104,15 @@ type embeddedAuthServerOptions struct {
 // the user set on the context (WithCanonicalUser in pkg/authserver/identity);
 // the session ID argument is ignored. To remove a user and their rows, call
 // DeleteUser on IDPTokenStorage(), which is the user-keyed layer and implements
-// storage.UserStorage (assert to that interface). Only the layer removes the
-// user's row index on Redis; DeleteUser on the storage handle passed in, which
-// sits below the layer, removes the rows but leaves that index behind.
+// storage.UserStorage (assert to that interface). It treats ErrNotFound from
+// the wrapped user storage as no user record and still removes the user's rows,
+// so an embedder whose user storage keeps records itself can use it for row
+// cleanup. It returns an error when removing the rows fails, and returns
+// ErrNotFound only when there was neither a user record nor any rows. Any other
+// error from the wrapped user storage is returned unchanged. Only the layer
+// removes the user's row index on Redis; DeleteUser on the storage handle
+// passed in, which sits below the layer, removes the rows but leaves that index
+// behind.
 //
 // Before enabling it, go through "Adopting user-keyed storage in an embedder"
 // in docs/arch/11-auth-server-storage.md.

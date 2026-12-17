@@ -520,8 +520,10 @@ and the per-user index key is `{prefix}upstream:idx:user:{escaped user ID}`.
 The set `{prefix}user:upstream:{user ID}` holds the full row keys, one per
 provider, such as `{prefix}upstream:user:{escaped user ID}:{provider}`, instead
 of one key per session and provider. `DeleteUser` deletes each key in the set,
-then the wrapper deletes the per-user index, so an index left without a TTL by a
-token that never expires does not outlive the user.
+then the wrapper removes any rows left and the per-user index, so an index left
+without a TTL by a token that never expires does not outlive the user. The
+wrapper does this even when the wrapped user storage has no user record for the
+user.
 
 ### Exchange grant storage
 
@@ -1515,8 +1517,14 @@ each item before turning the option on.
    (`DeleteUpstreamTokensForProvider` on `IDPTokenStorage()`, with the user on
    the context) and user deletion
    (`DeleteUser` on `IDPTokenStorage()`, asserted to `storage.UserStorage`).
-   Only the user-keyed layer removes the user's row index on Redis, so
-   `DeleteUser` on a storage handle below it leaves that index behind.
+   `DeleteUser` treats `ErrNotFound` from the wrapped user storage as no user
+   record and still removes the user's rows, so an embedder whose user storage
+   keeps records itself can use it to clean up rows. It returns an error when
+   removing the rows fails, and returns `ErrNotFound` only when there was
+   neither a user record nor any rows. Any other error from the wrapped user
+   storage is returned unchanged. Only the user-keyed layer removes the user's
+   row index on Redis, so `DeleteUser` on a storage handle below it leaves that
+   index behind.
    Disconnecting the identity provider (the first upstream) ends the user's
    login on every client at its next refresh grant: the guard finds no row,
    refuses and revokes. Disconnecting a connector does not. Removing or renaming an upstream leaves its rows in

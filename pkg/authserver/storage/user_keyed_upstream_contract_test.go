@@ -325,6 +325,7 @@ func runUserKeyedUpstreamContract(t *testing.T, newStore userKeyedFactory) {
 		require.NoError(t, dec.CreateUser(context.Background(), &User{ID: u}))
 		require.NoError(t, dec.StoreUpstreamTokens(ctx, "s", "p1", ukRow(u, future)))
 		require.NoError(t, dec.StoreUpstreamTokens(ctx, "s", "p2", ukRow(u, time.Time{})))
+		require.NoError(t, dec.StoreUpstreamTokens(ukCtx(ukIntruder), "s", ukProvider, ukRow(ukIntruder, future)))
 
 		require.NoError(t, dec.DeleteUser(context.Background(), u))
 
@@ -335,20 +336,54 @@ func runUserKeyedUpstreamContract(t *testing.T, newStore userKeyedFactory) {
 		all, err := dec.GetAllUpstreamTokens(ctx, "s")
 		require.NoError(t, err)
 		assert.Empty(t, all)
+
+		other, err := dec.GetUpstreamTokens(ukCtx(ukIntruder), "s", ukProvider)
+		require.NoError(t, err)
+		assert.Equal(t, "access-"+ukIntruder, other.AccessToken)
 	})
 
-	t.Run("DeleteUser without a user record is not found and keeps the rows", func(t *testing.T) {
+	t.Run("DeleteUser without a user record removes the rows and returns nil", func(t *testing.T) {
 		t.Parallel()
 		dec, base, _ := newStore(t)
 		u := "synthetic-user"
-		require.NoError(t, base.StoreUpstreamTokens(
-			context.Background(), userRowSessionID(u), ukProvider, ukRow(u, future)))
+		require.NoError(t, dec.StoreUpstreamTokens(ukCtx(u), "s", ukProvider, ukRow(u, future)))
+		require.NoError(t, dec.StoreUpstreamTokens(ukCtx(u), "s", "p2", ukRow(u, time.Time{})))
+		require.NoError(t, dec.StoreUpstreamTokens(ukCtx(ukIntruder), "s", ukProvider, ukRow(ukIntruder, future)))
 
-		assert.ErrorIs(t, dec.DeleteUser(context.Background(), u), ErrNotFound)
+		require.NoError(t, dec.DeleteUser(context.Background(), u))
 
-		got, err := dec.GetUpstreamTokens(ukCtx(u), "s", ukProvider)
+		for _, p := range []string{ukProvider, "p2"} {
+			_, err := dec.GetUpstreamTokens(ukCtx(u), "s", p)
+			assert.ErrorIs(t, err, ErrNotFound, p)
+			_, err = base.GetUpstreamTokens(context.Background(), userRowSessionID(u), p)
+			assert.ErrorIs(t, err, ErrNotFound, p)
+		}
+		all, err := dec.GetAllUpstreamTokens(ukCtx(u), "s")
 		require.NoError(t, err)
-		assert.Equal(t, "access-"+u, got.AccessToken)
+		assert.Empty(t, all)
+
+		other, err := dec.GetUpstreamTokens(ukCtx(ukIntruder), "s", ukProvider)
+		require.NoError(t, err)
+		assert.Equal(t, "access-"+ukIntruder, other.AccessToken)
+	})
+
+	t.Run("DeleteUser with a user record and no rows returns nil", func(t *testing.T) {
+		t.Parallel()
+		dec, _, _ := newStore(t)
+		u := "rowless-user"
+		require.NoError(t, dec.CreateUser(context.Background(), &User{ID: u}))
+
+		require.NoError(t, dec.DeleteUser(context.Background(), u))
+
+		_, err := dec.GetUser(context.Background(), u)
+		assert.ErrorIs(t, err, ErrNotFound)
+	})
+
+	t.Run("DeleteUser with neither a user record nor rows is not found", func(t *testing.T) {
+		t.Parallel()
+		dec, _, _ := newStore(t)
+
+		assert.ErrorIs(t, dec.DeleteUser(context.Background(), "missing-user"), ErrNotFound)
 	})
 
 	t.Run("delete for provider removes only the user's row", func(t *testing.T) {
@@ -556,19 +591,62 @@ type failingDeleteAllStorage struct {
 
 func (f failingDeleteAllStorage) DeleteUpstreamTokens(context.Context, string) error { return f.err }
 
-func TestUserKeyedUpstreamStorage_DeleteUserCleanupFailureIsLoggedNotReturned(t *testing.T) {
+func TestUserKeyedUpstreamStorage_DeleteUserReturnsRowRemovalError(t *testing.T) {
+	t.Parallel()
+	boom := errors.New("redis unavailable")
+	cases := []struct {
+		name       string
+		withRecord bool
+	}{
+		{name: "record exists", withRecord: true},
+		{name: "no record", withRecord: false},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m := NewMemoryStorage()
+			t.Cleanup(func() { _ = m.Close() })
+			if tt.withRecord {
+				require.NoError(t, m.CreateUser(context.Background(), &User{ID: "u"}))
+			}
+			dec, err := NewUserKeyedUpstreamStorage(failingDeleteAllStorage{Storage: m, err: boom})
+			require.NoError(t, err)
+
+			err = dec.DeleteUser(context.Background(), "u")
+			assert.ErrorIs(t, err, boom)
+			_, getErr := m.GetUser(context.Background(), "u")
+			assert.ErrorIs(t, getErr, ErrNotFound)
+		})
+	}
+}
+
+type failingDeleteUserStorage struct {
+	Storage
+	err                  error
+	deleteUpstreamCalled bool
+}
+
+func (f *failingDeleteUserStorage) DeleteUser(context.Context, string) error { return f.err }
+
+func (f *failingDeleteUserStorage) DeleteUpstreamTokens(ctx context.Context, sessionID string) error {
+	f.deleteUpstreamCalled = true
+	return f.Storage.DeleteUpstreamTokens(ctx, sessionID)
+}
+
+func TestUserKeyedUpstreamStorage_DeleteUserReturnsInnerDeleteUserError(t *testing.T) {
 	t.Parallel()
 	m := NewMemoryStorage()
 	t.Cleanup(func() { _ = m.Close() })
-	require.NoError(t, m.CreateUser(context.Background(), &User{ID: "u"}))
-	dec, err := NewUserKeyedUpstreamStorage(failingDeleteAllStorage{Storage: m, err: errors.New("redis unavailable")})
+	require.NoError(t, m.StoreUpstreamTokens(
+		context.Background(), userRowSessionID("u"), ukProvider, ukRow("u", time.Now().Add(time.Hour))))
+	boom := errors.New("user store unavailable")
+	inner := &failingDeleteUserStorage{Storage: m, err: boom}
+	dec, err := NewUserKeyedUpstreamStorage(inner)
 	require.NoError(t, err)
-	rec := &logtest.Logs{}
-	dec.logger = slog.New(rec)
 
-	require.NoError(t, dec.DeleteUser(context.Background(), "u"))
-
-	assert.Len(t, rec.RecordsAt(slog.LevelWarn), 1)
-	_, err = m.GetUser(context.Background(), "u")
-	assert.ErrorIs(t, err, ErrNotFound)
+	err = dec.DeleteUser(context.Background(), "u")
+	assert.ErrorIs(t, err, boom)
+	assert.False(t, inner.deleteUpstreamCalled, "rows must be left alone when the wrapped DeleteUser fails")
+	_, getErr := m.GetUpstreamTokens(context.Background(), userRowSessionID("u"), ukProvider)
+	assert.NoError(t, getErr)
 }

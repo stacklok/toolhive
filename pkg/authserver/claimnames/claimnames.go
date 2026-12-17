@@ -39,11 +39,11 @@ const NoUpstreamSessionKey = "https://toolhive.dev/no_upstream_session"
 // user's stored upstream credentials may read them for such a token and for no
 // other token without an upstream session.
 //
-// Consumers check that the claim is present and never read its value; the
-// value may name the issuer for diagnostics. Presence is honoured only on a
-// token the embedded authorization server issued and the consumer validated
-// against that server's own keys. The same claim on a token from any other
-// issuer means nothing.
+// Delegated admission needs the value to be the boolean true; a validator
+// bound to this issuer refuses a marked token with any other value. Presence is
+// honoured only on a token the embedded authorization server issued and the
+// consumer validated against that server's own keys. The same claim on a token
+// from any other issuer means nothing.
 //
 // The marker is terminal. A marked token is refused as the subject or actor
 // token of every exchange, so it cannot be turned into a token that lives

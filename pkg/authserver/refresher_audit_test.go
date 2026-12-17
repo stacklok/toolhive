@@ -308,25 +308,35 @@ func TestUpstreamAudit_Revoked(t *testing.T) {
 		coreaudit.SubjectKeyClientID:      testClientID,
 	}
 	tests := []struct {
-		name        string
-		subject     string
-		provider    string
+		name     string
+		subject  string
+		provider string
+		// rejected marks a refusal after a confirmed IdP rejection.
+		rejected    bool
 		ok          bool
 		wantOutcome string
+		wantReason  string
 		wantTarget  map[string]any
 	}{
 		{
 			name: "revoked", subject: guardUserID, ok: true, wantOutcome: audit.OutcomeSuccess,
+			wantReason: "upstream_credential_unusable",
 			wantTarget: map[string]any{"type": "grant", "id": guardTestRequestID},
 		},
 		{
 			name: "revocation failed", subject: guardUserID, ok: false, wantOutcome: audit.OutcomeError,
+			wantReason: "upstream_credential_unusable",
 			wantTarget: map[string]any{"type": "grant", "id": guardTestRequestID},
 		},
 		{
 			name: "revoked for one provider names it", subject: guardUserID, provider: "idp", ok: true,
-			wantOutcome: audit.OutcomeSuccess,
-			wantTarget:  map[string]any{"type": "grant", "id": guardTestRequestID, "upstream_provider": "idp"},
+			wantOutcome: audit.OutcomeSuccess, wantReason: "upstream_credential_unusable",
+			wantTarget: map[string]any{"type": "grant", "id": guardTestRequestID, "upstream_provider": "idp"},
+		},
+		{
+			name: "revoked after a confirmed IdP rejection", subject: guardUserID, provider: "idp", rejected: true, ok: true,
+			wantOutcome: audit.OutcomeSuccess, wantReason: "upstream_refresh_rejected",
+			wantTarget: map[string]any{"type": "grant", "id": guardTestRequestID, "upstream_provider": "idp"},
 		},
 		{name: "session without a user writes nothing", subject: ""},
 	}
@@ -336,7 +346,8 @@ func TestUpstreamAudit_Revoked(t *testing.T) {
 			auditor, log := newBufferedAuditAuditor(t)
 			a := upstreamAudit{auditor: auditor, issuer: testIssuer}
 
-			a.revoked(context.Background(), guardRequestFor(tt.subject, guardTestTSID), tt.provider, tt.ok)
+			a.revoked(context.Background(), guardRequestFor(tt.subject, guardTestTSID),
+				&refusal{provider: tt.provider, revoke: true, rejected: tt.rejected}, tt.ok)
 
 			events := log.events(t)
 			if tt.wantOutcome == "" {
@@ -352,15 +363,16 @@ func TestUpstreamAudit_Revoked(t *testing.T) {
 			assert.Equal(t, wantSubjects, event["subjects"], "the actor is the grant's user acting through its client")
 			extra, ok := event["metadata"].(map[string]any)["extra"].(map[string]any)
 			require.True(t, ok)
-			assert.Equal(t, "upstream_refresh_rejected", extra[coreaudit.MetadataExtraKeyReason],
-				"the reason is the same whatever the outcome")
+			assert.Equal(t, tt.wantReason, extra[coreaudit.MetadataExtraKeyReason],
+				"the reason says whether the IdP rejected the refresh, whatever the outcome")
 		})
 	}
 
 	t.Run("no auditor writes nothing", func(t *testing.T) {
 		t.Parallel()
 		assert.NotPanics(t, func() {
-			upstreamAudit{}.revoked(context.Background(), guardRequestFor(guardUserID, guardTestTSID), "idp", true)
+			upstreamAudit{}.revoked(context.Background(), guardRequestFor(guardUserID, guardTestTSID),
+				&refusal{provider: "idp", revoke: true}, true)
 			upstreamAudit{}.refreshed(context.Background(), "tsid", &storage.UpstreamTokens{UserID: "u"}, nil)
 		})
 	})
@@ -475,6 +487,10 @@ func TestUpstreamRefreshGuard_Audit(t *testing.T) {
 			assert.Equal(t, audit.OutcomeSuccess, revokes[0]["outcome"])
 			assert.Equal(t, map[string]any{"type": "grant", "id": guardTestRequestID, "upstream_provider": "idp"},
 				revokes[0]["target"])
+			extra, ok := revokes[0]["metadata"].(map[string]any)["extra"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, "upstream_credential_unusable", extra[coreaudit.MetadataExtraKeyReason],
+				"a missing refresh token is not an IdP rejection")
 		})
 	}
 }

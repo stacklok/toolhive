@@ -206,7 +206,7 @@ func (g *upstreamRefreshGuard) HandleTokenEndpointRequest(ctx context.Context, r
 	clientID := requester.GetClient().GetID()
 	revoked := refused.revoke && g.revoke(ctx, requester.GetID(), clientID)
 	if refused.revoke {
-		g.audit.revoked(ctx, requester, refused.provider, revoked)
+		g.audit.revoked(ctx, requester, refused, revoked)
 	}
 	level := slog.LevelDebug
 	if refused.revoke || refused.rejected {

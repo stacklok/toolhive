@@ -47,9 +47,14 @@ const (
 	// reasonStorageError is an upstream refresh the IdP answered whose new
 	// tokens could not be stored, leaving the session without usable tokens.
 	reasonStorageError = "storage_error"
-	// reasonUpstreamRefreshRejected is why the refresh guard revokes a grant:
-	// the session's upstream credential can no longer be used.
+	// reasonUpstreamRefreshRejected is why the refresh guard revokes a grant
+	// after the IdP's rejection of the upstream refresh was confirmed.
 	reasonUpstreamRefreshRejected = "upstream_refresh_rejected"
+	// reasonUpstreamCredentialUnusable is why the refresh guard revokes a
+	// grant whose stored upstream credential can never be used again, though
+	// the IdP rejected nothing: no access token is stored, or an expired one
+	// has no refresh token.
+	reasonUpstreamCredentialUnusable = "upstream_credential_unusable" //nolint:gosec // G101: an audit reason, not a credential.
 )
 
 // upstreamAudit writes the audit events of the upstream token refresher and
@@ -116,10 +121,14 @@ func (a upstreamAudit) refreshEvent(sessionID string, row *storage.UpstreamToken
 }
 
 // revoked writes the event of the refresh guard revoking requester's grant
-// because the upstream credential of provider, or of the whole session when
-// provider is empty, can no longer be used: outcome success when the
-// revocation succeeded, error when it failed.
-func (a upstreamAudit) revoked(ctx context.Context, requester oauth2.AccessRequester, provider string, ok bool) {
+// for refused: the upstream credential of refused.provider, or of the whole
+// session when it is empty, can no longer be used. The reason is
+// upstream_refresh_rejected when the IdP's rejection of the refresh was
+// confirmed, and upstream_credential_unusable when the stored rows alone show
+// it (no access token, or an expired one with no refresh token), without the
+// IdP rejecting anything. The outcome is success when the revocation
+// succeeded, error when it failed.
+func (a upstreamAudit) revoked(ctx context.Context, requester oauth2.AccessRequester, refused *refusal, ok bool) {
 	if a.auditor == nil {
 		return
 	}
@@ -133,15 +142,19 @@ func (a upstreamAudit) revoked(ctx context.Context, requester oauth2.AccessReque
 		clientID = client.GetID()
 	}
 	var extra map[string]string
-	if provider != "" {
-		extra = map[string]string{authaudit.KeyUpstreamProvider: provider}
+	if refused.provider != "" {
+		extra = map[string]string{authaudit.KeyUpstreamProvider: refused.provider}
+	}
+	reason := reasonUpstreamCredentialUnusable
+	if refused.rejected {
+		reason = reasonUpstreamRefreshRejected
 	}
 	event := authaudit.Event{
 		Type:    authaudit.EventTypeGrantRevoke,
 		Outcome: coreaudit.OutcomeSuccess,
 		Actor:   authaudit.UserActor(userID, a.issuer, clientID),
 		Target:  coreaudit.Target{Type: targetTypeGrant, ID: requester.GetID(), Extra: extra},
-		Reason:  reasonUpstreamRefreshRejected,
+		Reason:  reason,
 	}
 	if !ok {
 		event.Outcome = coreaudit.OutcomeError

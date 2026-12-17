@@ -183,7 +183,7 @@ func TestUserResolver_ResolveUser(t *testing.T) {
 			resolver := NewUserResolver(mockStorage)
 			ctx := context.Background()
 
-			user, _, err := resolver.ResolveUser(ctx, tt.providerID, tt.providerSubject)
+			user, err := resolver.ResolveUser(ctx, tt.providerID, tt.providerSubject)
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -409,7 +409,7 @@ func TestUserResolver_CreateUserWithIdentity_LinkFailure(t *testing.T) {
 			}
 			gomock.InOrder(calls...)
 
-			user, created, err := NewUserResolver(m).ResolveUser(context.Background(), providerID, providerSubject)
+			user, created, err := NewUserResolver(m).resolveOrCreateUser(context.Background(), providerID, providerSubject)
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.wantErr)
@@ -458,11 +458,11 @@ func TestUserResolver_WithCreateOnlyFor(t *testing.T) {
 			ctx := context.Background()
 			if tt.linked {
 				// Seed a user and link through an unrestricted resolver.
-				_, _, err := NewUserResolver(stor).ResolveUser(ctx, tt.provider, subject)
+				_, err := NewUserResolver(stor).ResolveUser(ctx, tt.provider, subject)
 				require.NoError(t, err)
 			}
 
-			user, _, err := NewUserResolver(stor, WithCreateOnlyFor("first")).ResolveUser(ctx, tt.provider, subject)
+			user, err := NewUserResolver(stor, WithCreateOnlyFor("first")).ResolveUser(ctx, tt.provider, subject)
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -512,7 +512,7 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 		ctx := context.Background()
 
 		r := NewUserResolver(stor, WithCreateOnlyFor(provider), WithIdentityBinding(provider, oldIssuer, oldClaim))
-		u1, created, err := r.ResolveUser(ctx, provider, subject)
+		u1, created, err := r.resolveOrCreateUser(ctx, provider, subject)
 		require.NoError(t, err)
 		assert.True(t, created, "the first sign-in creates the user")
 
@@ -521,7 +521,7 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 		assert.Equal(t, oldIssuer, row.Issuer)
 		assert.Equal(t, oldClaim, row.SubjectClaim)
 
-		u2, created, err := r.ResolveUser(ctx, provider, subject)
+		u2, created, err := r.resolveOrCreateUser(ctx, provider, subject)
 		require.NoError(t, err)
 		assert.Equal(t, u1.ID, u2.ID)
 		assert.False(t, created, "a later sign-in finds the linked user")
@@ -545,11 +545,11 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 				ctx := context.Background()
 
 				oldRes := NewUserResolver(stor, WithCreateOnlyFor(provider), WithIdentityBinding(provider, oldIssuer, oldClaim))
-				oldUser, _, err := oldRes.ResolveUser(ctx, provider, subject)
+				oldUser, err := oldRes.ResolveUser(ctx, provider, subject)
 				require.NoError(t, err)
 
 				newRes := NewUserResolver(stor, WithCreateOnlyFor(provider), WithIdentityBinding(provider, tc.nextIss, tc.nextClm))
-				newUser, created, err := newRes.ResolveUser(ctx, provider, subject)
+				newUser, created, err := newRes.resolveOrCreateUser(ctx, provider, subject)
 				require.NoError(t, err)
 				assert.NotEqual(t, oldUser.ID, newUser.ID)
 				assert.True(t, created, "replacing a mismatched identity creates a user")
@@ -567,7 +567,7 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 				assert.Equal(t, tc.nextClm, row.SubjectClaim)
 
 				// Subsequent sign-in resolves the new user.
-				again, _, err := newRes.ResolveUser(ctx, provider, subject)
+				again, err := newRes.ResolveUser(ctx, provider, subject)
 				require.NoError(t, err)
 				assert.Equal(t, newUser.ID, again.ID)
 			})
@@ -581,14 +581,14 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 		ctx := context.Background()
 
 		// Seed a row on a later upstream under old binding.
-		oldUser, _, err := NewUserResolver(stor, WithIdentityBinding("later", oldIssuer, oldClaim)).ResolveUser(ctx, "later", subject)
+		oldUser, err := NewUserResolver(stor, WithIdentityBinding("later", oldIssuer, oldClaim)).ResolveUser(ctx, "later", subject)
 		require.NoError(t, err)
 
 		r := NewUserResolver(stor,
 			WithCreateOnlyFor("first"),
 			WithIdentityBinding("later", newIssuer, oldClaim),
 		)
-		user, _, err := r.ResolveUser(ctx, "later", subject)
+		user, err := r.ResolveUser(ctx, "later", subject)
 		require.ErrorIs(t, err, ErrIdentityBindingMismatch)
 		require.NotErrorIs(t, err, ErrUpstreamCannotCreateUsers)
 		require.Nil(t, user)
@@ -610,11 +610,11 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 		ctx := context.Background()
 
 		oldResolver := NewUserResolver(decorated, WithIdentityBinding(provider, oldIssuer, oldClaim))
-		oldUser, _, err := oldResolver.ResolveUser(ctx, provider, subject)
+		oldUser, err := oldResolver.ResolveUser(ctx, provider, subject)
 		require.NoError(t, err)
 
 		newResolver := NewUserResolver(decorated, WithIdentityBinding(provider, newIssuer, oldClaim))
-		newUser, _, err := newResolver.ResolveUser(ctx, provider, subject)
+		newUser, err := newResolver.ResolveUser(ctx, provider, subject)
 		require.NoError(t, err)
 		assert.NotEqual(t, oldUser.ID, newUser.ID)
 	})
@@ -628,12 +628,12 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 			ctx := context.Background()
 
 			// Seed an unstamped row.
-			u, _, err := NewUserResolver(base).ResolveUser(ctx, provider, subject)
+			u, err := NewUserResolver(base).ResolveUser(ctx, provider, subject)
 			require.NoError(t, err)
 
 			wrapped := nonSwappingUserStorage{UserStorage: base}
 			r := NewUserResolver(wrapped, WithIdentityBinding(provider, oldIssuer, oldClaim))
-			got, _, err := r.ResolveUser(ctx, provider, subject)
+			got, err := r.ResolveUser(ctx, provider, subject)
 			require.NoError(t, err)
 			assert.Equal(t, u.ID, got.ID)
 
@@ -649,12 +649,12 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, base.Close()) })
 			ctx := context.Background()
 
-			_, _, err := NewUserResolver(base, WithIdentityBinding(provider, oldIssuer, oldClaim)).ResolveUser(ctx, provider, subject)
+			_, err := NewUserResolver(base, WithIdentityBinding(provider, oldIssuer, oldClaim)).ResolveUser(ctx, provider, subject)
 			require.NoError(t, err)
 
 			wrapped := nonSwappingUserStorage{UserStorage: base}
 			r := NewUserResolver(wrapped, WithIdentityBinding(provider, newIssuer, oldClaim))
-			got, _, err := r.ResolveUser(ctx, provider, subject)
+			got, err := r.ResolveUser(ctx, provider, subject)
 			require.ErrorIs(t, err, ErrIdentityBindingMismatch)
 			assert.Nil(t, got)
 			assert.Equal(t, 1, base.Stats().Users, "must not create an orphan user when swap is unsupported")
@@ -665,12 +665,12 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, base.Close()) })
 			ctx := context.Background()
 
-			u, _, err := NewUserResolver(base).ResolveUser(ctx, provider, subject)
+			u, err := NewUserResolver(base).ResolveUser(ctx, provider, subject)
 			require.NoError(t, err)
 
 			ext := unwrappingExternalStorage{Storage: base}
 			r := NewUserResolver(ext, WithIdentityBinding(provider, oldIssuer, oldClaim))
-			got, _, err := r.ResolveUser(ctx, provider, subject)
+			got, err := r.ResolveUser(ctx, provider, subject)
 			require.NoError(t, err)
 			assert.Equal(t, u.ID, got.ID)
 
@@ -708,7 +708,7 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 			)
 
 			r := NewUserResolver(m, WithIdentityBinding(provider, newIssuer, oldClaim))
-			user, _, err := r.ResolveUser(ctx, provider, subject)
+			user, err := r.ResolveUser(ctx, provider, subject)
 			require.Error(t, err)
 			assert.Nil(t, user)
 		})
@@ -731,7 +731,7 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 			)
 
 			r := NewUserResolver(m, WithIdentityBinding(provider, newIssuer, oldClaim))
-			user, _, err := r.ResolveUser(ctx, provider, subject)
+			user, err := r.ResolveUser(ctx, provider, subject)
 			require.Error(t, err)
 			assert.Nil(t, user)
 		})
@@ -760,17 +760,17 @@ func TestUserResolver_UnstampedRowStampsAndWarnsOnce(t *testing.T) {
 	ctx := context.Background()
 
 	// Seed two unstamped rows.
-	u1, _, err := NewUserResolver(stor).ResolveUser(ctx, "default", "sub-1")
+	u1, err := NewUserResolver(stor).ResolveUser(ctx, "default", "sub-1")
 	require.NoError(t, err)
-	u2, _, err := NewUserResolver(stor).ResolveUser(ctx, "default", "sub-2")
+	u2, err := NewUserResolver(stor).ResolveUser(ctx, "default", "sub-2")
 	require.NoError(t, err)
 
 	r := NewUserResolver(stor, WithIdentityBinding("default", "https://idp.example.com", "sub"))
-	got1, _, err := r.ResolveUser(ctx, "default", "sub-1")
+	got1, err := r.ResolveUser(ctx, "default", "sub-1")
 	require.NoError(t, err)
 	assert.Equal(t, u1.ID, got1.ID)
 
-	got2, _, err := r.ResolveUser(ctx, "default", "sub-2")
+	got2, err := r.ResolveUser(ctx, "default", "sub-2")
 	require.NoError(t, err)
 	assert.Equal(t, u2.ID, got2.ID)
 
@@ -798,11 +798,11 @@ func TestUserResolver_ReplacedRowWarnsWithoutIdentifiers(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, stor.Close()) })
 	ctx := context.Background()
 
-	old, _, err := NewUserResolver(stor, WithIdentityBinding("default", "https://old-idp.example.com", "sub")).
+	old, err := NewUserResolver(stor, WithIdentityBinding("default", "https://old-idp.example.com", "sub")).
 		ResolveUser(ctx, "default", "sub-1")
 	require.NoError(t, err)
 
-	replaced, _, err := NewUserResolver(stor, WithIdentityBinding("default", "https://new-idp.example.com", "sub")).
+	replaced, err := NewUserResolver(stor, WithIdentityBinding("default", "https://new-idp.example.com", "sub")).
 		ResolveUser(ctx, "default", "sub-1")
 	require.NoError(t, err)
 	require.NotEqual(t, old.ID, replaced.ID)
@@ -836,7 +836,7 @@ func TestUserResolver_UnstampedWithoutSwapperLogsInfoOnce(t *testing.T) {
 	subjects := []string{"sub-1", "sub-2"}
 	var seededIDs []string
 	for _, subject := range subjects {
-		u, _, err := NewUserResolver(base).ResolveUser(ctx, provider, subject)
+		u, err := NewUserResolver(base).ResolveUser(ctx, provider, subject)
 		require.NoError(t, err)
 		seededIDs = append(seededIDs, u.ID)
 	}
@@ -859,13 +859,13 @@ func TestUserResolver_UnstampedWithoutSwapperLogsInfoOnce(t *testing.T) {
 	const infoMsg = "without the ProviderIdentitySwapper capability"
 	const debugMsg = "leaving it unstamped"
 
-	_, _, err := r.ResolveUser(ctx, provider, subjects[0])
+	_, err := r.ResolveUser(ctx, provider, subjects[0])
 	require.NoError(t, err)
 	assert.Equal(t, 1, linesAt("INFO", infoMsg))
 	assert.Equal(t, 0, linesAt("DEBUG", debugMsg))
 	assert.Contains(t, logs.String(), "provider_id=default")
 
-	_, _, err = r.ResolveUser(ctx, provider, subjects[1])
+	_, err = r.ResolveUser(ctx, provider, subjects[1])
 	require.NoError(t, err)
 	assert.Equal(t, 1, linesAt("INFO", infoMsg), "later unstamped sign-ins stay at DEBUG")
 	assert.Equal(t, 1, linesAt("DEBUG", debugMsg))

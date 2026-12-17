@@ -113,7 +113,7 @@ func TestResolveUser_LostStampRereadsRow(t *testing.T) {
 			tt.expect(users, swapper)
 
 			r := NewUserResolver(store, WithIdentityBinding(stampProvider, stampIssuer, stampClaim))
-			got, created, err := r.ResolveUser(context.Background(), stampProvider, stampSubject)
+			got, created, err := r.resolveOrCreateUser(context.Background(), stampProvider, stampSubject)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				assert.Nil(t, got)
@@ -166,7 +166,7 @@ func TestResolveLinkFailure_AdoptRereadsAfterLostStamp(t *testing.T) {
 			gomock.InOrder(calls...)
 
 			r := NewUserResolver(store, WithIdentityBinding(stampProvider, stampIssuer, stampClaim))
-			got, created, err := r.ResolveUser(context.Background(), stampProvider, stampSubject)
+			got, created, err := r.resolveOrCreateUser(context.Background(), stampProvider, stampSubject)
 			// The candidate was rolled back, so this call created no user
 			// whether it adopted the winner or refused it.
 			assert.False(t, created, "created flag")
@@ -208,7 +208,7 @@ func TestResolveLinkFailure_RollsBackWhenLinkIsGone(t *testing.T) {
 			}
 			gomock.InOrder(calls...)
 
-			got, created, err := NewUserResolver(m).ResolveUser(context.Background(), stampProvider, stampSubject)
+			got, created, err := NewUserResolver(m).resolveOrCreateUser(context.Background(), stampProvider, stampSubject)
 			require.ErrorIs(t, err, tt.linkErr)
 			assert.Nil(t, got)
 			assert.False(t, created, "a failed resolution created no user")

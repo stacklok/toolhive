@@ -299,7 +299,7 @@ func (h *Handler) completeDeviceLogin(
 
 	userID, userName, userEmail := result.Subject, result.Name, result.Email
 	if !result.Synthetic {
-		user, created, resolveErr := h.userResolver.ResolveUser(ctx, pending.UpstreamProviderName, result.Subject)
+		user, created, resolveErr := h.userResolver.resolveOrCreateUser(ctx, pending.UpstreamProviderName, result.Subject)
 		if resolveErr != nil {
 			status, msg := deviceResolveFailure(resolveErr, pending.UpstreamProviderName)
 			renderError(w, status, msg)

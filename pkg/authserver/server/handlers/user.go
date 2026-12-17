@@ -113,9 +113,7 @@ func NewUserResolver(stor storage.UserStorage, opts ...ResolverOption) *UserReso
 }
 
 // ResolveUser finds an existing user or creates a new one for the provider identity.
-// Returns the user whose ID will be the "sub" claim in our JWTs, and whether
-// this call created that user. created is false when the call adopted a user
-// that a concurrent sign-in of the same identity created first.
+// Returns the user whose ID will be the "sub" claim in our JWTs.
 //
 // The resolution process:
 //  1. Look up existing identity by (providerID, providerSubject)
@@ -132,6 +130,19 @@ func NewUserResolver(stor storage.UserStorage, opts ...ResolverOption) *UserReso
 //     ErrIdentityBindingMismatch: adopting the old row's user would hand the old account to
 //     a different person.
 func (r *UserResolver) ResolveUser(
+	ctx context.Context,
+	providerID string,
+	providerSubject string,
+) (*storage.User, error) {
+	user, _, err := r.resolveOrCreateUser(ctx, providerID, providerSubject)
+	return user, err
+}
+
+// resolveOrCreateUser is ResolveUser that also reports whether this call
+// created the user, for the handlers that audit user creation. created is
+// false when the call adopted a user that a concurrent sign-in of the same
+// identity created first.
+func (r *UserResolver) resolveOrCreateUser(
 	ctx context.Context,
 	providerID string,
 	providerSubject string,

@@ -160,9 +160,16 @@ func isASCII(s string) bool {
 
 // isPrivateDestination reports whether a proxied request's hostname names a
 // private address without needing DNS: a private, loopback or link-local IP
-// literal, a loopback name, or a numeric host a resolver reads as IPv4.
+// literal, a loopback name, or a numeric host a resolver reads as IPv4. The
+// hostname is checked in its IDNA ASCII form, which is what net/http sends the
+// proxy, so a Unicode spelling such as fullwidth digits cannot hide an IP. A
+// hostname that does not convert is treated as private, so it is refused.
 func isPrivateDestination(hostname string) bool {
-	host, _, _ := strings.Cut(hostname, "%")
+	ascii, err := idnaASCII(hostname)
+	if err != nil {
+		return true
+	}
+	host, _, _ := strings.Cut(ascii, "%")
 	if addr, err := netip.ParseAddr(host); err == nil {
 		return IsPrivateIP(net.IP(addr.AsSlice()))
 	}

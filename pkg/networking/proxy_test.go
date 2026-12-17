@@ -165,6 +165,22 @@ func TestBuild_ProxyFromEnvironment(t *testing.T) {
 			wantErr: "destination is a private address",
 		},
 		{
+			// net/http maps this to 169.254.169.254 before it reaches the proxy.
+			name:    "fullwidth-digit IP literal destination is refused before the proxy",
+			url:     "http://１６９.２５４.１６９.２５４/path",
+			wantErr: "destination is a private address",
+		},
+		{
+			name:    "ideographic-dot IP literal destination is refused before the proxy",
+			url:     "http://１０。０。０。１/path",
+			wantErr: "destination is a private address",
+		},
+		{
+			name:    "fullwidth numeric host destination is refused before the proxy",
+			url:     "http://１２７.１/path",
+			wantErr: "destination is a private address",
+		},
+		{
 			name:     "redirect to a private IP literal is refused at the next hop",
 			url:      "http://upstream.example/redirect?to=http://10.1.2.3/",
 			wantErr:  "destination is a private address",

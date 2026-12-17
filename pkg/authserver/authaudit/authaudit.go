@@ -71,6 +71,9 @@ const (
 	// TargetTypeAccessToken is a token the server issued. Its id is the
 	// token's jti claim.
 	TargetTypeAccessToken = "access_token"
+	// TargetTypeTokenEndpoint is the target of a token request that issued
+	// no token: a refusal or an error of the token endpoint.
+	TargetTypeTokenEndpoint = "token_endpoint"
 	// KeyUpstreamProvider names the upstream provider in a target's extra.
 	KeyUpstreamProvider = "upstream_provider"
 )
@@ -109,31 +112,10 @@ type Event struct {
 	Delegation *coreaudit.DelegationChain
 }
 
-// TokenAuditor writes the audit events of the token endpoint. The handler
-// calls it after the response is written, so an implementation cannot change
-// the response; it must not block for long, and must be safe for concurrent
-// use. Every value it is handed is an identifier, never a token, an
-// authorization code, a PKCE verifier or a client secret.
-type TokenAuditor interface {
-	// TokenIssued writes eventType with outcome success for the access token
-	// the token request r issued to actor. tokenID is the token's jti claim,
-	// or empty when it could not be read, and details are identifiers that
-	// describe the grant.
-	TokenIssued(r *http.Request, eventType string, actor coreaudit.Actor, tokenID string, details map[string]string)
-	// TokenRefused writes eventType as a refusal of the token request r by
-	// actor, with reason, such as an OAuth error code.
-	TokenRefused(r *http.Request, eventType string, actor coreaudit.Actor, reason string)
-	// TokenFailed writes eventType with outcome error for the token request
-	// r, which the server failed to serve, with reason.
-	TokenFailed(r *http.Request, eventType string, actor coreaudit.Actor, reason string)
-}
-
-// Auditor writes every audit event of the auth server: the token endpoint's
-// through TokenAuditor, and the rest through Record. The server calls it
+// Auditor writes every audit event of the auth server. The server calls it
 // after the action it describes, so an implementation cannot change a
 // response; it must not block for long, and must be safe for concurrent use.
 type Auditor interface {
-	TokenAuditor
 	// Record writes event. r is the HTTP request that caused it, whose
 	// connection is the event's source, or nil when no request did, as for an
 	// upstream refresh that outlives the request that started it. ctx is the

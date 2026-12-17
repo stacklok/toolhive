@@ -170,19 +170,16 @@ func (t *tokenAudit) issued(request oauth2.AccessRequester, response oauth2.Acce
 	}
 	claims := issuedTokenClaims(t.req.Context(), response)
 	jti := accessTokenID(t.req.Context(), claims)
-	actor := t.issuedActor(request, claims)
-	if t.eventType != authaudit.EventTypeTokenExchange {
-		t.auditor.TokenIssued(t.req, t.eventType, actor, jti, t.details(request))
-		return
-	}
 	event := authaudit.Event{
 		Type:    t.eventType,
 		Outcome: coreaudit.OutcomeSuccess,
-		Actor:   actor,
+		Actor:   t.issuedActor(request, claims),
 		Target:  coreaudit.Target{Type: authaudit.TargetTypeAccessToken, ID: jti, Extra: t.details(request)},
 	}
-	if act, ok := claims["act"]; ok {
-		event.Delegation = coreaudit.ParseDelegationChain(act, coreaudit.DefaultMaxDelegationDepth)
+	if t.eventType == authaudit.EventTypeTokenExchange {
+		if act, ok := claims["act"]; ok {
+			event.Delegation = coreaudit.ParseDelegationChain(act, coreaudit.DefaultMaxDelegationDepth)
+		}
 	}
 	t.auditor.Record(t.req.Context(), t.req, event)
 }
@@ -210,7 +207,7 @@ func (t *tokenAudit) refused(reason string) {
 	if t.eventType == "" {
 		return
 	}
-	t.auditor.TokenRefused(t.req, t.eventType, t.anonymousActor(nil), reason)
+	t.writeEvent(coreaudit.OutcomeDenied, t.anonymousActor(nil), reason)
 }
 
 // requestError writes the event for the error err that the provider's
@@ -245,10 +242,22 @@ func (t *tokenAudit) writeError(actor coreaudit.Actor, err error) {
 	}
 	switch {
 	case rfcErr.CodeField >= http.StatusInternalServerError:
-		t.auditor.TokenFailed(t.req, t.eventType, actor, rfcErr.ErrorField)
+		t.writeEvent(coreaudit.OutcomeError, actor, rfcErr.ErrorField)
 	case rfcErr.CodeField >= http.StatusBadRequest:
-		t.auditor.TokenRefused(t.req, t.eventType, actor, rfcErr.ErrorField)
+		t.writeEvent(coreaudit.OutcomeDenied, actor, rfcErr.ErrorField)
 	}
+}
+
+// writeEvent writes a token endpoint event that issued no token: a refusal
+// (outcome denied) or an error, by actor, with reason.
+func (t *tokenAudit) writeEvent(outcome string, actor coreaudit.Actor, reason string) {
+	t.auditor.Record(t.req.Context(), t.req, authaudit.Event{
+		Type:    t.eventType,
+		Outcome: outcome,
+		Actor:   actor,
+		Target:  coreaudit.Target{Type: authaudit.TargetTypeTokenEndpoint},
+		Reason:  reason,
+	})
 }
 
 // isDevicePollAnswer reports whether rfcErr is how RFC 8628 section 3.5 tells

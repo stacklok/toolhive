@@ -134,42 +134,6 @@ func (a *AuthServerAuditor) Close() error {
 	return a.closeErr
 }
 
-// TokenIssued writes eventType with outcome success for the access token the
-// token request r issued to actor. tokenID is the token's jti claim, and
-// details are written as the target's extra keys; they must hold identifiers
-// only, never a token or a secret.
-func (a *AuthServerAuditor) TokenIssued(
-	r *http.Request, eventType string, actor coreaudit.Actor, tokenID string, details map[string]string,
-) {
-	a.Record(r.Context(), r, authaudit.Event{
-		Type:    eventType,
-		Outcome: OutcomeSuccess,
-		Actor:   actor,
-		Target:  coreaudit.Target{Type: authaudit.TargetTypeAccessToken, ID: tokenID, Extra: details},
-	})
-}
-
-// TokenRefused writes eventType as a refusal of the token request r by actor,
-// with reason, such as an OAuth error code, when it is a valid reason token.
-// For a request the server could not tie to a user, actor is anonymous, and
-// any client id it names is the client's claim.
-func (a *AuthServerAuditor) TokenRefused(r *http.Request, eventType string, actor coreaudit.Actor, reason string) {
-	a.Record(r.Context(), r, authaudit.Event{
-		Type: eventType, Outcome: OutcomeDenied, Actor: actor,
-		Target: coreaudit.Target{Type: targetTypeTokenEndpoint}, Reason: reason,
-	})
-}
-
-// TokenFailed writes eventType with outcome error for the token request r,
-// which the server failed to serve, with reason when it is a valid reason
-// token.
-func (a *AuthServerAuditor) TokenFailed(r *http.Request, eventType string, actor coreaudit.Actor, reason string) {
-	a.Record(r.Context(), r, authaudit.Event{
-		Type: eventType, Outcome: OutcomeError, Actor: actor,
-		Target: coreaudit.Target{Type: targetTypeTokenEndpoint}, Reason: reason,
-	})
-}
-
 // Record builds and writes event. r is the request that caused it, whose
 // connection is the event's source, or nil, in which case the event has the
 // builder's local source; ctx carries the request id. An event with outcome
@@ -190,7 +154,12 @@ func (a *AuthServerAuditor) Record(ctx context.Context, r *http.Request, event a
 		opts = append(opts, coreaudit.WithReason(event.Reason))
 	}
 	if event.Delegation != nil {
-		opts = append(opts, coreaudit.WithDelegation(event.Delegation))
+		// The server parses a chain with the default depth; apply this
+		// config's limit, as the MCP auditors do, without changing the
+		// caller's chain.
+		opts = append(opts, coreaudit.WithDelegation(
+			rebindDelegationChain(event.Delegation, a.config.MaxDelegationDepthOrDefault()),
+		))
 	}
 
 	refusal := event.Outcome == OutcomeDenied

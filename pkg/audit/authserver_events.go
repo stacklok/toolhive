@@ -55,10 +55,3 @@ var authServerEventTypes = []string{
 	EventTypeAuthServerUpstreamTokenRefresh,
 	EventTypeAuthServerGrantRevoke,
 }
-
-// Target types of the auth server's events.
-const (
-	// targetTypeTokenEndpoint is the target of a token request that issued
-	// no token.
-	targetTypeTokenEndpoint = "token_endpoint"
-)

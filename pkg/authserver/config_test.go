@@ -3667,20 +3667,66 @@ func TestRunConfigValidate_BindingScopes(t *testing.T) {
 //
 //nolint:paralleltest // captures the package-global slog.Default()
 func TestConfig_WarnTrustedIssuerAudiences(t *testing.T) {
+	wagIssuer := tokenexchange.TrustedIssuer{
+		IssuerURL: "https://wag-idp.example.com",
+		JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{
+			MaxAssertionAge:        "5m",
+			AcceptedAssertionTypes: []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG},
+			SingleTenantIssuer:     true,
+			SubjectBindings: []tokenexchange.JWTBearerSubjectBinding{
+				{Subject: "agent", AllowedResources: []string{"https://other.example.com"}},
+			},
+		},
+	}
+	rfc8693Issuer := tokenexchange.TrustedIssuer{
+		IssuerURL:              "https://idp.example.com",
+		ExpectedAudience:       "https://mcp.example.com",
+		AllowedDelegateClients: []string{"*"},
+	}
+
 	tests := []struct {
-		name      string
-		audiences []string
-		wantWarn  bool
+		name                 string
+		disableTokenExchange bool
+		audiences            []string
+		issuers              []tokenexchange.TrustedIssuer
+		wantWarnIssuers      []string
+		wantSilentIssuers    []string
 	}{
 		{
-			name:      "expected_audience absent from allowed_audiences warns",
-			audiences: []string{"https://other.example.com"},
-			wantWarn:  true,
+			name:            "expected_audience absent from allowed_audiences warns",
+			audiences:       []string{"https://other.example.com"},
+			issuers:         []tokenexchange.TrustedIssuer{rfc8693Issuer},
+			wantWarnIssuers: []string{rfc8693Issuer.IssuerURL},
 		},
 		{
 			name:      "expected_audience present in allowed_audiences is silent",
 			audiences: []string{"https://mcp.example.com"},
-			wantWarn:  false,
+			issuers:   []tokenexchange.TrustedIssuer{rfc8693Issuer},
+		},
+		{
+			name:                 "WAG-only issuer is silent when DisableTokenExchange is true",
+			disableTokenExchange: true,
+			audiences:            []string{"https://other.example.com"},
+			issuers:              []tokenexchange.TrustedIssuer{wagIssuer},
+		},
+		{
+			name:                 "WAG-only issuer is silent when DisableTokenExchange is false",
+			disableTokenExchange: false,
+			audiences:            []string{"https://other.example.com"},
+			issuers:              []tokenexchange.TrustedIssuer{wagIssuer},
+		},
+		{
+			name:                 "DisableTokenExchange suppresses warning even with mismatched expected_audience",
+			disableTokenExchange: true,
+			audiences:            []string{"https://other.example.com"},
+			issuers:              []tokenexchange.TrustedIssuer{rfc8693Issuer},
+		},
+		{
+			name:              "mixed config warns only for RFC 8693 issuer",
+			audiences:         []string{"https://other.example.com"},
+			issuers:           []tokenexchange.TrustedIssuer{wagIssuer, rfc8693Issuer},
+			wantWarnIssuers:   []string{rfc8693Issuer.IssuerURL},
+			wantSilentIssuers: []string{wagIssuer.IssuerURL},
 		},
 	}
 
@@ -3692,19 +3738,24 @@ func TestConfig_WarnTrustedIssuerAudiences(t *testing.T) {
 			t.Cleanup(func() { slog.SetDefault(prev) })
 
 			cfg := Config{
-				AllowedAudiences: tt.audiences,
-				TrustedIssuers: []tokenexchange.TrustedIssuer{
-					{IssuerURL: "https://idp.example.com", ExpectedAudience: "https://mcp.example.com", AllowedDelegateClients: []string{"*"}},
-				},
+				DisableTokenExchange: tt.disableTokenExchange,
+				AllowedAudiences:     tt.audiences,
+				TrustedIssuers:       tt.issuers,
 			}
 			cfg.warnTrustedIssuerAudiences()
 
-			if tt.wantWarn {
-				require.Contains(t, buf.String(), "trusted issuer's expected_audience is not in allowed_audiences")
-			} else {
-				require.Empty(t, buf.String())
+			logged := buf.String()
+			if len(tt.wantWarnIssuers) == 0 {
+				require.Empty(t, logged)
+				return
 			}
-
+			require.Contains(t, logged, "trusted issuer's expected_audience is not in allowed_audiences")
+			for _, iss := range tt.wantWarnIssuers {
+				require.Contains(t, logged, iss)
+			}
+			for _, iss := range tt.wantSilentIssuers {
+				require.NotContains(t, logged, iss)
+			}
 		})
 	}
 }

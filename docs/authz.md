@@ -792,9 +792,11 @@ A request that does not send the `repository` argument is denied by this policy.
 argument-conditioned policy permits is not listed, the same as for `tools/list`.
 On a GET event stream, a result is filtered by the shape of its members, so a
 result with an `events` array is filtered as an `events/list` answer. An
-`events/poll` result has the same member, so if one arrives on a GET stream
-(it is normally the answer to its own POST), its occurrences are filtered the
-same way.
+`events/poll` result has the same member, and on the legacy SSE transport every
+answer arrives on the event stream. A result that also carries `cursor`,
+`hasMore` or `nextPollMs` is a poll answer and passes unfiltered, as it does on
+its own POST: the poll request was authorized with its arguments, and dropping
+its occurrences while the cursor advances would lose them for good.
 
 `events/list` has no list policy of its own. Its response lists only the event
 types `subscribe_event` permits, with the same caching rules as the other filtered

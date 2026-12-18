@@ -739,6 +739,11 @@ func listMethodForResult(result json.RawMessage) (string, error) {
 	if matches > 1 {
 		return "", errors.New("result carried more than one list member")
 	}
+	// An events/poll result has an events member too. It passes unfiltered, as on
+	// its own POST: its request was authorized with arguments this frame lacks.
+	if method == "events/list" && (members["cursor"] != nil || members["hasMore"] != nil || members["nextPollMs"] != nil) {
+		return "", nil
+	}
 	return method, nil
 }
 

@@ -168,32 +168,16 @@ type responseWriter struct {
 	// is true, independent of IncludeResponseData.
 	errorDetectionBody *bytes.Buffer
 	auditor            *Auditor
-	// recordStreamOpen, when set, is called once, when the response is
-	// committed, and reports whether it wrote the request's audit record.
+	// recordStreamOpen, when set, is called once, with the first bytes of
+	// the body, and reports whether it wrote the request's audit record.
 	// streamRecorded keeps its answer (see Auditor.Middleware).
-	recordStreamOpen func() bool
-	committed        bool
-	streamRecorded   bool
-}
-
-// commit runs when the response is committed: on the first WriteHeader with
-// a final status, Write or Flush. Only the first call does anything.
-func (rw *responseWriter) commit() {
-	if rw.committed {
-		return
-	}
-	rw.committed = true
-	if rw.recordStreamOpen != nil {
-		rw.streamRecorded = rw.recordStreamOpen()
-	}
+	recordStreamOpen  func(first []byte) bool
+	streamOpenChecked bool
+	streamRecorded    bool
 }
 
 func (rw *responseWriter) WriteHeader(statusCode int) {
 	rw.statusCode = statusCode
-	// Informational (1xx) responses are not the final status.
-	if statusCode >= http.StatusOK {
-		rw.commit()
-	}
 	rw.ResponseWriter.WriteHeader(statusCode)
 }
 
@@ -217,13 +201,15 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 			rw.errorDetectionBody.Write(data[:remaining])
 		}
 	}
-	rw.commit()
+	if rw.recordStreamOpen != nil && !rw.streamOpenChecked && len(data) > 0 {
+		rw.streamOpenChecked = true
+		rw.streamRecorded = rw.recordStreamOpen(data)
+	}
 	return rw.ResponseWriter.Write(data)
 }
 
 // Flush implements http.Flusher if the underlying ResponseWriter supports it.
 func (rw *responseWriter) Flush() {
-	rw.commit()
 	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
@@ -356,15 +342,24 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 		}
 
 		// An events/stream push stream lives until the client closes it, so it
-		// is recorded once, when its response is committed as an event stream:
-		// by then authentication and authorization have decided. It is keyed
+		// is recorded once, at the first bytes of its event stream body: by
+		// then authentication and authorization have decided, and the backend
+		// has answered. Headers alone are not enough, because a proxy may
+		// commit them before the backend sees the request. A first frame that
+		// is a JSON-RPC error is the backend refusing the stream. It is keyed
 		// on the parsed method, never the Mcp-Method header, which the proxies
 		// do not check against the body. Any other answer to events/stream,
-		// such as a denial or a JSON-RPC error, is recorded when it completes,
-		// like every other request.
-		rw.recordStreamOpen = func() bool {
+		// such as a denial, is recorded when it completes, like every other
+		// request.
+		rw.recordStreamOpen = func(first []byte) bool {
 			if mcpMethodFor(r) != methodEventsStream || !isEventStreamResponse(rw.Header()) {
 				return false
+			}
+			if rw.errorDetectionBody != nil {
+				// Error detection reads a JSON-RPC body: give it the first frame's.
+				rw.errorDetectionBody.Reset()
+				payload := firstSSEData(first)
+				rw.errorDetectionBody.Write(payload[:min(len(payload), errorDetectionBufferSize)])
 			}
 			a.logAuditEvent(r, source, rw, requestData, requestOversized, time.Since(startTime), "")
 			return true
@@ -1173,6 +1168,17 @@ func (a *Auditor) logBuilt(r *http.Request, event *AuditEvent, targetID string, 
 func isEventStreamResponse(header http.Header) bool {
 	mediaType, _, _ := strings.Cut(header.Get("Content-Type"), ";")
 	return strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
+}
+
+// firstSSEData returns the payload of the first data: line of an event stream
+// chunk, or nil when the chunk has none.
+func firstSSEData(chunk []byte) []byte {
+	for line := range bytes.Lines(chunk) {
+		if payload, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			return bytes.TrimSpace(payload)
+		}
+	}
+	return nil
 }
 
 // redactDeliverySecret replaces params.delivery.secret in a decoded request

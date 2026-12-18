@@ -54,6 +54,11 @@ func EventKey(name string) string {
 	return eventKeyPrefix + name
 }
 
+// IsEventKey reports whether key was built by EventKey.
+func IsEventKey(key string) bool {
+	return strings.HasPrefix(key, eventKeyPrefix)
+}
+
 // ToolNameFromKey returns the tool name a tool key stands for, and false with
 // an empty name for a key of any other kind, such as an event, or for a key
 // toolKey never builds: "tool:" followed by a name without a reserved prefix.

@@ -168,12 +168,10 @@ type responseWriter struct {
 	// is true, independent of IncludeResponseData.
 	errorDetectionBody *bytes.Buffer
 	auditor            *Auditor
-	// recordStreamOpen, when set, is called once, with the first write that
-	// carries a data payload, and reports whether it wrote the audit record.
-	// streamRecorded keeps its answer (see Auditor.Middleware).
-	recordStreamOpen  func(first []byte) bool
-	streamOpenChecked bool
-	streamRecorded    bool
+	// recordStreamOpen runs on each write until it records the stream (then
+	// streamRecorded is set), and unsets itself for a response that is none.
+	recordStreamOpen func(chunk []byte) bool
+	streamRecorded   bool
 }
 
 func (rw *responseWriter) WriteHeader(statusCode int) {
@@ -201,8 +199,7 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 			rw.errorDetectionBody.Write(data[:remaining])
 		}
 	}
-	if rw.recordStreamOpen != nil && !rw.streamOpenChecked && len(firstSSEData(data)) > 0 {
-		rw.streamOpenChecked = true
+	if rw.recordStreamOpen != nil && !rw.streamRecorded {
 		rw.streamRecorded = rw.recordStreamOpen(data)
 	}
 	return rw.ResponseWriter.Write(data)
@@ -351,14 +348,17 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 		// do not check against the body. Any other answer to events/stream,
 		// such as a denial, is recorded when it completes, like every other
 		// request.
-		rw.recordStreamOpen = func(first []byte) bool {
+		rw.recordStreamOpen = func(chunk []byte) bool {
 			if mcpMethodFor(r) != methodEventsStream || !isEventStreamResponse(rw.Header()) {
+				rw.recordStreamOpen = nil
 				return false
 			}
-			if rw.errorDetectionBody != nil {
-				// Error detection reads a JSON-RPC body: give it the first frame's.
+			payload := firstSSEData(chunk)
+			if len(payload) == 0 {
+				return false
+			}
+			if rw.errorDetectionBody != nil { // detection reads the first frame's body
 				rw.errorDetectionBody.Reset()
-				payload := firstSSEData(first)
 				rw.errorDetectionBody.Write(payload[:min(len(payload), errorDetectionBufferSize)])
 			}
 			a.logAuditEvent(r, source, rw, requestData, requestOversized, time.Since(startTime), "")

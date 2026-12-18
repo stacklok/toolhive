@@ -620,7 +620,7 @@ export TOOLHIVE_PROXY_REQUEST_TIMEOUT=5m
 thv run my-slow-server
 ```
 
-**Note:** This MCP response-correlation timeout only affects the streamable HTTP proxy used with stdio transport.
+**Note:** This MCP response-correlation timeout only affects the streamable HTTP proxy used with stdio transport. It does not apply to a `subscriptions/listen` response stream, which stays open until either side ends it and gets SSE keep-alive comments instead.
 The transparent proxy used by SSE and streamable-http transports (where the container runs its own HTTP server)
 does not impose an MCP response-correlation timeout, but it does enforce the HTTP request read timeout described below.
 
@@ -914,6 +914,7 @@ routes by concrete JSON-RPC type and method:
 
 | Method | Destination | Mechanism |
 |---|---|---|
+| any, tagged with `_meta["io.modelcontextprotocol/subscriptionId"]` | the ONE `subscriptions/listen` POST SSE stream that opened the subscription | `routeSubscription`, keyed by the composite request ID; the client's own ID is restored in the tag |
 | `notifications/tools\|resources\|prompts/list_changed` | every connected session's standalone GET stream | `serverStreams.broadcast` -- GLOBAL, no session-specific payload |
 | `notifications/progress` | the ONE originating request's POST SSE stream | `routeProgress` + `sessionRouter`'s progress-token table |
 | `notifications/resources/updated` | only sessions subscribed to the notification's `uri` | `routeResourceUpdated` + `sessionRouter`'s subscription table |

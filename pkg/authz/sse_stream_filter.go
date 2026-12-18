@@ -72,8 +72,8 @@ var listMembers = func() map[string]string {
 // GET stream the handler only returns when the client disconnects.
 //
 // Each event is classified by the shape of its result, not by request method:
-// a result carrying tools, prompts, resources, resourceTemplates or skills is
-// filtered with the matching filter. A frame that is not a clean Response but
+// a result carrying tools, prompts, resources, resourceTemplates, skills or
+// events is filtered with the matching filter. A frame that is not a clean Response but
 // still carries a result fails closed. Everything else, including a body with
 // no result, passes through unchanged.
 type sseStreamFilterWriter struct {
@@ -738,6 +738,14 @@ func listMethodForResult(result json.RawMessage) (string, error) {
 	}
 	if matches > 1 {
 		return "", errors.New("result carried more than one list member")
+	}
+	// An events/poll result has an events member too. It passes unfiltered, as on
+	// its own POST: its request was authorized with arguments this frame lacks.
+	// Its shape is the only sign, and the backend that shapes it is trusted not to
+	// give a list page poll members; a nextCursor is a list page's own.
+	if method == "events/list" && members["nextCursor"] == nil &&
+		(members["cursor"] != nil || members["hasMore"] != nil || members["nextPollMs"] != nil) {
+		return "", nil
 	}
 	return method, nil
 }

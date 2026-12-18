@@ -95,6 +95,7 @@ func TestSSEStreamFiltersEachListShape(t *testing.T) {
 		{name: "resources", result: `{"resources":[{"uri":"weather","name":"weather"},{"uri":"secret","name":"secret"}]}`},
 		{name: "resourceTemplates", result: `{"resourceTemplates":[{"uriTemplate":"weather","name":"weather"},{"uriTemplate":"secret","name":"secret"}]}`},
 		{name: "skills", result: `{"skills":[{"uri":"weather","name":"weather"},{"uri":"secret","name":"secret"}]}`},
+		{name: "events", result: `{"events":[{"name":"weather","description":"w"},{"name":"secret","description":"s"}]}`},
 	}
 
 	for _, tc := range testCases {
@@ -627,6 +628,7 @@ func TestListMembersMapToListFilters(t *testing.T) {
 		"resources":         string(mcp.MethodResourcesList),
 		"resourceTemplates": string(mcp.MethodResourcesTemplatesList),
 		"skills":            "skills/list",
+		"events":            "events/list",
 	}
 	assert.Equal(t, want, listMembers, "listMembers must match the expected list kinds")
 
@@ -642,6 +644,92 @@ func TestListMembersMapToListFilters(t *testing.T) {
 	// list kind added anywhere before it is checked.
 	for kind := responseFilterTools; kind < responseFilterFindTool; kind++ {
 		assert.True(t, covered[kind], "list filter kind %d has no list member in listMembers", kind)
+	}
+}
+
+// TestListMethodForResultTellsEventsPollFromEventsList pins that a result
+// whose only list member is events maps to events/list, unless it also carries
+// a member only an events/poll result has, in which case it maps to no filter,
+// as the poll answer is not filtered on its own POST either.
+func TestListMethodForResultTellsEventsPollFromEventsList(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		result string
+		want   string
+	}{
+		{
+			name:   "events/list page with nextCursor",
+			result: `{"events":[{"name":"clock-tick"}],"nextCursor":"x"}`,
+			want:   "events/list",
+		},
+		{
+			name:   "events/poll result with cursor",
+			result: `{"events":[{"name":"clock-tick"}],"cursor":"c1"}`,
+			want:   "",
+		},
+		{
+			name:   "events/poll result with hasMore",
+			result: `{"events":[{"name":"clock-tick"}],"hasMore":false}`,
+			want:   "",
+		},
+		{
+			name:   "events/poll result with nextPollMs",
+			result: `{"events":[{"name":"clock-tick"}],"nextPollMs":1000}`,
+			want:   "",
+		},
+		{
+			name:   "events/list page with nextCursor and poll members",
+			result: `{"events":[{"name":"clock-tick"}],"nextCursor":"x","cursor":null,"hasMore":false}`,
+			want:   "events/list",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := listMethodForResult(json.RawMessage(tt.result))
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestSSEStreamPassesEventsPollResultUnfiltered drives an events/poll result
+// and an events/list result naming the same events through the GET stream
+// filter: the poll result passes through unchanged, occurrences of a denied
+// event included, while the list result loses the denied event.
+func TestSSEStreamPassesEventsPollResultUnfiltered(t *testing.T) {
+	t.Parallel()
+
+	const entries = `[{"name":"weather","data":{"temp":20}},{"name":"secret","data":{"temp":0}}]`
+	tests := []struct {
+		name         string
+		result       string
+		wantFiltered bool
+	}{
+		{name: "events/poll result", result: `{"events":` + entries + `,"cursor":"c2","hasMore":false,"nextPollMs":1000}`},
+		{name: "events/list result", result: `{"events":` + entries + `,"nextCursor":"c2"}`, wantFiltered: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			authorizer := &mockAuthorizer{results: map[string]mockResult{
+				"weather": {authorized: true},
+				"secret":  {authorized: false},
+			}}
+			body := sseStreamEvent(`{"jsonrpc":"2.0","id":1,"result":` + tt.result + `}`)
+			rr := runSSEStream(t, authorizer, "text/event-stream", body)
+
+			if !tt.wantFiltered {
+				assert.Equal(t, body, rr.Body.String(), "a poll result must pass through unchanged")
+				return
+			}
+			assert.NotContains(t, rr.Body.String(), "secret", "a denied event must be removed from a list result")
+			assert.Contains(t, rr.Body.String(), "weather")
+		})
 	}
 }
 

@@ -640,6 +640,13 @@ func TestResponseFilteringWriter_ListsPreserveResultMembers(t *testing.T) {
 			denied:    `{"uri":"file:///private/data","name":"secret"}`,
 			allowedID: "file:///public/data", deniedID: "file:///private/data",
 		},
+		{
+			name: "events", method: "events/list", listField: "events",
+			allowed: `{"name":"clock-tick","description":"Ticks","delivery":["poll","push"],` +
+				`"inputSchema":{"type":"object"},"eventExtension":{"preserve":true}}`,
+			denied:    `{"name":"custom-event"}`,
+			allowedID: "clock-tick", deniedID: "custom-event",
+		},
 	}
 
 	results := []struct {

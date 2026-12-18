@@ -19,7 +19,8 @@ import (
 )
 
 // TestAuthzMiddleware_MarksPolicyDenial pins that a request the policy refuses
-// marks the request's denial marker with reason policy_denied, so an audit
+// marks the request's denial marker with reason policy_denied, and a method
+// with no authorization rule with reason unsupported_method, so an audit
 // middleware wrapping authorization records it as a refusal made here rather
 // than an answer from the backend. An allowed request leaves the marker unset.
 func TestAuthzMiddleware_MarksPolicyDenial(t *testing.T) {
@@ -44,8 +45,14 @@ func TestAuthzMiddleware_MarksPolicyDenial(t *testing.T) {
 			wantMarker: mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied},
 		},
 		{
-			name:       "method denied by default",
+			name:       "method denied by default is marked unsupported_method",
 			body:       `{"jsonrpc":"2.0","id":1,"method":"tasks/list"}`,
+			wantStatus: http.StatusForbidden,
+			wantMarker: mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonUnsupportedMethod},
+		},
+		{
+			name:       "events request refused by policy is marked policy_denied",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"events/poll","params":{"name":"clock-tick"}}`,
 			wantStatus: http.StatusForbidden,
 			wantMarker: mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied},
 		},

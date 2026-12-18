@@ -110,7 +110,8 @@ another.
 
 When authorization is enabled, the authorization middleware therefore refuses
 a request that hands its arguments to the authorizer (`tools/call`, including
-the tool a `call_tool` meta-tool names, and `prompts/get`) when a number in its
+the tool a `call_tool` meta-tool names, `prompts/get`, and `events/poll`,
+`events/stream`, `events/subscribe` and `events/unsubscribe`) when a number in its
 `params.arguments` is changed by that reading. This holds even when no policy
 reads that argument: a `tools/call` carrying a 64-bit ID such as a snowflake ID,
 or a nanosecond timestamp, as a JSON number is refused. Numbers elsewhere in
@@ -636,10 +637,11 @@ In the context of MCP servers, the following entities are used:
     - `Action::"get_prompt"`: Get a prompt
     - `Action::"read_resource"`: Read a resource
     - `Action::"get_skill"`: Get a skill
+    - `Action::"subscribe_event"`: Receive an event type of the MCP Events extension
 
-  Note: List operations (`tools/list`, `prompts/list`, `resources/list`, `skills/list`) are always
+  Note: List operations (`tools/list`, `prompts/list`, `resources/list`, `skills/list`, `events/list`) are always
   allowed, but the response is filtered by the user's permissions for the corresponding operation. `tools/list` uses the `tool:read` check. A `tool:call` grant also satisfies it unless a read-specific forbid applies (for Cedar, a `read_tool` forbid); see List operations below.
-  Define policies for the specific operations (call_tool, get_prompt, read_resource, get_skill)
+  Define policies for the specific operations (call_tool, get_prompt, read_resource, get_skill, subscribe_event)
   and the list responses will automatically show only the items the user is authorized to access.
 
 - **Resource**: The object being accessed.
@@ -650,6 +652,7 @@ In the context of MCP servers, the following entities are used:
     - `Resource::"data"`: A short resource name
     - `Resource::"file:///etc/passwd"`: An MCP resource URI (exact URI is the Cedar entity ID)
     - `Skill::"mcp://example/skill"`: An MCP skill URI (exact URI is the Cedar entity ID)
+    - `Event::"clock-tick"`: The clock-tick event type
     - `FeatureType::"tool"`: The tool feature type (used for list operations)
 
   For `read_resource`, the Cedar entity ID is the **exact resource URI** (for example
@@ -731,8 +734,9 @@ So the proxy refuses it only when it is empty or contains a space or control
 character, and otherwise authorizes it exactly as sent.
 
 Requests that identify their target only by `params.name` or `params.uri` (`tools/call`,
-`prompts/get`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`, and
-`skills/get`) are rejected with a 403 when that value is missing, empty, or not a string. The proxy denies these before any policy is evaluated or
+`prompts/get`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`,
+`skills/get`, `events/poll`, `events/stream`, `events/subscribe`, and
+`events/unsubscribe`) are rejected with a 403 when that value is missing, empty, or not a string. The proxy denies these before any policy is evaluated or
 the backend is called, so a permit that does not name the target cannot match an empty
 identifier.
 
@@ -753,6 +757,67 @@ This support is only for the direct proxy. Skill capability negotiation, includi
 initialize extension maps, is passed through unchanged; the proxy neither fabricates
 nor rewrites capabilities. Directory reads and all other SEP-2640 operations are not
 supported by this authorization layer.
+
+#### Events (MCP Events extension)
+
+The MCP Events extension lets a client receive the event types a server
+publishes: by polling (`events/poll`), on a push stream (`events/stream`), or
+through a webhook (`events/subscribe`, removed with `events/unsubscribe`). Each of
+these requests names one event type in `params.name`. All four are authorized with
+`Action::"subscribe_event"` on `Event::"<params.name>"`, whichever delivery mode the
+client uses, so one policy covers them all. Removing a webhook needs the same
+permission as creating it.
+
+The `Event` resource entity has the attributes `name`, `operation` (`subscribe`)
+and `feature` (`event`). The request's `params.arguments` are added to the resource
+entity and to the context with the `arg_` prefix, preprocessed as tool arguments are
+(see [Using tool arguments in policies](#using-tool-arguments-in-policies)).
+
+Allow one event type:
+
+```plain
+permit(principal, action == Action::"subscribe_event", resource == Event::"clock-tick");
+```
+
+Allow an event type only for one value of an argument:
+
+```plain
+permit(principal, action == Action::"subscribe_event", resource == Event::"repo.push") when {
+  context has arg_repository && context.arg_repository == "stacklok/toolhive"
+};
+```
+
+A request that does not send the `repository` argument is denied by this policy.
+`events/list` is decided without arguments, so an event type that only an
+argument-conditioned policy permits is not listed, the same as for `tools/list`.
+On a GET event stream, a result is filtered by the shape of its members, so a
+result with an `events` array is filtered as an `events/list` answer. An
+`events/poll` result has the same member, and on the legacy SSE transport every
+answer arrives on the event stream. A result that also carries `cursor`,
+`hasMore` or `nextPollMs`, and no `nextCursor`, is a poll answer and passes
+unfiltered, as it does on its own POST: the poll request was authorized with its
+arguments, and dropping its occurrences while the cursor advances would lose
+them for good. The shape is the only sign, so the backend is trusted not to
+give an `events/list` page those poll members.
+
+`events/list` has no list policy of its own. Its response lists only the event
+types `subscribe_event` permits, with the same caching rules as the other filtered
+lists (see [List operations](#list-operations)). With no policy that names an event
+type, it lists none, and every other Events request is denied. The push stream of
+`events/stream` is not held or filtered: it is authorized when it opens and then
+passes through as the server sends it.
+
+**Webhooks need a server that can see the caller.** The Events extension requires a
+server to keep each caller's webhook subscriptions apart, which it can only do when
+it learns who the caller is. A stdio MCP server never does, so the streamable
+HTTP proxy in front of a `stdio` workload (the default `--proxy-mode`) answers `events/subscribe` and `events/unsubscribe` with the
+JSON-RPC error `-32024` (Forbidden) without forwarding them, after authorization has
+admitted them. Polling and push streams are not affected. Webhook subscriptions on
+other workloads where the server cannot see the caller are not kept apart per
+caller. These include a `stdio` workload run with `--proxy-mode sse`, a workload that strips client credentials (an embedded
+authorization server with no upstreams, or `disableUpstreamTokenInjection`) and an
+isolated workload behind the default Squid ingress proxy, which drops the
+`Authorization` header.
 
 #### Example policies
 
@@ -972,7 +1037,7 @@ treat `\` as `/`. Name each URI exactly.
 
 ##### List operations
 
-List operations (`tools/list`, `prompts/list`, `resources/list`, `skills/list`) do not require explicit policies.
+List operations (`tools/list`, `prompts/list`, `resources/list`, `skills/list`, `events/list`) do not require explicit policies.
 They are always allowed but the response is automatically filtered based on the user's permissions
 for the corresponding operations:
 
@@ -986,6 +1051,9 @@ for the corresponding operations:
 - `resources/list` shows only resources the user can read (based on `read_resource` policies)
 - `skills/list` shows only skill entries the user can get (based on `get_skill` policies); entries
   without exactly one non-empty string `uri` fail closed with a generic internal JSON-RPC error.
+- `events/list` shows only event types the user can receive (based on `subscribe_event`
+  policies); an entry with an empty `name` is never shown, and entries without exactly one
+  string `name` fail closed with a generic internal JSON-RPC error.
 
 Filtering means reading the response body, so a compressed body would be opaque
 to the filter. For the methods listed above (and for `find_tool`), ToolHive drops
@@ -1007,7 +1075,7 @@ permit(principal, action == Action::"call_tool", resource == Tool::"weather");
 
 Then `tools/list` will only show the "weather" tool for that user.
 
-A filtered list depends on the caller's permissions, so `tools/list`, `prompts/list`, and `resources/list` responses carry the HTTP header `Cache-Control: private, no-store`, and a `cacheScope` or `ttlMs` member the backend sent in the result is replaced with `"private"` or `0`. The proxy does not add either member when the backend omitted it, so a list from a backend on an MCP revision that predates these members reaches the client without them. A result that repeats `cacheScope` or `ttlMs`, or spells one with a case-insensitive alias, fails closed with a generic internal JSON-RPC error. `resources/templates/list` responses carry the same header, and their result always includes `cacheScope: "private"` and `ttlMs: 0`.
+A filtered list depends on the caller's permissions, so `tools/list`, `prompts/list`, `resources/list`, and `events/list` responses carry the HTTP header `Cache-Control: private, no-store`, and a `cacheScope` or `ttlMs` member the backend sent in the result is replaced with `"private"` or `0`. The proxy does not add either member when the backend omitted it, so a list from a backend on an MCP revision that predates these members reaches the client without them. A result that repeats `cacheScope` or `ttlMs`, or spells one with a case-insensitive alias, fails closed with a generic internal JSON-RPC error. `resources/templates/list` responses carry the same header, and their result always includes `cacheScope: "private"` and `ttlMs: 0`.
 
 On the POST path, a filtered method's response is held until the backend has sent all of it, and its status and headers reach the client only once the whole response has been filtered. A fail-closed error that replaces the whole body therefore arrives with `application/json` and HTTP 500, or the backend's status for an encoded non-2xx body. A filtered method's response never carries the backend's entity headers (`Content-Length`, `ETag`, `Last-Modified`, digests) or HTTP trailers, since they describe bytes the filter may rewrite. Other methods are unaffected: their status and headers are still sent as soon as the proxy flushes.
 
@@ -1019,7 +1087,7 @@ A filtered method's response that the filter cannot read as labeled is not forwa
 
 The SSE transport (`--transport sse`, or `stdio` with `--proxy-mode sse`) and the GET stream of streamable HTTP filter list answers on the event stream. The middleware wraps every `GET`, so this applies to each GET it sees. The proxy in front of `sse` and `streamable-http` workloads refuses any method other than `GET`, `POST`, `DELETE`, `OPTIONS` and `HEAD`, matched case-sensitively, and refuses `DELETE` for `sse` workloads. It also answers `502 Bad Gateway` in place of a 2xx `text/event-stream` response to a method that should not receive one: anything but `GET` for `sse` workloads, and `OPTIONS`, `DELETE` or `HEAD` for other transports. A backend that serves its stream whatever the method therefore cannot hand it out under another one. Each event is filtered as it arrives, with the filter chosen from the result's shape:
 
-- A list answer (tools, prompts, resources, resource templates, skills) is filtered by policy.
+- A list answer (tools, prompts, resources, resource templates, skills, events) is filtered by policy.
 - A `find_tool` answer is filtered.
 - A `tools/call` answer from any other tool that names a tool under a `tools` key, at any depth, fails closed with a JSON-RPC error, because the stream cannot see which tool was called. It is stricter than the POST path, which filters only the answer to a call to `find_tool`. A `tools/call` answer that is a valid `find_tool` answer, but carries another `tools` member naming a tool (under `_meta` or beside `tools`), also fails closed.
 - A tool name under a member with another key, such as `related`, is not checked.
@@ -2235,6 +2303,13 @@ PORC:
 | MCP resource ID | `context.mcp.resource_id` | The resource identifier - requires `include_operation: true` |
 | Tool arguments | `context.mcp.args` | Tool/prompt arguments - requires `include_args: true` |
 | Tool hints | `context.mcp.annotations` | `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` for `tool` requests. A `tools/call` always carries all four, with the MCP default for each hint the tool does not declare. The checks that filter `tools/list` carry only the hints a tool declares, and no `annotations` key for a tool that declares none. See [Tool annotation attributes](#tool-annotation-attributes) |
+
+The MCP Events requests (`events/poll`, `events/stream`, `events/subscribe`, and
+`events/unsubscribe`) map to the operation `mcp:event:subscribe` and the resource
+`mrn:mcp:<server>:event:<name>`, where `<name>` is the event type in `params.name`.
+The request's `params.arguments` are in `context.mcp.args` when `include_args` is
+true. `events/list` asks `mcp:event:subscribe` for each listed event type to filter
+the response (see [Events](#events-mcp-events-extension)).
 
 ### Example PORC expressions
 

@@ -63,14 +63,20 @@ type upstreamAudit struct {
 	auditor authaudit.Auditor
 	// issuer is this server's issuer, the issuer of the user actors.
 	issuer string
+	// failures bounds the refresh failure events; see refreshFailureAudit.
+	// When nil, every failure is written.
+	failures *refreshFailureAudit
 }
 
 // refreshed writes the event of one upstream refresh of row, the token
 // session sessionID's tokens (empty when the rows belong to the user, not to
 // a session), that reached the IdP: outcome success when err is nil, which
 // the refresher writes only once the session holds usable refreshed tokens,
-// otherwise failure with the reason refreshFailureReason gives err. A row
-// with no user writes nothing, since there is no actor to name.
+// otherwise failure with the reason refreshFailureReason gives err. A failure
+// of the same row for the same reason is written at most once per
+// refreshFailureAuditWindow, and carries the number of failures suppressed
+// since the last one written (see refreshFailureAudit). A row with no user
+// writes nothing, since there is no actor to name.
 func (a upstreamAudit) refreshed(ctx context.Context, sessionID string, row *storage.UpstreamTokens, err error) {
 	event, ok := a.refreshEvent(sessionID, row)
 	if !ok {
@@ -78,6 +84,11 @@ func (a upstreamAudit) refreshed(ctx context.Context, sessionID string, row *sto
 	}
 	if err != nil {
 		event.Outcome, event.Reason = coreaudit.OutcomeFailure, refreshFailureReason(err)
+		write, suppressed := a.failures.admit(sessionID, row.UserID, row.ProviderID, event.Reason)
+		if !write {
+			return
+		}
+		event.SuppressedRepeats = suppressed
 	}
 	a.record(ctx, event)
 }

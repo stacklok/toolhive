@@ -171,6 +171,10 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 		wantSubjects map[string]any
 		wantTarget   map[string]any
 		wantSource   map[string]any
+		// wantOpen is whether the event carries the open endpoint mark.
+		wantOpen bool
+		// wantSuppressed is the suppressed_repeats count, absent when zero.
+		wantSuppressed int
 	}{
 		{
 			name: "issued",
@@ -296,6 +300,88 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 			wantTarget: map[string]any{"type": "upstream_session", "id": "tsid-1"},
 			wantSource: map[string]any{"type": SourceTypeLocal},
 		},
+		{
+			// A bounded repeat carries the count of the identical events the
+			// server did not write.
+			name: "failure with suppressed repeats",
+			log: func(a *AuthServerAuditor, r *http.Request) {
+				a.Record(r.Context(), nil, authaudit.Event{
+					Type: EventTypeAuthServerUpstreamTokenRefresh, Outcome: OutcomeFailure,
+					Actor:             authServerTestUserActor(),
+					Target:            coreaudit.Target{Type: "upstream_session", ID: "tsid-1"},
+					Reason:            "upstream_unavailable",
+					SuppressedRepeats: 41,
+				})
+			},
+			wantOutcome: OutcomeFailure,
+			wantReason:  "upstream_unavailable",
+			wantSubjects: map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
+				SubjectKeyUserID:                  authServerTestUser,
+				coreaudit.SubjectKeyIssuer:        authServerTestIssuer,
+				coreaudit.SubjectKeyClientID:      authServerTestClient,
+			},
+			wantTarget:     map[string]any{"type": "upstream_session", "id": "tsid-1"},
+			wantSource:     map[string]any{"type": SourceTypeLocal},
+			wantSuppressed: 41,
+		},
+		{
+			// An open endpoint's success is not a refusal: the limiter writes
+			// it straight through, with the connection's address.
+			name: "anonymous success on an open endpoint",
+			log: func(a *AuthServerAuditor, r *http.Request) {
+				a.Record(r.Context(), r, authaudit.Event{
+					Type: EventTypeAuthServerClientRegister, Outcome: OutcomeSuccess,
+					Actor:        coreaudit.NewAnonymousActor(),
+					Target:       coreaudit.Target{Type: "client", ID: "client-1"},
+					OpenEndpoint: true,
+				})
+			},
+			wantOutcome:  OutcomeSuccess,
+			wantSubjects: map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)},
+			wantTarget:   map[string]any{"type": "client", "id": "client-1"},
+			wantSource:   map[string]any{"type": SourceTypeNetwork, "value": "192.0.2.10"},
+			wantOpen:     true,
+		},
+		{
+			// The mark only lets an anonymous actor record a success; a
+			// known actor's event on an open endpoint is written without it.
+			name: "service account success on an open endpoint",
+			log: func(a *AuthServerAuditor, r *http.Request) {
+				a.Record(r.Context(), r, authaudit.Event{
+					Type: EventTypeAuthServerDeviceAuthorizationRequest, Outcome: OutcomeSuccess,
+					Actor:        coreaudit.NewServiceAccountActor("confidential-client"),
+					Target:       coreaudit.Target{Type: "device_request", ID: "digest-1"},
+					OpenEndpoint: true,
+				})
+			},
+			wantOutcome: OutcomeSuccess,
+			wantSubjects: map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindServiceAccount),
+				SubjectKeyUserID:                  "confidential-client",
+			},
+			wantTarget: map[string]any{"type": "device_request", "id": "digest-1"},
+			wantSource: map[string]any{"type": SourceTypeNetwork, "value": "192.0.2.10"},
+		},
+		{
+			// A refusal on an open endpoint is an ordinary anonymous refusal:
+			// the mark is not written even when the caller set it.
+			name: "anonymous refusal on an open endpoint",
+			log: func(a *AuthServerAuditor, r *http.Request) {
+				a.Record(r.Context(), r, authaudit.Event{
+					Type: EventTypeAuthServerClientRegister, Outcome: OutcomeDenied,
+					Actor:        coreaudit.NewAnonymousActor(),
+					Target:       coreaudit.Target{Type: "client"},
+					Reason:       "rate_limited",
+					OpenEndpoint: true,
+				})
+			},
+			wantOutcome:  OutcomeDenied,
+			wantReason:   "rate_limited",
+			wantSubjects: map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)},
+			wantTarget:   map[string]any{"type": "client", "id": ""},
+			wantSource:   map[string]any{"type": SourceTypeLocal},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -318,6 +404,16 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 			extra := eventExtra(t, event)
 			assert.Equal(t, "req-1", extra[MetadataExtraKeyRequestID])
 			assert.Equal(t, tt.wantReason, extra[coreaudit.MetadataExtraKeyReason])
+			if tt.wantSuppressed > 0 {
+				assert.EqualValues(t, tt.wantSuppressed, extra[MetadataExtraKeySuppressedRepeats])
+			} else {
+				assert.NotContains(t, extra, MetadataExtraKeySuppressedRepeats)
+			}
+			if tt.wantOpen {
+				assert.Equal(t, true, extra[coreaudit.MetadataExtraKeyOpenEndpoint])
+			} else {
+				assert.NotContains(t, extra, coreaudit.MetadataExtraKeyOpenEndpoint)
+			}
 			audittest.NewChecker().AssertConforms(t, []byte(buf.String()))
 		})
 	}
@@ -388,6 +484,9 @@ var authServerRecordedEventTypes = []string{
 	EventTypeAuthServerUpstreamLoginComplete,
 	EventTypeAuthServerAuthCodeIssue,
 	EventTypeAuthServerAuthorizationRequest,
+	EventTypeAuthServerConsentDecide,
+	EventTypeAuthServerClientRegister,
+	EventTypeAuthServerDeviceAuthorizationRequest,
 	EventTypeAuthServerDeviceAuthorizationApprove,
 	EventTypeAuthServerUpstreamTokenRefresh,
 	EventTypeAuthServerGrantRevoke,
@@ -567,4 +666,32 @@ func TestAuthServerAuditor_AnonymousEventsAreBounded(t *testing.T) {
 	// the window closes included.
 	assert.Len(t, decodeLines(t, buf.String()), coreaudit.AnonymousRefusalBudget-1,
 		"anonymous refusals and errors share the limiter's anonymous budget")
+}
+
+// TestAuthServerAuditor_OpenEndpointSuccessIsNotBounded pins that an
+// anonymous success on an open endpoint does not spend the anonymous budget:
+// past a flood of refusals that exhausts it, every success is still written.
+func TestAuthServerAuditor_OpenEndpointSuccessIsNotBounded(t *testing.T) {
+	t.Parallel()
+
+	auditor, buf := newAuthServerTestAuditor(t, &Config{})
+	req := authServerTestRequest()
+	for range 2 * coreaudit.AnonymousRefusalBudget {
+		tokenRefused(auditor, req, EventTypeAuthServerTokenIssue, coreaudit.NewAnonymousActor(), "invalid_client")
+	}
+	const successes = 10
+	for range successes {
+		auditor.Record(req.Context(), req, authaudit.Event{
+			Type: EventTypeAuthServerClientRegister, Outcome: OutcomeSuccess,
+			Actor: coreaudit.NewAnonymousActor(), Target: coreaudit.Target{Type: "client", ID: "client-1"},
+			OpenEndpoint: true,
+		})
+	}
+	var written int
+	for _, event := range decodeLines(t, buf.String()) {
+		if event["type"] == EventTypeAuthServerClientRegister {
+			written++
+		}
+	}
+	assert.Equal(t, successes, written, "open-endpoint successes are written past the exhausted budget")
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/audit/audittest"
@@ -150,6 +151,99 @@ func TestConnectCallback_Audit(t *testing.T) {
 			}
 			assert.Equal(t, wantSubjects, eventObject(t, event, "subjects"), "a connect names no client")
 			assert.Equal(t, tt.wantTarget, eventObject(t, event, "target"))
+			audittest.NewChecker().AssertConforms(t, []byte(log.String()))
+		})
+	}
+}
+
+// TestConnectHandler_Audit checks the connect start's authorization request
+// events, by the anonymous actor naming no client: a success with the connect
+// flag and the provider it connects, a rate_limited refusal, an error when
+// the upstream start fails (both naming no authorization, since nothing was
+// stored), and no event for a provider that cannot be connected.
+func TestConnectHandler_Audit(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		query string
+		// prepare changes the handler and its upstream before the request.
+		prepare     func(h *Handler, idp *mockIDPProvider)
+		wantCode    int
+		wantEvent   bool
+		wantOutcome string
+		wantReason  any
+		// wantStored is whether the event names the stored authorization.
+		wantStored bool
+	}{
+		{name: "connectable provider", query: "provider=provider-2", wantCode: http.StatusSeeOther,
+			wantEvent: true, wantOutcome: audit.OutcomeSuccess, wantStored: true},
+		{name: "unknown provider", query: "provider=nope", wantCode: http.StatusOK},
+		{
+			name:  "rate limited",
+			query: "provider=provider-2",
+			prepare: func(h *Handler, _ *mockIDPProvider) {
+				h.connectLimiter = rate.NewLimiter(0, 0)
+			},
+			wantCode: http.StatusTooManyRequests, wantEvent: true,
+			wantOutcome: audit.OutcomeDenied, wantReason: "rate_limited",
+		},
+		{
+			name:  "upstream start fails",
+			query: "provider=provider-2",
+			prepare: func(_ *Handler, idp *mockIDPProvider) {
+				idp.authURLErr = errors.New("upstream unavailable")
+			},
+			wantCode: http.StatusInternalServerError, wantEvent: true,
+			wantOutcome: audit.OutcomeError, wantReason: "server_error",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h, state, idp := newConnectTestHandler(t, true)
+			if tt.prepare != nil {
+				tt.prepare(h, idp)
+			}
+			log := withTestAuditor(t, h, &audit.Config{})
+
+			rec := httptest.NewRecorder()
+			h.Routes().ServeHTTP(rec, newCallbackRequestAt(ConnectPath, tt.query))
+			require.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
+			if !tt.wantEvent {
+				assert.Empty(t, log.String())
+				return
+			}
+
+			wantTarget := map[string]any{
+				"type":             "pending_authorization",
+				"id":               "",
+				"connect":          "true",
+				"connect_provider": "provider-2",
+			}
+			if tt.wantStored {
+				require.Len(t, state.pendingAuths, 1)
+				for _, pending := range state.pendingAuths {
+					wantTarget["id"] = pending.SessionID
+				}
+				wantTarget["upstream_provider"] = "provider-1"
+			} else {
+				assert.Empty(t, state.pendingAuths)
+			}
+			events := log.events(t)
+			require.Len(t, events, 1, log.String())
+			event := events[0]
+			assert.Equal(t, audit.EventTypeAuthServerAuthorizationRequest, event["type"])
+			assert.Equal(t, tt.wantOutcome, event["outcome"])
+			assert.Equal(t, map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)},
+				eventObject(t, event, "subjects"), "a connect names no client")
+			assert.Equal(t, wantTarget, eventObject(t, event, "target"))
+			extra := eventExtra(t, event)
+			assert.Equal(t, tt.wantReason, extra[coreaudit.MetadataExtraKeyReason])
+			if tt.wantOutcome == audit.OutcomeSuccess {
+				assert.Equal(t, true, extra[coreaudit.MetadataExtraKeyOpenEndpoint])
+			} else {
+				assert.NotContains(t, extra, coreaudit.MetadataExtraKeyOpenEndpoint)
+			}
 			audittest.NewChecker().AssertConforms(t, []byte(log.String()))
 		})
 	}

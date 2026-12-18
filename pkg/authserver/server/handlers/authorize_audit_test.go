@@ -164,16 +164,17 @@ func TestAuthorizeHandler_Audit_Refusals(t *testing.T) {
 			wantClientID:  testAuthClientID,
 		},
 		{
-			// The limiter's temporarily_unavailable is a 503, so the refusal
-			// is written as outcome error.
+			// The limiter answers 503 temporarily_unavailable, but the
+			// healthy server refused the caller: a rate_limited refusal, as
+			// on every other open endpoint.
 			name: "authorize rate limit",
 			prepare: func(t *testing.T, h *Handler, _ *testStorageState) string {
 				t.Helper()
 				h.authorizeLimiter = rate.NewLimiter(0, 0)
 				return validAuthorizeParams().Encode()
 			},
-			wantOutcome:  audit.OutcomeError,
-			wantReason:   "temporarily_unavailable",
+			wantOutcome:  audit.OutcomeDenied,
+			wantReason:   "rate_limited",
 			wantClientID: testAuthClientID,
 		},
 	}
@@ -214,13 +215,134 @@ func TestAuthorizeHandler_Audit_Refusals(t *testing.T) {
 			audittest.NewChecker().AssertConforms(t, []byte(log.String()))
 		})
 	}
+}
 
-	t.Run("an accepted request writes no event here", func(t *testing.T) {
-		t.Parallel()
-		handler, _, log := auditedHandlerTestSetup(t)
-		rec := httptest.NewRecorder()
-		handler.AuthorizeHandler(rec, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeParams().Encode(), nil))
-		require.Equal(t, http.StatusOK, rec.Code, "the consent page")
-		assert.Empty(t, log.String())
-	})
+// wantPendingAuthorizationTarget is the target of the test handler's
+// authorization named by sessionID, requesting scope (none when empty).
+func wantPendingAuthorizationTarget(sessionID, scope string) map[string]any {
+	target := map[string]any{
+		"type":              "pending_authorization",
+		"id":                sessionID,
+		"resource":          "https://api.example.com",
+		"upstream_provider": "test-upstream",
+		"connect":           "false",
+	}
+	if scope != "" {
+		target["scope"] = scope
+	}
+	return target
+}
+
+// onlyPending returns the one pending authorization in storState.
+func onlyPending(t *testing.T, storState *testStorageState) *storage.PendingAuthorization {
+	t.Helper()
+	require.Len(t, storState.pendingAuths, 1)
+	for _, pending := range storState.pendingAuths {
+		return pending
+	}
+	return nil
+}
+
+// TestAuthorizeHandler_Audit_Success checks that an accepted /oauth/authorize
+// request writes one success by the anonymous actor on an open endpoint,
+// naming the stored authorization by its session id, whether it shows the
+// consent page or redirects upstream for a consent-exempt client or a
+// remembered approval, and that a request whose upstream start fails writes
+// none.
+func TestAuthorizeHandler_Audit_Success(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		// setup returns the handler, its storage and the request to send.
+		setup     func(t *testing.T) (*Handler, *testStorageState, *http.Request)
+		wantCode  int
+		wantEvent bool
+		wantScope string
+		// wantConsent is how the request settled consent (target.consent).
+		wantConsent string
+	}{
+		{
+			name: "consent page",
+			setup: func(t *testing.T) (*Handler, *testStorageState, *http.Request) {
+				t.Helper()
+				h, state, _ := handlerTestSetup(t)
+				return h, state, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeParams().Encode(), nil)
+			},
+			wantCode:    http.StatusOK,
+			wantEvent:   true,
+			wantScope:   "openid",
+			wantConsent: "prompt",
+		},
+		{
+			name: "consent exempt client redirects upstream",
+			setup: func(t *testing.T) (*Handler, *testStorageState, *http.Request) {
+				t.Helper()
+				h, state, _, _ := newConsentExemptHandler(t)
+				return h, state, httptest.NewRequest(http.MethodGet,
+					"/oauth/authorize?"+consentExemptAuthorizeParams(testAuthRedirectURI).Encode(), nil)
+			},
+			wantCode:    http.StatusSeeOther,
+			wantEvent:   true,
+			wantConsent: "exempt",
+		},
+		{
+			name: "remembered approval redirects upstream",
+			setup: func(t *testing.T) (*Handler, *testStorageState, *http.Request) {
+				t.Helper()
+				h, state, _, _, cookie := setupRememberedHandler(t)
+				return h, state, rememberedAuthorizeRequest(cookie, "openid", "https://api.example.com", testAuthRedirectURI)
+			},
+			wantCode:    http.StatusSeeOther,
+			wantEvent:   true,
+			wantScope:   "openid",
+			wantConsent: "remembered",
+		},
+		{
+			name: "consent exempt client whose upstream start fails",
+			setup: func(t *testing.T) (*Handler, *testStorageState, *http.Request) {
+				t.Helper()
+				h, state, upstream, _ := newConsentExemptHandler(t)
+				upstream.authURLErr = errors.New("upstream unavailable")
+				return h, state, httptest.NewRequest(http.MethodGet,
+					"/oauth/authorize?"+consentExemptAuthorizeParams(testAuthRedirectURI).Encode(), nil)
+			},
+			wantCode: http.StatusSeeOther,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, storState, req := tt.setup(t)
+			log := withTestAuditor(t, handler, &audit.Config{})
+			req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))
+			rec := httptest.NewRecorder()
+			handler.AuthorizeHandler(rec, req)
+			require.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
+			if !tt.wantEvent {
+				assert.Empty(t, storState.pendingAuths, "the failed start left nothing stored")
+				assert.Empty(t, log.String(), "a failed upstream start writes no success")
+				return
+			}
+
+			pending := onlyPending(t, storState)
+			events := log.events(t)
+			require.Len(t, events, 1, log.String())
+			event := events[0]
+			assert.Equal(t, audit.EventTypeAuthServerAuthorizationRequest, event["type"])
+			assert.Equal(t, audit.OutcomeSuccess, event["outcome"])
+			assert.Equal(t, map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+				coreaudit.SubjectKeyClientID:      testAuthClientID,
+			}, eventObject(t, event, "subjects"))
+			require.NotEmpty(t, pending.SessionID)
+			wantTarget := wantPendingAuthorizationTarget(pending.SessionID, tt.wantScope)
+			wantTarget["consent"] = tt.wantConsent
+			assert.Equal(t, wantTarget, eventObject(t, event, "target"))
+			assert.Equal(t, true, eventExtra(t, event)[coreaudit.MetadataExtraKeyOpenEndpoint])
+			for key := range storState.pendingAuths {
+				assert.NotContains(t, log.String(), key, "the event never names a storage key")
+			}
+			audittest.NewChecker().AssertConforms(t, []byte(log.String()))
+		})
+	}
 }

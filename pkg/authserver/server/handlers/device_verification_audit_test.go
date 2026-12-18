@@ -22,8 +22,8 @@ import (
 func TestDeviceVerification_Audit_Refusal(t *testing.T) {
 	t.Parallel()
 	h, _ := setupDeviceVerificationHandler(t)
-	log := withTestAuditor(t, h, &audit.Config{})
 	deviceCode, userCode := issueDeviceCode(t, h)
+	log := withTestAuditor(t, h, &audit.Config{})
 	const wrongCode = "ZZZZ-9999"
 
 	rec := postDeviceUserCode(t, h, wrongCode)
@@ -64,8 +64,8 @@ func TestDeviceVerification_Audit_Decision(t *testing.T) {
 		t.Run(tt.action, func(t *testing.T) {
 			t.Parallel()
 			h, mockUpstream := setupDeviceVerificationHandler(t)
-			log := withTestAuditor(t, h, &audit.Config{})
 			deviceCode, userCode := issueDeviceCode(t, h)
+			log := withTestAuditor(t, h, &audit.Config{})
 
 			submitRec, state := submitDeviceUserCode(t, h, mockUpstream, userCode)
 			callbackRec := httptest.NewRecorder()
@@ -185,8 +185,8 @@ func TestDeviceVerification_Audit_LoginFailures(t *testing.T) {
 			if tt.otherCreator {
 				h.userResolver = NewUserResolver(h.storage, WithCreateOnlyFor("another-upstream"))
 			}
-			log := withTestAuditor(t, h, &audit.Config{})
 			deviceCode, userCode := issueDeviceCode(t, h)
+			log := withTestAuditor(t, h, &audit.Config{})
 
 			submitRec, state := submitDeviceUserCode(t, h, mockUpstream, userCode)
 			var cookies []*http.Cookie
@@ -245,6 +245,8 @@ func TestDeviceVerification_Audit_RepeatLogin(t *testing.T) {
 	}
 
 	events := log.events(t)
+	require.Len(t, eventsOfType(events, audit.EventTypeAuthServerDeviceAuthorizationRequest), 2,
+		"each device request writes one event")
 	created := eventsOfType(events, audit.EventTypeAuthServerUserCreate)
 	require.Len(t, created, 1, "only the first login creates the user: %s", log.String())
 	logins := eventsOfType(events, audit.EventTypeAuthServerUpstreamLoginComplete)

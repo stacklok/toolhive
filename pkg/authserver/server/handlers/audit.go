@@ -8,13 +8,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"authelia.com/provider/oauth2"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
+	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // Target types of the handlers' audit events, besides the token endpoint's.
@@ -35,12 +38,41 @@ const (
 	// targetTypeDeviceRequest is a pending device authorization request. Its
 	// id is deviceRequestID of the device code, never the code itself.
 	targetTypeDeviceRequest = "device_request"
+	// targetTypePendingAuthorization is an authorization /oauth/authorize or
+	// the connect entry point started. Its id is the authorization's session
+	// id, which every later leg keeps and the issued tokens carry as their
+	// tsid claim; it is never a storage key of the pending authorization.
+	targetTypePendingAuthorization = "pending_authorization"
+	// targetTypeClient is an OAuth client /oauth/register registered. Its id
+	// is the issued client_id; a refused registration has none.
+	targetTypeClient = "client"
 )
 
 // Keys of the target extra of the handlers' audit events. They hold
-// identifiers only.
+// identifiers and public client metadata only.
 const (
 	auditKeyLeg = "leg"
+	// auditKeyResource is the resource an authorization is bound to.
+	auditKeyResource = "resource"
+	// auditKeyConnect is "true" on an authorization the connect entry point
+	// started, and "false" otherwise.
+	auditKeyConnect = "connect"
+	// auditKeyConnectProvider names the upstream a connect start connects.
+	auditKeyConnectProvider = "connect_provider"
+	// auditKeyRememberConsent is "true" when an approved consent is
+	// remembered for later requests.
+	auditKeyRememberConsent = "remember_consent"
+	// auditKeyConsent says how /oauth/authorize settled consent for an
+	// authorization it started: consentPrompt (it showed the consent page),
+	// consentExempt (the client is exempt from consent) or consentRemembered
+	// (a remembered approval covers the request). A connect start has none.
+	auditKeyConsent = "consent"
+	// auditKeyClientName, auditKeyGrantTypes and
+	// auditKeyTokenEndpointAuthMethod are RFC 7591 metadata of a registered
+	// client.
+	auditKeyClientName              = "client_name"
+	auditKeyGrantTypes              = "grant_types"
+	auditKeyTokenEndpointAuthMethod = "token_endpoint_auth_method"
 )
 
 // Leg kinds of an upstream login: the first leg of a chain signs the user in,
@@ -58,7 +90,8 @@ const (
 	reasonExchangeFailed  = "exchange_failed"
 	reasonInvalidUserCode = "invalid_user_code"
 	// reasonAccessDenied is the reason of a device request the user declined,
-	// the OAuth error code the device then receives.
+	// or of a consent the browser declined: the OAuth error code the client
+	// then receives.
 	reasonAccessDenied = "access_denied"
 	// Reasons of a sign-in whose upstream login succeeded but whose ToolHive
 	// user could not be resolved: the user storage refuses to provision the
@@ -69,6 +102,25 @@ const (
 	reasonUpstreamCannotCreateUsers = "upstream_cannot_create_users"
 	reasonIdentityBindingMismatch   = "identity_binding_mismatch"
 	reasonUserResolutionFailed      = "user_resolution_failed"
+	// reasonRateLimited is the reason of a request an endpoint's own rate
+	// limiter refused.
+	reasonRateLimited = "rate_limited"
+	// reasonRegistrationCapReached is the reason of a registration refused
+	// because the server holds as many registered clients as it allows.
+	reasonRegistrationCapReached = "registration_cap_reached"
+	// reasonServerError is the reason of an open-endpoint request the server
+	// failed to serve after it passed validation.
+	reasonServerError = "server_error"
+	// reasonInvalidRequest is the reason of a consent form that is malformed
+	// or names an authorization that is unknown, expired, already decided or
+	// at another stage.
+	reasonInvalidRequest = "invalid_request"
+	// reasonInvalidOrigin is the reason of a consent form posted from an
+	// origin other than this server's (a cross-site request).
+	reasonInvalidOrigin = "invalid_origin"
+	// reasonInvalidClient is the reason of a consent form whose
+	// authorization's client can no longer be resolved.
+	reasonInvalidClient = "invalid_client"
 )
 
 // record writes event for req through the handler's auditor, if it has one.
@@ -94,6 +146,226 @@ func claimedClientActor(clientID string) coreaudit.Actor {
 		opts = append(opts, coreaudit.WithActorClientID(clientID))
 	}
 	return coreaudit.NewAnonymousActor(opts...)
+}
+
+// recordOpenEndpoint writes event, an action of an endpoint that is
+// unauthenticated by design, through the handler's auditor, if it has one,
+// marked as such (authaudit.Event.OpenEndpoint). The auditor writes the mark
+// only on an anonymous success, the event it lets the anonymous actor record.
+func (h *Handler) recordOpenEndpoint(req *http.Request, event authaudit.Event) {
+	event.OpenEndpoint = true
+	h.record(req, event)
+}
+
+// refusalOutcome returns the outcome of an open-endpoint request answered
+// with status: error for a 5xx, and denied, a refusal, otherwise.
+func refusalOutcome(status int) string {
+	if status >= http.StatusInternalServerError {
+		return coreaudit.OutcomeError
+	}
+	return coreaudit.OutcomeDenied
+}
+
+// auditClientRegistered writes the event for the client clientID that
+// /oauth/register registered with the effective metadata validated and
+// authMethod. Nothing authenticated the caller, so the actor is anonymous. The
+// target records public client metadata only, never the issued client secret,
+// and the client name with the control and format runes the consent page
+// strips removed.
+func (h *Handler) auditClientRegistered(
+	req *http.Request, clientID string, validated *oauthproto.DynamicClientRegistrationRequest, authMethod string,
+) {
+	extra := map[string]string{auditKeyTokenEndpointAuthMethod: authMethod}
+	// The name is free text from an unauthenticated caller: strip control and
+	// format runes (bidi overrides, zero-width characters) and trim it, as the
+	// consent page does. It is not cut to the page's width: the event builder
+	// caps its length and records the cut, with the full value's digest, in
+	// metadata.extra.truncated. A name with nothing left is left out.
+	if name := strings.TrimSpace(stripControlAndFormatRunes(validated.ClientName)); name != "" {
+		extra[auditKeyClientName] = name
+	}
+	if grantTypes := strings.Join(validated.GrantTypes, " "); grantTypes != "" {
+		extra[auditKeyGrantTypes] = grantTypes
+	}
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeClientRegister,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   coreaudit.NewAnonymousActor(),
+		Target:  coreaudit.Target{Type: targetTypeClient, ID: clientID, Extra: extra},
+	})
+}
+
+// auditRegistrationRefused writes the event for a registration /oauth/register
+// answered with outcome and reason instead of registering a client.
+func (h *Handler) auditRegistrationRefused(req *http.Request, outcome, reason string) {
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeClientRegister,
+		Outcome: outcome,
+		Actor:   coreaudit.NewAnonymousActor(),
+		Target:  coreaudit.Target{Type: targetTypeClient},
+		Reason:  reason,
+	})
+}
+
+// The values of auditKeyConsent.
+const (
+	consentPrompt     = "prompt"
+	consentExempt     = "exempt"
+	consentRemembered = "remembered"
+)
+
+// auditAuthorizationStarted writes the success event for the authorization
+// pending that /oauth/authorize or the connect entry point started: it showed
+// the consent page or redirected the browser upstream. Nothing has verified
+// the user yet, so the actor is anonymous, naming the authorization's client.
+// For /oauth/authorize the target says how consent was settled (see
+// auditKeyConsent), so a login with no consent decision is explained.
+func (h *Handler) auditAuthorizationStarted(req *http.Request, pending *storage.PendingAuthorization) {
+	target := pendingAuthorizationTarget(pending)
+	if disposition := consentDisposition(pending); disposition != "" {
+		target.Extra[auditKeyConsent] = disposition
+	}
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeAuthorizationRequest,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   claimedClientActor(pending.ClientID),
+		Target:  target,
+	})
+}
+
+// consentDisposition returns how /oauth/authorize settled consent for
+// pending, which it just started: consentRemembered when a remembered approval
+// approved it (it records the approval's session digest), consentExempt when it
+// was approved without one, and consentPrompt while it awaits the consent page.
+// A connect start has no consent step, so it returns "".
+func consentDisposition(pending *storage.PendingAuthorization) string {
+	switch {
+	case pending.Connect != nil:
+		return ""
+	case pending.ConsentStage != storage.ConsentStageApproved:
+		return consentPrompt
+	case pending.ConsentSessionDigest != "":
+		return consentRemembered
+	default:
+		return consentExempt
+	}
+}
+
+// auditConnectRefused writes the event for a connect start of provider that
+// the connect entry point answered with outcome and reason instead of
+// redirecting the browser: rate_limited for its limiter's 429, and
+// server_error for a failure to store the authorization or build the
+// upstream URL. Nothing was stored, so the target names no authorization.
+func (h *Handler) auditConnectRefused(req *http.Request, provider, outcome, reason string) {
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeAuthorizationRequest,
+		Outcome: outcome,
+		Actor:   coreaudit.NewAnonymousActor(),
+		Target: coreaudit.Target{Type: targetTypePendingAuthorization, Extra: map[string]string{
+			auditKeyConnect:         "true",
+			auditKeyConnectProvider: provider,
+		}},
+		Reason: reason,
+	})
+}
+
+// auditConsentDecision writes the event for the browser's decision on the
+// consent page of pending: outcome success when approved is true, and a
+// refusal with reason access_denied otherwise. The actor is anonymous, naming
+// the authorization's client, since the user signs in only after consent.
+func (h *Handler) auditConsentDecision(req *http.Request, pending *storage.PendingAuthorization, approved bool) {
+	event := authaudit.Event{
+		Type:    authaudit.EventTypeConsentDecide,
+		Outcome: coreaudit.OutcomeSuccess,
+		Actor:   claimedClientActor(pending.ClientID),
+		Target:  pendingAuthorizationTarget(pending),
+	}
+	if !approved {
+		event.Outcome, event.Reason = coreaudit.OutcomeDenied, reasonAccessDenied
+	}
+	h.recordOpenEndpoint(req, event)
+}
+
+// auditConsentRefused writes the event for a consent form /oauth/consent
+// refused before the browser's decision was taken, with reason: a refusal, or
+// an error for reasonServerError. clientID is the client of the authorization
+// the form names, when the server loaded it. The target names no
+// authorization: the form may come from a browser that did not start it, and
+// a refused form decides nothing about it.
+func (h *Handler) auditConsentRefused(req *http.Request, clientID, reason string) {
+	outcome := coreaudit.OutcomeDenied
+	if reason == reasonServerError {
+		outcome = coreaudit.OutcomeError
+	}
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeConsentDecide,
+		Outcome: outcome,
+		Actor:   claimedClientActor(clientID),
+		Target:  coreaudit.Target{Type: targetTypePendingAuthorization},
+		Reason:  reason,
+	})
+}
+
+// pendingAuthorizationTarget returns the target that names pending by its
+// session id, with its requested scopes, resource and upstream, and whether
+// the connect entry point started it.
+func pendingAuthorizationTarget(pending *storage.PendingAuthorization) coreaudit.Target {
+	extra := map[string]string{auditKeyConnect: strconv.FormatBool(pending.Connect != nil)}
+	if scope := strings.Join(pending.Scopes, " "); scope != "" {
+		extra[tokenAuditKeyScope] = scope
+	}
+	if pending.Resource != "" {
+		extra[auditKeyResource] = pending.Resource
+	}
+	if pending.UpstreamProviderName != "" {
+		extra[authaudit.KeyUpstreamProvider] = pending.UpstreamProviderName
+	}
+	if pending.Connect != nil && pending.Connect.Provider != "" {
+		extra[auditKeyConnectProvider] = pending.Connect.Provider
+	}
+	if pending.RememberConsent {
+		extra[auditKeyRememberConsent] = "true"
+	}
+	return coreaudit.Target{Type: targetTypePendingAuthorization, ID: pending.SessionID, Extra: extra}
+}
+
+// deviceClientActor returns the actor of a device authorization request by
+// client, which the request authenticated: for a SPIFFE client, the service
+// account of its workload (see serviceAccountActor); the client's service
+// account for any other confidential client; and for a public client, whose
+// authentication proves nothing, the anonymous actor naming its client id.
+func (h *Handler) deviceClientActor(client oauth2.Client) coreaudit.Actor {
+	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
+		return serviceAccountActor(spiffeClient.SPIFFEID().String(), h.config.GetAccessTokenIssuer(), spiffeClient.GetID())
+	}
+	if client.IsPublic() {
+		return claimedClientActor(client.GetID())
+	}
+	return coreaudit.NewServiceAccountActor(client.GetID())
+}
+
+// auditDeviceAuthorization writes the event of a device authorization
+// request by actor with outcome and reason. deviceCode is the code of the
+// device request it stored, or empty when it stored none; the target names
+// the request by deviceRequestID of the code, never the code, and records
+// the granted scopes. The user code is never recorded.
+func (h *Handler) auditDeviceAuthorization(
+	req *http.Request, actor coreaudit.Actor, outcome, reason, deviceCode string, scopes []string,
+) {
+	target := coreaudit.Target{Type: targetTypeDeviceRequest}
+	if deviceCode != "" {
+		target.ID = deviceRequestID(deviceCode)
+	}
+	if scope := strings.Join(scopes, " "); scope != "" {
+		target.Extra = map[string]string{tokenAuditKeyScope: scope}
+	}
+	h.recordOpenEndpoint(req, authaudit.Event{
+		Type:    authaudit.EventTypeDeviceAuthorizationRequest,
+		Outcome: outcome,
+		Actor:   actor,
+		Target:  target,
+		Reason:  reason,
+	})
 }
 
 // auditUserCreate writes the event for the user userID a login through
@@ -233,7 +505,9 @@ func (h *Handler) auditAuthCodeIssue(req *http.Request, request oauth2.Authorize
 // auditAuthorizeRefusal writes the event for the error err /oauth/authorize
 // answered req with, before it stored anything: a refusal for a 4xx with the
 // OAuth error code as the reason, or cimd_rate_limited when the CIMD fetch
-// limiter refused the client lookup, and an error for a 5xx. Nothing has
+// limiter refused the client lookup, a refusal with rate_limited when the
+// authorize limiter refused the request (a 503 on the wire), and an error for
+// any other 5xx. Nothing has
 // verified the user, so the actor is anonymous and names the client id the
 // request claims.
 func (h *Handler) auditAuthorizeRefusal(req *http.Request, err error) {
@@ -243,6 +517,12 @@ func (h *Handler) auditAuthorizeRefusal(req *http.Request, err error) {
 	outcome, reason := func() (string, string) {
 		if errors.Is(err, storage.ErrCIMDRateLimited) {
 			return coreaudit.OutcomeDenied, reasonCIMDRateLimited
+		}
+		// The limiter's answer is a 503 temporarily_unavailable on the wire,
+		// but the server is healthy and refused the caller, as every other
+		// open endpoint's limiter does.
+		if errors.Is(err, errAuthorizeRateLimited) {
+			return coreaudit.OutcomeDenied, reasonRateLimited
 		}
 		rfcErr := oauth2.ErrorToRFC6749Error(err)
 		if rfcErr.CodeField >= http.StatusInternalServerError {

@@ -202,7 +202,7 @@ func (t *tokenAudit) issuedActor(request oauth2.AccessRequester, claims jwt.MapC
 	case oauthproto.GrantTypeJWTBearer, oauthproto.GrantTypeTokenExchange:
 		if sub, _ := claims["sub"].(string); sub != "" {
 			if t.isSPIFFESelfExchange(request, sub, claims) {
-				return t.serviceAccountActor(sub, t.clientID(request))
+				return serviceAccountActor(sub, t.issuer, t.clientID(request))
 			}
 			return authaudit.UserActor(sub, t.issuer, t.clientID(request))
 		}
@@ -277,7 +277,7 @@ func (t *tokenAudit) requestErrorActor(request oauth2.AccessRequester) coreaudit
 // serviceAccountActor); any other client is a service account named by its id.
 func (t *tokenAudit) authenticatedClientActor(client oauth2.Client) (coreaudit.Actor, bool) {
 	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
-		return t.serviceAccountActor(spiffeClient.SPIFFEID().String(), spiffeClient.GetID()), true
+		return serviceAccountActor(spiffeClient.SPIFFEID().String(), t.issuer, spiffeClient.GetID()), true
 	}
 	if client == nil || client.IsPublic() || client.GetID() == "" {
 		return coreaudit.Actor{}, false
@@ -367,7 +367,7 @@ func isDevicePollAnswer(rfcErr *oauth2.RFC6749Error) bool {
 func (t *tokenAudit) actor(request oauth2.AccessRequester) coreaudit.Actor {
 	if t.grantType == oauthproto.GrantTypeClientCredentials {
 		if spiffeClient, ok := request.GetClient().(*registration.AuthenticatedSPIFFEClient); ok {
-			return t.serviceAccountActor(spiffeClient.SPIFFEID().String(), spiffeClient.GetID())
+			return serviceAccountActor(spiffeClient.SPIFFEID().String(), t.issuer, spiffeClient.GetID())
 		}
 		if client := request.GetClient(); client != nil && client.GetID() != "" {
 			return coreaudit.NewServiceAccountActor(client.GetID())
@@ -377,7 +377,7 @@ func (t *tokenAudit) actor(request oauth2.AccessRequester) coreaudit.Actor {
 	if subject := sessionSubject(request); subject != "" {
 		sess, _ := request.GetSession().(*session.Session)
 		if t.isSPIFFESelfExchange(request, subject, sess.JWTClaims.Extra) {
-			return t.serviceAccountActor(subject, t.clientID(request))
+			return serviceAccountActor(subject, t.issuer, t.clientID(request))
 		}
 		return authaudit.UserActor(subject, t.issuer, t.clientID(request))
 	}
@@ -394,14 +394,15 @@ func sessionSubject(request oauth2.AccessRequester) string {
 }
 
 // serviceAccountActor returns the service account actor of the workload id,
-// such as a SPIFFE ID, which is the sub of the tokens this server issues it,
-// acting through clientID when it is not empty. Under a wildcard SPIFFE
-// association many workloads share one client id, so naming the workload
-// keeps them apart and joins the event with the MCP events of its tokens.
-func (t *tokenAudit) serviceAccountActor(id, clientID string) coreaudit.Actor {
+// such as a SPIFFE ID, which is the sub of the tokens issuer (this server)
+// issues it, acting through clientID when it is not empty. Under a wildcard
+// SPIFFE association many workloads share one client id, so naming the
+// workload keeps them apart, keeps the refusal limiter's per-actor keys
+// apart, and joins the event with the MCP events of its tokens.
+func serviceAccountActor(id, issuer, clientID string) coreaudit.Actor {
 	var opts []coreaudit.ActorOption
-	if t.issuer != "" {
-		opts = append(opts, coreaudit.WithActorIssuer(t.issuer))
+	if issuer != "" {
+		opts = append(opts, coreaudit.WithActorIssuer(issuer))
 	}
 	if clientID != "" {
 		opts = append(opts, coreaudit.WithActorClientID(clientID))

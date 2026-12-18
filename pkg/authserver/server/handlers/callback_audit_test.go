@@ -164,8 +164,8 @@ func TestCallbackHandler_Audit_Failures(t *testing.T) {
 		wantReason   string
 		wantSubjects map[string]any
 		wantTarget   map[string]any
-		// wantNone means the request writes no event at all.
-		wantNone bool
+		// wantType is the event type, upstream_login.complete when empty.
+		wantType string
 	}{
 		{
 			name: "upstream error on the first leg",
@@ -256,8 +256,8 @@ func TestCallbackHandler_Audit_Failures(t *testing.T) {
 		},
 		{
 			// A record still awaiting consent is checked by the consent form,
-			// not by an upstream callback, so its binding mismatch is not a
-			// login refusal.
+			// not by an upstream callback, so its binding mismatch is a
+			// consent refusal rather than a login refusal.
 			name: "browser binding mismatch on a record awaiting consent",
 			send: func(t *testing.T, h *Handler, s *testStorageState) *httptest.ResponseRecorder {
 				t.Helper()
@@ -273,7 +273,11 @@ func TestCallbackHandler_Audit_Failures(t *testing.T) {
 				require.Contains(t, s.pendingAuths, testInternalState, "an unbound request keeps the record")
 				return rec
 			},
-			wantNone: true,
+			wantType:     audit.EventTypeAuthServerConsentDecide,
+			wantOutcome:  audit.OutcomeDenied,
+			wantReason:   "state_mismatch",
+			wantSubjects: anonymous,
+			wantTarget:   map[string]any{"type": "pending_authorization", "id": ""},
 		},
 		{
 			name: "browser binding mismatch",
@@ -318,14 +322,14 @@ func TestCallbackHandler_Audit_Failures(t *testing.T) {
 
 			tt.send(t, handler, storState)
 
-			if tt.wantNone {
-				assert.Empty(t, log.String())
-				return
-			}
 			events := log.events(t)
 			require.Len(t, events, 1, "one event for the failed leg, and no code: %s", log.String())
 			event := events[0]
-			assert.Equal(t, audit.EventTypeAuthServerUpstreamLoginComplete, event["type"])
+			wantType := tt.wantType
+			if wantType == "" {
+				wantType = audit.EventTypeAuthServerUpstreamLoginComplete
+			}
+			assert.Equal(t, wantType, event["type"])
 			assert.Equal(t, tt.wantOutcome, event["outcome"])
 			assert.Equal(t, tt.wantReason, eventExtra(t, event)[coreaudit.MetadataExtraKeyReason])
 			assert.Equal(t, tt.wantSubjects, eventObject(t, event, "subjects"))

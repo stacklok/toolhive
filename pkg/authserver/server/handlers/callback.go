@@ -124,13 +124,13 @@ func (h *Handler) loadPendingOrCompleteDeviceLogin(
 		// A connect record has no client and no consent stage: keep the binding,
 		// deadline and single-use checks, then hand it to connectCallback, which
 		// writes the response. Nothing client-facing runs for it.
-		if h.consumeBoundPending(ctx, w, req, internalState, pending) {
+		if h.consumeBoundPending(ctx, w, req, internalState, pending) == "" {
 			h.connectCallback(ctx, w, req, pending, code)
 		}
 		return nil, nil, false
 	}
 
-	if !h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) {
+	if h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) != "" {
 		return nil, nil, false
 	}
 
@@ -149,23 +149,30 @@ func (h *Handler) loadPendingOrCompleteDeviceLogin(
 
 // validateAndConsumePending checks the required consent stage, browser binding
 // and absolute deadline before consuming the flow. Unbound or unapproved
-// requests never invalidate the owner's state.
+// requests never invalidate the owner's state. It returns "" when it consumed
+// the record, and otherwise, having written the response, the reason it
+// refused it: see consumeBoundPending, and reasonInvalidRequest for a record
+// at another consent stage.
 func (h *Handler) validateAndConsumePending(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, state string, pending *storage.PendingAuthorization, stage string,
-) bool {
+) string {
 	if pending.ConsentStage != stage {
 		http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
-		return false
+		return reasonInvalidRequest
 	}
 	return h.consumeBoundPending(ctx, w, req, state, pending)
 }
 
 // consumeBoundPending checks browser binding and the absolute deadline, then
 // consumes the pending record exactly once. It does not look at the consent
-// stage; validateAndConsumePending checks that first.
+// stage; validateAndConsumePending checks that first. It returns "" when it
+// consumed the record, and otherwise, having written the response, the reason
+// it refused it: reasonStateMismatch for a browser that did not start the
+// flow, reasonInvalidRequest for an expired or already consumed record, and
+// reasonServerError when the record could not be deleted.
 func (h *Handler) consumeBoundPending(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, state string, pending *storage.PendingAuthorization,
-) bool {
+) string {
 	if bindErr := h.verifyBrowserBinding(req, state, pending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr,
 			"flow", pendingFlow(pending),
@@ -173,28 +180,29 @@ func (h *Handler) consumeBoundPending(
 			"upstream_provider", pending.UpstreamProviderName,
 		)
 		// A record still awaiting consent is checked by the consent form, not
-		// by an upstream callback, so only a callback's mismatch is audited.
+		// by an upstream callback, so only a callback's mismatch is audited
+		// here; the consent handler audits its own.
 		if pending.ConsentStage != storage.ConsentStageAwaiting {
 			h.auditLoginRefusal(req, pending.ClientID, pending.UpstreamProviderName, reasonStateMismatch)
 		}
-		return false
+		return reasonStateMismatch
 	}
 	if pending.CreatedAt.IsZero() || !time.Now().Before(pending.CreatedAt.Add(storage.DefaultPendingAuthorizationTTL)) {
 		http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
-		return false
+		return reasonInvalidRequest
 	}
 	if err := h.storage.DeletePendingAuthorization(ctx, state); err != nil {
 		if isNotFoundOrExpired(err) {
 			// A concurrent request consumed the record first; single use held.
 			slog.Debug("pending authorization already consumed", "error", err)
 			http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
-			return false
+			return reasonInvalidRequest
 		}
 		slog.Error("failed to delete pending authorization", "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return false
+		return reasonServerError
 	}
-	return true
+	return ""
 }
 
 // writeUnboundCallbackRejection logs and answers a browser-binding failure for
@@ -1397,7 +1405,7 @@ func (h *Handler) handleUpstreamError(
 		case err == nil && pending.Connect != nil:
 			// A connect ends on its own page, whatever the upstream said. Stored
 			// tokens stay untouched, as for any other record.
-			if h.consumeBoundPending(ctx, w, req, internalState, pending) {
+			if h.consumeBoundPending(ctx, w, req, internalState, pending) == "" {
 				slog.Debug("connect: upstream returned an error")
 				h.auditPendingLoginFailure(req, pending, reasonUpstreamError)
 				h.endConnect(w, req, false)
@@ -1411,7 +1419,7 @@ func (h *Handler) handleUpstreamError(
 			// successful authorization — e.g. canceling a re-connect (error=access_denied)
 			// would otherwise disconnect the already-connected account — and earlier legs
 			// are likewise the user's own valid tokens. Leave them all intact.
-			if !h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) {
+			if h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) != "" {
 				return
 			}
 			h.auditPendingLoginFailure(req, pending, reasonUpstreamError)

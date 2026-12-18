@@ -191,7 +191,8 @@ func (p *HTTPProxy) rejectServerRequestToBackend(m *jsonrpc2.Request) {
 }
 
 // routeResponseToWaiter delivers resp to the waiter channel correlated by its
-// composite request ID (the composite key), if one is registered.
+// composite request ID (the composite key), if one is registered, and drops
+// the request from the cancellation index (see cancelIndex).
 func (p *HTTPProxy) routeResponseToWaiter(resp *jsonrpc2.Response) {
 	if !resp.ID.IsValid() {
 		slog.Warn("received invalid message that is not a valid response",
@@ -207,6 +208,10 @@ func (p *HTTPProxy) routeResponseToWaiter(resp *jsonrpc2.Response) {
 			"raw_id", fmt.Sprintf("%v", rawID))
 		return
 	}
+
+	// The backend has answered, so the request can no longer be cancelled,
+	// whether or not its client is still waiting for the response.
+	p.cancels.remove(sID)
 
 	chVal, ok := p.waiters.Load(sID)
 	if !ok {

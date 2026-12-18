@@ -425,3 +425,36 @@ func TestRefuseParsedEventsWebhookWithoutParse(t *testing.T) {
 	assert.Empty(t, rec.Header())
 	assert.Zero(t, rec.Body.Len())
 }
+
+// TestEventsRefusalOnStreamLeavesRefusalToTransport pins that a request marked
+// WithEventsRefusalOnStream is passed on, with nothing written, by the parser
+// (even with the identity withheld) and by RefuseParsedEventsWebhook: the
+// legacy SSE transport answers on the client's stream, so a refusal written as
+// the POST body would leave that client waiting.
+func TestEventsRefusalOnStreamLeavesRefusalToTransport(t *testing.T) {
+	t.Parallel()
+
+	body := `{"jsonrpc":"2.0","id":1,"method":"events/subscribe","params":` + eventsWebhookParams + `}`
+
+	t.Run("parser", func(t *testing.T) {
+		t.Parallel()
+		ctx := WithEventsRefusalOnStream(WithCallerIdentityWithheld(context.Background()))
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		called := false
+		next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })
+		rec := httptest.NewRecorder()
+		ParsingMiddleware(next).ServeHTTP(rec, req)
+		assert.True(t, called, "the transport must receive the request")
+		assert.Zero(t, rec.Body.Len())
+	})
+
+	t.Run("shared credential", func(t *testing.T) {
+		t.Parallel()
+		req := parsedRequest(t, body)
+		req = req.WithContext(WithEventsRefusalOnStream(req.Context()))
+		rec := httptest.NewRecorder()
+		assert.False(t, RefuseParsedEventsWebhook(rec, req))
+		assert.Zero(t, rec.Body.Len())
+	})
+}

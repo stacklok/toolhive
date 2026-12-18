@@ -580,6 +580,16 @@ bounded by running every script in a **sandbox process**:
 - The child is started at package initialization of `pkg/script`, before `main`, so any
   executable that links the engine can be its sandbox without a hook in `main`.
 
+**Cancellation.** When a script's context is cancelled (the client cancels the request,
+or the one-minute deadline expires), `parallel()` stops dispatching: callables that have
+not started never run, callables already running stop at their next Starlark step, and
+the `parallel()` call fails with the context error instead of returning a result list.
+`execute_tool_script` therefore surfaces an error for a cancelled script and returns no
+partial results; a cancelled fan-out never reports success with placeholder entries for
+the callables that did not run. The parallel-task count (`script.parallel_tasks`,
+`toolhive_vmcp_script_parallel_tasks`) counts only callables that actually started, so a
+cancelled run does not overstate how much work began.
+
 Starting the child costs tens of milliseconds per script (about 40 ms for the `vmcp`
 binary in a container). The memory limit is enforced on Linux only, and not in race-detector
 builds there (the race runtime's shadow memory counts against `RLIMIT_DATA`; CI runs the

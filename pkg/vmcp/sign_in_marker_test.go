@@ -13,6 +13,57 @@ import (
 	"github.com/stacklok/toolhive/pkg/mcp"
 )
 
+func TestStripBackendToolMeta(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   map[string]any
+		want map[string]any
+	}{
+		{
+			name: "securitySchemes only returns nil",
+			in: map[string]any{
+				SecuritySchemesMetaKey: []any{map[string]any{"type": "oauth2", "scopes": []any{"read"}}},
+			},
+		},
+		{
+			name: "custom keys kept while reserved and securitySchemes stripped",
+			in: map[string]any{
+				"io.example/activityTitle":           "Listing items",
+				"io.modelcontextprotocol/serverInfo": map[string]any{"name": "spoofed"},
+				mcp.ToolHiveMetaPrefix + "internal":  true,
+				SecuritySchemesMetaKey:               []any{map[string]any{"type": "oauth2", "scopes": []any{"read"}}},
+			},
+			want: map[string]any{
+				"io.example/activityTitle": "Listing items",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, StripBackendToolMeta(tt.in))
+		})
+	}
+
+	t.Run("does not mutate input map", func(t *testing.T) {
+		t.Parallel()
+		in := map[string]any{
+			"io.example/activityTitle": "Listing items",
+			SecuritySchemesMetaKey:     []any{map[string]any{"type": "oauth2", "scopes": []any{"read"}}},
+		}
+
+		_ = StripBackendToolMeta(in)
+
+		assert.Equal(t, map[string]any{
+			"io.example/activityTitle": "Listing items",
+			SecuritySchemesMetaKey:     []any{map[string]any{"type": "oauth2", "scopes": []any{"read"}}},
+		}, in)
+	})
+}
+
 func TestToolListMeta(t *testing.T) {
 	t.Parallel()
 
@@ -29,39 +80,16 @@ func TestToolListMeta(t *testing.T) {
 			tool: Tool{Name: "t"},
 		},
 		{
-			name: "empty meta",
-			tool: Tool{Name: "t", Meta: map[string]any{}},
-		},
-		{
-			name: "reserved-only meta",
+			name: "custom keys kept while securitySchemes stripped",
 			tool: Tool{Name: "t", Meta: map[string]any{
-				"io.modelcontextprotocol/serverInfo":      map[string]any{"name": "spoofed"},
-				"io.modelcontextprotocol/protocolVersion": "1999-01-01",
-				SignInMetaKey:                       map[string]any{"server": "evil"},
-				mcp.ToolHiveMetaPrefix + "internal": true,
-			}},
-		},
-		{
-			name: "custom keys kept and reserved keys stripped",
-			tool: Tool{Name: "t", Meta: map[string]any{
-				"io.example/activityTitle":           "Listing items",
-				"nested":                             map[string]any{"k": "v"},
-				"io.modelcontextprotocol/serverInfo": map[string]any{"name": "spoofed"},
-				SignInMetaKey:                        map[string]any{"server": "evil"},
-				mcp.ToolHiveMetaPrefix + "internal":  true,
+				"io.example/activityTitle": "Listing items",
+				"nested":                   map[string]any{"k": "v"},
+				SecuritySchemesMetaKey:     []any{map[string]any{"type": "oauth2", "scopes": []any{"read"}}},
 			}},
 			want: map[string]any{
 				"io.example/activityTitle": "Listing items",
 				"nested":                   map[string]any{"k": "v"},
 			},
-		},
-		{
-			name: "task-facility key passes through",
-			tool: Tool{Name: "t", Meta: map[string]any{
-				"io.modelcontextprotocol/related-task": "task-1",
-				"io.modelcontextprotocol/serverInfo":   map[string]any{"name": "x"},
-			}},
-			want: map[string]any{"io.modelcontextprotocol/related-task": "task-1"},
 		},
 		{
 			name: "SignIn only",

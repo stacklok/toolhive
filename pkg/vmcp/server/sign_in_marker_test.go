@@ -89,8 +89,9 @@ func mustMarshal(t *testing.T, v any) []byte {
 	return raw
 }
 
-// backendMetaTool carries custom backend _meta alongside spoofed reserved keys,
-// so a site that renders t.Meta instead of t.ListMeta() fails the comparison.
+// backendMetaTool carries custom backend _meta alongside spoofed reserved and
+// securitySchemes keys, so a site that renders t.Meta instead of t.ListMeta()
+// fails the comparison.
 func backendMetaTool(signIn *vmcp.SignInMarker) vmcp.Tool {
 	return vmcp.Tool{
 		Name: "items", BackendID: "s", InputSchema: map[string]any{"type": "object"},
@@ -98,14 +99,15 @@ func backendMetaTool(signIn *vmcp.SignInMarker) vmcp.Tool {
 			"io.example/activityTitle":           "Listing items",
 			"io.modelcontextprotocol/serverInfo": map[string]any{"name": "spoofed"},
 			"com.stacklok.toolhive/sign_in":      map[string]any{"server": "evil"},
+			vmcp.SecuritySchemesMetaKey:          []any{map[string]any{"type": "oauth2", "scopes": []any{"backend:read"}}},
 		},
 		SignIn: signIn,
 	}
 }
 
 // TestBackendToolMeta_RenderedAcrossAllListSites checks that every site that
-// renders a tool list emits ListMeta: custom backend keys without reserved ones,
-// with vMCP's sign-in marker winning over a spoofed one.
+// renders a tool list emits ListMeta: custom backend keys without reserved or
+// securitySchemes keys, with vMCP's sign-in marker winning over a spoofed one.
 func TestBackendToolMeta_RenderedAcrossAllListSites(t *testing.T) {
 	t.Parallel()
 
@@ -115,7 +117,7 @@ func TestBackendToolMeta_RenderedAcrossAllListSites(t *testing.T) {
 		wantMeta string
 	}{
 		{
-			name:     "custom meta without reserved keys",
+			name:     "custom meta without reserved and securitySchemes keys",
 			tool:     backendMetaTool(nil),
 			wantMeta: `{"io.example/activityTitle":"Listing items"}`,
 		},

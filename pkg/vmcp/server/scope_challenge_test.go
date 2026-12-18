@@ -146,20 +146,13 @@ func TestScopeChallengeMetadataAndDiscovery(t *testing.T) {
 	}
 	for _, mode := range []string{"http", "auto", "tool-result"} {
 		s := &Server{config: scopeChallengeFixture(mode)}
-		listMeta := vmcp.Tool{
-			Name: "echo",
-			Meta: map[string]any{
-				"io.example/activityTitle": "Listing items",
-				"securitySchemes":          []any{map[string]any{"type": "oauth2", "scopes": []any{"read"}}},
-			},
-		}.ListMeta()
-		tool := mcp.Tool{Name: "echo", Meta: mcp.NewMetaFromMap(listMeta)}
+		tool := mcp.Tool{Name: "echo", Meta: mcp.NewMetaFromMap(map[string]any{"existing": "preserved"})}
 		s.annotateScopeTool(&tool)
 		raw, err := json.Marshal(tool)
 		require.NoError(t, err)
-		require.JSONEq(t,
-			`{"io.example/activityTitle":"Listing items","securitySchemes":[{"type":"oauth2","scopes":["write"]}]}`,
-			metaOf(t, raw), "vMCP securitySchemes must replace the backend's, independent of refusal encoding")
+		require.Contains(t, string(raw), `"securitySchemes"`, "mapped tool metadata must be independent of refusal encoding")
+		require.Contains(t, string(raw), `"scopes":["write"]`)
+		require.Contains(t, string(raw), `"existing":"preserved"`)
 		unmapped := mcp.Tool{Name: "unmapped"}
 		s.annotateScopeTool(&unmapped)
 		require.Nil(t, unmapped.Meta)
@@ -167,7 +160,7 @@ func TestScopeChallengeMetadataAndDiscovery(t *testing.T) {
 	require.NotPanics(t, func() { (&Server{}).annotateScopeTool(&mcp.Tool{}) })
 }
 
-func TestCallBindingListItems_AnnotatesScopeToolAndPreservesMeta(t *testing.T) {
+func TestCallBindingListItems_AnnotatesMappedToolsAndStripsBackendSecuritySchemes(t *testing.T) {
 	t.Parallel()
 
 	backendMeta := map[string]any{
@@ -187,10 +180,10 @@ func TestCallBindingListItems_AnnotatesScopeToolAndPreservesMeta(t *testing.T) {
 
 	require.JSONEq(t,
 		`{"io.example/activityTitle":"Listing items","securitySchemes":[{"type":"oauth2","scopes":["write"]}]}`,
-		metaOf(t, items[0]), "configured tool gets vMCP's securitySchemes")
+		metaOf(t, items[0]), "mapped tool gets vMCP's securitySchemes")
 	require.JSONEq(t,
-		`{"io.example/activityTitle":"Listing items","securitySchemes":[{"type":"oauth2","scopes":["read"]}]}`,
-		metaOf(t, items[1]), "unconfigured tool keeps the backend's securitySchemes")
+		`{"io.example/activityTitle":"Listing items"}`,
+		metaOf(t, items[1]), "unmapped tool strips backend securitySchemes and keeps custom meta")
 }
 
 func TestScopeChallengeLegacyOrdinaryDenial(t *testing.T) {

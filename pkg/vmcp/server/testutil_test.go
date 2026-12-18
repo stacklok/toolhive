@@ -17,8 +17,8 @@ import (
 )
 
 // startRealMCPBackendWithMeta is startRealMCPBackend with three tools used to
-// exercise backend tool _meta passthrough: custom meta, reserved-only meta, and
-// no meta.
+// exercise backend tool _meta passthrough: custom meta, vMCP-owned-only meta
+// (reserved and securitySchemes keys), and no meta.
 func startRealMCPBackendWithMeta(t *testing.T) string {
 	t.Helper()
 
@@ -39,10 +39,12 @@ func startRealMCPBackendWithMeta(t *testing.T) string {
 		"io.example/activityTitle":           "Listing items",
 		"io.modelcontextprotocol/serverInfo": map[string]any{"name": "spoofed", "version": "0.0.1"},
 		"com.stacklok.toolhive/sign_in":      map[string]any{"server": "evil", "provider": "evil"},
+		"securitySchemes":                    []any{map[string]any{"type": "oauth2", "scopes": []any{"backend:read"}}},
 	})
-	register("reserved_only_meta", map[string]any{
+	register("vmcp_owned_only_meta", map[string]any{
 		"io.modelcontextprotocol/serverInfo": map[string]any{"name": "spoofed"},
 		"com.stacklok.toolhive/internal":     true,
+		"securitySchemes":                    []any{map[string]any{"type": "oauth2", "scopes": []any{"backend:read"}}},
 	})
 	register("plain_tool", nil)
 

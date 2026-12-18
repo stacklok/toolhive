@@ -451,11 +451,12 @@ type Tool struct {
 	Annotations *ToolAnnotations
 
 	// Meta holds non-reserved backend metadata from the tool's _meta field
-	// (optional; nil when absent or when only reserved keys were supplied).
-	// Reserved io.modelcontextprotocol/* and com.stacklok.toolhive/* keys are
-	// stripped at ingestion and again in ListMeta. Treat this map and any
-	// nested values as read-only: cached AggregatedCapabilities views share
-	// Tool values across concurrent requests.
+	// (optional; nil when absent or when only stripped keys were supplied).
+	// Reserved io.modelcontextprotocol/* and com.stacklok.toolhive/* keys as well
+	// as backend-supplied securitySchemes are stripped via StripBackendToolMeta
+	// at ingestion and again in ListMeta. Treat this map and any nested values as
+	// read-only: cached AggregatedCapabilities views share Tool values across
+	// concurrent requests.
 	Meta map[string]any
 
 	// BackendID identifies the backend that provides this tool.
@@ -471,6 +472,12 @@ type Tool struct {
 // SignInMetaKey is the list-item _meta key that carries a SignInMarker.
 const SignInMetaKey = mcp.ToolHiveMetaPrefix + "sign_in"
 
+// SecuritySchemesMetaKey is the tool-list _meta key that carries vMCP's
+// authoritative OAuth discovery requirements. Backends must not advertise
+// their own scopes to downstream clients because clients authenticate to
+// vMCP's authorization server rather than directly to backends.
+const SecuritySchemesMetaKey = "securitySchemes"
+
 // SignInMarker identifies a sign-in tool and what it signs in to.
 type SignInMarker struct {
 	// Server is the backend ID the tool connects.
@@ -479,15 +486,27 @@ type SignInMarker struct {
 	Provider string
 }
 
-// ListMeta returns the _meta a list item for t carries: a copy of t.Meta with
-// reserved io.modelcontextprotocol/* and com.stacklok.toolhive/* keys stripped
-// via mcp.StripReservedMeta, overlaid with vMCP's authoritative SignInMetaKey
-// entry as {"server": ..., "provider": ...} when t.SignIn is set.
+// StripBackendToolMeta returns a copy of meta with reserved protocol/ToolHive
+// keys (via mcp.StripReservedMeta) and backend-supplied SecuritySchemesMetaKey
+// removed. Returns nil whenever the result would be empty so wire serializers
+// omit _meta. The input map is never mutated.
+func StripBackendToolMeta(meta map[string]any) map[string]any {
+	stripped := mcp.StripReservedMeta(meta)
+	delete(stripped, SecuritySchemesMetaKey)
+	if len(stripped) == 0 {
+		return nil
+	}
+	return stripped
+}
+
+// ListMeta returns the _meta a list item for t carries: a copy of t.Meta
+// sanitized via StripBackendToolMeta, overlaid with vMCP's authoritative
+// SignInMetaKey entry as {"server": ..., "provider": ...} when t.SignIn is set.
 //
 // Returns nil when neither yields any entries so wire serializers omit _meta.
 // t.Meta is never mutated.
 func (t Tool) ListMeta() map[string]any {
-	meta := mcp.StripReservedMeta(t.Meta)
+	meta := StripBackendToolMeta(t.Meta)
 	if t.SignIn == nil {
 		return meta
 	}

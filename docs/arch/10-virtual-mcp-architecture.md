@@ -747,12 +747,15 @@ Other caller/backend keys (progress tokens, W3C trace context) are
 preserved throughout.
 
 Backend tool `_meta` on `tools/list` is ingested through
-`mcp.StripReservedMeta` (at `newCapabilityListFromMCP` and
+`vmcp.StripBackendToolMeta` (at `newCapabilityListFromMCP` and
 `queryBackendTools`) and re-emitted via `vmcp.Tool.ListMeta()` on every
-downstream list path. vMCP-owned markers on tool list items
-(`com.stacklok.toolhive/sign_in` from `SignIn`, and `securitySchemes`
-from `ScopeAuthorization` via `annotateScopeTool`) are overlaid last and
-remain authoritative over any backend-supplied value in those keys.
+downstream list path. `vmcp.StripBackendToolMeta` removes both the reserved
+prefixes (`mcp.StripReservedMeta`) and backend-supplied `securitySchemes`
+unconditionally so unmapped tools and gateways without `ScopeAuthorization`
+never leak backend-internal OAuth requirements. vMCP-owned markers on tool
+list items (`com.stacklok.toolhive/sign_in` from `SignIn`, and
+`securitySchemes` from `ScopeAuthorization` via `annotateScopeTool`) are
+overlaid last and remain authoritative.
 
 ### Observability
 

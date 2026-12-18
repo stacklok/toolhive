@@ -16,7 +16,8 @@ import (
 
 // assertToolMetaPassthrough checks the tools served by startRealMCPBackendWithMeta
 // after a round trip through vMCP: only the custom key survives on
-// list_items, and tools with reserved-only or no _meta render no _meta.
+// list_items, and tools with vMCP-owned-only (reserved and securitySchemes) or
+// no _meta render no _meta.
 func assertToolMetaPassthrough(t *testing.T, tools []map[string]any) {
 	t.Helper()
 
@@ -27,11 +28,11 @@ func assertToolMetaPassthrough(t *testing.T, tools []map[string]any) {
 		byName[name] = tool
 	}
 	require.Contains(t, byName, "list_items")
-	require.Contains(t, byName, "reserved_only_meta")
+	require.Contains(t, byName, "vmcp_owned_only_meta")
 	require.Contains(t, byName, "plain_tool")
 
 	assert.Equal(t, map[string]any{"io.example/activityTitle": "Listing items"}, byName["list_items"]["_meta"])
-	assert.NotContains(t, byName["reserved_only_meta"], "_meta")
+	assert.NotContains(t, byName["vmcp_owned_only_meta"], "_meta")
 	assert.NotContains(t, byName["plain_tool"], "_meta")
 }
 

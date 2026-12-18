@@ -491,7 +491,12 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	// process-local singleflight.Group keyed by opaque storage-row identity.
 	refresher := newUpstreamTokenRefresher(upstreams, stor, cfg.RefreshTokenLifespan)
 	if refresher != nil {
-		refresher.audit = upstreamAudit{auditor: cfg.Auditor, issuer: cfg.Issuer}
+		failures, failuresErr := newRefreshFailureAudit(refreshFailureAuditMaxEntries, refreshFailureAuditWindow, time.Now)
+		if failuresErr != nil {
+			// Only reachable if the refreshFailureAudit* constants are changed to invalid values.
+			panic(failuresErr)
+		}
+		refresher.audit = upstreamAudit{auditor: cfg.Auditor, issuer: cfg.Issuer, failures: failures}
 	}
 	refresherIface := refresherInterface(refresher)
 

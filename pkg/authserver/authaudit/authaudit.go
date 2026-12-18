@@ -132,6 +132,12 @@ type Event struct {
 	// anonymous actor record outcome success (toolhive-core's
 	// audit.WithOpenEndpoint). Set it only on the events of such an endpoint.
 	OpenEndpoint bool
+	// SuppressedRepeats is the number of events identical to this one (same
+	// type, actor, target and reason) that the server did not write since
+	// the last one it wrote, because it bounds how often such an event
+	// repeats. It is written as metadata.extra.suppressed_repeats when not
+	// zero.
+	SuppressedRepeats int
 }
 
 // Auditor writes every audit event of the auth server. The server calls it

@@ -172,6 +172,11 @@ func (a *AuthServerAuditor) Record(ctx context.Context, r *http.Request, event a
 	if event.OpenEndpoint {
 		opts = append(opts, coreaudit.WithOpenEndpoint())
 	}
+	if event.SuppressedRepeats > 0 {
+		opts = append(opts, coreaudit.WithExtra(map[string]any{
+			MetadataExtraKeySuppressedRepeats: event.SuppressedRepeats,
+		}))
+	}
 
 	refusal := event.Outcome == OutcomeDenied
 	events, err := func() ([]*AuditEvent, error) {

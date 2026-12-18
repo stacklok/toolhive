@@ -47,6 +47,12 @@ const (
 // its Config sets no Component.
 const ComponentAuthServer = "toolhive-authserver"
 
+// MetadataExtraKeySuppressedRepeats holds, on an auth server event, the
+// number of identical events the server did not write since the last one it
+// wrote (authaudit.Event.SuppressedRepeats). toolhive-core reserves
+// "suppressed" for its refusal summaries, so this key is distinct.
+const MetadataExtraKeySuppressedRepeats = "suppressed_repeats"
+
 // authServerEventTypes lists every event type an AuthServerAuditor writes.
 // Config.Validate accepts each of them, since one audit config can serve the
 // MCP auditor and the auth server auditor together.

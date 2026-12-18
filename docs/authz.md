@@ -811,21 +811,34 @@ passes through as the server sends it.
 server to keep each caller's webhook subscriptions apart, which it can only do when
 it learns who the caller is, and to refuse `events/subscribe` and
 `events/unsubscribe` from a caller it cannot identify. ToolHive applies that rule
-where it knows the server cannot see the caller, and answers both methods with the
-JSON-RPC error `-32024` (Forbidden) without forwarding them, after authorization has
-admitted them:
+where it knows the server cannot tell callers apart, and answers both methods with
+the JSON-RPC error `-32024` (Forbidden) without forwarding them:
 
 - every `stdio` workload, under either `--proxy-mode` (with `sse`, the error arrives
-  on the session's event stream, like any other response);
+  on the session's event stream, like any other response). Authorization decides
+  first;
 - a workload that strips client credentials before the backend (an embedded
-  authorization server with no upstreams, or `disableUpstreamTokenInjection`). This
-  holds even when header forwarding adds a fixed credential, since that credential
-  is the same for every caller.
+  authorization server with no upstreams, or `disableUpstreamTokenInjection`). The
+  refusal comes when the request is parsed, before authorization, since no caller
+  could be allowed;
+- a remote workload that replaces an authenticated caller's `Authorization` with one
+  credential for every caller: header forwarding of a fixed `Authorization` value,
+  or ToolHive's own token for the remote server (`--remote-auth`). Authorization
+  decides first. A caller with no client authentication is not refused, since every
+  caller is then the same principal anyway. `thv proxy` does not parse MCP requests,
+  so it does not apply this refusal.
 
 The same methods sent as notifications get HTTP 400. Polling and push streams are not
 affected. Webhook subscriptions on an isolated workload behind the default Squid
 ingress proxy, which drops the `Authorization` header, are still not kept apart per
 caller.
+
+**Push needs a proxy that can route the stream.** On a `stdio` workload with
+`--proxy-mode sse`, the proxy cannot tell which session a `notifications/events/*`
+message belongs to, so it would drop every one of them. It answers `events/stream`
+with `-32026` (Unsupported) and `data` `{"feature":"deliveryMode","value":"push"}`
+instead of forwarding it, so a client falls back to `events/poll`. Use the default
+`streamable-http` proxy mode for push delivery.
 
 #### Example policies
 

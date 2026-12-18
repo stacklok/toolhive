@@ -824,6 +824,10 @@ stdin, stdout, err := t.deployer.AttachToWorkload(ctx, t.containerName)
   backend cannot see the caller, so the proxy answers them on the session's
   stream with `-32024` (Forbidden), as the streamable proxy does (see
   [Events](../authz.md#events-mcp-events-extension))
+- `events/stream` is never forwarded either: the proxy cannot attribute a
+  `notifications/events/*` message to a session and drops every one, so it
+  answers with `-32026` (Unsupported, `data.value` `push`) and the client
+  falls back to `events/poll`
 - No replay buffer: a message the backend emits while no client is connected
   reaches nobody, then or later (same as the streamable proxy)
 - Automatic cleanup after TTL

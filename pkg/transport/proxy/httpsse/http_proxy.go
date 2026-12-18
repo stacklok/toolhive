@@ -641,7 +641,10 @@ func (p *HTTPSSEProxy) handleOwnedPostRequest(w http.ResponseWriter, r *http.Req
 	case *jsonrpc2.Request:
 		switch {
 		case mcp.IsEventsWebhookMethod(m.Method):
-			p.refuseEventsWebhook(w, sessionID, m)
+			p.refuseEventsRequest(w, sessionID, m, mcp.EncodeJSONRPCError(mcp.EventsWebhookRefusal(m.ID)))
+			return
+		case m.Method == methodEventsStream:
+			p.refuseEventsRequest(w, sessionID, m, mcp.EventsPushUnsupported(m.ID))
 			return
 		case m.ID.IsValid():
 			routed, err := encodeRoutedID(sessionID, m.ID)
@@ -673,21 +676,29 @@ func (p *HTTPSSEProxy) handleOwnedPostRequest(w http.ResponseWriter, r *http.Req
 	}
 }
 
-// refuseEventsWebhook answers an events/subscribe or events/unsubscribe with
-// mcp.EventsWebhookRefusal instead of forwarding it: a stdio server never sees
-// who the caller is. A request gets the refusal on its session's SSE stream,
-// where every response travels on this transport, and the POST gets 202 as if
-// it had been forwarded. The method sent as a notification gets HTTP 400.
-func (p *HTTPSSEProxy) refuseEventsWebhook(w http.ResponseWriter, sessionID string, req *jsonrpc2.Request) {
-	slog.Debug("refused an events webhook request on a stdio workload", "method", req.Method)
+// refuseEventsRequest answers an MCP Events request with the JSON-RPC error
+// body instead of forwarding it. Two requests are refused on this proxy:
+//   - events/subscribe and events/unsubscribe get mcp.EventsWebhookRefusal,
+//     because a stdio server never sees who the caller is;
+//   - events/stream gets mcp.EventsPushUnsupported, because routeNotification
+//     drops every notifications/events/* (the shared backend cannot say which
+//     session one belongs to), so the stream would stay open on the backend
+//     and deliver nothing. The client falls back to events/poll.
+//
+// A request gets the refusal on its session's SSE stream, where every response
+// travels on this transport, and the POST gets 202 as if it had been
+// forwarded. The method sent as a notification gets HTTP 400.
+func (p *HTTPSSEProxy) refuseEventsRequest(w http.ResponseWriter, sessionID string, req *jsonrpc2.Request, body []byte) {
+	slog.Debug("refused an events request on a stdio workload", "method", req.Method)
 	if !req.ID.IsValid() {
-		_ = mcp.WriteEventsWebhookRefusal(w, req.ID)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(body)
 		return
 	}
-	data := mcp.EncodeJSONRPCError(mcp.EventsWebhookRefusal(req.ID))
 	if sess, live := p.liveSession(sessionID); live {
-		if err := sess.SendMessage(ssecommon.NewSSEMessage("message", string(data)).ToSSEString()); err != nil {
-			slog.Debug("failed to deliver events webhook refusal", "session_id", sessionID, "error", err)
+		if err := sess.SendMessage(ssecommon.NewSSEMessage("message", string(body)).ToSSEString()); err != nil {
+			slog.Debug("failed to deliver events refusal", "session_id", sessionID, "error", err)
 		}
 	}
 	w.WriteHeader(http.StatusAccepted)

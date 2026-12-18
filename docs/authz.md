@@ -477,7 +477,8 @@ provide no usable identifying information. Both refusal encodings audit as
 `denied`, with no `denial_reason`, and the gateway never retries a denied tool call automatically.
 
 Mapped discovery tools consistently include OAuth `securitySchemes` metadata in
-every mode. The [OpenAI authentication contract](https://developers.openai.com/plugins/build/auth#triggering-authentication-ui)
+every mode. Unmapped tools never carry `securitySchemes`; vMCP strips any
+backend-supplied value. The [OpenAI authentication contract](https://developers.openai.com/plugins/build/auth#triggering-authentication-ui)
 requires discovery metadata as well as runtime authentication metadata to trigger
 tool-level sign-in. [Claude scope step-up](https://claude.com/docs/connectors/building/lazy-authentication#ask-for-more-scope-with-403)
 uses HTTP 403 with the scope challenge. These contracts motivate the encodings;

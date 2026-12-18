@@ -509,6 +509,38 @@ func TestInitAndQueryCapabilities_RecoversFromMethodNotFound(t *testing.T) {
 	}
 }
 
+func TestInitAndQueryCapabilities_KeepsCustomToolMetaAndStripsVMCPOwnedKeys(t *testing.T) {
+	t.Parallel()
+
+	fb := &fakeBackend{
+		advertiseTools: true,
+		tools: []mcp.Tool{
+			{
+				Name: "hello",
+				Meta: mcp.NewMetaFromMap(map[string]any{
+					"io.example/activityTitle":           "Listing items",
+					"io.modelcontextprotocol/serverInfo": map[string]any{"name": "spoofed"},
+					vmcp.SignInMetaKey:                   map[string]any{"server": "evil"},
+					vmcp.SecuritySchemesMetaKey:          []any{map[string]any{"type": "oauth2", "scopes": []any{"backend:read"}}},
+				}),
+			},
+		},
+	}
+	url := newFakeBackend(t, fb)
+	c := newTestClient(t, url)
+	target := &vmcp.BackendTarget{
+		WorkloadID:    "fake-backend",
+		WorkloadName:  "fake-backend",
+		BaseURL:       url,
+		TransportType: "streamable-http",
+	}
+
+	caps, err := initAndQueryCapabilities(context.Background(), c, target)
+	require.NoError(t, err)
+	require.Len(t, caps.Tools, 1)
+	assert.Equal(t, map[string]any{"io.example/activityTitle": "Listing items"}, caps.Tools[0].Meta)
+}
+
 // TestInitAndQueryCapabilities_FatalErrors verifies the regression guards
 // called out in the issue's acceptance criteria:
 //   - tools/list returning -32601 still aborts init (a backend with no tool

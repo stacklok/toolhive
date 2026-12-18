@@ -222,6 +222,51 @@ func TestDefaultAggregator_ResolveConflicts(t *testing.T) {
 	})
 }
 
+func TestDefaultAggregator_PreservesToolMeta(t *testing.T) {
+	t.Parallel()
+
+	toolMeta := map[string]any{"io.example/activityTitle": "Listing items"}
+
+	t.Run("nil-resolver fallback", func(t *testing.T) {
+		t.Parallel()
+		capabilities := map[string]*BackendCapabilities{
+			"backend1": {
+				BackendID: "backend1",
+				Tools: []vmcp.Tool{
+					{Name: "shared", BackendID: "backend1", Meta: toolMeta},
+				},
+			},
+		}
+		agg := NewDefaultAggregator(nil, nil, nil, nil)
+		resolved, err := agg.ResolveConflicts(context.Background(), capabilities)
+		require.NoError(t, err)
+		assert.Equal(t, toolMeta, resolved.Tools["shared"].Meta)
+	})
+
+	t.Run("MergeCapabilities", func(t *testing.T) {
+		t.Parallel()
+		resolved := &ResolvedCapabilities{
+			Tools: map[string]*ResolvedTool{
+				"tool1": {
+					ResolvedName: "tool1",
+					OriginalName: "tool1",
+					BackendID:    "backend1",
+					Meta:         toolMeta,
+				},
+			},
+		}
+		registry := vmcp.NewImmutableRegistry([]vmcp.Backend{{
+			ID: "backend1", Name: "Backend 1", BaseURL: "http://b1", TransportType: "streamable-http",
+			HealthStatus: vmcp.BackendHealthy,
+		}})
+		agg := NewDefaultAggregator(nil, nil, nil, nil)
+		aggregated, err := agg.MergeCapabilities(context.Background(), resolved, registry)
+		require.NoError(t, err)
+		require.Len(t, aggregated.Tools, 1)
+		assert.Equal(t, toolMeta, aggregated.Tools[0].Meta)
+	})
+}
+
 func TestDefaultAggregator_MergeCapabilities(t *testing.T) {
 	t.Parallel()
 

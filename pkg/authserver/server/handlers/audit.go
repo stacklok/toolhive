@@ -15,6 +15,7 @@ import (
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
+	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -133,13 +134,11 @@ func claimedClientActor(clientID string) coreaudit.Actor {
 }
 
 // recordOpenEndpoint writes event, an action of an endpoint that is
-// unauthenticated by design, through the handler's auditor, if it has one. An
-// anonymous success is marked as such (authaudit.Event.OpenEndpoint), the
-// mark that lets the anonymous actor record outcome success; every other
-// event is written as record writes it.
+// unauthenticated by design, through the handler's auditor, if it has one,
+// marked as such (authaudit.Event.OpenEndpoint). The auditor writes the mark
+// only on an anonymous success, the event it lets the anonymous actor record.
 func (h *Handler) recordOpenEndpoint(req *http.Request, event authaudit.Event) {
-	event.OpenEndpoint = event.Outcome == coreaudit.OutcomeSuccess &&
-		event.Actor.Kind() == coreaudit.PrincipalKindAnonymous
+	event.OpenEndpoint = true
 	h.record(req, event)
 }
 
@@ -263,10 +262,14 @@ func pendingAuthorizationTarget(pending *storage.PendingAuthorization) coreaudit
 }
 
 // deviceClientActor returns the actor of a device authorization request by
-// client, which the request authenticated: the client's service account for
-// a confidential client, and for a public client, whose authentication proves
-// nothing, the anonymous actor naming its client id.
-func deviceClientActor(client oauth2.Client) coreaudit.Actor {
+// client, which the request authenticated: for a SPIFFE client, the service
+// account of its workload (see serviceAccountActor); the client's service
+// account for any other confidential client; and for a public client, whose
+// authentication proves nothing, the anonymous actor naming its client id.
+func (h *Handler) deviceClientActor(client oauth2.Client) coreaudit.Actor {
+	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
+		return serviceAccountActor(spiffeClient.SPIFFEID().String(), h.config.GetAccessTokenIssuer(), spiffeClient.GetID())
+	}
 	if client.IsPublic() {
 		return claimedClientActor(client.GetID())
 	}

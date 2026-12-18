@@ -126,7 +126,7 @@ func (h *Handler) DeviceAuthorizationHandler(w http.ResponseWriter, req *http.Re
 		h.refuseDeviceAuthorization(w, req, claimed, rfcErr.CodeField, rfcErr.ErrorField, rfcErr.GetDescription())
 		return
 	}
-	actor := deviceClientActor(client)
+	actor := h.deviceClientActor(client)
 	if !client.GetGrantTypes().Has(oauthproto.GrantTypeDeviceCode) {
 		h.refuseDeviceAuthorization(w, req, actor, http.StatusBadRequest, "unauthorized_client",
 			"The OAuth 2.0 Client is not allowed to use authorization grant 'urn:ietf:params:oauth:grant-type:device_code'.")

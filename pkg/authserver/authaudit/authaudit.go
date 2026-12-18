@@ -131,6 +131,8 @@ type Event struct {
 	// design, such as /oauth/register or /oauth/authorize. It is what lets an
 	// anonymous actor record outcome success (toolhive-core's
 	// audit.WithOpenEndpoint). Set it only on the events of such an endpoint.
+	// Only an anonymous success carries the mark; a refusal or an event of a
+	// known actor is written without it.
 	OpenEndpoint bool
 	// SuppressedRepeats is the number of events identical to this one (same
 	// type, actor, target and reason) that the server did not write since

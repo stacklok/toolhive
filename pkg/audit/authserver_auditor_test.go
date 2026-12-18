@@ -344,6 +344,28 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 			wantOpen:     true,
 		},
 		{
+			// The mark only lets an anonymous actor record a success; a
+			// known actor's event on an open endpoint is written without it.
+			name: "service account success on an open endpoint",
+			log: func(a *AuthServerAuditor, r *http.Request) {
+				a.Record(r.Context(), r, authaudit.Event{
+					Type: EventTypeAuthServerDeviceAuthorizationRequest, Outcome: OutcomeSuccess,
+					Actor:        coreaudit.NewServiceAccountActor("confidential-client"),
+					Target:       coreaudit.Target{Type: "device_request", ID: "digest-1"},
+					OpenEndpoint: true,
+				})
+			},
+			wantOutcome: OutcomeSuccess,
+			wantSubjects: map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindServiceAccount),
+				SubjectKeyUserID:                  "confidential-client",
+			},
+			wantTarget: map[string]any{"type": "device_request", "id": "digest-1"},
+			wantSource: map[string]any{"type": SourceTypeNetwork, "value": "192.0.2.10"},
+		},
+		{
+			// A refusal on an open endpoint is an ordinary anonymous refusal:
+			// the mark is not written even when the caller set it.
 			name: "anonymous refusal on an open endpoint",
 			log: func(a *AuthServerAuditor, r *http.Request) {
 				a.Record(r.Context(), r, authaudit.Event{
@@ -359,7 +381,6 @@ func TestAuthServerAuditor_Events(t *testing.T) {
 			wantSubjects: map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)},
 			wantTarget:   map[string]any{"type": "client", "id": ""},
 			wantSource:   map[string]any{"type": SourceTypeLocal},
-			wantOpen:     true,
 		},
 	}
 	for _, tt := range tests {

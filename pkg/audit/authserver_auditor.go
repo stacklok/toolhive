@@ -142,9 +142,9 @@ func (a *AuthServerAuditor) Close() error {
 // Record builds and writes event. r is the request that caused it, whose
 // connection is the event's source, or nil, in which case the event has the
 // builder's local source; ctx carries the request id. An event with outcome
-// denied is built as a refusal, and an event with OpenEndpoint set is built
-// with toolhive-core's audit.WithOpenEndpoint, so an anonymous actor may have
-// outcome success. Refusals and anonymous events go through the limiter (see
+// denied is built as a refusal, and an anonymous success with OpenEndpoint
+// set is built with toolhive-core's audit.WithOpenEndpoint, so the anonymous
+// actor may have outcome success; any other event ignores OpenEndpoint. Refusals and anonymous events go through the limiter (see
 // the type comment for the open-endpoint exception); the rest go to the
 // logger. An event that cannot be built is logged at WARN and not written:
 // every input that could make the build fail comes from the server, not from
@@ -169,7 +169,11 @@ func (a *AuthServerAuditor) Record(ctx context.Context, r *http.Request, event a
 			rebindDelegationChain(event.Delegation, a.config.MaxDelegationDepthOrDefault()),
 		))
 	}
-	if event.OpenEndpoint {
+	// The mark is what lets an anonymous actor record outcome success, so it
+	// is set on that event only: a refusal, or an event of a known actor, is
+	// written without it even when the caller set OpenEndpoint.
+	if event.OpenEndpoint && event.Outcome == OutcomeSuccess &&
+		event.Actor.Kind() == coreaudit.PrincipalKindAnonymous {
 		opts = append(opts, coreaudit.WithOpenEndpoint())
 	}
 	if event.SuppressedRepeats > 0 {

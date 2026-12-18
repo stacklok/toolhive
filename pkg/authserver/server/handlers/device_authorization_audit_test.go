@@ -297,3 +297,41 @@ func TestDeviceAuthorization_Audit_NoSecrets(t *testing.T) {
 	audittest.NewChecker(audittest.WithSecrets(deviceCode, userCode, auditDeviceSecret)).
 		AssertConforms(t, []byte(written))
 }
+
+// TestDeviceClientActor pins the actor of a device authorization request by
+// each kind of authenticated client. A SPIFFE client is its workload's
+// service account, so workloads that share a wildcard association's client
+// id stay apart, in the log and in the refusal limiter's per-actor keys.
+func TestDeviceClientActor(t *testing.T) {
+	t.Parallel()
+
+	h := &Handler{config: &server.AuthorizationServerConfig{Config: &oauth2.Config{Issuer: actorTestIssuer}}}
+	tests := []struct {
+		name   string
+		client oauth2.Client
+		want   coreaudit.Actor
+	}{
+		{
+			name:   "SPIFFE workload",
+			client: actorTestSPIFFEClient(t),
+			want: coreaudit.NewServiceAccountActor(actorTestSPIFFEID,
+				coreaudit.WithActorIssuer(actorTestIssuer), coreaudit.WithActorClientID(actorTestAssociationID)),
+		},
+		{
+			name:   "confidential client",
+			client: &oauth2.DefaultClient{ID: auditDeviceConfidentialClient, Public: false},
+			want:   coreaudit.NewServiceAccountActor(auditDeviceConfidentialClient),
+		},
+		{
+			name:   "public client",
+			client: &oauth2.DefaultClient{ID: auditDevicePublicClient, Public: true},
+			want:   coreaudit.NewAnonymousActor(coreaudit.WithActorClientID(auditDevicePublicClient)),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, h.deviceClientActor(tt.client))
+		})
+	}
+}

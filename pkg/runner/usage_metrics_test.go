@@ -4,9 +4,12 @@
 package runner
 
 import (
+	"context"
 	"testing"
 
+	"github.com/adrg/xdg"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive/pkg/auth"
@@ -172,4 +175,44 @@ func TestRunConfig_UsageMetricsProfile(t *testing.T) {
 			assert.Equal(t, want, cfg.UsageMetricsProfile())
 		})
 	}
+}
+
+//nolint:paralleltest // SaveState uses process-wide XDG state directories.
+func TestRunConfig_SaveStatePersistsContainerRuntime(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	xdg.Reload()
+	t.Cleanup(xdg.Reload)
+
+	ctrl := gomock.NewController(t)
+	appleDeployer := typedDeployer{MockDeployer: runtimemocks.NewMockDeployer(ctrl), runtimeType: rt.TypeApple}
+
+	cfg := &RunConfig{
+		SchemaVersion: CurrentSchemaVersion,
+		Name:          "apple-saved",
+		BaseName:      "apple-saved",
+		Transport:     types.TransportTypeStdio,
+		Deployer:      appleDeployer,
+	}
+	require.NoError(t, cfg.SaveState(context.Background()))
+	assert.Equal(t, "apple", cfg.ContainerRuntime)
+
+	loaded, err := LoadState(context.Background(), "apple-saved")
+	require.NoError(t, err)
+	assert.Equal(t, "apple", loaded.ContainerRuntime)
+
+	// Remote workloads must never be pinned to a container runtime.
+	remoteCfg := &RunConfig{
+		SchemaVersion: CurrentSchemaVersion,
+		Name:          "remote-saved",
+		BaseName:      "remote-saved",
+		RemoteURL:     "https://mcp.example.com/mcp",
+		Transport:     types.TransportTypeStreamableHTTP,
+		Deployer:      appleDeployer,
+	}
+	require.NoError(t, remoteCfg.SaveState(context.Background()))
+	assert.Empty(t, remoteCfg.ContainerRuntime)
+
+	loadedRemote, err := LoadState(context.Background(), "remote-saved")
+	require.NoError(t, err)
+	assert.Empty(t, loadedRemote.ContainerRuntime)
 }

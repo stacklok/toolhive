@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/adrg/xdg"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -2848,4 +2850,37 @@ func TestReadJSON_DegradesNetworkIsolation(t *testing.T) {
 				"IsolateNetwork should reflect reconciled value for mode %q", tt.mode)
 		})
 	}
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG directories
+func TestReadJSONForImport_DoesNotPersistLegacyCredentials(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+	xdg.Reload()
+	t.Cleanup(xdg.Reload)
+
+	configJSON := `{
+		"schema_version": "v0.1.0",
+		"name": "legacy-import",
+		"base_name": "legacy-import",
+		"remote_url": "https://mcp.example.com",
+		"transport": "streamable-http",
+		"remote_auth_config": {
+			"client_secret": "plaintext-oauth-secret",
+			"bearer_token": "plaintext-bearer-token"
+		}
+	}`
+
+	cfg, err := ReadJSONForImport(strings.NewReader(configJSON))
+	require.NoError(t, err)
+	require.NotNil(t, cfg.RemoteAuthConfig)
+	assert.Equal(t, "plaintext-oauth-secret", cfg.RemoteAuthConfig.ClientSecret)
+	assert.Equal(t, "plaintext-bearer-token", cfg.RemoteAuthConfig.BearerToken)
+
+	// Side-effect-free deserialization must not write anything to disk.
+	_, loadErr := LoadState(context.Background(), "legacy-import")
+	assert.Error(t, loadErr, "ReadJSONForImport must not persist state before import validation")
 }

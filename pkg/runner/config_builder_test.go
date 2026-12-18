@@ -2134,3 +2134,12 @@ func TestRunConfigBuilder_NetworkIsolationReconciliation(t *testing.T) {
 		})
 	}
 }
+
+func TestWithLabels_RejectsReservedAuxiliaryLabel(t *testing.T) {
+	t.Parallel()
+
+	b := &runConfigBuilder{config: &RunConfig{}}
+	err := WithLabels([]string{"toolhive-auxiliary=true"})(b)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "toolhive-auxiliary")
+}

@@ -43,6 +43,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/runtime"
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
+	"github.com/stacklok/toolhive/pkg/state/importtx"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/transport"
 	headerfwd "github.com/stacklok/toolhive/pkg/transport/middleware"
@@ -54,6 +55,11 @@ import (
 
 // ErrContainerExitedRestartNeeded is returned when a container exits and needs to be restarted
 var ErrContainerExitedRestartNeeded = errors.New("container exited, restart needed")
+
+// ErrWorkloadSetupFailed is returned when deploying the workload container fails
+// before the transport starts. Callers can distinguish setup failures (which
+// rely on the runtime's own deployment rollback) from post-start exits.
+var ErrWorkloadSetupFailed = errors.New("failed to set up workload")
 
 // probeProtocolVersion is the MCP protocol revision the readiness probe advertises
 // in the JSON-RPC params.protocolVersion of its initialize handshake.
@@ -559,13 +565,16 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.Config.MCPServerGeneration,
 		)
 		if err != nil {
-			return fmt.Errorf("failed to set up workload: %w", err)
+			return fmt.Errorf("%w: %w", ErrWorkloadSetupFailed, err)
 		}
 		setupResult = result
 		transportConfig.IngressToken = setupResult.IngressToken
 
 		// Configure the transport with the setup results using options
-		transportOpts = append(transportOpts, transport.WithContainerName(setupResult.ContainerName))
+		transportOpts = append(transportOpts,
+			transport.WithContainerName(setupResult.ContainerName),
+			transport.WithContainerBaseName(r.Config.BaseName),
+		)
 		if setupResult.TargetURI != "" {
 			transportOpts = append(transportOpts, transport.WithTargetURI(setupResult.TargetURI))
 		}
@@ -696,7 +705,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	serverURL := transport.GenerateMCPServerURL(
 		transportType,
 		string(r.Config.ProxyMode),
-		"localhost",
+		effectiveProxyAccessHost(r.Config),
 		r.Config.Port,
 		r.Config.ContainerName,
 		r.Config.RemoteURL)
@@ -816,6 +825,10 @@ func (r *Runner) Run(ctx context.Context) error {
 		// If we can't set the status to `running` - treat it as a fatal error.
 		return fmt.Errorf("failed to set workload status: %w", err)
 	}
+	// Mark any pending --from-config import transaction owned by this process
+	// as committed so later shutdowns or operational errors cannot roll back a
+	// workload that already started successfully.
+	importtx.Commit(r.Config.BaseName)
 
 	// Wait for either a signal or the done channel to be closed
 	select {
@@ -834,10 +847,22 @@ func (r *Runner) Run(ctx context.Context) error {
 			slog.Warn("failed to reset workload PID", "workload", r.Config.BaseName, "error", err)
 		}
 
+		// Preserve an explicit removal signal from the container monitor so an
+		// externally deleted container is not recreated even if another workload
+		// shares an overlapping name.
+		containerRemoved := false
+		if removalReporter, ok := transportHandler.(interface{ WasContainerRemoved() bool }); ok {
+			containerRemoved = removalReporter.WasContainerRemoved()
+		}
+
 		// Check if workload still exists (using status manager and runtime)
 		// If it doesn't exist, it was removed - clean up client config
 		// If it exists, it exited unexpectedly - signal restart needed
-		exists, checkErr := r.doesWorkloadExist(ctx, r.Config.BaseName)
+		exists := false
+		var checkErr error
+		if !containerRemoved {
+			exists, checkErr = r.doesWorkloadExist(ctx, r.Config.BaseName)
+		}
 		if checkErr != nil {
 			slog.Warn("failed to check if workload exists", "error", checkErr)
 			// Assume restart needed if we can't check
@@ -890,26 +915,57 @@ func (r *Runner) doesWorkloadExist(ctx context.Context, workloadName string) (bo
 		return workload.Status != rt.WorkloadStatusError, nil
 	}
 
-	// For container workloads, verify the container actually exists in the runtime
-	// Create a runtime instance to check if container exists
-	backend, err := ct.NewFactory().Create(ctx)
+	// For container workloads, verify the container actually exists in the runtime.
+	backend, err := r.resolveWorkloadRuntime(ctx)
 	if err != nil {
 		slog.Warn("Failed to create runtime to check container existence", "error", err)
 		// Fall back to status manager only
 		return workload.Status != rt.WorkloadStatusError, nil
 	}
 
-	// Check if container exists in the runtime (not just running)
-	// GetWorkloadInfo will return an error if the container doesn't exist
-	_, err = backend.GetWorkloadInfo(ctx, workloadName)
-	if err != nil {
-		// Container doesn't exist
-		slog.Debug("Container not found in runtime", "workload", workloadName, "error", err)
-		return false, nil
+	if err := r.inspectWorkloadContainer(ctx, backend, workloadName); err != nil {
+		if errors.Is(err, rt.ErrWorkloadNotFound) || rt.IsContainerNotFound(err) {
+			// Container doesn't exist
+			slog.Debug("Container not found in runtime", "workload", workloadName, "error", err)
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to inspect workload: %w", err)
 	}
 
 	// Container exists (may be running or stopped)
 	return true, nil
+}
+
+// resolveWorkloadRuntime returns the runtime owning this workload, reusing
+// r.Config.Deployer when it already implements rt.Runtime.
+func (r *Runner) resolveWorkloadRuntime(ctx context.Context) (rt.Runtime, error) {
+	if backend, ok := r.Config.Deployer.(rt.Runtime); ok {
+		return backend, nil
+	}
+	factory := ct.NewFactory()
+	if r.Config.ContainerRuntime != "" {
+		return factory.CreateWithRuntimeName(ctx, r.Config.ContainerRuntime)
+	}
+	return factory.Create(ctx)
+}
+
+// inspectWorkloadContainer checks whether this workload's exact container still
+// exists in backend. When backend supports ExactContainerRuntime and ContainerName
+// is known, it inspects by exact container ID + expected basename so an externally
+// removed container cannot accidentally match another workload with an overlapping name.
+func (r *Runner) inspectWorkloadContainer(ctx context.Context, backend rt.Runtime, workloadName string) error {
+	if exactRT, hasExact := backend.(rt.ExactContainerRuntime); hasExact && r.Config.ContainerName != "" {
+		_, err := exactRT.GetContainerInfoByID(ctx, r.Config.ContainerName, workloadName)
+		return err
+	}
+	info, err := backend.GetWorkloadInfo(ctx, workloadName)
+	if err != nil {
+		return err
+	}
+	if r.Config.ContainerName != "" && info.Name != "" && info.Name != r.Config.ContainerName {
+		return rt.ErrWorkloadNotFound
+	}
+	return nil
 }
 
 // handleRemoteAuthentication handles authentication for remote MCP servers

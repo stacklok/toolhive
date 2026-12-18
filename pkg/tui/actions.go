@@ -91,6 +91,13 @@ func runFromRegistry(
 				err: fmt.Errorf("server creation blocked by policy: %w", err)}
 		}
 
+		// Record the active runtime family for container workloads before saving.
+		if runCfg.RemoteURL == "" && runCfg.ContainerRuntime == "" {
+			if provider, ok := manager.(interface{ RuntimeFamily() string }); ok {
+				runCfg.ContainerRuntime = provider.RuntimeFamily()
+			}
+		}
+
 		// Persist the config before starting (both foreground and detached need this).
 		if err := runCfg.SaveState(ctx); err != nil {
 			return runFormResultMsg{name: workloadName, server: serverName,

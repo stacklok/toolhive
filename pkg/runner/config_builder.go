@@ -516,6 +516,9 @@ func WithLabels(labelStrings []string) RunConfigBuilderOption {
 				slog.Warn("Skipping invalid label", "label", labelString, "error", err)
 				continue
 			}
+			if key == labels.LabelAuxiliary {
+				return fmt.Errorf("label %q is reserved for trusted auxiliary deployments", key)
+			}
 			b.config.ContainerLabels[key] = value
 		}
 

@@ -5,11 +5,15 @@ package app
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
 
 	"github.com/stacklok/toolhive/pkg/groups"
+	"github.com/stacklok/toolhive/pkg/runner"
+	"github.com/stacklok/toolhive/pkg/state/importtx"
 	"github.com/stacklok/toolhive/pkg/workloads"
 )
 
@@ -76,17 +80,46 @@ func restartCmdFunc(cmd *cobra.Command, args []string) error {
 	}
 
 	// Restart single workload
-	workloadName := args[0]
-	complete, err := workloadManager.RestartWorkloads(ctx, []string{workloadName}, restartForeground)
+	return restartSingleWorkload(ctx, workloadManager, args[0], restartForeground)
+}
+
+func restartSingleWorkload(
+	ctx context.Context,
+	workloadManager workloads.Manager,
+	workloadName string,
+	foreground bool,
+) error {
+	importAttemptID := os.Getenv(importtx.AttemptEnv)
+	if importAttemptID != "" {
+		if err := importtx.Claim(ctx, workloadName, importAttemptID); err != nil {
+			_ = os.Unsetenv(importtx.AttemptEnv)
+			_ = os.Unsetenv(importtx.WorkloadEnv)
+			if !stderrors.Is(err, importtx.ErrAttemptNotActive) {
+				_ = importtx.Rollback(workloadName, importAttemptID)
+			}
+			return err
+		}
+		_ = os.Unsetenv(importtx.AttemptEnv)
+		_ = os.Unsetenv(importtx.WorkloadEnv)
+	}
+
+	complete, err := workloadManager.RestartWorkloads(ctx, []string{workloadName}, foreground)
 	if err != nil {
+		_ = importtx.Rollback(workloadName, importAttemptID)
 		return err
 	}
 
 	// Wait for the restart to complete
 	if err := complete(); err != nil {
+		if !stderrors.Is(err, runner.ErrContainerExitedRestartNeeded) {
+			_ = importtx.Rollback(workloadName, importAttemptID)
+		} else {
+			importtx.Clear(workloadName, importAttemptID)
+		}
 		return fmt.Errorf("failed to restart workload %s: %w", workloadName, err)
 	}
 
+	importtx.Clear(workloadName, importAttemptID)
 	return nil
 }
 
@@ -106,6 +139,14 @@ func restartAllContainers(ctx context.Context, workloadManager workloads.Manager
 	workloadNames := make([]string, len(allWorkloads))
 	for i, workload := range allWorkloads {
 		workloadNames[i] = workload.Name
+	}
+
+	workloadNames, skipped := filterWorkloadsForBulkOp(ctx, workloadManager, workloadNames, "restart")
+	if len(workloadNames) == 0 {
+		if skipped > 0 {
+			fmt.Println("No workloads managed by the active runtime to restart")
+		}
+		return nil
 	}
 
 	return restartMultipleWorkloads(ctx, workloadManager, workloadNames, foreground)
@@ -135,6 +176,14 @@ func restartWorkloadsByGroup(ctx context.Context, workloadManager workloads.Mana
 
 	if len(workloadNames) == 0 {
 		fmt.Printf("No workloads found in group '%s' to restart\n", groupName)
+		return nil
+	}
+
+	workloadNames, skipped := filterWorkloadsForBulkOp(ctx, workloadManager, workloadNames, "restart")
+	if len(workloadNames) == 0 {
+		if skipped > 0 {
+			fmt.Printf("No workloads managed by the active runtime found in group '%s' to restart\n", groupName)
+		}
 		return nil
 	}
 

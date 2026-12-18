@@ -15,6 +15,7 @@ import (
 type WorkloadMonitor struct {
 	runtime          Runtime
 	containerName    string
+	expectedBaseName string
 	stopCh           chan struct{}
 	errorCh          chan error
 	wg               sync.WaitGroup
@@ -25,12 +26,41 @@ type WorkloadMonitor struct {
 
 // NewMonitor creates a new workload monitor
 func NewMonitor(rt Runtime, containerName string) Monitor {
+	return NewMonitorWithBaseName(rt, containerName, "")
+}
+
+// NewMonitorWithBaseName creates a workload monitor that targets containerName
+// directly and verifies expectedBaseName when the runtime implements
+// ExactContainerRuntime.
+func NewMonitorWithBaseName(rt Runtime, containerName, expectedBaseName string) Monitor {
 	return &WorkloadMonitor{
-		runtime:       rt,
-		containerName: containerName,
-		stopCh:        make(chan struct{}),
-		errorCh:       make(chan error, 1), // Buffered to prevent blocking
+		runtime:          rt,
+		containerName:    containerName,
+		expectedBaseName: expectedBaseName,
+		stopCh:           make(chan struct{}),
+		errorCh:          make(chan error, 1), // Buffered to prevent blocking
 	}
+}
+
+func (m *WorkloadMonitor) isContainerRunning(ctx context.Context) (bool, error) {
+	if exactRT, ok := m.runtime.(ExactContainerRuntime); ok {
+		return exactRT.IsContainerRunningByID(ctx, m.containerName, m.expectedBaseName)
+	}
+	return m.runtime.IsWorkloadRunning(ctx, m.containerName)
+}
+
+func (m *WorkloadMonitor) getContainerInfo(ctx context.Context) (ContainerInfo, error) {
+	if exactRT, ok := m.runtime.(ExactContainerRuntime); ok {
+		return exactRT.GetContainerInfoByID(ctx, m.containerName, m.expectedBaseName)
+	}
+	return m.runtime.GetWorkloadInfo(ctx, m.containerName)
+}
+
+func (m *WorkloadMonitor) getContainerLogs(ctx context.Context, lines int) (string, error) {
+	if exactRT, ok := m.runtime.(ExactContainerRuntime); ok {
+		return exactRT.GetContainerLogsByID(ctx, m.containerName, m.expectedBaseName, false, lines)
+	}
+	return m.runtime.GetWorkloadLogs(ctx, m.containerName, false, lines)
 }
 
 // StartMonitoring starts monitoring the workload
@@ -43,7 +73,7 @@ func (m *WorkloadMonitor) StartMonitoring(ctx context.Context) (<-chan error, er
 	}
 
 	// Check if the workload exists and is running
-	running, err := m.runtime.IsWorkloadRunning(ctx, m.containerName)
+	running, err := m.isContainerRunning(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +82,7 @@ func (m *WorkloadMonitor) StartMonitoring(ctx context.Context) (<-chan error, er
 	}
 
 	// Get initial container info to track start time
-	info, err := m.runtime.GetWorkloadInfo(ctx, m.containerName)
+	info, err := m.getContainerInfo(ctx)
 	if err != nil {
 		return nil, NewContainerError(err, m.containerName, fmt.Sprintf("failed to get container info: %v", err))
 	}
@@ -104,7 +134,7 @@ func (m *WorkloadMonitor) monitor(ctx context.Context) {
 			// Create a short timeout context for this check, derived from parent
 			// to respect parent cancellation while having its own timeout
 			checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			running, err := m.runtime.IsWorkloadRunning(checkCtx, m.containerName)
+			running, err := m.isContainerRunning(checkCtx)
 			cancel() // Always cancel the context to avoid leaks
 			if err != nil {
 				// If the container is not found, it has been removed
@@ -127,8 +157,8 @@ func (m *WorkloadMonitor) monitor(ctx context.Context) {
 				// Create a short timeout context for these operations, derived from parent
 				infoCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				// Get last 50 lines of logs for error reporting
-				logs, _ := m.runtime.GetWorkloadLogs(infoCtx, m.containerName, false, 50)
-				info, _ := m.runtime.GetWorkloadInfo(infoCtx, m.containerName)
+				logs, _ := m.getContainerLogs(infoCtx, 50)
+				info, _ := m.getContainerInfo(infoCtx)
 				cancel() // Always cancel the context to avoid leaks
 
 				exitErr := NewContainerError(
@@ -144,7 +174,7 @@ func (m *WorkloadMonitor) monitor(ctx context.Context) {
 			// Container is running - check if it was restarted (different start time)
 			// Derive timeout from parent context to respect cancellation
 			infoCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			info, err := m.runtime.GetWorkloadInfo(infoCtx, m.containerName)
+			info, err := m.getContainerInfo(infoCtx)
 			cancel()
 			if err == nil && !info.StartedAt.IsZero() && !info.StartedAt.Equal(m.initialStartTime) {
 				// Container was restarted (has a different start time)

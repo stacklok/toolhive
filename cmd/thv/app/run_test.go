@@ -4,7 +4,27 @@
 package app
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/adrg/xdg"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+
+	"github.com/stacklok/toolhive/pkg/container/runtime"
+	runtimeMocks "github.com/stacklok/toolhive/pkg/container/runtime/mocks"
+	"github.com/stacklok/toolhive/pkg/core"
+	"github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/runner"
+	"github.com/stacklok/toolhive/pkg/state/importtx"
+	"github.com/stacklok/toolhive/pkg/transport/types"
+	"github.com/stacklok/toolhive/pkg/workloads"
+	workloadMocks "github.com/stacklok/toolhive/pkg/workloads/mocks"
 )
 
 func TestDeriveRemoteName(t *testing.T) {
@@ -63,4 +83,596 @@ func TestDeriveRemoteName(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrepareImportedRunConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("populates standard labels with actual basename, container name, port, and transport", func(t *testing.T) {
+		t.Parallel()
+		cfg := &runner.RunConfig{
+			Name:          "foo",
+			BaseName:      "foo",
+			ContainerName: "foo-actual",
+			Image:         "ghcr.io/example/mcp:latest",
+			Transport:     types.TransportTypeStreamableHTTP,
+			Port:          8080,
+		}
+		rt := stubTypedRuntime{rtType: runtime.TypeApple}
+		require.NoError(t, prepareImportedRunConfig(cfg, rt))
+
+		assert.Equal(t, "true", cfg.ContainerLabels[labels.LabelToolHive])
+		assert.Equal(t, "foo-actual", cfg.ContainerLabels[labels.LabelName])
+		assert.Equal(t, "foo", cfg.ContainerLabels[labels.LabelBaseName])
+		assert.Equal(t, "streamable-http", cfg.ContainerLabels[labels.LabelTransport])
+		assert.Equal(t, "8080", cfg.ContainerLabels[labels.LabelPort])
+		assert.Equal(t, "apple", cfg.ContainerRuntime)
+	})
+
+	t.Run("does not pin remote workload to a container runtime", func(t *testing.T) {
+		t.Parallel()
+		cfg := &runner.RunConfig{
+			Name:             "remote-mcp",
+			BaseName:         "remote-mcp",
+			RemoteURL:        "https://mcp.example.com/mcp",
+			ContainerRuntime: "docker",
+			Transport:        types.TransportTypeStreamableHTTP,
+		}
+		rt := stubTypedRuntime{rtType: runtime.TypeApple}
+		require.NoError(t, prepareImportedRunConfig(cfg, rt))
+		assert.Empty(t, cfg.ContainerRuntime)
+	})
+
+	t.Run("rejects reserved internal toolhive labels in imported config", func(t *testing.T) {
+		t.Parallel()
+		for _, reserved := range []string{
+			labels.LabelAuxiliary,
+			"toolhive-owner",
+			"toolhive-deploy-id",
+			"toolhive-proxy-role",
+		} {
+			cfg := &runner.RunConfig{
+				Name:            "foo",
+				BaseName:        "foo",
+				Image:           "ghcr.io/example/mcp:latest",
+				ContainerLabels: map[string]string{reserved: "true"},
+			}
+			err := prepareImportedRunConfig(cfg, stubTypedRuntime{rtType: runtime.TypeApple})
+			require.Error(t, err, "reserved label %q must be rejected", reserved)
+			assert.Contains(t, err.Error(), reserved)
+		}
+	})
+
+	t.Run("rejects overwriting legacy empty container_runtime config under Apple runtime", func(t *testing.T) {
+		t.Parallel()
+		err := checkImportedSavedOwnership(
+			"legacy-docker",
+			savedImportOwnership{ContainerName: "legacy-docker"},
+			&runner.RunConfig{Name: "legacy-docker", BaseName: "legacy-docker", ContainerName: "legacy-docker"},
+			stubTypedRuntime{rtType: runtime.TypeApple},
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "TOOLHIVE_RUNTIME=docker")
+
+		require.NoError(t, checkImportedSavedOwnership(
+			"legacy-docker",
+			savedImportOwnership{ContainerName: "legacy-docker"},
+			&runner.RunConfig{Name: "legacy-docker", BaseName: "legacy-docker", ContainerName: "legacy-docker"},
+			stubTypedRuntime{rtType: runtime.TypeDocker},
+		))
+	})
+}
+
+type stubAtomicRollbackDeployer struct {
+	runtime.Deployer
+}
+
+func (stubAtomicRollbackDeployer) HasAtomicDeployRollback() bool {
+	return true
+}
+
+func TestShouldSkipForegroundCleanup(t *testing.T) {
+	t.Parallel()
+
+	setupErr := fmt.Errorf("%w: container already exists", runner.ErrWorkloadSetupFailed)
+	otherErr := errors.New("transport exited")
+
+	assert.True(t, shouldSkipForegroundCleanup(setupErr, stubAtomicRollbackDeployer{}),
+		"atomic-rollback runtimes (Apple) must skip generic DeleteWorkloads cleanup on setup failure")
+	assert.False(t, shouldSkipForegroundCleanup(setupErr, stubTypedRuntime{rtType: runtime.TypeDocker}),
+		"Docker/Podman must keep foreground cleanup so post-creation setup failures do not leak containers")
+	assert.False(t, shouldSkipForegroundCleanup(otherErr, stubAtomicRollbackDeployer{}),
+		"post-setup exits must still run foreground cleanup")
+	assert.False(t, shouldSkipForegroundCleanup(nil, stubAtomicRollbackDeployer{}))
+}
+
+func TestValidateImportedConfigContainerConflict(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("rejects container owned by a different workload", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		mockRT := runtimeMocks.NewMockRuntime(ctrl)
+		mockRT.EXPECT().GetWorkloadInfo(gomock.Any(), "foo").Return(runtime.ContainerInfo{
+			Name: "foo",
+			Labels: map[string]string{
+				labels.LabelToolHive: "true",
+				labels.LabelBaseName: "bar",
+			},
+		}, nil)
+
+		cfg := &runner.RunConfig{
+			Name:          "foo",
+			BaseName:      "foo",
+			ContainerName: "foo",
+		}
+		err := validateImportedConfigContainerConflict(ctx, cfg, mockRT)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `belongs to workload "bar"`)
+	})
+
+	t.Run("rejects auxiliary container collision", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		mockRT := runtimeMocks.NewMockRuntime(ctrl)
+		mockRT.EXPECT().GetWorkloadInfo(gomock.Any(), "inspector").Return(runtime.ContainerInfo{
+			Name: "inspector",
+			Labels: map[string]string{
+				labels.LabelToolHive:  "true",
+				labels.LabelAuxiliary: "true",
+				labels.LabelBaseName:  "inspector",
+			},
+		}, nil)
+
+		cfg := &runner.RunConfig{
+			Name:          "inspector",
+			BaseName:      "inspector",
+			ContainerName: "inspector",
+		}
+		err := validateImportedConfigContainerConflict(ctx, cfg, mockRT)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "auxiliary")
+	})
+
+	t.Run("rejects re-importing over an existing running container", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		mockRT := runtimeMocks.NewMockRuntime(ctrl)
+		mockRT.EXPECT().GetWorkloadInfo(gomock.Any(), "foo").Return(runtime.ContainerInfo{
+			Name:  "foo",
+			State: runtime.WorkloadStatusRunning,
+			Labels: map[string]string{
+				labels.LabelToolHive: "true",
+				labels.LabelBaseName: "foo",
+			},
+		}, nil)
+
+		cfg := &runner.RunConfig{
+			Name:          "foo",
+			BaseName:      "foo",
+			ContainerName: "foo",
+		}
+		err := validateImportedConfigContainerConflict(ctx, cfg, mockRT)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "running container")
+	})
+
+	t.Run("allows re-importing stopped container owned by the same workload", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		mockRT := runtimeMocks.NewMockRuntime(ctrl)
+		mockRT.EXPECT().GetWorkloadInfo(gomock.Any(), "foo").Return(runtime.ContainerInfo{
+			Name: "foo",
+			Labels: map[string]string{
+				labels.LabelToolHive: "true",
+				labels.LabelBaseName: "foo",
+			},
+		}, nil)
+
+		cfg := &runner.RunConfig{
+			Name:          "foo",
+			BaseName:      "foo",
+			ContainerName: "foo",
+		}
+		require.NoError(t, validateImportedConfigContainerConflict(ctx, cfg, mockRT))
+	})
+
+	t.Run("allows absent container", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		mockRT := runtimeMocks.NewMockRuntime(ctrl)
+		mockRT.EXPECT().GetWorkloadInfo(gomock.Any(), "fresh").Return(runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound)
+
+		cfg := &runner.RunConfig{
+			Name:          "fresh",
+			BaseName:      "fresh",
+			ContainerName: "fresh",
+		}
+		require.NoError(t, validateImportedConfigContainerConflict(ctx, cfg, mockRT))
+	})
+
+	t.Run("rejects importing a different container ID for an existing basename in runtime", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		mockRT := runtimeMocks.NewMockRuntime(ctrl)
+		gomock.InOrder(
+			mockRT.EXPECT().GetWorkloadInfo(gomock.Any(), "foo-new").Return(runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound),
+			mockRT.EXPECT().GetWorkloadInfo(gomock.Any(), "bar").Return(runtime.ContainerInfo{
+				Name: "foo",
+				Labels: map[string]string{
+					labels.LabelToolHive: "true",
+					labels.LabelBaseName: "bar",
+				},
+			}, nil),
+		)
+
+		cfg := &runner.RunConfig{
+			Name:          "bar",
+			BaseName:      "bar",
+			ContainerName: "foo-new",
+		}
+		err := validateImportedConfigContainerConflict(ctx, cfg, mockRT)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `already has container "foo"`)
+	})
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG directories
+func TestValidateAndRestoreImportedSavedState(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+	xdg.Reload()
+	t.Cleanup(xdg.Reload)
+
+	ctx := context.Background()
+	existing := &runner.RunConfig{
+		SchemaVersion:    runner.CurrentSchemaVersion,
+		Name:             "bar",
+		BaseName:         "bar",
+		ContainerName:    "foo",
+		ContainerRuntime: "apple",
+		Transport:        types.TransportTypeStdio,
+	}
+	require.NoError(t, existing.SaveState(ctx))
+
+	// Reject overwriting saved bar (container "foo") with a different container ID "foo-new".
+	_, _, err := validateImportedSavedState(ctx, &runner.RunConfig{
+		Name:          "bar",
+		BaseName:      "bar",
+		ContainerName: "foo-new",
+	}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `already owns container "foo"`)
+
+	// Snapshot + restore preserves original saved config after a failed re-import.
+	prevBytes, hadPrev, err := validateImportedSavedState(ctx, &runner.RunConfig{
+		Name:          "bar",
+		BaseName:      "bar",
+		ContainerName: "foo",
+	}, nil)
+	require.NoError(t, err)
+	require.True(t, hadPrev)
+
+	overwritten := &runner.RunConfig{
+		SchemaVersion:    runner.CurrentSchemaVersion,
+		Name:             "bar",
+		BaseName:         "bar",
+		ContainerName:    "foo",
+		ContainerRuntime: "apple",
+		Image:            "ghcr.io/example/broken:latest",
+		Transport:        types.TransportTypeStdio,
+	}
+	require.NoError(t, overwritten.SaveState(ctx))
+	require.NoError(t, importtx.RestoreState(ctx, "bar", prevBytes, hadPrev))
+
+	restored, err := runner.LoadState(ctx, "bar")
+	require.NoError(t, err)
+	assert.Empty(t, restored.Image, "failed re-import must restore previous saved configuration")
+
+	// Failed fresh import removes the newly written saved state.
+	fresh := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "fresh-failed",
+		BaseName:      "fresh-failed",
+		ContainerName: "fresh-failed",
+		Transport:     types.TransportTypeStdio,
+	}
+	require.NoError(t, fresh.SaveState(ctx))
+	require.NoError(t, importtx.RestoreState(ctx, "fresh-failed", nil, false))
+	_, err = runner.LoadState(ctx, "fresh-failed")
+	assert.Error(t, err, "failed fresh import must remove newly written state")
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG directories
+func TestImportTransaction_ConcurrentAndDetachedRollback(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+	xdg.Reload()
+	t.Cleanup(xdg.Reload)
+
+	ctx := context.Background()
+
+	// Concurrent imports starting from no saved state: second import is rejected
+	// while first is in progress, and first rollback leaves zero persisted state.
+	firstCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "race-import",
+		BaseName:      "race-import",
+		ContainerName: "race-import",
+		Image:         "ghcr.io/example/first:v1",
+		Transport:     types.TransportTypeStdio,
+	}
+	txA, err := beginImportTransaction(ctx, firstCfg, nil, nil, false)
+	require.NoError(t, err)
+
+	secondCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "race-import",
+		BaseName:      "race-import",
+		ContainerName: "race-import",
+		Image:         "ghcr.io/example/second:v2",
+		Transport:     types.TransportTypeStdio,
+	}
+	_, err = beginImportTransaction(ctx, secondCfg, nil, nil, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already in progress")
+
+	require.NoError(t, importtx.Rollback("race-import", txA.AttemptID))
+	_, loadErr := runner.LoadState(ctx, "race-import")
+	assert.Error(t, loadErr, "failed concurrent imports must leave no failed config persisted")
+
+	// Detached reimport over an existing saved config: child claims attempt and
+	// rolls back to original config on startup failure.
+	origCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "detached-reimport",
+		BaseName:      "detached-reimport",
+		ContainerName: "detached-reimport",
+		Image:         "ghcr.io/example/good:v1",
+		Transport:     types.TransportTypeStdio,
+	}
+	require.NoError(t, origCfg.SaveState(ctx))
+
+	brokenCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "detached-reimport",
+		BaseName:      "detached-reimport",
+		ContainerName: "detached-reimport",
+		Image:         "ghcr.io/example/broken:v2",
+		Transport:     types.TransportTypeStdio,
+	}
+	txDetached, err := beginImportTransaction(ctx, brokenCfg, nil, nil, true)
+	require.NoError(t, err)
+	require.NoError(t, importtx.Claim(ctx, "detached-reimport", txDetached.AttemptID))
+	require.NoError(t, importtx.Rollback("detached-reimport", txDetached.AttemptID))
+
+	restored, err := runner.LoadState(ctx, "detached-reimport")
+	require.NoError(t, err)
+	assert.Equal(t, "ghcr.io/example/good:v1", restored.Image, "detached startup failure must restore original config")
+
+	// Compare-and-swap guard: if another operation superseded the saved state,
+	// rolling back an older attempt must not overwrite the newer config.
+	txOld, err := beginImportTransaction(ctx, brokenCfg, nil, nil, false)
+	require.NoError(t, err)
+	newerCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "detached-reimport",
+		BaseName:      "detached-reimport",
+		ContainerName: "detached-reimport",
+		Image:         "ghcr.io/example/newer:v3",
+		Transport:     types.TransportTypeStdio,
+	}
+	require.NoError(t, newerCfg.SaveState(ctx))
+	require.NoError(t, importtx.Rollback("detached-reimport", txOld.AttemptID))
+
+	stillNewer, err := runner.LoadState(ctx, "detached-reimport")
+	require.NoError(t, err)
+	assert.Equal(t, "ghcr.io/example/newer:v3", stillNewer.Image, "stale rollback must not overwrite newer saved state")
+}
+
+type mockDetachedManagerWithPID struct {
+	workloads.Manager
+	pid int
+}
+
+func (m mockDetachedManagerWithPID) WorkloadPID(_ context.Context, _ string) (int, error) {
+	return m.pid, nil
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG directories and env
+func TestDetachedImportHandoffAndStaleChildAbort(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+	xdg.Reload()
+	t.Cleanup(xdg.Reload)
+
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	mockMgr := workloadMocks.NewMockManager(ctrl)
+
+	cfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "handoff-app",
+		BaseName:      "handoff-app",
+		ContainerName: "handoff-app",
+		Image:         "ghcr.io/example/app:v1",
+		Transport:     types.TransportTypeStdio,
+	}
+
+	var capturedAttemptID string
+	var capturedWorkloadName string
+	mockMgr.EXPECT().GetWorkload(gomock.Any(), "handoff-app").Return(core.Workload{}, runtime.ErrWorkloadNotFound).AnyTimes()
+	mockMgr.EXPECT().RunWorkloadDetached(gomock.Any(), cfg).DoAndReturn(
+		func(_ context.Context, _ *runner.RunConfig) error {
+			capturedAttemptID = os.Getenv(importtx.AttemptEnv)
+			capturedWorkloadName = os.Getenv(importtx.WorkloadEnv)
+			return nil
+		},
+	)
+
+	mgrWithPID := mockDetachedManagerWithPID{Manager: mockMgr, pid: os.Getpid()}
+	require.NoError(t, launchDetachedImport(ctx, cfg, nil, mgrWithPID))
+	require.NotEmpty(t, capturedAttemptID)
+	assert.Equal(t, "handoff-app", capturedWorkloadName)
+	assert.Empty(t, os.Getenv(importtx.AttemptEnv))
+	assert.Empty(t, os.Getenv(importtx.WorkloadEnv))
+
+	// Overlapping import sees the live child PID recorded before lock release.
+	_, err := beginImportTransaction(ctx, cfg, nil, nil, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already in progress")
+
+	// Commit the transaction, then verify a stale detached child aborts before
+	// invoking RestartWorkloads.
+	importtx.Commit("handoff-app")
+
+	t.Setenv(importtx.AttemptEnv, capturedAttemptID)
+	t.Setenv(importtx.WorkloadEnv, capturedWorkloadName)
+	err = restartSingleWorkload(ctx, mockMgr, "handoff-app", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no longer active")
+	assert.Empty(t, os.Getenv(importtx.AttemptEnv))
+	assert.Empty(t, os.Getenv(importtx.WorkloadEnv))
+
+	// Reimporting over any active remote proxy state (running, auth_retrying,
+	// unauthenticated, unhealthy, starting) must fail before mutating saved state.
+	for _, activeStatus := range []runtime.WorkloadStatus{
+		runtime.WorkloadStatusRunning,
+		runtime.WorkloadStatusAuthRetrying,
+		runtime.WorkloadStatusUnauthenticated,
+		runtime.WorkloadStatusUnhealthy,
+		runtime.WorkloadStatusStarting,
+	} {
+		activeMgr := workloadMocks.NewMockManager(ctrl)
+		activeMgr.EXPECT().GetWorkload(gomock.Any(), "handoff-app").Return(core.Workload{
+			Name:   "handoff-app",
+			Remote: true,
+			Status: activeStatus,
+		}, nil).AnyTimes()
+		replacementCfg := &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "handoff-app",
+			BaseName:      "handoff-app",
+			ContainerName: "handoff-app",
+			Image:         "ghcr.io/example/app:v2",
+			Transport:     types.TransportTypeStdio,
+		}
+		_, err = beginImportTransaction(ctx, replacementCfg, nil, activeMgr, true)
+		require.Error(t, err, "remote status %s must reject reimport", activeStatus)
+		assert.Contains(t, err.Error(), "currently active")
+	}
+
+	// Reimporting over a stopped local workload whose status drifted to unhealthy
+	// (no live supervisor PID and no running container) must be allowed.
+	unhealthyLocalMgr := workloadMocks.NewMockManager(ctrl)
+	unhealthyLocalMgr.EXPECT().GetWorkload(gomock.Any(), "handoff-app").Return(core.Workload{
+		Name:   "handoff-app",
+		Remote: false,
+		Status: runtime.WorkloadStatusUnhealthy,
+	}, nil).AnyTimes()
+	unhealthyLocalWithZeroPID := mockDetachedManagerWithPID{Manager: unhealthyLocalMgr, pid: 0}
+	require.NoError(t, checkImportedWorkloadNotActive(ctx, unhealthyLocalWithZeroPID, "handoff-app"))
+
+	// Local unhealthy workload with a live supervisor PID must still be rejected.
+	if parentPID := os.Getppid(); parentPID > 0 && parentPID != os.Getpid() {
+		unhealthyWithLivePID := mockDetachedManagerWithPID{Manager: unhealthyLocalMgr, pid: parentPID}
+		liveErr := checkImportedWorkloadNotActive(ctx, unhealthyWithLivePID, "handoff-app")
+		require.Error(t, liveErr)
+		assert.Contains(t, liveErr.Error(), "active supervisor process")
+	}
+
+	saved, loadErr := runner.LoadState(ctx, "handoff-app")
+	require.NoError(t, loadErr)
+	assert.Equal(t, "ghcr.io/example/app:v1", saved.Image, "rejected active reimport must preserve saved config")
+
+	// When Claim fails because the pending-journal directory is read-only
+	// (non-ErrAttemptNotActive), restartSingleWorkload must still roll back
+	// the replacement config.
+	brokenCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "handoff-app",
+		BaseName:      "handoff-app",
+		ContainerName: "handoff-app",
+		Image:         "ghcr.io/example/app:v-broken",
+		Transport:     types.TransportTypeStdio,
+	}
+	txRO, err := beginImportTransaction(ctx, brokenCfg, nil, nil, true)
+	require.NoError(t, err)
+
+	pendingDir := filepath.Join(tmpDir, "state", "toolhive", "import-pending")
+	require.NoError(t, os.Chmod(pendingDir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(pendingDir, 0o700) })
+
+	t.Setenv(importtx.AttemptEnv, txRO.AttemptID)
+	t.Setenv(importtx.WorkloadEnv, "handoff-app")
+	err = restartSingleWorkload(ctx, mockMgr, "handoff-app", true)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, importtx.ErrAttemptNotActive)
+
+	require.NoError(t, os.Chmod(pendingDir, 0o700))
+	restoredAfterClaimFail, loadErr := runner.LoadState(ctx, "handoff-app")
+	require.NoError(t, loadErr)
+	assert.Equal(t, "ghcr.io/example/app:v1", restoredAfterClaimFail.Image,
+		"non-superseded Claim failure must still roll back saved configuration")
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG directories
+func TestSaveRunConfigCoordinated_RejectsActiveImport(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+	xdg.Reload()
+	t.Cleanup(xdg.Reload)
+
+	ctx := context.Background()
+	importCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "coord-app",
+		BaseName:      "coord-app",
+		ContainerName: "coord-app",
+		Image:         "ghcr.io/example/import:v1",
+		Transport:     types.TransportTypeStdio,
+	}
+	tx, err := beginImportTransaction(ctx, importCfg, nil, nil, false)
+	require.NoError(t, err)
+
+	ordinaryCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "coord-app",
+		BaseName:      "coord-app",
+		ContainerName: "coord-app",
+		Image:         "ghcr.io/example/ordinary:v2",
+		Transport:     types.TransportTypeStdio,
+	}
+
+	// While the import transaction is active, an ordinary run save must be
+	// rejected instead of overwriting the in-flight import configuration.
+	err = saveRunConfigCoordinated(ctx, ordinaryCfg, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already in progress")
+
+	loaded, loadErr := runner.LoadState(ctx, "coord-app")
+	require.NoError(t, loadErr)
+	assert.Equal(t, "ghcr.io/example/import:v1", loaded.Image)
+
+	// Once the import finishes (rolled back), ordinary save succeeds.
+	require.NoError(t, importtx.Rollback("coord-app", tx.AttemptID))
+	require.NoError(t, saveRunConfigCoordinated(ctx, ordinaryCfg, nil))
+
+	loaded, loadErr = runner.LoadState(ctx, "coord-app")
+	require.NoError(t, loadErr)
+	assert.Equal(t, "ghcr.io/example/ordinary:v2", loaded.Image)
 }

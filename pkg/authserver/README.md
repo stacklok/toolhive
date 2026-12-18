@@ -209,9 +209,9 @@ two options:
 - `audit.WithRefusalLimiter` writes refusals and anonymous events through your
   own toolhive-core `audit.RefusalLimiter`, which you close. Without it the
   auditor builds a limiter on its own logger and closes it on `Close`. Every
-  anonymous auth server event shares the limiter's one budget per minute, so
-  keep one auditor per process, across rebuilds of the server. An open
-  endpoint's anonymous success is not a refusal and does not spend that
+  anonymous auth server refusal and error shares the limiter's one budget per
+  minute, so keep one auditor per process, across rebuilds of the server. An
+  open endpoint's anonymous success is not a refusal and does not spend that
   budget; the endpoint's own rate limit bounds it.
 
 To select these events in a log, match the `auth_server.` prefix of the event

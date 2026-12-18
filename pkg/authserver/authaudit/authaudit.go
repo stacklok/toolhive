@@ -56,7 +56,9 @@ const (
 	EventTypeAuthorizationRequest = "auth_server.authorization.request"
 	// EventTypeConsentDecide is written when the browser approves (success)
 	// or declines (denied) the consent page of a pending authorization, by
-	// the anonymous actor on an open endpoint.
+	// the anonymous actor on an open endpoint, and when /oauth/consent refuses
+	// the form before taking the decision (denied, or error for a server
+	// failure).
 	EventTypeConsentDecide = "auth_server.consent.decide"
 	// EventTypeClientRegister is written when /oauth/register registers a
 	// client (success, by the anonymous actor on an open endpoint), refuses a

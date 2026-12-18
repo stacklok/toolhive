@@ -56,6 +56,11 @@ func newUpstreamAuthSecrets() *upstreamAuthSecrets {
 // default), so a legitimate client cannot depend on a longer one.
 const MaxAuthorizeQueryLength = 8 * 1024
 
+// errAuthorizeRateLimited marks the error of a request the authorize limiter
+// refused, so its audit event is a rate_limited refusal rather than the
+// server error its 503 temporarily_unavailable answer would suggest.
+var errAuthorizeRateLimited = errors.New("authorize rate limit exceeded")
+
 // AuthorizeHandler handles GET /oauth/authorize requests.
 // It validates the client's request, then displays ToolHive consent when required
 // or redirects to an upstream provider for exempt or remembered requests.
@@ -197,7 +202,8 @@ func (h *Handler) admitAuthorization(ctx context.Context, ar oauth2.AuthorizeReq
 	// not drain the bucket for legitimate users. The client and redirect_uri
 	// are validated, so this is the RFC 6749 section 4.1.2.1 error redirect.
 	if h.authorizeLimiter != nil && !h.authorizeLimiter.Allow() {
-		return "", oauth2.ErrTemporarilyUnavailable.WithHint("Too many authorization requests, retry later.")
+		return "", oauth2.ErrTemporarilyUnavailable.WithHint("Too many authorization requests, retry later.").
+			WithWrap(errAuthorizeRateLimited)
 	}
 	return resource, nil
 }

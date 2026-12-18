@@ -164,16 +164,17 @@ func TestAuthorizeHandler_Audit_Refusals(t *testing.T) {
 			wantClientID:  testAuthClientID,
 		},
 		{
-			// The limiter's temporarily_unavailable is a 503, so the refusal
-			// is written as outcome error.
+			// The limiter answers 503 temporarily_unavailable, but the
+			// healthy server refused the caller: a rate_limited refusal, as
+			// on every other open endpoint.
 			name: "authorize rate limit",
 			prepare: func(t *testing.T, h *Handler, _ *testStorageState) string {
 				t.Helper()
 				h.authorizeLimiter = rate.NewLimiter(0, 0)
 				return validAuthorizeParams().Encode()
 			},
-			wantOutcome:  audit.OutcomeError,
-			wantReason:   "temporarily_unavailable",
+			wantOutcome:  audit.OutcomeDenied,
+			wantReason:   "rate_limited",
 			wantClientID: testAuthClientID,
 		},
 	}
@@ -258,6 +259,8 @@ func TestAuthorizeHandler_Audit_Success(t *testing.T) {
 		wantCode  int
 		wantEvent bool
 		wantScope string
+		// wantConsent is how the request settled consent (target.consent).
+		wantConsent string
 	}{
 		{
 			name: "consent page",
@@ -266,9 +269,10 @@ func TestAuthorizeHandler_Audit_Success(t *testing.T) {
 				h, state, _ := handlerTestSetup(t)
 				return h, state, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+validAuthorizeParams().Encode(), nil)
 			},
-			wantCode:  http.StatusOK,
-			wantEvent: true,
-			wantScope: "openid",
+			wantCode:    http.StatusOK,
+			wantEvent:   true,
+			wantScope:   "openid",
+			wantConsent: "prompt",
 		},
 		{
 			name: "consent exempt client redirects upstream",
@@ -278,8 +282,9 @@ func TestAuthorizeHandler_Audit_Success(t *testing.T) {
 				return h, state, httptest.NewRequest(http.MethodGet,
 					"/oauth/authorize?"+consentExemptAuthorizeParams(testAuthRedirectURI).Encode(), nil)
 			},
-			wantCode:  http.StatusSeeOther,
-			wantEvent: true,
+			wantCode:    http.StatusSeeOther,
+			wantEvent:   true,
+			wantConsent: "exempt",
 		},
 		{
 			name: "remembered approval redirects upstream",
@@ -288,9 +293,10 @@ func TestAuthorizeHandler_Audit_Success(t *testing.T) {
 				h, state, _, _, cookie := setupRememberedHandler(t)
 				return h, state, rememberedAuthorizeRequest(cookie, "openid", "https://api.example.com", testAuthRedirectURI)
 			},
-			wantCode:  http.StatusSeeOther,
-			wantEvent: true,
-			wantScope: "openid",
+			wantCode:    http.StatusSeeOther,
+			wantEvent:   true,
+			wantScope:   "openid",
+			wantConsent: "remembered",
 		},
 		{
 			name: "consent exempt client whose upstream start fails",
@@ -329,7 +335,9 @@ func TestAuthorizeHandler_Audit_Success(t *testing.T) {
 				coreaudit.SubjectKeyClientID:      testAuthClientID,
 			}, eventObject(t, event, "subjects"))
 			require.NotEmpty(t, pending.SessionID)
-			assert.Equal(t, wantPendingAuthorizationTarget(pending.SessionID, tt.wantScope), eventObject(t, event, "target"))
+			wantTarget := wantPendingAuthorizationTarget(pending.SessionID, tt.wantScope)
+			wantTarget["consent"] = tt.wantConsent
+			assert.Equal(t, wantTarget, eventObject(t, event, "target"))
 			assert.Equal(t, true, eventExtra(t, event)[coreaudit.MetadataExtraKeyOpenEndpoint])
 			for key := range storState.pendingAuths {
 				assert.NotContains(t, log.String(), key, "the event never names a storage key")

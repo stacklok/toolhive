@@ -200,15 +200,19 @@ func (h *Handler) renderConsent(
 }
 
 // ConsentHandler handles the browser-bound decision before redirecting upstream.
+// A form it refuses before the decision is taken writes an
+// auth_server.consent.decide refusal (see auditConsentRefused).
 func (h *Handler) ConsentHandler(w http.ResponseWriter, req *http.Request) {
 	wantOrigin, err := expectedBrowserOrigin(h.config.GetAuthorizationEndpointBaseURL())
 	origins := req.Header.Values("Origin")
 	if err != nil || len(origins) != 1 || origins[0] != wantOrigin {
 		http.Error(w, "invalid origin", http.StatusForbidden)
+		h.auditConsentRefused(req, "", reasonInvalidOrigin)
 		return
 	}
 	values, ok := parseConsentForm(w, req, h.rememberedStorage != nil)
 	if !ok {
+		h.auditConsentRefused(req, "", reasonInvalidRequest)
 		return
 	}
 	handle := values.Get("handle")
@@ -216,22 +220,32 @@ func (h *Handler) ConsentHandler(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrExpired) {
 			http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
+			h.auditConsentRefused(req, "", reasonInvalidRequest)
 		} else {
 			slog.Error("failed to load pending authorization", "error", err)
 			http.Error(w, "internal server error", http.StatusInternalServerError)
+			h.auditConsentRefused(req, "", reasonServerError)
 		}
 		return
 	}
-	if !h.validateAndConsumePending(req.Context(), w, req, handle, pending, storage.ConsentStageAwaiting) {
+	if reason := h.validateAndConsumePending(req.Context(), w, req, handle, pending, storage.ConsentStageAwaiting); reason != "" {
+		h.auditConsentRefused(req, pending.ClientID, reason)
 		return
 	}
 	ar, err := h.buildAuthorizeRequesterFromPending(req.Context(), pending)
 	if err != nil {
 		writePendingClientError(w, pending.ClientID, err)
+		h.auditConsentRefused(req, pending.ClientID, func() string {
+			if isUnresolvedClient(err) {
+				return reasonInvalidClient
+			}
+			return reasonServerError
+		}())
 		return
 	}
 	if ar == nil {
 		http.Error(w, "authorization request data corrupted", http.StatusInternalServerError)
+		h.auditConsentRefused(req, pending.ClientID, reasonServerError)
 		return
 	}
 	if values.Get("decision") == "deny" {

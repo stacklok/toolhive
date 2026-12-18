@@ -455,7 +455,9 @@ do not increment this counter.
 MCP Events requests (`events/poll`, `events/stream`, `events/subscribe`) spend
 only the server-level buckets, so their decisions always have
 `operation_type="server"` and never carry a name: the event name is client
-input with no configured bucket. See
+input with no configured bucket. Tool calls without a bucket of their own use
+the same label, so this metric does not tell event and tool traffic apart at the
+server level: the request's span does, through its MCP method. See
 [Rate-limited methods](./middleware.md#rate-limited-methods).
 
 #### `toolhive_rate_limit_redis_errors` (Counter)

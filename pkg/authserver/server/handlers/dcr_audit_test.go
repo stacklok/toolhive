@@ -191,9 +191,11 @@ func TestRegisterClientHandler_Audit_ClientNameSanitized(t *testing.T) {
 			want:       "ABCDE",
 		},
 		{
-			name:       "long multibyte name cut on a rune boundary",
+			// The consent page's width does not apply: the name is kept
+			// whole below the event builder's own cap.
+			name:       "name longer than the consent page shows kept whole",
 			clientName: strings.Repeat("é", maxConsentTextRunes+5),
-			want:       strings.Repeat("é", maxConsentTextRunes) + "…",
+			want:       strings.Repeat("é", maxConsentTextRunes+5),
 		},
 		{
 			name:       "padded name trimmed",

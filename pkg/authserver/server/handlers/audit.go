@@ -170,16 +170,18 @@ func refusalOutcome(status int) string {
 // /oauth/register registered with the effective metadata validated and
 // authMethod. Nothing authenticated the caller, so the actor is anonymous. The
 // target records public client metadata only, never the issued client secret,
-// and the client name only as the consent page would display it.
+// and the client name with the control and format runes the consent page
+// strips removed.
 func (h *Handler) auditClientRegistered(
 	req *http.Request, clientID string, validated *oauthproto.DynamicClientRegistrationRequest, authMethod string,
 ) {
 	extra := map[string]string{auditKeyTokenEndpointAuthMethod: authMethod}
 	// The name is free text from an unauthenticated caller: strip control and
-	// format runes (bidi overrides, zero-width characters), trim it and cut
-	// it, as the consent page does before showing an upstream's label. A name
-	// with nothing left is left out.
-	if name := truncateConsentText(strings.TrimSpace(displayClientName(validated.ClientName))); name != "" {
+	// format runes (bidi overrides, zero-width characters) and trim it, as the
+	// consent page does. It is not cut to the page's width: the event builder
+	// caps its length and records the cut, with the full value's digest, in
+	// metadata.extra.truncated. A name with nothing left is left out.
+	if name := strings.TrimSpace(stripControlAndFormatRunes(validated.ClientName)); name != "" {
 		extra[auditKeyClientName] = name
 	}
 	if grantTypes := strings.Join(validated.GrantTypes, " "); grantTypes != "" {

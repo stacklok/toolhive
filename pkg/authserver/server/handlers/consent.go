@@ -125,9 +125,10 @@ func classifyRedirect(redirectURI string) (destination, summary string) {
 		"Only continue if you just started this from that app or site."
 }
 
-// displayClientName drops control and format runes (bidi overrides, zero-width
-// characters, newlines) from an attacker-controlled name before it is shown.
-func displayClientName(name string) string {
+// stripControlAndFormatRunes drops control and format runes (bidi overrides,
+// zero-width characters, newlines) from attacker-controlled text, such as a
+// client name, before it is shown on a page or written to the audit log.
+func stripControlAndFormatRunes(name string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return -1
@@ -155,7 +156,7 @@ func (h *Handler) upstreamDisplayName(name string) string {
 		if h.upstreams[i].Name != name {
 			continue
 		}
-		if label := strings.TrimSpace(displayClientName(h.upstreams[i].DisplayName)); label != "" {
+		if label := strings.TrimSpace(stripControlAndFormatRunes(h.upstreams[i].DisplayName)); label != "" {
 			return truncateConsentText(label)
 		}
 		return name
@@ -167,7 +168,7 @@ func (h *Handler) renderConsent(
 	w http.ResponseWriter, handle string, pending *storage.PendingAuthorization, client oauth2.Client,
 ) {
 	destination, summary := classifyRedirect(pending.RedirectURI)
-	clientName := displayClientName(registration.ClientName(client))
+	clientName := stripControlAndFormatRunes(registration.ClientName(client))
 	if clientName == "" {
 		clientName = "No name given"
 	} else {

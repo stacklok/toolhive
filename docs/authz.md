@@ -828,6 +828,14 @@ the JSON-RPC error `-32024` (Forbidden) without forwarding them:
   caller is then the same principal anyway. `thv proxy` does not parse MCP requests,
   so it does not apply this refusal.
 
+Two limits remain. A workload that accepts unauthenticated callers and forwards a
+fixed credential lets every caller share one webhook principal, so enable
+authentication on such a workload if callers must stay apart. On a remote workload
+that speaks the legacy SSE transport (`--transport sse` through the transparent
+proxy), the strip-auth and shared-credential refusals are written as the body of the
+POST, which a legacy SSE client does not read, so the client waits until its own
+timeout; the stdio SSE proxy sends them on the session's stream instead.
+
 The same methods sent as notifications get HTTP 400. Polling and push streams are not
 affected. Webhook subscriptions on an isolated workload behind the default Squid
 ingress proxy, which drops the `Authorization` header, are still not kept apart per

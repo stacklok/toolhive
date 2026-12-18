@@ -400,6 +400,77 @@ func TestEventsStream_UnmatchedNotificationsAreDropped(t *testing.T) {
 	requireStreamEnded(t, frames)
 }
 
+// TestEventsStream_FinalResultTagRestored pins that the final events/stream
+// response, whose result _meta the backend tags with the composite key like
+// its notifications, reaches the client with the client's own id in that tag,
+// while a tag naming any other key is passed through untouched.
+func TestEventsStream_FinalResultTagRestored(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		id   string
+		// tag returns the subscriptionId the backend puts in the result,
+		// given the request's composite key.
+		tag     func(ck string) any
+		wantID  any
+		wantTag func(ck string) any
+	}{
+		{
+			name:    "numeric id",
+			id:      `4242`,
+			tag:     func(ck string) any { return ck },
+			wantID:  float64(4242),
+			wantTag: func(string) any { return float64(4242) },
+		},
+		{
+			name:    "string id",
+			id:      `"abc"`,
+			tag:     func(ck string) any { return ck },
+			wantID:  "abc",
+			wantTag: func(string) any { return "abc" },
+		},
+		{
+			name:    "tag naming another key is untouched",
+			id:      `7`,
+			tag:     func(ck string) any { return ck + "-other" },
+			wantID:  float64(7),
+			wantTag: func(ck string) any { return ck + "-other" },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			b := startEventsBackend(t, 0)
+
+			frames := b.openSSE(t.Context(), t, rpcBody(tt.id, "events/stream", `{"name":"clock-tick"}`))
+			req, ck := b.nextRequest(t)
+			b.notify(t, "notifications/events/active", ck, nil)
+			resp, err := jsonrpc2.NewResponse(req.ID, map[string]any{
+				"resultType": "complete",
+				"_meta":      map[string]any{subscriptionIDMetaKey: tt.tag(ck), "other": "kept"},
+			}, nil)
+			require.NoError(t, err)
+			b.send(t, resp)
+
+			active := nextFrame(t, frames)
+			requireNotification(t, active, "notifications/events/active")
+			assert.Equal(t, tt.wantID, subscriptionIDOf(t, active))
+
+			final := nextFrame(t, frames)
+			requireFinalResponse(t, final, tt.wantID)
+			result, ok := final["result"].(map[string]any)
+			require.True(t, ok, "frame: %v", final)
+			assert.Equal(t, "complete", result["resultType"])
+			meta, ok := result["_meta"].(map[string]any)
+			require.True(t, ok, "frame: %v", final)
+			assert.Equal(t, tt.wantTag(ck), meta[subscriptionIDMetaKey])
+			assert.Equal(t, "kept", meta["other"])
+			requireStreamEnded(t, frames)
+		})
+	}
+}
+
 // TestEventsStream_OverSSEOutlivesRequestTimeout pins the timeout exemption:
 // an events/stream SSE response stays open past requestTimeout, is not
 // cancelled upstream, and still delivers later notifications and its response.

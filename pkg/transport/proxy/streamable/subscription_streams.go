@@ -26,13 +26,10 @@ const (
 	// MCP Events server sends on an events/stream response.
 	eventNotificationPrefix = "notifications/events/"
 
-	// subscriptionStreamBufferSize bounds how many notifications may queue for
-	// one stream whose client is not keeping up. It fills only once the
-	// client's socket buffers are full too, and is sized to absorb a replay
-	// burst after a reconnect. A full buffer ends the stream instead of
-	// dropping a notification (see subscriptionStreamRegistry.offer): a silent
-	// gap is invisible to the client, while an ended stream makes it
-	// reconnect with its cursor so the server replays what was missed.
+	// subscriptionStreamBufferSize bounds the notifications queued for one
+	// stream, sized for a replay burst. A full buffer ends the stream rather
+	// than leave a silent gap, so the client reconnects with its cursor (see
+	// subscriptionStreamRegistry.offer).
 	subscriptionStreamBufferSize = 256
 )
 

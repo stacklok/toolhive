@@ -115,9 +115,7 @@ type HTTPProxy struct {
 	// cross-session leakage. See dispatcher_routing.go.
 	routing *sessionRouter
 
-	// subStreams routes stream-scoped notifications to the in-flight
-	// request that opened their subscription stream (events/stream), keyed by
-	// the composite key. See subscription_streams.go.
+	// subStreams routes stream notifications by composite key (subscription_streams.go).
 	subStreams *subscriptionStreamRegistry
 
 	// initialize caches the backend's InitializeResult so only the first
@@ -778,10 +776,8 @@ func (p *HTTPProxy) rejectUnservedInitialize(
 // dispatcher.go's routeProgress and be dropped, which is correct: this
 // non-streaming client could never have received them anyway.
 //
-// Every request here, events/stream included, is bounded by requestTimeout:
-// a plain JSON response has no stream to push subscription notifications on.
-// If the wait ends before the response, doRequest cancels the request
-// upstream.
+// Every request here, events/stream included (a JSON response has no stream to
+// push on), is bounded by requestTimeout; doRequest cancels it upstream on expiry.
 func (p *HTTPProxy) handleSingleRequest(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -897,10 +893,12 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 			p.writeSingleRequestSSEFinalResponse(w, flusher, msg, ck)
 			return
 		case <-stream.ended():
-			// routeSubscriptionNotification already cancelled the request
-			// upstream and logged. Tell the client why the stream ends, like
-			// the other exits do, so it reconnects with its cursor.
-			writeSSEErrorEvent(w, flusher, req.ID, errSubscriptionStreamOverflow)
+			// routeSubscriptionNotification already cancelled upstream. Write what
+			// was queued before the overflow (select picks ready cases at random),
+			// then why the stream ends, so the client resumes from its last cursor.
+			if drainPendingSSEProgress(w, flusher, stream.messages()) {
+				writeSSEErrorEvent(w, flusher, req.ID, errSubscriptionStreamOverflow)
+			}
 			return
 		case <-ctx.Done():
 			abandon(cancelReasonFor(ctx.Err()))
@@ -1165,6 +1163,7 @@ func (p *HTTPProxy) restoreResponseID(resp *jsonrpc2.Response, ck string) (jsonr
 		return nil, err
 	}
 	m["id"] = origID.Raw()
+	restoreResultSubscriptionID(m, ck, origID)
 	data2, err := json.Marshal(m)
 	if err != nil {
 		return nil, err
@@ -1178,10 +1177,8 @@ func (p *HTTPProxy) restoreResponseID(resp *jsonrpc2.Response, ck string) (jsonr
 // see restoreResponseID), plus a cleanup func the caller MUST call (typically
 // via defer) to release the waiter/idRestore entries once done waiting.
 //
-// If beforeSend is non-nil, it runs once ck is known and before the request
-// is sent, so state keyed by ck (e.g. a subscription stream route) exists
-// before the backend can answer or notify; the func it returns is run by
-// cleanup, and on every error path after beforeSend ran.
+// A non-nil beforeSend runs once ck is known, before the request is sent, so a
+// route keyed by ck exists before the backend answers; cleanup runs its undo.
 //
 // This is split out from doRequest so callers that need to interleave OTHER
 // events (e.g. handleSingleRequestSSE's progress notifications) with the wait
@@ -1215,9 +1212,8 @@ func (p *HTTPProxy) sendCorrelatedRequest(
 	return waitCh, ck, cleanup, nil
 }
 
-// doRequest sends req upstream and waits for its correlated response. If ctx
-// ends or the proxy shuts down first, the backend is sent
-// notifications/cancelled for the request (see abandonRequest).
+// doRequest sends req upstream and waits for its correlated response, sending
+// notifications/cancelled if ctx ends or the proxy shuts down first.
 func (p *HTTPProxy) doRequest(ctx context.Context, sessID string, req *jsonrpc2.Request) (jsonrpc2.Message, error) {
 	waitCh, ck, cleanup, err := p.sendCorrelatedRequest(sessID, req, nil)
 	if err != nil {
@@ -1244,8 +1240,7 @@ func (p *HTTPProxy) doRequest(ctx context.Context, sessID string, req *jsonrpc2.
 	}
 }
 
-// Reasons sent in notifications/cancelled when the proxy abandons a request.
-// They are fixed strings: nothing a client controls reaches the backend here.
+// Fixed reasons for notifications/cancelled; nothing client-controlled is sent.
 const (
 	cancelReasonClientClosed = "client closed the request"
 	cancelReasonTimeout      = "request timed out in the proxy"
@@ -1286,7 +1281,17 @@ func (p *HTTPProxy) sendCancelled(ck, reason string) {
 		return
 	}
 	if err := p.SendMessageToDestination(n); err != nil {
-		slog.Debug("could not send notifications/cancelled upstream", "reason", reason, "error", err)
+		slog.Warn("could not send notifications/cancelled upstream", "reason", reason, "error", err)
+	}
+}
+
+// restoreResultSubscriptionID restores the client's id in result._meta's
+// subscriptionId tag when it is ck: an events/stream result is tagged too.
+func restoreResultSubscriptionID(m map[string]any, ck string, origID jsonrpc2.ID) {
+	result, _ := m["result"].(map[string]any)
+	meta, _ := result["_meta"].(map[string]any)
+	if tag, _ := meta[subscriptionIDMetaKey].(string); tag != "" && tag == ck {
+		meta[subscriptionIDMetaKey] = origID.Raw()
 	}
 }
 

@@ -175,40 +175,175 @@ func TestLimiter_EventKeyNamespace(t *testing.T) {
 	}
 }
 
-// TestLimiter_EventsSpendServerBuckets checks that events count against the
-// server-level shared and per-user buckets, together with tool calls.
-func TestLimiter_EventsSpendServerBuckets(t *testing.T) {
+// serverBudget is the maxTokens of the server-level buckets in the tests of
+// the events' own buckets.
+const serverBudget = 2
+
+// rlKey returns the Redis key of the bucket suffix for the server ns/srv.
+func rlKey(suffix string) string {
+	return "thv:rl:{ns:srv}:" + suffix
+}
+
+// identityFor returns the identity of subject, or nil when it is empty.
+func identityFor(subject string) *auth.Identity {
+	if subject == "" {
+		return nil
+	}
+	return &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Subject: subject}}
+}
+
+// spendServerBudget makes serverBudget requests as user, cycling through
+// calls, which must all be allowed; then one more, which must get a 429 with
+// a Retry-After, or be allowed too when unlimited.
+func spendServerBudget(t *testing.T, l Limiter, user string, unlimited bool, calls ...rateLimitedCall) {
+	t.Helper()
+	ctx := t.Context()
+	identity := identityFor(user)
+	call := func(i int) (rateLimitedCall, error) {
+		c := calls[i%len(calls)]
+		return c, c.allow(ctx, l, identity)
+	}
+
+	for i := range serverBudget {
+		c, err := call(i)
+		require.NoError(t, err, "request %d of %+v by %q must be within its budget", i+1, c, user)
+	}
+	c, err := call(serverBudget)
+	if unlimited {
+		require.NoError(t, err, "%+v by %q must not be limited", c, user)
+		return
+	}
+	var limited *RateLimitedError
+	require.ErrorAs(t, err, &limited, "%+v by %q must be limited after its budget", c, user)
+	assert.Positive(t, limited.RetryAfter, "a 429 must carry a Retry-After")
+}
+
+// TestLimiter_EventsHaveOwnServerBuckets checks that events and tool calls get
+// separate server-level shared and per-user buckets, both with the configured
+// limits: exhausting one kind never blocks the other, each kind still gets a
+// 429 after its own budget, and tool calls keep the Redis keys they had before
+// events were limited.
+func TestLimiter_EventsHaveOwnServerBuckets(t *testing.T) {
 	t.Parallel()
 
-	twoTokens := &v1beta1.RateLimitBucket{MaxTokens: 2, RefillPeriod: metav1.Duration{Duration: time.Minute}}
+	budget := &v1beta1.RateLimitBucket{MaxTokens: serverBudget, RefillPeriod: metav1.Duration{Duration: time.Minute}}
+	events := []rateLimitedCall{{event: true, name: "clock-tick"}, {event: true, name: "repo.push"}}
+	tools := []rateLimitedCall{{name: "echo"}, {name: "search"}}
 	tests := []struct {
-		name     string
-		config   *v1beta1.RateLimitConfig
-		identity *auth.Identity
+		name      string
+		config    *v1beta1.RateLimitConfig
+		users     []string // subjects making requests; "" is unauthenticated
+		unlimited bool     // no bucket applies to these users
+		eventKeys []string // Redis keys the events of all users create
+		toolKeys  []string // Redis keys the tool calls of all users create
 	}{
-		{name: "shared", config: &v1beta1.RateLimitConfig{Shared: twoTokens}},
 		{
-			name:     "per user",
-			config:   &v1beta1.RateLimitConfig{PerUser: twoTokens},
-			identity: &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Subject: "alice"}},
+			name:      "shared only",
+			config:    &v1beta1.RateLimitConfig{Shared: budget},
+			users:     []string{"alice"},
+			eventKeys: []string{rlKey("shared:events")},
+			toolKeys:  []string{rlKey("shared")},
+		},
+		{
+			name:      "per user only",
+			config:    &v1beta1.RateLimitConfig{PerUser: budget},
+			users:     []string{"alice", "bob"},
+			eventKeys: []string{rlKey("user-event:alice"), rlKey("user-event:bob")},
+			toolKeys:  []string{rlKey("user:alice"), rlKey("user:bob")},
+		},
+		{
+			name:      "per user only, unauthenticated",
+			config:    &v1beta1.RateLimitConfig{PerUser: budget},
+			users:     []string{""},
+			unlimited: true,
+		},
+		{
+			name:      "shared and per user",
+			config:    &v1beta1.RateLimitConfig{Shared: budget, PerUser: budget},
+			users:     []string{"alice"},
+			eventKeys: []string{rlKey("shared:events"), rlKey("user-event:alice")},
+			toolKeys:  []string{rlKey("shared"), rlKey("user:alice")},
 		},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			client, _ := newTestClient(t)
-			ctx := t.Context()
-			l, err := NewLimiter(client, "ns", "srv", tt.config)
-			require.NoError(t, err)
+		for _, eventsFirst := range []bool{true, false} {
+			order := "tools first"
+			if eventsFirst {
+				order = "events first"
+			}
+			t.Run(tt.name+", "+order, func(t *testing.T) {
+				t.Parallel()
+				client, mr := newTestClient(t)
+				l, err := NewLimiter(client, "ns", "srv", tt.config)
+				require.NoError(t, err)
 
-			require.NoError(t, allowEvent(ctx, l, tt.identity, "clock-tick"))
-			require.NoError(t, allowEvent(ctx, l, tt.identity, "repo.push"))
+				var wantKeys []string
+				for _, event := range []bool{eventsFirst, !eventsFirst} {
+					kind, calls, keys := "tool calls", tools, tt.toolKeys
+					if event {
+						kind, calls, keys = "events", events, tt.eventKeys
+					}
+					for _, user := range tt.users {
+						spendServerBudget(t, l, user, tt.unlimited, calls...)
+					}
+					wantKeys = append(wantKeys, keys...)
+					assert.ElementsMatch(t, wantKeys, mr.Keys(), "Redis keys after the %s", kind)
+				}
+			})
+		}
+	}
+}
 
+// TestLimiter_EventIgnoresToolRuleWithServerLimits checks that a tools[] entry
+// named like an event never limits that event when server-level limits are
+// configured too: the event spends only the events' own buckets.
+func TestLimiter_EventIgnoresToolRuleWithServerLimits(t *testing.T) {
+	t.Parallel()
+	client, mr := newTestClient(t)
+	budget := &v1beta1.RateLimitBucket{MaxTokens: serverBudget, RefillPeriod: metav1.Duration{Duration: time.Minute}}
+	oneToken := &v1beta1.RateLimitBucket{MaxTokens: 1, RefillPeriod: metav1.Duration{Duration: time.Minute}}
+	l, err := NewLimiter(client, "ns", "srv", &v1beta1.RateLimitConfig{
+		Shared:  budget,
+		PerUser: budget,
+		Tools:   []v1beta1.ToolRateLimitConfig{{Name: "clock-tick", Shared: oneToken, PerUser: oneToken}},
+	})
+	require.NoError(t, err)
+
+	// The one-token rule would deny the second event if it applied.
+	spendServerBudget(t, l, "alice", false, rateLimitedCall{event: true, name: "clock-tick"})
+	assert.ElementsMatch(t, []string{rlKey("shared:events"), rlKey("user-event:alice")}, mr.Keys())
+}
+
+// TestLimiter_EventAndToolUserKeysDoNotCollide checks that the per-user
+// buckets of events ("user-event:") and tool calls ("user:") stay apart for
+// user IDs that contain ":" or look like a key prefix: every user and kind
+// gets a one-token budget of its own.
+func TestLimiter_EventAndToolUserKeysDoNotCollide(t *testing.T) {
+	t.Parallel()
+	client, mr := newTestClient(t)
+	ctx := t.Context()
+	oneToken := &v1beta1.RateLimitBucket{MaxTokens: 1, RefillPeriod: metav1.Duration{Duration: time.Minute}}
+	l, err := NewLimiter(client, "ns", "srv", &v1beta1.RateLimitConfig{PerUser: oneToken})
+	require.NoError(t, err)
+
+	users := []string{"x", "event:x", "-event:x", "user:x", "user-event:x", "tool:x", "a:b", "event:"}
+	calls := []rateLimitedCall{{event: true, name: "clock-tick"}, {name: "echo"}}
+
+	var wantKeys []string
+	for _, user := range users {
+		for _, c := range calls {
+			require.NoError(t, c.allow(ctx, l, identityFor(user)), "first %+v by %q must be allowed", c, user)
+		}
+		wantKeys = append(wantKeys, rlKey("user-event:"+user), rlKey("user:"+user))
+	}
+	assert.ElementsMatch(t, wantKeys, mr.Keys())
+
+	for _, user := range users {
+		for _, c := range calls {
 			var limited *RateLimitedError
-			assert.ErrorAs(t, allowEvent(ctx, l, tt.identity, "other"), &limited, "a third event must be limited")
-			assert.ErrorAs(t, Allow(ctx, l, tt.identity, "echo"), &limited, "events and tools share the bucket")
-		})
+			assert.ErrorAs(t, c.allow(ctx, l, identityFor(user)), &limited, "second %+v by %q must be limited", c, user)
+		}
 	}
 }
 

@@ -67,6 +67,11 @@ func newLimiter(
 			return nil, fmt.Errorf("shared bucket: %w", err)
 		}
 		l.serverBucket = b
+		// Events get a bucket of their own with the same limits, so polling
+		// at a server-set pace cannot spend the budget sized for tool calls.
+		if l.eventServerBucket, err = newBucket(namespace, name, "shared:events", crd.Shared); err != nil {
+			return nil, fmt.Errorf("shared events bucket: %w", err)
+		}
 	}
 
 	if crd.PerUser != nil {
@@ -132,10 +137,12 @@ func (c limitCheck) rejectionIdentifier() string {
 type limiter struct {
 	client       redis.Cmdable
 	telemetry    *rateLimitTelemetry
-	serverBucket *bucket.TokenBucket            // nil when no shared server limit
-	toolBuckets  map[string]*bucket.TokenBucket // tool name -> shared bucket
-	perUserSpec  *bucketSpec                    // nil when no server-level per-user limit
-	perUserTools map[string]bucketSpec          // tool name -> per-user bucket spec; nil when none
+	serverBucket *bucket.TokenBucket // nil when no shared server limit
+	// eventServerBucket is the shared limit for event keys; nil with serverBucket.
+	eventServerBucket *bucket.TokenBucket
+	toolBuckets       map[string]*bucket.TokenBucket // tool name -> shared bucket
+	perUserSpec       *bucketSpec                    // nil when no server-level per-user limit
+	perUserTools      map[string]bucketSpec          // tool name -> per-user bucket spec; nil when none
 }
 
 var _ contract.FailOpenObserver = (*limiter)(nil)
@@ -164,9 +171,10 @@ func (l *limiter) hasToolBucket(toolName string) bool {
 //
 // key is decoded with contract.ToolNameFromKey, so only a tool key can match a
 // per-tool rule. An event key leaves toolName empty and spends only the
-// server-level shared and per-user buckets, whatever the event is called.
+// events' own shared and per-user buckets, whatever the event is called.
 func (l *limiter) Allow(ctx context.Context, key, userID string) (*Decision, error) {
 	toolName, _ := contract.ToolNameFromKey(key)
+	serverBucket, userPrefix := l.serverLimits(key)
 
 	// Attribution for the caller and tool goes on the span, not the metric: userID is
 	// unbounded, so it would multiply the decisions counter by the size of the user base.
@@ -180,9 +188,9 @@ func (l *limiter) Allow(ctx context.Context, key, userID string) (*Decision, err
 
 	// Collect applicable buckets in priority order.
 	var checks []limitCheck
-	if l.serverBucket != nil {
+	if serverBucket != nil {
 		checks = append(checks, limitCheck{
-			bucket:        l.serverBucket,
+			bucket:        serverBucket,
 			scope:         rateLimitScopeShared,
 			operationType: rateLimitOperationServer,
 		})
@@ -205,14 +213,15 @@ func (l *limiter) Allow(ctx context.Context, key, userID string) (*Decision, err
 	// Key prefixes deviate from RFC THV-0057 to prevent cross-type collisions:
 	// RFC uses "user:{userId}:tool:{toolName}" for both scopes, but a userID
 	// containing ":tool:" would collide with the per-tool key. Instead we use
-	// distinct prefixes: "user:" for server-level, "user-tool:" for tool-level.
+	// distinct prefixes: "user:" for server-level, "user-tool:" for tool-level,
+	// and "user-event:" for the server-level per-user limit of events.
 	if userID != "" {
 		if l.perUserSpec != nil {
 			s := l.perUserSpec
 			checks = append(checks, limitCheck{
 				bucket: bucket.New(
 					s.namespace, s.serverName,
-					"user:"+userID,
+					userPrefix+userID,
 					s.maxTokens, s.refillPeriod,
 				),
 				scope:         rateLimitScopePerUser,
@@ -313,8 +322,18 @@ func newBucketSpec(namespace, serverName string, b *v1beta1.RateLimitBucket) (bu
 
 // allowEvent checks whether identity may receive the MCP event type eventName
 // through limiter. Events are keyed with contract.EventKey, so they spend the
-// server-level shared and per-user buckets but never a per-tool bucket, even
+// events' own shared and per-user buckets but never a per-tool bucket, even
 // one configured for a tool with the same name.
 func allowEvent(ctx context.Context, limiter Limiter, identity *auth.Identity, eventName string) error {
 	return contract.AllowKey(ctx, limiter, identity, contract.EventKey(eventName))
+}
+
+// serverLimits returns the server-level shared bucket and per-user key prefix
+// for key. Event keys have buckets of their own, with the same limits (see
+// newLimiter).
+func (l *limiter) serverLimits(key string) (*bucket.TokenBucket, string) {
+	if contract.IsEventKey(key) {
+		return l.eventServerBucket, "user-event:"
+	}
+	return l.serverBucket, "user:"
 }

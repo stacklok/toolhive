@@ -38,6 +38,31 @@ func TestLimiterKeys(t *testing.T) {
 	assert.Equal(t, "search", toolKey("search"))
 }
 
+// TestIsEventKey checks that only keys built by EventKey are event keys, not
+// tool keys, even escaped ones for tools named like an event.
+func TestIsEventKey(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		key  string
+		want bool
+	}{
+		{name: "event", key: EventKey("clock-tick"), want: true},
+		{name: "event with an empty name", key: EventKey(""), want: true},
+		{name: "plain tool", key: toolKey("search"), want: false},
+		{name: "tool named like an event key", key: toolKey("event:x"), want: false},
+		{name: "tool named like an escaped tool key", key: toolKey("tool:x"), want: false},
+		{name: "empty key", key: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, IsEventKey(tt.key), "IsEventKey(%q)", tt.key)
+		})
+	}
+}
+
 // TestToolNameFromKeyRejectsUnbuiltEscapes checks that a "tool:" key whose
 // rest has no reserved prefix, which toolKey never builds, is not a tool, so
 // a caller passing a raw name cannot reach another tool's rule with it.

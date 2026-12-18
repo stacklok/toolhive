@@ -33,14 +33,6 @@ func Allow(ctx context.Context, limiter Limiter, identity *auth.Identity, toolNa
 	return contract.Allow(ctx, limiter, identity, toolName)
 }
 
-// allowEvent checks whether identity may receive the MCP event type eventName
-// through limiter. Events are keyed with contract.EventKey, so they spend the
-// server-level shared and per-user buckets but never a per-tool bucket, even
-// one configured for a tool with the same name.
-func allowEvent(ctx context.Context, limiter Limiter, identity *auth.Identity, eventName string) error {
-	return contract.AllowKey(ctx, limiter, identity, contract.EventKey(eventName))
-}
-
 // NewLimiter constructs a Limiter from CRD configuration.
 // Returns a no-op limiter (always allows) when crd is nil.
 // namespace and name identify the MCP server for Redis key derivation.
@@ -317,4 +309,12 @@ func newBucketSpec(namespace, serverName string, b *v1beta1.RateLimitBucket) (bu
 		maxTokens:    maxTokens,
 		refillPeriod: refillPeriod,
 	}, nil
+}
+
+// allowEvent checks whether identity may receive the MCP event type eventName
+// through limiter. Events are keyed with contract.EventKey, so they spend the
+// server-level shared and per-user buckets but never a per-tool bucket, even
+// one configured for a tool with the same name.
+func allowEvent(ctx context.Context, limiter Limiter, identity *auth.Identity, eventName string) error {
+	return contract.AllowKey(ctx, limiter, identity, contract.EventKey(eventName))
 }

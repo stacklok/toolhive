@@ -48,20 +48,6 @@ const (
 	toolKeyPrefix  = "tool:"
 )
 
-// toolKey returns the limiter key for a call to the tool name.
-func toolKey(name string) string {
-	if hasReservedPrefix(name) {
-		return toolKeyPrefix + name
-	}
-	return name
-}
-
-// hasReservedPrefix reports whether s starts with a prefix the key encoding
-// reserves.
-func hasReservedPrefix(s string) bool {
-	return strings.HasPrefix(s, eventKeyPrefix) || strings.HasPrefix(s, toolKeyPrefix)
-}
-
 // EventKey returns the limiter key for a request that receives the MCP event
 // type name (events/poll, events/stream, events/subscribe).
 func EventKey(name string) string {
@@ -136,4 +122,18 @@ func AllowKey(ctx context.Context, limiter Limiter, identity *auth.Identity, key
 		return &RateLimitedError{RetryAfter: decision.RetryAfter}
 	}
 	return nil
+}
+
+// toolKey returns the limiter key for a call to the tool name.
+func toolKey(name string) string {
+	if hasReservedPrefix(name) {
+		return toolKeyPrefix + name
+	}
+	return name
+}
+
+// hasReservedPrefix reports whether s starts with a prefix the key encoding
+// reserves.
+func hasReservedPrefix(s string) bool {
+	return strings.HasPrefix(s, eventKeyPrefix) || strings.HasPrefix(s, toolKeyPrefix)
 }

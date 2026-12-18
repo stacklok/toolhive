@@ -475,8 +475,18 @@ func (t *StdioTransport) processMessages(ctx context.Context, _ io.WriteCloser, 
 			slog.Debug("processing incoming message and sending to container")
 			// Use t.stdin instead of parameter so it uses the current stdin after re-attachment
 			t.mutex.Lock()
+			select {
+			case <-t.shutdownCh:
+				t.mutex.Unlock()
+				return
+			default:
+			}
 			currentStdin := t.stdin
 			t.mutex.Unlock()
+			if currentStdin == nil {
+				slog.Debug("container stdin is closed, dropping message")
+				continue
+			}
 			if err := t.sendMessageToContainer(ctx, currentStdin, msg); err != nil {
 				slog.Error("error sending message to container", "error", err)
 			}
@@ -536,6 +546,10 @@ func (t *StdioTransport) attemptReattachment(ctx context.Context, stdout io.Read
 		// Try to re-attach to the container
 		newStdin, newStdout, attachErr := t.deployer.AttachToWorkload(ctx, t.containerName)
 		if attachErr != nil {
+			if errors.Is(attachErr, rt.ErrReattachNotSupported) {
+				// Retrying cannot help; the failure is logged once below.
+				return nil, backoff.Permanent(attachErr)
+			}
 			slog.Error("failed to re-attach to container",
 				"attempt", attemptCount, "max_retries", maxRetries, "error", attachErr)
 			return nil, attachErr // Retry
@@ -573,15 +587,58 @@ func (t *StdioTransport) attemptReattachment(ctx context.Context, stdout io.Read
 	)
 
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case errors.Is(err, rt.ErrReattachNotSupported):
+			slog.Warn("container runtime does not support re-attaching stdio streams, shutting down transport for recovery",
+				"container", t.containerName, "error", err)
+			t.handleUnrecoverableTransportError(err)
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 			slog.Warn("re-attachment cancelled or timed out", "error", err)
-		} else {
+		default:
 			slog.Warn("failed to re-attach after all retry attempts")
 		}
 		return false
 	}
 
 	return true
+}
+
+// handleUnrecoverableTransportError records a restartable failure and triggers
+// transport shutdown when stdio attachment is permanently lost while the
+// container itself may still be running (for example when a runtime returns
+// ErrReattachNotSupported). Without this, the container monitor would never
+// report an exit and the proxy would stay running without an active stdout
+// reader.
+func (t *StdioTransport) handleUnrecoverableTransportError(err error) {
+	// Fast path: if an intentional shutdown is already underway, do not record
+	// a restartable failure or wait on t.mutex.
+	select {
+	case <-t.shutdownCh:
+		return
+	default:
+	}
+
+	t.mutex.Lock()
+	select {
+	case <-t.shutdownCh:
+		t.mutex.Unlock()
+		return
+	default:
+	}
+
+	t.exitErrMutex.Lock()
+	if t.containerExitErr == nil {
+		t.containerExitErr = err
+	}
+	t.exitErrMutex.Unlock()
+	t.mutex.Unlock()
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if stopErr := t.Stop(stopCtx); stopErr != nil {
+		slog.Error("error stopping transport after unrecoverable stdio failure", "error", stopErr)
+	}
 }
 
 // processStdout reads from the container's stdout and processes JSON-RPC messages.
@@ -724,6 +781,10 @@ func (t *StdioTransport) parseAndForwardJSONRPC(ctx context.Context, line string
 
 // sendMessageToContainer sends a JSON-RPC message to the container.
 func (*StdioTransport) sendMessageToContainer(_ context.Context, stdin io.Writer, msg jsonrpc2.Message) error {
+	if stdin == nil {
+		return fmt.Errorf("container stdin is not available")
+	}
+
 	// Serialize the message
 	data, err := jsonrpc2.EncodeMessage(msg)
 	if err != nil {

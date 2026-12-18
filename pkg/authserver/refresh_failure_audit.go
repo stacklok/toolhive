@@ -20,8 +20,9 @@ const (
 	refreshFailureAuditWindow = time.Minute
 
 	// refreshFailureAuditMaxEntries bounds the memory of written failure
-	// events. An evicted entry only lets the next failure of its row be
-	// written early, and drops the count of the failures it suppressed.
+	// events, in row-and-reason pairs. An evicted pair only lets the next
+	// failure of its row for that reason be written early, and drops the
+	// count of the failures it suppressed.
 	refreshFailureAuditMaxEntries = 10_000
 )
 
@@ -34,15 +35,18 @@ type refreshFailureWindow struct {
 
 // refreshFailureAudit bounds the auth_server.upstream_token.refresh failure
 // events of one process. These events name a known user and have outcome
-// failure, so toolhive-core's refusal limiter writes every one, and a failure
-// that repeats on every request (an IdP outage, or an ID token that keeps
-// naming another subject) would write one event per request. The refresher
-// still asks the IdP every time; only the events are bounded: a failure of a
-// row for a reason is written at most once per window, and the failures
-// suppressed in between are counted on the next event written for that row
-// and reason.
+// failure: they are neither refusals nor anonymous, so the auth server
+// auditor writes each one straight to the log, outside toolhive-core's
+// refusal limiter. A failure that repeats on every request (an IdP outage, or
+// an ID token that keeps naming another subject) would then write one event
+// per request. Only the events are bounded; when the refresher calls the IdP
+// does not change (it still skips a refresh token the IdP already rejected,
+// see rejectedRefreshes, and that writes no event). A failure of a row for a
+// reason is written at most once per window, and the failures suppressed in
+// between are counted on the next event written for that row and reason.
 //
-// It is safe for concurrent use. The nil value admits every event.
+// It is safe for concurrent use. The nil and zero values admit every event;
+// build a bounding one with newRefreshFailureAudit.
 type refreshFailureAudit struct {
 	mu     sync.Mutex
 	cache  *lru.Cache[[sha256.Size]byte, *refreshFailureWindow]
@@ -71,7 +75,7 @@ func newRefreshFailureAudit(size int, window time.Duration, now func() time.Time
 // providerID name, for reason, is written, and, when it is, how many failures
 // of that row and reason were suppressed since the last one written.
 func (m *refreshFailureAudit) admit(sessionID, userID, providerID, reason string) (bool, int) {
-	if m == nil {
+	if m == nil || m.cache == nil {
 		return true, 0
 	}
 	key := refreshFailureKey(sessionID, userID, providerID, reason)

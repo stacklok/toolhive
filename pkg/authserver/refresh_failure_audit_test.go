@@ -18,6 +18,7 @@ import (
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/audit/audittest"
 	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 )
 
@@ -46,15 +47,6 @@ func TestRefreshFailureAudit_Admit(t *testing.T) {
 		assert.False(t, write, "a repeat inside the window is suppressed")
 	}
 
-	write, _ = m.admit("session-1", "user-1", "github", reasonSubjectMismatch)
-	assert.True(t, write, "another reason of the same row has its own window")
-	write, _ = m.admit("session-2", "user-1", "github", reasonUpstreamUnavailable)
-	assert.True(t, write, "another session has its own window")
-	write, _ = m.admit("", "user-2", "github", reasonUpstreamUnavailable)
-	assert.True(t, write, "a user-keyed row of another user has its own window")
-	write, _ = m.admit("session-1", "user-1", "google", reasonUpstreamUnavailable)
-	assert.True(t, write, "another provider's row has its own window")
-
 	clock.Advance(time.Minute - time.Nanosecond)
 	write, _ = m.admit("session-1", "user-1", "github", reasonUpstreamUnavailable)
 	assert.False(t, write, "the window is still open just before it ends")
@@ -68,15 +60,101 @@ func TestRefreshFailureAudit_Admit(t *testing.T) {
 	assert.False(t, write, "writing it opens a new window")
 }
 
-func TestRefreshFailureAudit_NilAdmitsEverything(t *testing.T) {
+// TestRefreshFailureAudit_Eviction pins that the memory is bounded: past its
+// size the least recently used row-and-reason pair is forgotten, so its next
+// failure is written at once and its suppressed count is dropped, while a
+// recently used pair stays suppressed.
+func TestRefreshFailureAudit_Eviction(t *testing.T) {
 	t.Parallel()
 
-	var m *refreshFailureAudit
-	for range 3 {
-		write, suppressed := m.admit("session-1", "user-1", "github", reasonUpstreamUnavailable)
-		assert.True(t, write)
-		assert.Zero(t, suppressed)
+	clock := newFakeClock()
+	m, err := newRefreshFailureAudit(2, time.Minute, clock.Now)
+	require.NoError(t, err)
+
+	admitRow := func(session string) (bool, int) {
+		return m.admit(session, "user-1", "github", reasonUpstreamUnavailable)
 	}
+	write, _ := admitRow("session-a")
+	require.True(t, write)
+	write, _ = admitRow("session-b")
+	require.True(t, write)
+	write, _ = admitRow("session-a")
+	require.False(t, write, "a repeat of A is suppressed, and makes A the most recently used pair")
+	write, _ = admitRow("session-c")
+	require.True(t, write, "C is new; admitting it evicts B, the least recently used pair")
+
+	write, suppressed := admitRow("session-b")
+	assert.True(t, write, "the evicted pair's next failure is written at once, inside its window")
+	assert.Zero(t, suppressed, "eviction drops the pair's count")
+
+	// Admitting B again evicted A, so A is now forgotten too, and its
+	// suppressed repeat is lost with it.
+	write, suppressed = admitRow("session-a")
+	assert.True(t, write)
+	assert.Zero(t, suppressed)
+	write, _ = admitRow("session-a")
+	assert.False(t, write, "the most recently used pair stays suppressed")
+}
+
+func TestRefreshFailureAudit_UnbuiltAdmitsEverything(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		m    *refreshFailureAudit
+	}{
+		{name: "nil", m: nil},
+		{name: "zero value", m: &refreshFailureAudit{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			for range 3 {
+				write, suppressed := tt.m.admit("session-1", "user-1", "github", reasonUpstreamUnavailable)
+				assert.True(t, write)
+				assert.Zero(t, suppressed)
+			}
+		})
+	}
+}
+
+// TestUpstreamAudit_Refreshed_FailureBoundIsPerRowAndReason pins that
+// refreshed keys the bound on the row (its session, user and provider) and
+// the reason: a failure that differs from a suppressed one in any of them is
+// written, while a repeat of the first is not.
+func TestUpstreamAudit_Refreshed_FailureBoundIsPerRowAndReason(t *testing.T) {
+	t.Parallel()
+
+	auditor, log := newBufferedAuditAuditor(t)
+	failures, err := newRefreshFailureAudit(10, time.Minute, newFakeClock().Now)
+	require.NoError(t, err)
+	a := upstreamAudit{auditor: auditor, issuer: testIssuer, failures: failures}
+	row := func(userID, providerID string) *storage.UpstreamTokens {
+		return &storage.UpstreamTokens{ProviderID: providerID, UserID: userID, ClientID: testClientID}
+	}
+	unavailable := fmt.Errorf("upstream %q: %w", "github", upstream.ErrUpstreamUnavailable)
+	ctx := coreaudit.ContextWithRequestID(context.Background(), "refresh-request")
+
+	a.refreshed(ctx, "session-1", row("user-1", "github"), unavailable)
+	a.refreshed(ctx, "session-1", row("user-1", "github"), unavailable)
+	require.Len(t, log.events(t), 1, "a repeat of the same row and reason is suppressed")
+
+	variants := []struct {
+		name      string
+		sessionID string
+		row       *storage.UpstreamTokens
+		err       error
+	}{
+		{name: "another reason", sessionID: "session-1", row: row("user-1", "github"), err: upstream.ErrSubjectMismatch},
+		{name: "another session", sessionID: "session-2", row: row("user-1", "github"), err: unavailable},
+		{name: "another provider", sessionID: "session-1", row: row("user-1", "google"), err: unavailable},
+		{name: "a user-keyed row of another user", sessionID: "", row: row("user-2", "github"), err: unavailable},
+	}
+	for i, v := range variants {
+		a.refreshed(ctx, v.sessionID, v.row, v.err)
+		assert.Len(t, log.events(t), i+2, "%s has its own window", v.name)
+	}
+	audittest.NewChecker().AssertConforms(t, []byte(log.String()))
 }
 
 // TestRefresher_Audit_RepeatedFailuresAreBounded pins that a failure that

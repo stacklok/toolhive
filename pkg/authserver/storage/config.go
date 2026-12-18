@@ -149,6 +149,11 @@ type SentinelRunConfig struct {
 
 	// DB is the Redis database number (default: 0).
 	DB int `json:"db,omitempty" yaml:"db,omitempty"`
+
+	// SentinelAuth names the environment variables holding the static
+	// credentials for Sentinel connections. Nil means Sentinel connections do
+	// not authenticate.
+	SentinelAuth *ACLUserRunConfig `json:"sentinel_auth,omitempty" yaml:"sentinel_auth,omitempty"`
 }
 
 // RedisTLSRunConfig holds TLS configuration for Redis connections.

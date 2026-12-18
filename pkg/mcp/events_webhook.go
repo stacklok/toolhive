@@ -5,6 +5,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 
 	"golang.org/x/exp/jsonrpc2"
@@ -13,6 +14,30 @@ import (
 // CodeEventsForbidden is the JSON-RPC error code the MCP Events extension
 // defines for a request the server refuses (Forbidden).
 const CodeEventsForbidden int64 = -32024
+
+// CodeEventsUnsupported is the JSON-RPC error code the MCP Events extension
+// defines for a well-formed request that asks for something not supported here.
+const CodeEventsUnsupported int64 = -32026
+
+// EventsPushUnsupported returns the JSON-RPC error body that refuses an
+// events/stream request with id where push delivery cannot reach the client.
+// Its data names the delivery mode, so a client falls back to polling. The id
+// is omitted when it is not valid.
+func EventsPushUnsupported(id jsonrpc2.ID) []byte {
+	resp := map[string]any{"jsonrpc": "2.0", "error": map[string]any{
+		"code":    CodeEventsUnsupported,
+		"message": "Unsupported: push delivery is not available on this workload; use events/poll",
+		"data":    map[string]string{"feature": "deliveryMode", "value": "push"},
+	}}
+	if id.IsValid() {
+		resp["id"] = id.Raw()
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		return EncodeJSONRPCError(&jsonrpc2.Response{ID: id, Error: jsonrpc2.NewError(CodeEventsUnsupported, "Unsupported")})
+	}
+	return body
+}
 
 // IsEventsWebhookMethod reports whether method creates or removes an MCP
 // Events webhook subscription.
@@ -43,6 +68,20 @@ func WriteEventsWebhookRefusal(w http.ResponseWriter, id jsonrpc2.ID) error {
 		status = http.StatusBadRequest
 	}
 	return WriteJSONRPCError(w, status, EventsWebhookRefusal(id))
+}
+
+// RefuseParsedEventsWebhook writes WriteEventsWebhookRefusal and reports true
+// when the parse ParsingMiddleware stored for r is an events/subscribe or
+// events/unsubscribe. It is for middleware that runs after the parser.
+func RefuseParsedEventsWebhook(w http.ResponseWriter, r *http.Request) bool {
+	parsed := GetParsedMCPRequest(r.Context())
+	if parsed == nil || !IsEventsWebhookMethod(parsed.Method) {
+		return false
+	}
+	// An id the parser accepted always converts; a failure leaves it invalid.
+	id, _ := ConvertToJSONRPC2ID(parsed.ID)
+	_ = WriteEventsWebhookRefusal(w, id)
+	return true
 }
 
 // callerIdentityWithheldKey is the context key set by WithCallerIdentityWithheld.

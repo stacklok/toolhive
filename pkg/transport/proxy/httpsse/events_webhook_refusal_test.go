@@ -122,3 +122,92 @@ func TestEventsWebhookNotificationRefusedOnSSEProxy(t *testing.T) {
 		})
 	}
 }
+
+// pushUnsupported is the decoded wire form of mcp.EventsPushUnsupported.
+type pushUnsupported struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int64             `json:"code"`
+		Message string            `json:"message"`
+		Data    map[string]string `json:"data"`
+	} `json:"error"`
+}
+
+// TestEventsStreamRefusedOnSSEStream pins that the legacy SSE proxy refuses
+// events/stream instead of forwarding it: the shared stdio backend's
+// notifications/events/* cannot be attributed to a session, so the stream
+// would deliver nothing. The POST is accepted (202) as a forwarded message
+// would be, the -32026 Unsupported error naming push delivery arrives on the
+// session's own SSE stream with the client's original id, no other session
+// sees it, and nothing reaches the backend: an events/poll posted afterwards
+// is the first and only message the backend sees.
+func TestEventsStreamRefusedOnSSEStream(t *testing.T) {
+	t.Parallel()
+
+	for _, id := range []string{`"stream-1"`, `42`, `0`} {
+		t.Run("id "+id, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t)
+			client := h.connect("caller")
+			other := h.connect("other")
+
+			h.post(client, `{"jsonrpc":"2.0","id":`+id+`,"method":"events/stream","params":{"name":"clock-tick"}}`)
+
+			msg := h.expectNext(client, `"code":-32026`)
+			var got pushUnsupported
+			require.NoError(t, json.Unmarshal([]byte(msg), &got), "event data: %s", msg)
+			assert.Equal(t, "2.0", got.JSONRPC)
+			assert.JSONEq(t, id, string(got.ID), "the refusal must carry the client's original id")
+			assert.Nil(t, got.Result)
+			require.NotNil(t, got.Error)
+			assert.Equal(t, mcp.CodeEventsUnsupported, got.Error.Code)
+			assert.Contains(t, got.Error.Message, "Unsupported")
+			assert.Equal(t, map[string]string{"feature": "deliveryMode", "value": "push"}, got.Error.Data)
+
+			h.post(client, `{"jsonrpc":"2.0","id":99,"method":"events/poll","params":{"name":"clock-tick"}}`)
+			req := h.backendRequest()
+			assert.Equal(t, "events/poll", req.Method, "events/stream must never reach the backend")
+			assert.Empty(t, h.proxy.messageCh, "only events/poll may be forwarded")
+
+			h.expectOnlySentinel(other)
+		})
+	}
+}
+
+// TestEventsStreamNotificationRefusedOnSSEProxy pins that events/stream sent
+// as a notification, which has no id to answer on the SSE stream, is refused
+// on the POST itself with HTTP 400 and the -32026 body, is not forwarded, and
+// puts nothing on the stream.
+func TestEventsStreamNotificationRefusedOnSSEProxy(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	client := h.connect("caller")
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, client.endpoint,
+		strings.NewReader(`{"jsonrpc":"2.0","method":"events/stream","params":{"name":"clock-tick"}}`))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", client.token)
+	resp, err := h.http.Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	var got pushUnsupported
+	require.NoError(t, json.Unmarshal(body, &got), "body: %s", body)
+	assert.Nil(t, got.ID, "a notification has no id to echo")
+	require.NotNil(t, got.Error)
+	assert.Equal(t, mcp.CodeEventsUnsupported, got.Error.Code)
+	assert.Equal(t, map[string]string{"feature": "deliveryMode", "value": "push"}, got.Error.Data)
+
+	h.post(client, `{"jsonrpc":"2.0","id":99,"method":"events/poll","params":{"name":"clock-tick"}}`)
+	forwarded := h.backendRequest()
+	assert.Equal(t, "events/poll", forwarded.Method, "the refused notification must never reach the backend")
+	assert.Empty(t, h.proxy.messageCh, "only events/poll may be forwarded")
+
+	h.expectOnlySentinel(client)
+}

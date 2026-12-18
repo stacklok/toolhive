@@ -247,3 +247,181 @@ func TestWriteEventsWebhookRefusal(t *testing.T) {
 		})
 	}
 }
+
+// pushUnsupportedBody is the decoded wire form of EventsPushUnsupported.
+type pushUnsupportedBody struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int64             `json:"code"`
+		Message string            `json:"message"`
+		Data    map[string]string `json:"data"`
+	} `json:"error"`
+}
+
+// TestEventsPushUnsupported pins the body that refuses events/stream where
+// push delivery cannot reach the client: a JSON-RPC error with the Events
+// extension's Unsupported code (-32026) whose data names the push delivery
+// mode, so a client knows to fall back to events/poll. A valid id (string,
+// numeric, or zero) is echoed exactly; an invalid one is omitted.
+func TestEventsPushUnsupported(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		id     jsonrpc2.ID
+		wantID string
+	}{
+		{name: "string id", id: jsonrpc2.StringID("stream-1"), wantID: `"stream-1"`},
+		{name: "numeric id", id: jsonrpc2.Int64ID(42), wantID: `42`},
+		{name: "zero id", id: jsonrpc2.Int64ID(0), wantID: `0`},
+		{name: "large numeric id", id: jsonrpc2.Int64ID(9007199254740993), wantID: `9007199254740993`},
+		{name: "no id", id: jsonrpc2.ID{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := EventsPushUnsupported(tt.id)
+
+			var got pushUnsupportedBody
+			require.NoError(t, json.Unmarshal(raw, &got), "body: %s", raw)
+			assert.Equal(t, "2.0", got.JSONRPC)
+			assert.Nil(t, got.Result)
+			require.NotNil(t, got.Error)
+			assert.Equal(t, CodeEventsUnsupported, got.Error.Code)
+			assert.Equal(t, int64(-32026), got.Error.Code)
+			assert.Contains(t, got.Error.Message, "Unsupported")
+			assert.Equal(t, map[string]string{"feature": "deliveryMode", "value": "push"}, got.Error.Data)
+
+			if tt.wantID == "" {
+				assert.Nil(t, got.ID, "an invalid id must be omitted")
+				assert.NotContains(t, string(raw), `"id"`)
+				return
+			}
+			assert.Equal(t, tt.wantID, string(got.ID), "the id must be echoed exactly")
+
+			// The body must be a JSON-RPC error response a client's decoder
+			// accepts. (The id is compared on the wire bytes above: this
+			// decoder rounds integers beyond 2^53 itself.)
+			msg, err := jsonrpc2.DecodeMessage(raw)
+			require.NoError(t, err)
+			resp, ok := msg.(*jsonrpc2.Response)
+			require.True(t, ok, "decoded %T", msg)
+			require.Error(t, resp.Error)
+		})
+	}
+}
+
+// parsedRequest runs body through ParsingMiddleware, with no
+// WithCallerIdentityWithheld mark so the parser itself refuses nothing, and
+// returns the request the next handler received, carrying the parse.
+func parsedRequest(t *testing.T, body string) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	var seen *http.Request
+	next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		seen = r
+	})
+	ParsingMiddleware(next).ServeHTTP(httptest.NewRecorder(), req)
+	require.NotNil(t, seen, "ParsingMiddleware must pass %s on", body)
+	require.NotNil(t, GetParsedMCPRequest(seen.Context()), "the parse must be in the context")
+	return seen
+}
+
+// TestRefuseParsedEventsWebhook pins that a middleware running after the
+// parser refuses exactly the webhook methods: events/subscribe and
+// events/unsubscribe get the -32024 refusal with the request id (HTTP 200),
+// or HTTP 400 when sent as a notification, and every other message is left
+// alone with nothing written, so the caller can forward it.
+func TestRefuseParsedEventsWebhook(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		body        string
+		wantRefused bool
+		wantStatus  int
+		wantID      string
+	}{
+		{
+			name:        "events/subscribe string id",
+			body:        `{"jsonrpc":"2.0","id":"sub-1","method":"events/subscribe","params":` + eventsWebhookParams + `}`,
+			wantRefused: true, wantStatus: http.StatusOK, wantID: `"sub-1"`,
+		},
+		{
+			name:        "events/unsubscribe numeric id",
+			body:        `{"jsonrpc":"2.0","id":7,"method":"events/unsubscribe","params":{"name":"clock-tick"}}`,
+			wantRefused: true, wantStatus: http.StatusOK, wantID: `7`,
+		},
+		{
+			name:        "events/subscribe zero id",
+			body:        `{"jsonrpc":"2.0","id":0,"method":"events/subscribe","params":` + eventsWebhookParams + `}`,
+			wantRefused: true, wantStatus: http.StatusOK, wantID: `0`,
+		},
+		{
+			name:        "events/subscribe notification",
+			body:        `{"jsonrpc":"2.0","method":"events/subscribe","params":` + eventsWebhookParams + `}`,
+			wantRefused: true, wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:        "events/unsubscribe notification",
+			body:        `{"jsonrpc":"2.0","method":"events/unsubscribe","params":{"name":"clock-tick"}}`,
+			wantRefused: true, wantStatus: http.StatusBadRequest,
+		},
+		{name: "events/stream", body: `{"jsonrpc":"2.0","id":1,"method":"events/stream","params":{"name":"clock-tick"}}`},
+		{name: "events/poll", body: `{"jsonrpc":"2.0","id":2,"method":"events/poll","params":{"name":"clock-tick"}}`},
+		{name: "tools/call", body: `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo"}}`},
+		{name: "unrelated notification", body: `{"jsonrpc":"2.0","method":"notifications/initialized"}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			req := parsedRequest(t, tt.body)
+			rec := httptest.NewRecorder()
+			refused := RefuseParsedEventsWebhook(rec, req)
+
+			if !tt.wantRefused {
+				assert.False(t, refused)
+				assert.Empty(t, rec.Header(), "nothing may be written for a message that is not refused")
+				assert.Zero(t, rec.Body.Len(), "nothing may be written for a message that is not refused")
+				return
+			}
+
+			assert.True(t, refused)
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+			var got refusalBody
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got), "body: %s", rec.Body.String())
+			assert.Equal(t, "2.0", got.JSONRPC)
+			require.NotNil(t, got.Error)
+			assert.Equal(t, CodeEventsForbidden, got.Error.Code)
+			if tt.wantID == "" {
+				assert.Nil(t, got.ID, "a notification has no id to echo")
+			} else {
+				assert.JSONEq(t, tt.wantID, string(got.ID), "the refusal must carry the request id")
+			}
+		})
+	}
+}
+
+// TestRefuseParsedEventsWebhookWithoutParse pins that without a parse in the
+// context (a request ParsingMiddleware did not see, such as a GET) nothing is
+// refused or written, even if the body names a webhook method.
+func TestRefuseParsedEventsWebhookWithoutParse(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"events/subscribe","params":`+eventsWebhookParams+`}`))
+	rec := httptest.NewRecorder()
+
+	assert.False(t, RefuseParsedEventsWebhook(rec, req))
+	assert.Empty(t, rec.Header())
+	assert.Zero(t, rec.Body.Len())
+}

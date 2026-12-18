@@ -1401,6 +1401,7 @@ thv run --transport sse --name my-server --audit-config <(echo '{"component":"my
 - Inject configured headers into outgoing requests to remote MCP servers
 - Validate headers against a security blocklist
 - Pre-canonicalize header names at creation time for efficiency
+- When it forwards a fixed `Authorization`, answer `events/subscribe` and `events/unsubscribe` from an authenticated caller with JSON-RPC error `-32024` (Forbidden) instead of forwarding them: every caller reaches the server as the same principal, so their webhook subscriptions would not be kept apart. The token injection of `--remote-auth` does the same (see [Events](authz.md#events-mcp-events-extension))
 
 **Configuration**:
 - `AddHeaders`: Map of header names to values to inject into requests

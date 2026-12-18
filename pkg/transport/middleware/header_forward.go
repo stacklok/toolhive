@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
@@ -129,12 +131,32 @@ func createHeaderForwardHandler(addHeaders map[string]string) (types.MiddlewareF
 	slog.Debug("header forward middleware configured",
 		"headers", strings.Join(headerNames, ", "))
 
+	_, sharesCredential := canonicalHeaders["Authorization"]
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if sharesCredential && refuseSharedCredentialWebhook(w, r) {
+				return
+			}
 			for name, value := range canonicalHeaders {
 				r.Header.Set(name, value)
 			}
 			next.ServeHTTP(w, r)
 		})
 	}, nil
+}
+
+// refuseSharedCredentialWebhook refuses an MCP Events webhook request from an
+// authenticated caller, and reports whether it did. It is for a middleware
+// that replaces the caller's Authorization with one credential for every
+// caller: the server then sees them all as one principal, and would let them
+// share, re-key and remove each other's webhook subscriptions. A caller with
+// no token (no client authentication, or the anonymous or local identity) is
+// not refused: every caller is then the same principal anyway, as on a
+// single-user local workload.
+func refuseSharedCredentialWebhook(w http.ResponseWriter, r *http.Request) bool {
+	identity, ok := auth.IdentityFromContext(r.Context())
+	if !ok || identity == nil || identity.Token == "" {
+		return false
+	}
+	return mcp.RefuseParsedEventsWebhook(w, r)
 }

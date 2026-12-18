@@ -306,7 +306,15 @@ func (p *HTTPSSEProxy) Start(_ context.Context) error {
 	// instance. The authorization middleware, for one, learns tool annotations
 	// from a tools/list answer on the stream and applies them to tools/call
 	// requests posted to the messages endpoint.
-	mcpHandler := applyMiddlewares(mcpEndpoints, p.middlewares...)
+	//
+	// The mark tells the parser and the shared-credential middleware to leave
+	// events/subscribe and events/unsubscribe to handleOwnedPostRequest: a
+	// refusal written as the POST body would never reach a legacy SSE client,
+	// which reads every response from its stream.
+	chain := applyMiddlewares(mcpEndpoints, p.middlewares...)
+	mcpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chain.ServeHTTP(w, r.WithContext(mcp.WithEventsRefusalOnStream(r.Context())))
+	})
 	mux.Handle(ssecommon.HTTPSSEEndpoint, mcpHandler)
 	mux.Handle(ssecommon.HTTPMessagesEndpoint, mcpHandler)
 

@@ -823,7 +823,10 @@ stdin, stdout, err := t.deployer.AttachToWorkload(ctx, t.containerName)
 - `events/subscribe` and `events/unsubscribe` are never forwarded: the stdio
   backend cannot see the caller, so the proxy answers them on the session's
   stream with `-32024` (Forbidden), as the streamable proxy does (see
-  [Events](../authz.md#events-mcp-events-extension))
+  [Events](../authz.md#events-mcp-events-extension)). The proxy marks each
+  request so the parser and the shared-credential middleware in front of it
+  leave the refusal to the proxy, because a legacy SSE client ignores a refusal
+  written as the POST body
 - `events/stream` is never forwarded either: the proxy cannot attribute a
   `notifications/events/*` message to a session and drops every one, so it
   answers with `-32026` (Unsupported, `data.value` `push`) and the client

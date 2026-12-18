@@ -72,10 +72,12 @@ func WriteEventsWebhookRefusal(w http.ResponseWriter, id jsonrpc2.ID) error {
 
 // RefuseParsedEventsWebhook writes WriteEventsWebhookRefusal and reports true
 // when the parse ParsingMiddleware stored for r is an events/subscribe or
-// events/unsubscribe. It is for middleware that runs after the parser.
+// events/unsubscribe. It is for middleware that runs after the parser. It
+// reports false, and writes nothing, when the request carries
+// WithEventsRefusalOnStream: the transport answers on the client's stream.
 func RefuseParsedEventsWebhook(w http.ResponseWriter, r *http.Request) bool {
 	parsed := GetParsedMCPRequest(r.Context())
-	if parsed == nil || !IsEventsWebhookMethod(parsed.Method) {
+	if parsed == nil || !IsEventsWebhookMethod(parsed.Method) || eventsRefusalOnStream(r.Context()) {
 		return false
 	}
 	// An id the parser accepted always converts; a failure leaves it invalid.
@@ -98,4 +100,23 @@ func WithCallerIdentityWithheld(ctx context.Context) context.Context {
 func callerIdentityWithheld(ctx context.Context) bool {
 	withheld, _ := ctx.Value(callerIdentityWithheldKey{}).(bool)
 	return withheld
+}
+
+// eventsRefusalOnStreamKey is the context key set by WithEventsRefusalOnStream.
+type eventsRefusalOnStreamKey struct{}
+
+// WithEventsRefusalOnStream marks a request served by a transport that answers
+// every response on the client's event stream and refuses Events webhook
+// requests itself (the legacy SSE proxy). A client of that transport ignores
+// the body of the POST and waits on the stream, so ParsingMiddleware and
+// RefuseParsedEventsWebhook leave the refusal to the transport instead of
+// answering the POST, which would leave the client waiting until it times out.
+func WithEventsRefusalOnStream(ctx context.Context) context.Context {
+	return context.WithValue(ctx, eventsRefusalOnStreamKey{}, true)
+}
+
+// eventsRefusalOnStream reports whether ctx carries WithEventsRefusalOnStream.
+func eventsRefusalOnStream(ctx context.Context) bool {
+	onStream, _ := ctx.Value(eventsRefusalOnStreamKey{}).(bool)
+	return onStream
 }

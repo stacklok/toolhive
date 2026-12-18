@@ -13,7 +13,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
 // webhookParams is an events/subscribe payload asking for webhook delivery.
@@ -210,4 +212,42 @@ func TestEventsStreamNotificationRefusedOnSSEProxy(t *testing.T) {
 	assert.Empty(t, h.proxy.messageCh, "only events/poll may be forwarded")
 
 	h.expectOnlySentinel(client)
+}
+
+// TestEventsWebhookRefusedOnStreamBehindParser pins that a refusal never goes
+// out as the POST body when middleware that refuses these methods runs in
+// front of the proxy: a credential-stripping workload marks the request and
+// the MCP parser would refuse it with HTTP 200, which a legacy SSE client
+// ignores while it waits on its stream. The proxy must answer on the stream
+// with 202, and send nothing to the backend.
+func TestEventsWebhookRefusedOnStreamBehindParser(t *testing.T) {
+	t.Parallel()
+
+	authenticate := types.NamedMiddleware{Name: "test-auth", Function: func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			token := r.Header.Get("Authorization")
+			caller := &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Claims: map[string]any{"iss": "issuer", "sub": token}},
+				Token:         token,
+			}
+			next.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), caller)))
+		})
+	}}
+	withhold := types.NamedMiddleware{Name: "strip-auth", Function: func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(mcp.WithCallerIdentityWithheld(r.Context())))
+		})
+	}}
+	parser := types.NamedMiddleware{Name: "mcp-parser", Function: mcp.ParsingMiddleware}
+
+	h := newHarnessWithMiddleware(t, []types.NamedMiddleware{authenticate, withhold, parser})
+	client := h.connect("caller")
+
+	status := h.postStatus(client, `{"jsonrpc":"2.0","id":5,"method":"events/subscribe","params":`+webhookParams+`}`)
+	assert.Equal(t, http.StatusAccepted, status, "the refusal must not be the POST body")
+	msg := h.expectNext(client, `"code":-32024`)
+	assert.Contains(t, msg, `"id":5`)
+
+	h.post(client, `{"jsonrpc":"2.0","id":99,"method":"events/poll","params":{"name":"clock-tick"}}`)
+	assert.Equal(t, "events/poll", h.backendRequest().Method, "the refused request must never reach the backend")
 }

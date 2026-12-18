@@ -165,8 +165,10 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 		// strip-auth runs before this middleware and cannot see the method, so
 		// it marks the request and the refusal happens here, the first place the
 		// method is known. The parse is published first so audit records it.
+		// A transport that answers on the client's stream (legacy SSE) refuses
+		// the request itself, so the request passes on to it.
 		if req, ok := msg.(*jsonrpc2.Request); ok && IsEventsWebhookMethod(req.Method) &&
-			callerIdentityWithheld(r.Context()) {
+			callerIdentityWithheld(r.Context()) && !eventsRefusalOnStream(r.Context()) {
 			slog.DebugContext(r.Context(), "refused an events webhook request on a workload "+
 				"that strips client credentials", "method", req.Method)
 			_ = WriteEventsWebhookRefusal(w, req.ID)

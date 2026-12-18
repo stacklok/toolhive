@@ -992,28 +992,39 @@ without sending a second cancellation. The client reconnects with the last
 cursor it received and the server replays from there. An event type without
 replay support has no cursor, so what was dropped is lost.
 
-**Cancellation on client abandonment.** Whenever the proxy stops waiting for a
-request before its response arrives, it sends the backend
+**Cancellation on client abandonment.** When the proxy stops waiting for a
+request before its response arrives, it can send the backend
 `notifications/cancelled` with `requestId` set to the request's composite key
-and a fixed reason (`abandonRequest`). This applies to every request, on both
-the SSE path (`handleSingleRequestSSE`) and the JSON path (`doRequest`), and
-covers the client disconnecting, the request timeout firing, a failed write to
-the client's SSE stream, and proxy shutdown; a full subscription stream buffer
-is cancelled by the routing side (see above). Internal round trips that use
-`doRequest`, such as forwarded `resources/subscribe` and the `logging/setLevel`
-reconcile, are cancelled the same way. The cancellation is best effort: on
-proxy shutdown the stdio transport stops reading the proxy's outgoing messages
-before the proxy stops, so a shutdown cancellation does not reach the server
-today. It stops abandoned work, such as a tool call, and releases
-subscription streams the server would otherwise keep until it restarts. A
-request whose response is already queued sends no cancellation, and neither
-does `initialize`, which MCP forbids cancelling. A subscription stream sends at
-most one: a per-stream once-guard (`subscriptionStream.claimCancel`) is
-claimed by whichever comes first of the overflow cancel, the handler
-abandoning the request, or the response arriving, which claims it without
-sending anything. The send is best effort and
-never blocks: if the backend is gone or its channel is full, the failure is
-logged at Debug.
+and a fixed reason (`abandonRequest`), on both the SSE path
+(`handleSingleRequestSSE`) and the JSON path (`doRequest`):
+
+- the request timeout firing, a full subscription stream buffer (cancelled by
+  the routing side, see above) and proxy shutdown cancel every request;
+- the client disconnecting, or a failed write to the client's SSE stream,
+  cancels only a subscription stream (`events/stream`). MCP Streamable HTTP
+  says a disconnect is not a cancellation, so a tool call keeps running as it
+  did before; a push stream has no other way to end, and the server would keep
+  it until it restarts.
+
+Internal round trips that use `doRequest`, such as forwarded
+`resources/subscribe` and the `logging/setLevel` reconcile, are cancelled the
+same way on timeout. The cancellation is best effort: on proxy shutdown the
+stdio transport stops reading the proxy's outgoing messages before the proxy
+stops, so a shutdown cancellation does not reach the server today. A request
+whose response is already queued sends no cancellation, and neither does
+`initialize`, which MCP forbids cancelling. A subscription stream sends at most
+one: a per-stream once-guard (`subscriptionStream.claimCancel`) is claimed by
+whichever comes first of the overflow cancel, the handler abandoning the
+request, or the response arriving, which claims it without sending anything.
+The send never blocks: if the backend is gone or its channel is full, the
+failure is logged at Warn.
+
+**Limit: messages dropped before routing.** The stdio transport hands each
+server message to the proxy over one channel shared by every session. If that
+channel is full, for example during a large replay burst, the message is
+dropped with an error log before it reaches a stream's buffer, so the stream
+does not see the gap. This is the same channel, and the same drop, as for any
+other server message on stdio.
 
 **Subscriptions.** `resources/subscribe` and `resources/unsubscribe` are
 ref-counted per `uri` in `sessionRouter`'s subscription table, for **Legacy,

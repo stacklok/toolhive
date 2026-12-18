@@ -1259,14 +1259,14 @@ func cancelReasonFor(err error) string {
 }
 
 // abandonRequest sends notifications/cancelled for the request the backend
-// knows by ck, because the proxy stopped waiting before its response. This
-// stops abandoned work and releases a subscription stream on the server.
-//
-// Nothing is sent if the response is already queued on waitCh (it won a race
-// with the reason the caller is giving up), or for initialize, which MCP
-// forbids cancelling.
+// knows by ck, because the proxy stopped waiting before its response. Nothing
+// is sent if the response is already queued on waitCh, for initialize (MCP
+// forbids cancelling it), or when the client went away from a request other
+// than a subscription stream: MCP Streamable HTTP says a disconnect is not a
+// cancellation, while a push stream has no other way to end.
 func (p *HTTPProxy) abandonRequest(method, ck string, waitCh <-chan jsonrpc2.Message, reason string) {
-	if method == string(sdkmcp.MethodInitialize) || len(waitCh) > 0 {
+	gone := reason == cancelReasonClientClosed || reason == cancelReasonWriteFailed
+	if method == string(sdkmcp.MethodInitialize) || len(waitCh) > 0 || (gone && !opensSubscriptionStream(method)) {
 		return
 	}
 	p.sendCancelled(ck, reason)

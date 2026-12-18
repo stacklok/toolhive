@@ -541,9 +541,10 @@ func TestRequestTimeoutCancelsUpstream(t *testing.T) {
 }
 
 // TestAbandonedRequestCancelledUpstream pins that a request the proxy stops
-// waiting for before its response, because the client went away or the proxy
-// is shutting down, is cancelled upstream with its composite key, on the SSE
-// and the JSON paths.
+// waiting for before its response is cancelled upstream with its composite
+// key: an events/stream the client went away from, and any request when the
+// proxy shuts down, on the SSE and the JSON paths. A client leaving any other
+// request is TestClientDisconnectNotCancelledUpstream.
 func TestAbandonedRequestCancelledUpstream(t *testing.T) {
 	t.Parallel()
 
@@ -563,10 +564,6 @@ func TestAbandonedRequestCancelledUpstream(t *testing.T) {
 		wantReason string
 	}{
 		{name: "client disconnects from events/stream", method: "events/stream", sse: true,
-			abandon: disconnect, wantReason: cancelReasonClientClosed},
-		{name: "client disconnects from tools/call over SSE", method: "tools/call", sse: true,
-			abandon: disconnect, wantReason: cancelReasonClientClosed},
-		{name: "client disconnects from tools/call over JSON", method: "tools/call",
 			abandon: disconnect, wantReason: cancelReasonClientClosed},
 		{name: "proxy shuts down under events/stream", method: "events/stream", sse: true,
 			abandon: stopProxy, wantReason: cancelReasonShutdown},
@@ -598,6 +595,59 @@ func TestAbandonedRequestCancelledUpstream(t *testing.T) {
 				awaitJSONCall(t, call)
 			}
 			assert.Empty(t, b.settledCancels(t), "exactly one cancel")
+		})
+	}
+}
+
+// waitRequestDone returns once the proxy has stopped waiting for the request
+// it sent the backend as ck. Its handler removes the waiter after deciding
+// whether to cancel, and sends any cancel before that, so a later
+// settledCancels sees it.
+func (b *eventsBackend) waitRequestDone(t *testing.T, ck string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, waiting := b.proxy.waiters.Load(ck)
+		return !waiting
+	}, 5*time.Second, 5*time.Millisecond, "the proxy kept waiting for %s", ck)
+}
+
+// TestClientDisconnectNotCancelledUpstream pins that a client going away from
+// a request other than a subscription stream does not cancel it upstream, on
+// the SSE and the JSON paths: MCP Streamable HTTP says a disconnect is not a
+// cancellation. The backend's late answer is then dropped.
+func TestClientDisconnectNotCancelledUpstream(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		sse  bool
+	}{
+		{name: "tools/call over SSE", sse: true},
+		{name: "tools/call over JSON"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			b := startEventsBackend(t, 0)
+			ctx, cancelClient := context.WithCancel(t.Context())
+			t.Cleanup(cancelClient)
+			body := rpcBody(`7`, "tools/call", `{"name":"clock-tick"}`)
+
+			var call <-chan jsonCallResult
+			if tt.sse {
+				b.openSSE(ctx, t, body)
+			} else {
+				call = b.startJSONCall(ctx, body)
+			}
+			req, ck := b.nextRequest(t)
+			cancelClient()
+			b.waitRequestDone(t, ck)
+			if call != nil {
+				awaitJSONCall(t, call)
+			}
+
+			assert.Empty(t, b.settledCancels(t), "a client disconnect must not cancel tools/call upstream")
+			b.respond(t, req) // the late answer finds no waiter and is dropped
 		})
 	}
 }

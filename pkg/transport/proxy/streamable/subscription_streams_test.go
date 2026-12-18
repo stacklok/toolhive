@@ -523,6 +523,72 @@ func TestAbandonRequest(t *testing.T) {
 	}
 }
 
+// TestAbandonRequest_CancelDecision pins which method and reason pairs send
+// notifications/cancelled when no response is queued: a client that went away
+// (closed the request, or could not be written to) cancels only a
+// subscription stream, which has no other way to end, while the proxy's own
+// reasons cancel every request. initialize is never cancelled.
+func TestAbandonRequest_CancelDecision(t *testing.T) {
+	t.Parallel()
+
+	const initialize = "initialize"
+	tests := []struct {
+		method     string
+		reason     string
+		wantCancel bool
+	}{
+		{methodEventsStream, cancelReasonClientClosed, true},
+		{methodEventsStream, cancelReasonWriteFailed, true},
+		{methodEventsStream, cancelReasonTimeout, true},
+		{methodEventsStream, cancelReasonSlowClient, true},
+		{methodEventsStream, cancelReasonShutdown, true},
+
+		{"tools/call", cancelReasonClientClosed, false},
+		{"tools/call", cancelReasonWriteFailed, false},
+		{"tools/call", cancelReasonTimeout, true},
+		{"tools/call", cancelReasonSlowClient, true},
+		{"tools/call", cancelReasonShutdown, true},
+
+		{"events/poll", cancelReasonClientClosed, false},
+		{"events/poll", cancelReasonWriteFailed, false},
+		{"events/poll", cancelReasonTimeout, true},
+
+		{initialize, cancelReasonClientClosed, false},
+		{initialize, cancelReasonWriteFailed, false},
+		{initialize, cancelReasonTimeout, false},
+		{initialize, cancelReasonSlowClient, false},
+		{initialize, cancelReasonShutdown, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+"/"+tt.reason, func(t *testing.T) {
+			t.Parallel()
+			p := NewHTTPProxy("localhost", 0, nil, nil)
+
+			p.abandonRequest(tt.method, "sess:token", make(chan jsonrpc2.Message, 1), tt.reason)
+
+			if !tt.wantCancel {
+				assert.Empty(t, p.messageCh)
+				return
+			}
+			require.Len(t, p.messageCh, 1)
+			assert.Equal(t, cancelledNotification{RequestID: "sess:token", Reason: tt.reason},
+				requireCancelled(t, <-p.messageCh))
+		})
+	}
+
+	// A queued response wins even for a subscription stream the client left.
+	t.Run("events/stream with a queued response", func(t *testing.T) {
+		t.Parallel()
+		p := NewHTTPProxy("localhost", 0, nil, nil)
+		waitCh := make(chan jsonrpc2.Message, 1)
+		waitCh <- &jsonrpc2.Response{ID: jsonrpc2.StringID("sess:token")}
+
+		p.abandonRequest(methodEventsStream, "sess:token", waitCh, cancelReasonClientClosed)
+
+		assert.Empty(t, p.messageCh)
+	})
+}
+
 // sseTestWriter is an http.ResponseWriter and http.Flusher for driving
 // handleSingleRequestSSE directly. Its first Write signals blocked and then
 // waits for release, standing in for a client that stopped reading. With
@@ -605,27 +671,31 @@ func serveSSE(
 	return done, sent
 }
 
-// TestHandleSingleRequestSSE_FailedWriteCancelsUpstream pins that a failed
-// write to the client cancels the request upstream, once, with the composite
-// key, for an events/stream notification and for interim progress alike.
-func TestHandleSingleRequestSSE_FailedWriteCancelsUpstream(t *testing.T) {
+// TestHandleSingleRequestSSE_FailedWrite pins that a failed write to the
+// client cancels an events/stream upstream, once, with the composite key, but
+// not a tools/call whose interim progress could not be written: a client that
+// went away has not cancelled the request (MCP Streamable HTTP). The handler
+// sends any cancel before it returns, so p.messageCh is settled once it has.
+func TestHandleSingleRequestSSE_FailedWrite(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name   string
-		req    *jsonrpc2.Request
-		notify func(t *testing.T, sent *jsonrpc2.Request) jsonrpc2.Message
+		name       string
+		req        *jsonrpc2.Request
+		notify     func(t *testing.T, sent *jsonrpc2.Request) jsonrpc2.Message
+		wantCancel bool
 	}{
 		{
-			name: "events/stream notification",
-			req:  &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: methodEventsStream, Params: json.RawMessage(`{}`)},
+			name:       "events/stream notification cancels",
+			wantCancel: true,
+			req:        &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: methodEventsStream, Params: json.RawMessage(`{}`)},
 			notify: func(t *testing.T, sent *jsonrpc2.Request) jsonrpc2.Message {
 				t.Helper()
 				return taggedNotification(t, "notifications/events/active", sent.ID.Raw())
 			},
 		},
 		{
-			name: "tools/call progress",
+			name: "tools/call progress does not cancel",
 			req: &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: "tools/call",
 				Params: json.RawMessage(`{"_meta":{"progressToken":"p-1"}}`)},
 			notify: func(t *testing.T, sent *jsonrpc2.Request) jsonrpc2.Message {
@@ -648,9 +718,13 @@ func TestHandleSingleRequestSSE_FailedWriteCancelsUpstream(t *testing.T) {
 			sendFromBackend(t, p, tt.notify(t, sent))
 			waitClosed(t, done, "the handler to return after the failed write")
 
-			c := requireCancelled(t, recvUpstream(t, p))
+			if !tt.wantCancel {
+				assert.Empty(t, p.messageCh, "a failed write must not cancel a request other than a subscription stream")
+				return
+			}
+			require.Len(t, p.messageCh, 1, "exactly one cancel")
+			c := requireCancelled(t, <-p.messageCh)
 			assert.Equal(t, cancelledNotification{RequestID: sent.ID.Raw().(string), Reason: cancelReasonWriteFailed}, c)
-			assert.Empty(t, p.messageCh, "exactly one cancel")
 		})
 	}
 }

@@ -176,16 +176,36 @@ func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 			wantOutcome:      OutcomeSuccess,
 		},
 		{
-			// A known limitation: only the first chunk is inspected.
-			name:        "JSON-RPC error cut off by the first chunk before the error member",
-			chunks:      []string{errorFrame[:cutBeforeError], errorFrame[cutBeforeError:]},
-			wantOutcome: OutcomeSuccess,
+			name:             "JSON-RPC error split before the error member",
+			chunks:           []string{errorFrame[:cutBeforeError], errorFrame[cutBeforeError:]},
+			recordAt:         1,
+			wantOutcome:      OutcomeApplicationError,
+			wantErrorCode:    -32025,
+			wantErrorMessage: "x",
 		},
 		{
-			name:          "JSON-RPC error cut off by the first chunk inside the error member",
-			chunks:        []string{errorFrame[:cutInError], errorFrame[cutInError:]},
-			wantOutcome:   OutcomeApplicationError,
-			wantErrorCode: -32025,
+			name:             "JSON-RPC error split inside the error member",
+			chunks:           []string{errorFrame[:cutInError], errorFrame[cutInError:]},
+			recordAt:         1,
+			wantOutcome:      OutcomeApplicationError,
+			wantErrorCode:    -32025,
+			wantErrorMessage: "x",
+		},
+		{
+			name:             "JSON-RPC error split after the data: prefix",
+			chunks:           []string{"event: message\ndata:", errorFrame[len("event: message\ndata:"):]},
+			recordAt:         1,
+			wantOutcome:      OutcomeApplicationError,
+			wantErrorCode:    -32025,
+			wantErrorMessage: "x",
+		},
+		{
+			name:             "priming event, JSON-RPC error split in two",
+			chunks:           []string{primingEvent, errorFrame[:cutInError], errorFrame[cutInError:]},
+			recordAt:         2,
+			wantOutcome:      OutcomeApplicationError,
+			wantErrorCode:    -32025,
+			wantErrorMessage: "x",
 		},
 		{
 			name:             "priming event, then JSON-RPC error",
@@ -207,6 +227,13 @@ func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 			name:        "priming event and comment, then notification",
 			chunks:      []string{primingEvent, comment, notificationFrame},
 			recordAt:    2,
+			wantOutcome: OutcomeSuccess,
+		},
+		{
+			// An event still incomplete after errorDetectionBufferSize bytes is
+			// recorded as it stands, not held for good.
+			name:        "event larger than the detection buffer, still arriving",
+			chunks:      []string{"data: " + strings.Repeat("a", errorDetectionBufferSize+1)},
 			wantOutcome: OutcomeSuccess,
 		},
 		{
@@ -315,10 +342,11 @@ func TestMiddlewareEventsStreamAbortBeforeData(t *testing.T) {
 	}
 }
 
-// TestFirstSSEData pins which payload of an event stream chunk opens the
-// stream and is read by error detection: the first non-empty data: line's,
-// trimmed, and nil when the chunk has none.
-func TestFirstSSEData(t *testing.T) {
+// TestNextSSEData pins which payload of an event stream prefix opens the
+// stream and is read by error detection: the data of the first complete event
+// that has any, trimmed, and the unread rest of the prefix. An event that is
+// still arriving gives no payload and stays in the rest.
+func TestNextSSEData(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -326,45 +354,61 @@ func TestFirstSSEData(t *testing.T) {
 		notificationData = `{"jsonrpc":"2.0","method":"notifications/events/active","params":{"name":"clock-tick"}}`
 	)
 	tests := []struct {
-		name  string
-		chunk string
+		name string
+		buf  string
 		// want is the expected payload; "" means nil.
 		want string
+		// wantRest is the expected unread rest.
+		wantRest string
 	}{
-		{name: "empty chunk", chunk: ""},
-		{name: "no data line", chunk: "event: message\nid: 1\n: keep-alive\n\n"},
-		{name: "only empty data lines", chunk: "id: 1\ndata:\n\ndata: \r\n\r\n"},
-		{name: "data line after event and id lines", chunk: "event: message\nid: 1\ndata: " + errorData + "\n\n", want: errorData},
-		{name: "data: without a space", chunk: "event: message\ndata:" + errorData + "\n\n", want: errorData},
-		{name: "CRLF line endings", chunk: "event: message\r\ndata: " + errorData + "\r\n\r\n", want: errorData},
-		{name: "unterminated last line", chunk: "data: " + errorData, want: errorData},
-		{name: "data line cut off mid-JSON", chunk: "data: " + errorData[:30], want: errorData[:30]},
+		{name: "empty", buf: ""},
+		{name: "no data line", buf: "event: message\nid: 1\n: keep-alive\n\n"},
+		{name: "only empty data lines", buf: "id: 1\ndata:\n\ndata: \r\n\r\n"},
+		{name: "data line after event and id lines", buf: "event: message\nid: 1\ndata: " + errorData + "\n\n", want: errorData},
+		{name: "data: without a space", buf: "event: message\ndata:" + errorData + "\n\n", want: errorData},
+		{name: "CRLF line endings", buf: "event: message\r\ndata: " + errorData + "\r\n\r\n", want: errorData},
+		{name: "event without its closing blank line", buf: "data: " + errorData + "\n", wantRest: "data: " + errorData + "\n"},
+		{name: "unterminated last line", buf: "data: " + errorData, wantRest: "data: " + errorData},
+		{name: "data line cut off mid-JSON", buf: "data: " + errorData[:30], wantRest: "data: " + errorData[:30]},
+		{name: "data: with the payload still to come", buf: "event: message\ndata:", wantRest: "event: message\ndata:"},
 		{
-			name:  "empty data line skipped for a later non-empty one",
-			chunk: "id: 1\ndata:\n\nevent: message\ndata: " + errorData + "\n\n",
-			want:  errorData,
+			name: "several data lines of one event are joined",
+			buf:  "data: {\"a\":\ndata: 1}\n\n",
+			want: "{\"a\":\n1}",
 		},
 		{
-			name:  "first data line wins over a later error",
-			chunk: "data: " + notificationData + "\n\ndata: " + errorData + "\n\n",
-			want:  notificationData,
+			name: "empty event skipped for a later one",
+			buf:  "id: 1\ndata:\n\nevent: message\ndata: " + errorData + "\n\n",
+			want: errorData,
 		},
 		{
-			name:  "first data line wins over a later notification",
-			chunk: "data: " + errorData + "\n\ndata: " + notificationData + "\n\n",
-			want:  errorData,
+			name:     "priming event dropped from the rest, the next one still arriving",
+			buf:      "id: 1\ndata:\n\nevent: message\ndata: " + errorData[:20],
+			wantRest: "event: message\ndata: " + errorData[:20],
+		},
+		{
+			name:     "first event wins over a later error, which stays in the rest",
+			buf:      "data: " + notificationData + "\n\ndata: " + errorData + "\n\n",
+			want:     notificationData,
+			wantRest: "data: " + errorData + "\n\n",
+		},
+		{
+			name: "first event wins over a later notification",
+			buf:  "data: " + errorData + "\n\ndata: " + notificationData + "\n\n",
+			want: errorData, wantRest: "data: " + notificationData + "\n\n",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := firstSSEData([]byte(tt.chunk))
+			got, rest := nextSSEData([]byte(tt.buf))
 			if tt.want == "" {
 				assert.Nil(t, got)
-				return
+			} else {
+				assert.Equal(t, tt.want, string(got))
 			}
-			assert.Equal(t, tt.want, string(got))
+			assert.Equal(t, tt.wantRest, string(rest))
 		})
 	}
 }

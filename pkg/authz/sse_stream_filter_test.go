@@ -679,6 +679,11 @@ func TestListMethodForResultTellsEventsPollFromEventsList(t *testing.T) {
 			result: `{"events":[{"name":"clock-tick"}],"nextPollMs":1000}`,
 			want:   "",
 		},
+		{
+			name:   "events/list page with nextCursor and poll members",
+			result: `{"events":[{"name":"clock-tick"}],"nextCursor":"x","cursor":null,"hasMore":false}`,
+			want:   "events/list",
+		},
 	}
 
 	for _, tt := range tests {

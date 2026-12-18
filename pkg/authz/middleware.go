@@ -190,10 +190,8 @@ func handleUnauthorized(w http.ResponseWriter, r *http.Request, msgID interface{
 	writeDenial(w, r, msgID, err, mcp.DenialReasonPolicyDenied)
 }
 
-// writeDenial answers r with handleUnauthorized's 403, after marking r's
-// mcp.AuthzDenialMarker with reason. The marker is set before anything is
-// written, because an audit middleware may record the request as soon as the
-// response starts.
+// writeDenial answers r with handleUnauthorized's 403 after marking it denied
+// with reason, before anything is written: audit may record on the first byte.
 func writeDenial(w http.ResponseWriter, r *http.Request, msgID interface{}, err error, reason string) {
 	mcp.MarkDenied(r.Context(), reason)
 	if err != nil {

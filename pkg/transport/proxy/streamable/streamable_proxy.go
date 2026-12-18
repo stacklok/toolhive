@@ -721,12 +721,10 @@ func isWebhookSubscriptionMethod(method string) bool {
 	return method == "events/subscribe" || method == "events/unsubscribe"
 }
 
-// rejectWebhookSubscription refuses an events/subscribe or events/unsubscribe
-// request with codeEventsForbidden before it reaches the backend. The Events
-// extension requires a server to key webhook subscriptions by the caller's
-// identity, and a stdio server never sees who the caller is, so every caller
+// rejectWebhookSubscription refuses a webhook request with codeEventsForbidden
+// before the backend: a stdio server never sees the caller, so every caller
 // would share, and could remove, every other caller's subscriptions. Polling
-// and push streams are unaffected: they end with the request that opened them.
+// and push streams are unaffected.
 func rejectWebhookSubscription(w http.ResponseWriter, req *jsonrpc2.Request) {
 	slog.Debug("refused an events webhook request on a stdio workload", "method", req.Method)
 	resp := &jsonrpc2.Response{ID: req.ID, Error: jsonrpc2.NewError(codeEventsForbidden,

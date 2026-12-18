@@ -741,7 +741,10 @@ func listMethodForResult(result json.RawMessage) (string, error) {
 	}
 	// An events/poll result has an events member too. It passes unfiltered, as on
 	// its own POST: its request was authorized with arguments this frame lacks.
-	if method == "events/list" && (members["cursor"] != nil || members["hasMore"] != nil || members["nextPollMs"] != nil) {
+	// Its shape is the only sign, and the backend that shapes it is trusted not to
+	// give a list page poll members; a nextCursor is a list page's own.
+	if method == "events/list" && members["nextCursor"] == nil &&
+		(members["cursor"] != nil || members["hasMore"] != nil || members["nextPollMs"] != nil) {
 		return "", nil
 	}
 	return method, nil

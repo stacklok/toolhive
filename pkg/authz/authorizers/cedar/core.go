@@ -1735,11 +1735,9 @@ func (a *Authorizer) authorizeSkillGet(
 }
 
 // authorizeEventSubscribe authorizes Action::"subscribe_event" on the
-// Event::"<name>" entity. It decides events/poll, events/stream,
-// events/subscribe and events/unsubscribe, and filters events/list. The
-// subscription arguments are in the context and on the resource entity with
-// the same "arg_" preprocessing as tool arguments; the standard attributes
-// take precedence over them.
+// Event::"<name>" entity, for every events method and the events/list filter.
+// Subscription arguments are in the context and on the resource with the
+// "arg_" preprocessing of tool arguments; the standard attributes win.
 func (a *Authorizer) authorizeEventSubscribe(
 	clientID, eventName string,
 	claimsMap map[string]interface{},

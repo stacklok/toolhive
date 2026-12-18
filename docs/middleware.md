@@ -972,12 +972,16 @@ mode writes the differences described in
   any other panic — before re-panicking so `net/http` or an outer recovery
   middleware handles it as usual.
   An `events/stream` request answered with a `text/event-stream` push stream
-  is the exception: it is recorded once, when the response starts (its first
-  `WriteHeader`, `Write` or `Flush`), because the stream lasts until the
-  client closes it. By then authentication and authorization have decided, so
-  the record carries the caller's identity and the event name. Closing the
-  stream writes no second record, and in particular no `failure`. The duration
-  and response size are those at the moment the stream opened. The request is
+  is the exception: it is recorded once, at the first complete SSE event with
+  a non-empty `data:` payload, because the stream lasts until the client closes
+  it. Headers, flushes, comments and priming events (an id with empty data) do
+  not count, and an event split across writes is read whole; one still
+  incomplete after 512 bytes is recorded as it stands. By then authentication
+  and authorization have decided, so the record carries the caller's identity
+  and the event name, and a first event that is a JSON-RPC error is recorded as
+  an `application_error`. Closing the stream writes no second record, and in
+  particular no `failure`. The duration and response size are those at the
+  moment the stream opened. The request is
   identified by its parsed JSON-RPC method, not by the `Mcp-Method` header. Any
   other answer to `events/stream`, such as a 403 denial or a JSON-RPC error
   sent as `application/json`, is recorded when it completes, like any other

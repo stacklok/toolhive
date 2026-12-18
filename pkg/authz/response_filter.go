@@ -1578,9 +1578,8 @@ func (rfw *ResponseFilteringWriter) filterSkillsResponse(response *jsonrpc2.Resp
 }
 
 // filterEventsResponse filters events/list entries by subscribe_event
-// authorization: an event type is listed only when the caller may receive it.
-// Like the tools, prompts, and resources lists, the permitted entries keep the
-// backend's raw descriptors and every other result member is preserved.
+// authorization. Like the other lists, permitted entries keep their raw
+// descriptors and every other result member is preserved.
 func (rfw *ResponseFilteringWriter) filterEventsResponse(response *jsonrpc2.Response) (*jsonrpc2.Response, error) {
 	members, rawEvents, err := decodeFilterableListResult(response.Result, "events", "name")
 	if err != nil {
@@ -1610,11 +1609,6 @@ func (rfw *ResponseFilteringWriter) filterEventsResponse(response *jsonrpc2.Resp
 		if authorized {
 			permitted = append(permitted, raw)
 		}
-	}
-
-	if denied := len(rawEvents) - len(permitted); denied > 0 {
-		slog.Debug("Authorization policy filtered events",
-			"total", len(rawEvents), "allowed", len(permitted), "denied", denied)
 	}
 
 	return filteredListResponse(response.ID, members, "events", permitted)

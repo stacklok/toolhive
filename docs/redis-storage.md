@@ -66,6 +66,27 @@ storage:
     writeTimeout: "3s"
 ```
 
+#### Azure Managed Redis (Microsoft Entra ID)
+
+Azure Managed Redis has no static ACL users: per-identity permissions exist only for Entra identities, which authenticate with a short-lived token. Set `authType: azureEntra` in the run config (`auth_type: azureEntra`) so the auth server authenticates with workload identity instead of a password. The credential is resolved through the Azure SDK default credential chain and refreshed whenever a connection opens; connections are recycled every 45 minutes, below the token lifetime.
+
+Requirements:
+
+- **TLS is required.** Configure the `tls` block; the auth type is rejected without it.
+- **Port 10000.** Azure Managed Redis listens for TLS connections on port 10000, for example `my-cache.<region>.redis.azure.net:10000`.
+- **Access policy assignment.** Assign a Redis access policy (for example Data Contributor) to the workload's Entra identity on the cache.
+- **No `aclUserConfig`.** The auth type is rejected together with `acl_user_config`.
+
+The optional `azure_entra_config.username` overrides the Redis username, which otherwise defaults to the identity's object ID (`oid` claim).
+
+```yaml
+auth_type: azureEntra
+addr: "my-cache.eastus.redis.azure.net:10000"
+tls: {}                  # presence enables TLS with the system root CAs
+azure_entra_config:      # optional
+  username: "<object-id>"
+```
+
 #### DCR Client Cap and Registration Rate
 
 `storage.maxDCRClients` caps the live clients created through Dynamic Client Registration (default 10,000; `0` removes the cap), and the sibling `registrationRateLimit` field bounds how fast `/oauth/register` accepts them. On Redis the cap is shared by every replica; the rate limit is per replica. A `registrationRateLimit` bucket with `maxTokens` B and `refillPeriod` B/R allows a burst of B and a sustained rate of R per second:

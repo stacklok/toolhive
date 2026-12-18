@@ -25,14 +25,14 @@ func TestConvertRedisRunConfig(t *testing.T) {
 
 	t.Run("nil config returns error", func(t *testing.T) {
 		t.Parallel()
-		_, err := convertRedisRunConfig(nil)
+		_, err := ConvertRedisRunConfig(nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "redis config is required")
 	})
 
 	t.Run("nil ACL user config resolves to no-auth", func(t *testing.T) {
 		t.Parallel()
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		cfg, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			Addr:      "redis.example.com:6379",
 			KeyPrefix: "test:",
 			// No ACLUserConfig: a no-auth connection to an unauthenticated Redis.
@@ -44,7 +44,7 @@ func TestConvertRedisRunConfig(t *testing.T) {
 
 	t.Run("unset username env var returns error", func(t *testing.T) {
 		t.Parallel()
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		_, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			KeyPrefix: "test:",
 			SentinelConfig: &storage.SentinelRunConfig{
 				MasterName:    "mymaster",
@@ -64,7 +64,7 @@ func TestConvertRedisRunConfig(t *testing.T) {
 		// AuthType declares authenticated intent; a nil ACLUserConfig alongside
 		// it is a misconfiguration, not a no-auth request, and must fail loudly
 		// rather than silently downgrade to unauthenticated.
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		_, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			Addr:      "redis.example.com:6379",
 			KeyPrefix: "test:",
 			AuthType:  storage.AuthTypeACLUser,
@@ -78,7 +78,7 @@ func TestConvertRedisRunConfig(t *testing.T) {
 		// A populated block with no password_env_var must return the same
 		// actionable guidance as the empty-resolved-password case, not
 		// resolveEnvVar's generic "environment variable name is empty".
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		_, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			Addr:      "redis.example.com:6379",
 			KeyPrefix: "test:",
 			ACLUserConfig: &storage.ACLUserRunConfig{
@@ -91,14 +91,14 @@ func TestConvertRedisRunConfig(t *testing.T) {
 	})
 }
 
-// TestConvertRedisRunConfig_WithEnvVars tests convertRedisRunConfig with environment variables.
+// TestConvertRedisRunConfig_WithEnvVars tests ConvertRedisRunConfig with environment variables.
 // These subtests use t.Setenv which is incompatible with t.Parallel.
 func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
 	t.Run("valid config with env vars resolves correctly", func(t *testing.T) {
 		t.Setenv("TEST_REDIS_USER_CONV", "myuser")
 		t.Setenv("TEST_REDIS_PASS_CONV", "mypass")
 
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		cfg, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			KeyPrefix: "thv:auth:ns:name:",
 			SentinelConfig: &storage.SentinelRunConfig{
 				MasterName:    "mymaster",
@@ -130,7 +130,7 @@ func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
 		t.Setenv("TEST_REDIS_USER_TO", "myuser")
 		t.Setenv("TEST_REDIS_PASS_TO", "mypass")
 
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		_, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			KeyPrefix: "test:",
 			SentinelConfig: &storage.SentinelRunConfig{
 				MasterName:    "mymaster",
@@ -150,7 +150,7 @@ func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
 		t.Setenv("TEST_REDIS_USER_ZT", "myuser")
 		t.Setenv("TEST_REDIS_PASS_ZT", "mypass")
 
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		cfg, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			KeyPrefix: "test:",
 			SentinelConfig: &storage.SentinelRunConfig{
 				MasterName:    "mymaster",
@@ -171,7 +171,7 @@ func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
 	t.Run("standalone addr, no sentinel config", func(t *testing.T) {
 		t.Setenv("TOOLHIVE_AUTH_SERVER_REDIS_USERNAME", "user")
 		t.Setenv("TOOLHIVE_AUTH_SERVER_REDIS_PASSWORD", "pass")
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		cfg, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			Addr: "redis.example.com:6379",
 			ACLUserConfig: &storage.ACLUserRunConfig{
 				UsernameEnvVar: "TOOLHIVE_AUTH_SERVER_REDIS_USERNAME",
@@ -187,7 +187,7 @@ func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
 	t.Run("empty UsernameEnvVar uses legacy password-only auth", func(t *testing.T) {
 		t.Setenv("TEST_REDIS_PASS_LEGACY", "mypass")
 
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		cfg, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			Addr:      "memorystore.example.com:6379",
 			KeyPrefix: "thv:auth:ns:name:",
 			ACLUserConfig: &storage.ACLUserRunConfig{
@@ -206,7 +206,7 @@ func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
 		// request for no-auth, and must not silently downgrade to unauthenticated.
 		t.Setenv("TEST_REDIS_PASS_EMPTY", "")
 
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		_, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			Addr:      "redis.example.com:6379",
 			KeyPrefix: "thv:auth:ns:name:",
 			ACLUserConfig: &storage.ACLUserRunConfig{
@@ -222,7 +222,7 @@ func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
 		t.Setenv("TEST_REDIS_USER_CLUSTER", "clusteruser")
 		t.Setenv("TEST_REDIS_PASS_CLUSTER", "clusterpass")
 
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		cfg, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			Addr:        "discovery.example.com:6379",
 			ClusterMode: true,
 			ACLUserConfig: &storage.ACLUserRunConfig{
@@ -253,7 +253,7 @@ func TestConvertRedisRunConfig_NoAuthWarns(t *testing.T) {
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 		t.Cleanup(func() { slog.SetDefault(previous) })
 
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		_, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			Addr:      "redis.example.com:6379",
 			KeyPrefix: "thv:auth:ns:name:",
 		})
@@ -275,7 +275,7 @@ func TestConvertRedisRunConfig_NoAuthWarns(t *testing.T) {
 
 		// Sentinel mode leaves Addr empty, so redisStoreName must fall back to
 		// the master name for the store identifier in the WARN.
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		_, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			KeyPrefix: "thv:auth:ns:name:",
 			SentinelConfig: &storage.SentinelRunConfig{
 				MasterName:    "mymaster",
@@ -297,7 +297,7 @@ func TestConvertRedisRunConfig_NoAuthWarns(t *testing.T) {
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 		t.Cleanup(func() { slog.SetDefault(previous) })
 
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
+		_, err := ConvertRedisRunConfig(&storage.RedisRunConfig{
 			Addr:      "redis.example.com:6379",
 			KeyPrefix: "thv:auth:ns:name:",
 			ACLUserConfig: &storage.ACLUserRunConfig{
@@ -324,4 +324,75 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// TestConvertRedisRunConfig_AzureEntra covers the azureEntra auth type. Azure
+// Managed Redis cannot run in CI, so conversion and validation are what is
+// verified; the credential provider itself is tested in toolhive-core.
+func TestConvertRedisRunConfig_AzureEntra(t *testing.T) {
+	t.Parallel()
+
+	base := func() *storage.RedisRunConfig {
+		return &storage.RedisRunConfig{
+			Addr:      "example.redis.azure.net:10000",
+			KeyPrefix: "test:",
+			AuthType:  storage.AuthTypeAzureEntra,
+			TLS:       &storage.RedisTLSRunConfig{},
+		}
+	}
+
+	t.Run("sets dynamic auth and no static password", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := ConvertRedisRunConfig(base())
+		require.NoError(t, err)
+		require.NotNil(t, cfg.DynamicAuth)
+		assert.NotNil(t, cfg.DynamicAuth.CredentialsProviderContext)
+		assert.Empty(t, cfg.Password)
+		assert.Empty(t, cfg.Username)
+		assert.NotNil(t, cfg.TLS)
+	})
+
+	t.Run("accepts a username override", func(t *testing.T) {
+		t.Parallel()
+		rc := base()
+		rc.AzureEntraConfig = &storage.AzureEntraRunConfig{Username: "my-oid"}
+		cfg, err := ConvertRedisRunConfig(rc)
+		require.NoError(t, err)
+		assert.NotNil(t, cfg.DynamicAuth)
+	})
+
+	t.Run("rejects acl_user_config", func(t *testing.T) {
+		t.Parallel()
+		rc := base()
+		rc.ACLUserConfig = &storage.ACLUserRunConfig{PasswordEnvVar: "X"}
+		_, err := ConvertRedisRunConfig(rc)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "acl_user_config")
+	})
+
+	t.Run("rejects missing tls", func(t *testing.T) {
+		t.Parallel()
+		rc := base()
+		rc.TLS = nil
+		_, err := ConvertRedisRunConfig(rc)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "tls")
+	})
+
+	t.Run("rejects azure_entra_config without the auth type", func(t *testing.T) {
+		t.Parallel()
+		rc := base()
+		rc.AuthType = ""
+		rc.AzureEntraConfig = &storage.AzureEntraRunConfig{}
+		_, err := ConvertRedisRunConfig(rc)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "azure_entra_config")
+	})
+
+	t.Run("aclUser and no-auth configs carry no dynamic auth", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := ConvertRedisRunConfig(&storage.RedisRunConfig{Addr: "r:6379", KeyPrefix: "t:"})
+		require.NoError(t, err)
+		assert.Nil(t, cfg.DynamicAuth)
+	})
 }

@@ -15,9 +15,14 @@ const (
 	// TypeRedis uses Redis-backed storage for distributed deployments.
 	TypeRedis Type = "redis"
 
-	// AuthTypeACLUser is the Redis ACL user authentication type.
-	// This is currently the only supported auth type for Redis storage.
+	// AuthTypeACLUser is the Redis ACL user authentication type
+	// (static username and password read from environment variables).
 	AuthTypeACLUser = "aclUser"
+
+	// AuthTypeAzureEntra is the Azure Entra ID authentication type for Azure
+	// Managed Redis. Credentials are short-lived Entra tokens obtained through
+	// workload identity (DefaultAzureCredential); no password is configured.
+	AuthTypeAzureEntra = "azureEntra"
 
 	// DefaultCleanupInterval is how often the background cleanup runs.
 	DefaultCleanupInterval = 5 * time.Minute
@@ -104,8 +109,9 @@ type RedisRunConfig struct {
 	// Mutually exclusive with Addr.
 	SentinelConfig *SentinelRunConfig `json:"sentinel_config,omitempty" yaml:"sentinel_config,omitempty"`
 
-	// AuthType selects the Redis authentication mode. "aclUser" is the only
-	// authenticated mode. Leave it empty, with a nil ACLUserConfig, for a
+	// AuthType selects the Redis authentication mode: "aclUser" (static
+	// credentials) or "azureEntra" (Azure Managed Redis with an Entra
+	// identity). Leave it empty, with a nil ACLUserConfig, for a
 	// no-auth connection to a Redis/Valkey instance that has no authentication
 	// configured. Setting AuthType to "aclUser" declares authenticated intent:
 	// the conversion rejects that pairing with a nil ACLUserConfig rather than
@@ -119,6 +125,11 @@ type RedisRunConfig struct {
 	// misconfiguration (mis-keyed or unsynced secret) and is rejected rather
 	// than silently downgraded to an unauthenticated connection.
 	ACLUserConfig *ACLUserRunConfig `json:"acl_user_config,omitempty" yaml:"acl_user_config,omitempty"`
+
+	// AzureEntraConfig optionally tunes Azure Entra ID authentication. It is
+	// only valid when AuthType is "azureEntra"; a nil value uses the defaults.
+	// Azure Entra ID authentication requires TLS and excludes ACLUserConfig.
+	AzureEntraConfig *AzureEntraRunConfig `json:"azure_entra_config,omitempty" yaml:"azure_entra_config,omitempty"`
 
 	// KeyPrefix for multi-tenancy, typically "thv:auth:{ns}:{name}:".
 	KeyPrefix string `json:"key_prefix" yaml:"key_prefix"`
@@ -169,4 +180,13 @@ type ACLUserRunConfig struct {
 
 	// PasswordEnvVar is the environment variable containing the Redis password.
 	PasswordEnvVar string `json:"password_env_var" yaml:"password_env_var"`
+}
+
+// AzureEntraRunConfig contains optional Azure Entra ID authentication settings
+// for Azure Managed Redis. The credential is resolved through the Azure SDK's
+// default credential chain (workload identity, managed identity, and so on).
+type AzureEntraRunConfig struct {
+	// Username overrides the Redis username. When empty it defaults to the
+	// object ID (oid claim) of the identity the token was issued to.
+	Username string `json:"username,omitempty" yaml:"username,omitempty"`
 }

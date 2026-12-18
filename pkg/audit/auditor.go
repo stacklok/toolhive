@@ -168,8 +168,8 @@ type responseWriter struct {
 	// is true, independent of IncludeResponseData.
 	errorDetectionBody *bytes.Buffer
 	auditor            *Auditor
-	// recordStreamOpen, when set, is called once, with the first bytes of
-	// the body, and reports whether it wrote the request's audit record.
+	// recordStreamOpen, when set, is called once, with the first write that
+	// carries a data payload, and reports whether it wrote the audit record.
 	// streamRecorded keeps its answer (see Auditor.Middleware).
 	recordStreamOpen  func(first []byte) bool
 	streamOpenChecked bool
@@ -201,7 +201,7 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 			rw.errorDetectionBody.Write(data[:remaining])
 		}
 	}
-	if rw.recordStreamOpen != nil && !rw.streamOpenChecked && len(data) > 0 {
+	if rw.recordStreamOpen != nil && !rw.streamOpenChecked && len(firstSSEData(data)) > 0 {
 		rw.streamOpenChecked = true
 		rw.streamRecorded = rw.recordStreamOpen(data)
 	}
@@ -342,7 +342,7 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 		}
 
 		// An events/stream push stream lives until the client closes it, so it
-		// is recorded once, at the first bytes of its event stream body: by
+		// is recorded once, at the first data payload of its event stream: by
 		// then authentication and authorization have decided, and the backend
 		// has answered. Headers alone are not enough, because a proxy may
 		// commit them before the backend sees the request. A first frame that
@@ -1170,11 +1170,12 @@ func isEventStreamResponse(header http.Header) bool {
 	return strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
 }
 
-// firstSSEData returns the payload of the first data: line of an event stream
-// chunk, or nil when the chunk has none.
+// firstSSEData returns the first non-empty data: payload of an event stream
+// chunk, or nil when it has none: a priming event or a comment carries no
+// answer, so the stream is recorded at a later write.
 func firstSSEData(chunk []byte) []byte {
 	for line := range bytes.Lines(chunk) {
-		if payload, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+		if payload, ok := bytes.CutPrefix(line, []byte("data:")); ok && len(bytes.TrimSpace(payload)) > 0 {
 			return bytes.TrimSpace(payload)
 		}
 	}

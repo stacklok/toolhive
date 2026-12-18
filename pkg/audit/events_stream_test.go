@@ -49,10 +49,10 @@ func requireEventsStreamRecord(t *testing.T, event map[string]any, outcome strin
 }
 
 // TestMiddlewareRecordsEventsStreamAtOpen pins that an events/stream push
-// stream is recorded once, at the first non-empty body Write, while the
-// handler is still running, and not again when the handler returns. Headers,
-// flushes and empty writes before it record nothing: a proxy may commit the
-// headers before the backend has seen the request.
+// stream is recorded once, at the first Write carrying a data payload, while
+// the handler is still running, and not again when the handler returns.
+// Headers, flushes and empty writes before it record nothing: a proxy may
+// commit the headers before the backend has seen the request.
 func TestMiddlewareRecordsEventsStreamAtOpen(t *testing.T) {
 	t.Parallel()
 
@@ -107,17 +107,23 @@ func TestMiddlewareRecordsEventsStreamAtOpen(t *testing.T) {
 	}
 }
 
-// TestMiddlewareEventsStreamFirstFrameOutcome pins the outcome of the record
-// written at open: a first frame that is a JSON-RPC error is the backend
-// refusing the stream, an application error carrying the error's code and
-// message when error detection is on. Any other first frame, and an error
-// frame with detection off, is a success. The record is not followed by a
-// second one when the handler returns or the client aborts.
+// TestMiddlewareEventsStreamFirstFrameOutcome pins when the record written at
+// open happens and its outcome. It happens at the first write carrying a
+// non-empty data: payload: a priming event (an id with an empty data line) or
+// a comment before it records nothing. A first payload that is a JSON-RPC
+// error is the backend refusing the stream, an application error carrying the
+// error's code and message when error detection is on. Any other first
+// payload, and an error with detection off, is a success. The record is not
+// followed by a second one when the handler returns or the client aborts.
 func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 	t.Parallel()
 
 	const (
-		errorFrame = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32025,\"message\":\"x\"}}\n\n"
+		errorFrame        = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32025,\"message\":\"x\"}}\n\n"
+		notificationFrame = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\"," +
+			"\"params\":{\"name\":\"clock-tick\"}}\n\n"
+		primingEvent = "id: 1\ndata:\n\n"
+		comment      = ": ping\n\n"
 		// cutBeforeError and cutInError split errorFrame inside its data
 		// line: before the error member starts, and inside it, after the code.
 		cutBeforeError = len("event: message\ndata: {\"jsonrpc\":\"2.0\",\"i")
@@ -125,8 +131,11 @@ func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 	)
 
 	tests := []struct {
-		name             string
-		chunks           []string
+		name   string
+		chunks []string
+		// recordAt is the index of the chunk whose write must record the
+		// stream; the chunks before it must record nothing.
+		recordAt         int
 		disableDetection bool
 		abort            bool
 		wantOutcome      string
@@ -156,9 +165,8 @@ func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 			wantOutcome: OutcomeSuccess,
 		},
 		{
-			name: "active notification",
-			chunks: []string{"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\"," +
-				"\"params\":{\"name\":\"clock-tick\"}}\n\n"},
+			name:        "active notification",
+			chunks:      []string{notificationFrame},
 			wantOutcome: OutcomeSuccess,
 		},
 		{
@@ -179,6 +187,35 @@ func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 			wantOutcome:   OutcomeApplicationError,
 			wantErrorCode: -32025,
 		},
+		{
+			name:             "priming event, then JSON-RPC error",
+			chunks:           []string{primingEvent, errorFrame},
+			recordAt:         1,
+			wantOutcome:      OutcomeApplicationError,
+			wantErrorCode:    -32025,
+			wantErrorMessage: "x",
+		},
+		{
+			name:             "comment, then JSON-RPC error",
+			chunks:           []string{comment, errorFrame},
+			recordAt:         1,
+			wantOutcome:      OutcomeApplicationError,
+			wantErrorCode:    -32025,
+			wantErrorMessage: "x",
+		},
+		{
+			name:        "priming event and comment, then notification",
+			chunks:      []string{primingEvent, comment, notificationFrame},
+			recordAt:    2,
+			wantOutcome: OutcomeSuccess,
+		},
+		{
+			name:             "priming event and JSON-RPC error in one chunk",
+			chunks:           []string{primingEvent + errorFrame},
+			wantOutcome:      OutcomeApplicationError,
+			wantErrorCode:    -32025,
+			wantErrorMessage: "x",
+		},
 	}
 
 	for _, tt := range tests {
@@ -191,12 +228,15 @@ func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 			}
 			auditor, logBuf := newBufferAuditorWithConfig(t, cfg)
 
+			// recorded holds the number of records after each chunk is written.
+			var recorded []int
 			var atOpen []map[string]any
 			handler := mcp.ParsingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				for _, chunk := range tt.chunks {
 					_, _ = io.WriteString(w, chunk)
 					w.(http.Flusher).Flush()
+					recorded = append(recorded, len(decodeAuditEvents(t, bytes.NewBufferString(logBuf.String()))))
 				}
 				atOpen = decodeAuditEvents(t, bytes.NewBufferString(logBuf.String()))
 				if tt.abort {
@@ -212,7 +252,12 @@ func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 				serve()
 			}
 
-			require.Len(t, atOpen, 1, "the stream must be recorded at its first body bytes")
+			wantRecorded := make([]int, len(tt.chunks))
+			for i := tt.recordAt; i < len(wantRecorded); i++ {
+				wantRecorded[i] = 1
+			}
+			assert.Equal(t, wantRecorded, recorded, "records after each chunk")
+			require.Len(t, atOpen, 1, "the stream must be recorded at its first data payload")
 			requireEventsStreamRecord(t, atOpen[0], tt.wantOutcome)
 			extra := atOpen[0]["metadata"].(map[string]any)["extra"].(map[string]any)
 			if tt.wantErrorCode != 0 {
@@ -226,35 +271,53 @@ func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 	}
 }
 
-// TestMiddlewareEventsStreamAbortBeforeBody pins that a push stream whose
-// client aborts after the headers were flushed, but before any body bytes, is
-// recorded once, when the handler unwinds, as a failure: it never opened.
-func TestMiddlewareEventsStreamAbortBeforeBody(t *testing.T) {
+// TestMiddlewareEventsStreamAbortBeforeData pins that a push stream whose
+// client aborts before any data payload, after the headers were flushed or
+// after a priming event and a comment, is recorded once, when the handler
+// unwinds, as a failure: it never opened.
+func TestMiddlewareEventsStreamAbortBeforeData(t *testing.T) {
 	t.Parallel()
-	auditor, logBuf := newBufferAuditor(t)
 
-	var beforeAbort string
-	handler := mcp.ParsingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		beforeAbort = logBuf.String()
-		panic(http.ErrAbortHandler)
-	}))
+	tests := []struct {
+		name   string
+		chunks []string
+	}{
+		{name: "headers flushed"},
+		{name: "priming event and comment written", chunks: []string{"id: 1\ndata:\n\n", ": ping\n\n"}},
+	}
 
-	assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
-		auditor.Middleware(handler).ServeHTTP(httptest.NewRecorder(), newMCPPost(eventsStreamBody))
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			auditor, logBuf := newBufferAuditor(t)
 
-	assert.Empty(t, beforeAbort, "flushed headers alone must not record the stream")
-	events := decodeAuditEvents(t, logBuf)
-	require.Len(t, events, 1)
-	requireEventsStreamRecord(t, events[0], OutcomeFailure)
+			var beforeAbort string
+			handler := mcp.ParsingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				for _, chunk := range tt.chunks {
+					_, _ = io.WriteString(w, chunk)
+				}
+				w.(http.Flusher).Flush()
+				beforeAbort = logBuf.String()
+				panic(http.ErrAbortHandler)
+			}))
+
+			assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+				auditor.Middleware(handler).ServeHTTP(httptest.NewRecorder(), newMCPPost(eventsStreamBody))
+			})
+
+			assert.Empty(t, beforeAbort, "nothing is recorded before the first data payload")
+			events := decodeAuditEvents(t, logBuf)
+			require.Len(t, events, 1)
+			requireEventsStreamRecord(t, events[0], OutcomeFailure)
+		})
+	}
 }
 
-// TestFirstSSEData pins which payload of an event stream chunk error
-// detection reads: the first data: line's, trimmed, and none when the chunk
-// has no data line.
+// TestFirstSSEData pins which payload of an event stream chunk opens the
+// stream and is read by error detection: the first non-empty data: line's,
+// trimmed, and nil when the chunk has none.
 func TestFirstSSEData(t *testing.T) {
 	t.Parallel()
 
@@ -265,15 +328,22 @@ func TestFirstSSEData(t *testing.T) {
 	tests := []struct {
 		name  string
 		chunk string
-		want  string
+		// want is the expected payload; "" means nil.
+		want string
 	}{
-		{name: "empty chunk", chunk: "", want: ""},
-		{name: "no data line", chunk: "event: message\nid: 1\n: keep-alive\n\n", want: ""},
+		{name: "empty chunk", chunk: ""},
+		{name: "no data line", chunk: "event: message\nid: 1\n: keep-alive\n\n"},
+		{name: "only empty data lines", chunk: "id: 1\ndata:\n\ndata: \r\n\r\n"},
 		{name: "data line after event and id lines", chunk: "event: message\nid: 1\ndata: " + errorData + "\n\n", want: errorData},
 		{name: "data: without a space", chunk: "event: message\ndata:" + errorData + "\n\n", want: errorData},
 		{name: "CRLF line endings", chunk: "event: message\r\ndata: " + errorData + "\r\n\r\n", want: errorData},
 		{name: "unterminated last line", chunk: "data: " + errorData, want: errorData},
 		{name: "data line cut off mid-JSON", chunk: "data: " + errorData[:30], want: errorData[:30]},
+		{
+			name:  "empty data line skipped for a later non-empty one",
+			chunk: "id: 1\ndata:\n\nevent: message\ndata: " + errorData + "\n\n",
+			want:  errorData,
+		},
 		{
 			name:  "first data line wins over a later error",
 			chunk: "data: " + notificationData + "\n\ndata: " + errorData + "\n\n",
@@ -291,7 +361,7 @@ func TestFirstSSEData(t *testing.T) {
 			t.Parallel()
 			got := firstSSEData([]byte(tt.chunk))
 			if tt.want == "" {
-				assert.Empty(t, got)
+				assert.Nil(t, got)
 				return
 			}
 			assert.Equal(t, tt.want, string(got))

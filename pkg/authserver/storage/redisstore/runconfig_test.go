@@ -389,6 +389,17 @@ func TestConvertRedisRunConfig_AzureEntra(t *testing.T) {
 		assert.Contains(t, err.Error(), "azure_entra_config")
 	})
 
+	t.Run("rejects an unknown auth_type instead of connecting without auth", func(t *testing.T) {
+		t.Parallel()
+		for _, authType := range []string{"azureentra", "AzureEntra", "bogus"} {
+			rc := base()
+			rc.AuthType = authType
+			_, err := ConvertRedisRunConfig(rc)
+			require.Error(t, err, authType)
+			assert.Contains(t, err.Error(), "auth_type")
+		}
+	})
+
 	t.Run("aclUser and no-auth configs carry no dynamic auth", func(t *testing.T) {
 		t.Parallel()
 		cfg, err := ConvertRedisRunConfig(&storage.RedisRunConfig{Addr: "r:6379", KeyPrefix: "t:"})

@@ -5777,6 +5777,15 @@ const docTemplate = `{
                 },
                 "type": "object"
             },
+            "storage.AzureEntraRunConfig": {
+                "properties": {
+                    "username": {
+                        "description": "Username overrides the Redis username. When empty it defaults to the\nobject ID (oid claim) of the identity the token was issued to.",
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
             "storage.RedisRunConfig": {
                 "properties": {
                     "acl_user_config": {
@@ -5788,8 +5797,12 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "auth_type": {
-                        "description": "AuthType selects the Redis authentication mode. \"aclUser\" is the only\nauthenticated mode. Leave it empty, with a nil ACLUserConfig, for a\nno-auth connection to a Redis/Valkey instance that has no authentication\nconfigured. Setting AuthType to \"aclUser\" declares authenticated intent:\nthe conversion rejects that pairing with a nil ACLUserConfig rather than\ndowngrading to no-auth. Otherwise presence of ACLUserConfig is what\nenables authentication.",
+                        "description": "AuthType selects the Redis authentication mode: \"aclUser\" (static\ncredentials) or \"azureEntra\" (Azure Managed Redis with an Entra\nidentity). Leave it empty, with a nil ACLUserConfig, for a\nno-auth connection to a Redis/Valkey instance that has no authentication\nconfigured. Setting AuthType to \"aclUser\" declares authenticated intent:\nthe conversion rejects that pairing with a nil ACLUserConfig rather than\ndowngrading to no-auth. Setting it to \"azureEntra\" authenticates with an\nEntra token and needs no ACLUserConfig. Any other value is rejected.\nWith an empty AuthType, presence of ACLUserConfig is what enables\nauthentication.",
                         "type": "string"
+                    },
+                    "azure_entra_config": {
+                        "$ref": "#/components/schemas/storage.AzureEntraRunConfig",
+                        "description": "AzureEntraConfig optionally tunes Azure Entra ID authentication. It is\nonly valid when AuthType is \"azureEntra\"; a nil value uses the defaults.\nAzure Entra ID authentication requires TLS and excludes ACLUserConfig."
                     },
                     "cluster_mode": {
                         "description": "ClusterMode enables the Redis Cluster protocol. Requires Addr to be set.",

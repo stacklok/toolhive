@@ -115,8 +115,10 @@ type RedisRunConfig struct {
 	// no-auth connection to a Redis/Valkey instance that has no authentication
 	// configured. Setting AuthType to "aclUser" declares authenticated intent:
 	// the conversion rejects that pairing with a nil ACLUserConfig rather than
-	// downgrading to no-auth. Otherwise presence of ACLUserConfig is what
-	// enables authentication.
+	// downgrading to no-auth. Setting it to "azureEntra" authenticates with an
+	// Entra token and needs no ACLUserConfig. Any other value is rejected.
+	// With an empty AuthType, presence of ACLUserConfig is what enables
+	// authentication.
 	AuthType string `json:"auth_type" yaml:"auth_type"`
 
 	// ACLUserConfig contains ACL user authentication configuration.

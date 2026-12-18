@@ -177,8 +177,7 @@ spec:
                 additionalProperties:
                   description: |-
                     ToolOverride represents a tool override configuration.
-                    Both Name and Description can be overridden independently, but
-                    they can't be both empty.
+                    Name, description, and annotations can be overridden independently.
                   properties:
                     annotations:
                       description: |-
@@ -214,7 +213,7 @@ spec:
                   type: object
                 description: |-
                   ToolsOverride is a map from actual tool names to their overridden configuration.
-                  This allows renaming tools and/or changing their descriptions.
+                  This allows renaming tools and overriding their descriptions or annotations.
                 type: object
             type: object
           status:

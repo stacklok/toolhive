@@ -24,8 +24,19 @@ type ParserMiddlewareParams struct {
 
 // ToolOverride represents a tool override entry.
 type ToolOverride struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string                   `json:"name"`
+	Description string                   `json:"description"`
+	Annotations *ToolAnnotationsOverride `json:"annotations,omitempty"`
+}
+
+// ToolAnnotationsOverride includes only the annotation fields to replace. Pointers
+// distinguish explicit false and empty titles from absent fields.
+type ToolAnnotationsOverride struct {
+	Title           *string `json:"title,omitempty" yaml:"title,omitempty"`
+	ReadOnlyHint    *bool   `json:"readOnlyHint,omitempty" yaml:"readOnlyHint,omitempty"`
+	DestructiveHint *bool   `json:"destructiveHint,omitempty" yaml:"destructiveHint,omitempty"`
+	IdempotentHint  *bool   `json:"idempotentHint,omitempty" yaml:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool   `json:"openWorldHint,omitempty" yaml:"openWorldHint,omitempty"`
 }
 
 // ToolFilterMiddlewareParams represents the parameters for tool filter middleware
@@ -83,7 +94,7 @@ func CreateToolFilterMiddleware(config *types.MiddlewareConfig, runner types.Mid
 	opts := []ToolMiddlewareOption{}
 	opts = append(opts, WithToolsFilter(params.FilterTools...))
 	for actualName, tool := range params.ToolsOverride {
-		opts = append(opts, WithToolsOverride(actualName, tool.Name, tool.Description))
+		opts = append(opts, withToolOverride(actualName, tool))
 	}
 
 	middleware, err := NewListToolsMappingMiddleware(opts...)
@@ -107,7 +118,7 @@ func CreateToolCallFilterMiddleware(config *types.MiddlewareConfig, runner types
 	opts := []ToolMiddlewareOption{}
 	opts = append(opts, WithToolsFilter(params.FilterTools...))
 	for actualName, tool := range params.ToolsOverride {
-		opts = append(opts, WithToolsOverride(actualName, tool.Name, tool.Description))
+		opts = append(opts, withToolOverride(actualName, tool))
 	}
 
 	middleware, err := NewToolCallMappingMiddleware(opts...)

@@ -743,6 +743,7 @@ func TestRunConfigBuilder_ToolOverrideMutualExclusivity(t *testing.T) {
 				WithToolsOverride(map[string]ToolOverride{
 					"tool1": {Name: "renamed-tool1"},
 					"tool2": {Description: "New description"},
+					"tool3": {Annotations: &mcp.ToolAnnotationsOverride{OpenWorldHint: new(false)}},
 				}),
 			},
 			expectError: false,

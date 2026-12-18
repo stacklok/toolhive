@@ -253,13 +253,8 @@ func setRegistryURL(provider Provider, registryURL string, allowPrivateRegistryI
 
 	// Check for private IP addresses if not allowed
 	if !allowPrivateRegistryIp {
-		_, err = registryClient.Get(registryURL)
-		if err != nil && strings.Contains(fmt.Sprint(err), networking.ErrPrivateIpAddress) {
-			return &RegistryError{
-				Type: RegistryTypeURL,
-				URL:  registryURL,
-				Err:  classifyNetworkError(err),
-			}
+		if err := checkRegistryPrivateIP(registryClient, registryURL); err != nil {
+			return err
 		}
 	}
 
@@ -375,13 +370,8 @@ func setRegistryAPI(provider Provider, apiURL string, allowPrivateRegistryIp boo
 			return fmt.Errorf("failed to create HTTP client: %w", err)
 		}
 		// Just check the base URL is accessible (don't require specific endpoints)
-		_, err = registryClient.Head(apiURL)
-		if err != nil {
-			return &RegistryError{
-				Type: RegistryTypeAPI,
-				URL:  apiURL,
-				Err:  classifyNetworkError(err),
-			}
+		if err := checkRegistryAPIReachable(registryClient, apiURL); err != nil {
+			return err
 		}
 	}
 
@@ -433,4 +423,47 @@ func getRegistryConfig(provider Provider) (url, localPath string, allowPrivateIP
 	}
 
 	return "", "", false, "default"
+}
+
+// checkRegistryPrivateIP probes registryURL and returns a RegistryError when
+// the request fails because it targets or redirects to a private IP address.
+func checkRegistryPrivateIP(client *http.Client, registryURL string) error {
+	resp, err := client.Get(registryURL)
+	drainAndCloseBody(resp)
+	if err != nil && strings.Contains(fmt.Sprint(err), networking.ErrPrivateIpAddress) {
+		return &RegistryError{
+			Type: RegistryTypeURL,
+			URL:  registryURL,
+			Err:  classifyNetworkError(err),
+		}
+	}
+	return nil
+}
+
+// checkRegistryAPIReachable sends a HEAD request to verify apiURL is accessible.
+func checkRegistryAPIReachable(client *http.Client, apiURL string) error {
+	resp, err := client.Head(apiURL)
+	drainAndCloseBody(resp)
+	if err != nil {
+		return &RegistryError{
+			Type: RegistryTypeAPI,
+			URL:  apiURL,
+			Err:  classifyNetworkError(err),
+		}
+	}
+	return nil
+}
+
+// drainAndCloseBody drains and closes resp.Body when present so the underlying
+// HTTP transport can reuse the connection.
+func drainAndCloseBody(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	// Ignore drain error because the response is being discarded and the body
+	// is still closed immediately afterward; callers handle request errors.
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if err := resp.Body.Close(); err != nil {
+		slog.Debug("failed to close response body", "error", err)
+	}
 }

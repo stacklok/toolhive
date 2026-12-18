@@ -121,6 +121,7 @@ func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
 		assert.Equal(t, 3, cfg.DB)
 		assert.Equal(t, "myuser", cfg.Username)
 		assert.Equal(t, "mypass", cfg.Password)
+		assert.Nil(t, cfg.DynamicAuth, "aclUser configs must not set dynamic auth")
 		assert.Equal(t, 10*time.Second, cfg.DialTimeout)
 		assert.Equal(t, 5*time.Second, cfg.ReadTimeout)
 		assert.Equal(t, 3*time.Second, cfg.WriteTimeout)
@@ -400,7 +401,7 @@ func TestConvertRedisRunConfig_AzureEntra(t *testing.T) {
 		}
 	})
 
-	t.Run("aclUser and no-auth configs carry no dynamic auth", func(t *testing.T) {
+	t.Run("no-auth config carries no dynamic auth", func(t *testing.T) {
 		t.Parallel()
 		cfg, err := ConvertRedisRunConfig(&storage.RedisRunConfig{Addr: "r:6379", KeyPrefix: "t:"})
 		require.NoError(t, err)

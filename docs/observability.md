@@ -452,6 +452,12 @@ do not increment this counter.
 | `operation_type` | string | `"server"` or `"tool"` |
 | `tool_name` | string | Tool with the configured bucket. Present only when `operation_type` is `"tool"`; omitted for server-scoped decisions. Bounded by the configured per-tool buckets, never by client input |
 
+MCP Events requests (`events/poll`, `events/stream`, `events/subscribe`) spend
+only the server-level buckets, so their decisions always have
+`operation_type="server"` and never carry a name: the event name is client
+input with no configured bucket. See
+[Rate-limited methods](./middleware.md#rate-limited-methods).
+
 #### `toolhive_rate_limit_redis_errors` (Counter)
 
 Total number of Redis errors encountered while checking rate limits.
@@ -597,7 +603,7 @@ attributes below.
 | `rate_limit.decision` | string | `"allowed"` or `"rejected"` |
 | `rate_limit.rejected_by` | string | `"none"` for allowed requests, otherwise the bucket that rejected the request |
 | `rate_limit.fail_open` | bool | `true` when an enforcement error is allowed to fail open; otherwise `false` |
-| `rate_limit.tool_name` | string | Tool the request targeted. Set only when the tool has a configured shared or per-user bucket, so client-supplied names without a bucket never reach the span |
+| `rate_limit.tool_name` | string | Tool the request targeted. Set only when the tool has a configured shared or per-user bucket, so client-supplied names without a bucket never reach the span. Never set for an MCP Events request, even when a tool with the same name has a bucket |
 | `rate_limit.user_id` | string | Caller identity used for per-user bucketing. Set whenever the request has an authenticated user |
 
 `rate_limit.user_id` carries the raw identity value (for example a token subject

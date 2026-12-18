@@ -219,7 +219,8 @@ func (p *HTTPProxy) routeResponseToWaiter(resp *jsonrpc2.Response) {
 
 	chVal, ok := p.waiters.Load(sID)
 	if !ok {
-		slog.Warn("no waiter found for composite key; dropping", "composite_key", sID)
+		// Expected after a cancel (see abandonRequest).
+		slog.Debug("no waiter found for composite key; dropping", "composite_key", sID)
 		return
 	}
 	ch, ok := chVal.(chan jsonrpc2.Message)

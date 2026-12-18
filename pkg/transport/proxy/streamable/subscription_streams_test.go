@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -741,4 +742,246 @@ func TestHandleSingleRequestSSE_BackPressure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRestoreResultSubscriptionID(t *testing.T) {
+	t.Parallel()
+
+	const ck = "sess:token"
+	tagged := func(tag any) map[string]any {
+		return map[string]any{
+			"jsonrpc": "2.0",
+			"id":      ck,
+			"result": map[string]any{
+				"resultType": "complete",
+				"_meta":      map[string]any{subscriptionIDMetaKey: tag, "other": "kept"},
+			},
+		}
+	}
+
+	tests := []struct {
+		name string
+		ck   string
+		id   jsonrpc2.ID
+		in   func() map[string]any
+		want map[string]any
+	}{
+		{
+			name: "composite key replaced with numeric id",
+			ck:   ck, id: jsonrpc2.Int64ID(7),
+			in:   func() map[string]any { return tagged(ck) },
+			want: tagged(int64(7)),
+		},
+		{
+			name: "composite key replaced with string id",
+			ck:   ck, id: jsonrpc2.StringID("abc"),
+			in:   func() map[string]any { return tagged(ck) },
+			want: tagged("abc"),
+		},
+		{
+			name: "other key untouched",
+			ck:   ck, id: jsonrpc2.Int64ID(7),
+			in:   func() map[string]any { return tagged("sess:other") },
+			want: tagged("sess:other"),
+		},
+		{
+			name: "non-string tag untouched",
+			ck:   ck, id: jsonrpc2.StringID("abc"),
+			in:   func() map[string]any { return tagged(float64(7)) },
+			want: tagged(float64(7)),
+		},
+		{
+			name: "empty tag untouched even for an empty key",
+			ck:   "", id: jsonrpc2.Int64ID(7),
+			in:   func() map[string]any { return tagged("") },
+			want: tagged(""),
+		},
+		{
+			name: "_meta not an object",
+			ck:   ck, id: jsonrpc2.Int64ID(7),
+			in:   func() map[string]any { return map[string]any{"result": map[string]any{"_meta": ck}} },
+			want: map[string]any{"result": map[string]any{"_meta": ck}},
+		},
+		{
+			name: "result without _meta",
+			ck:   ck, id: jsonrpc2.Int64ID(7),
+			in:   func() map[string]any { return map[string]any{"result": map[string]any{"ok": true}} },
+			want: map[string]any{"result": map[string]any{"ok": true}},
+		},
+		{
+			name: "result not an object",
+			ck:   ck, id: jsonrpc2.Int64ID(7),
+			in:   func() map[string]any { return map[string]any{"result": []any{ck}} },
+			want: map[string]any{"result": []any{ck}},
+		},
+		{
+			name: "null result",
+			ck:   ck, id: jsonrpc2.Int64ID(7),
+			in:   func() map[string]any { return map[string]any{"result": nil} },
+			want: map[string]any{"result": nil},
+		},
+		{
+			name: "error response",
+			ck:   ck, id: jsonrpc2.Int64ID(7),
+			in: func() map[string]any {
+				return map[string]any{"error": map[string]any{"code": float64(-32603), "message": "boom"}}
+			},
+			want: map[string]any{"error": map[string]any{"code": float64(-32603), "message": "boom"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m := tt.in()
+			require.NotPanics(t, func() { restoreResultSubscriptionID(m, tt.ck, tt.id) })
+			assert.Equal(t, tt.want, m)
+		})
+	}
+}
+
+// TestRestoreResponseID_RestoresResultSubscriptionID pins that restoring a
+// response's id also restores the client's id in its result's subscriptionId
+// tag when that tag is the composite key, and leaves every other response
+// shape intact apart from the id.
+func TestRestoreResponseID_RestoresResultSubscriptionID(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		id   jsonrpc2.ID
+		// result is the backend's raw JSON result, with %CK% standing for
+		// the composite key; empty means an error response.
+		result string
+		// wantResult is the result the client gets, as JSON.
+		wantResult string
+	}{
+		{
+			name:       "numeric id",
+			id:         jsonrpc2.Int64ID(7),
+			result:     `{"resultType":"complete","_meta":{"` + subscriptionIDMetaKey + `":"%CK%"}}`,
+			wantResult: `{"resultType":"complete","_meta":{"` + subscriptionIDMetaKey + `":7}}`,
+		},
+		{
+			name:       "string id",
+			id:         jsonrpc2.StringID("abc"),
+			result:     `{"resultType":"complete","_meta":{"` + subscriptionIDMetaKey + `":"%CK%"}}`,
+			wantResult: `{"resultType":"complete","_meta":{"` + subscriptionIDMetaKey + `":"abc"}}`,
+		},
+		{
+			name:       "other key untouched",
+			id:         jsonrpc2.Int64ID(7),
+			result:     `{"_meta":{"` + subscriptionIDMetaKey + `":"sess:other"}}`,
+			wantResult: `{"_meta":{"` + subscriptionIDMetaKey + `":"sess:other"}}`,
+		},
+		{
+			name:       "result without _meta",
+			id:         jsonrpc2.Int64ID(7),
+			result:     `{"ok":true}`,
+			wantResult: `{"ok":true}`,
+		},
+		{
+			name:       "result not an object",
+			id:         jsonrpc2.Int64ID(7),
+			result:     `"%CK%"`,
+			wantResult: `"%CK%"`,
+		},
+		{
+			name: "error response",
+			id:   jsonrpc2.Int64ID(7),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := NewHTTPProxy("localhost", 0, nil, nil)
+			_, ck, cleanup, err := p.createWaiter("sess", tt.id)
+			require.NoError(t, err)
+			t.Cleanup(cleanup)
+
+			resp := &jsonrpc2.Response{ID: jsonrpc2.StringID(ck)}
+			if tt.result == "" {
+				resp.Error = errors.New("boom")
+			} else {
+				resp.Result = json.RawMessage(strings.ReplaceAll(tt.result, "%CK%", ck))
+			}
+
+			var got jsonrpc2.Message
+			require.NotPanics(t, func() { got, err = p.restoreResponseID(resp, ck) })
+			require.NoError(t, err)
+			restored, ok := got.(*jsonrpc2.Response)
+			require.True(t, ok, "expected a *jsonrpc2.Response, got %T", got)
+			assert.Equal(t, tt.id, restored.ID)
+			if tt.result == "" {
+				require.Error(t, restored.Error)
+				assert.Contains(t, restored.Error.Error(), "boom")
+				return
+			}
+			require.NoError(t, restored.Error)
+			assert.JSONEq(t, strings.ReplaceAll(tt.wantResult, "%CK%", ck), string(restored.Result))
+		})
+	}
+}
+
+// TestHandleSingleRequestSSE_OverflowDrainsQueueFirst drives a real handler
+// and dispatcher with a client that stops reading: the handler blocks writing
+// the first notification, the next subscriptionStreamBufferSize fill the
+// buffer, and the one after overflows the stream (it and later ones are
+// dropped). Once the client reads again, it must get every notification
+// accepted before the overflow, in order, and then the overflow error event.
+// The handler's select sees both a full buffer and the ended stream ready, so
+// without the drain it would skip queued notifications.
+func TestHandleSingleRequestSSE_OverflowDrainsQueueFirst(t *testing.T) {
+	t.Parallel()
+
+	p := newDispatcherTestProxy(t)
+	w := newSSETestWriter()
+	req := &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: methodEventsStream, Params: json.RawMessage(`{}`)}
+	done, sent := serveSSE(t.Context(), t, p, w, req)
+	ck := sent.ID.Raw().(string)
+	s, ok := p.subStreams.lookup(ck)
+	require.True(t, ok, "the route must exist while the request is in flight")
+
+	event := func(i int) jsonrpc2.Message {
+		return &jsonrpc2.Request{
+			Method: "notifications/events/event",
+			Params: subscriptionTag(t, ck, map[string]any{"cursor": fmt.Sprintf("c-%d", i)}),
+		}
+	}
+	// The handler takes event 0 off the buffer and blocks writing it.
+	sendFromBackend(t, p, event(0))
+	waitClosed(t, w.blocked, "the handler to block writing to the client")
+	// Events 1..buffer size fill the buffer; the next overflows the stream,
+	// and the one after finds no route.
+	accepted := subscriptionStreamBufferSize + 1
+	for i := 1; i <= accepted+1; i++ {
+		sendFromBackend(t, p, event(i))
+	}
+	waitClosed(t, s.ended(), "the stream to overflow")
+	syncDispatcher(t, p)
+	require.Len(t, s.deliver, subscriptionStreamBufferSize, "the buffer must still hold every accepted notification")
+	assert.Equal(t, cancelledNotification{RequestID: ck, Reason: cancelReasonSlowClient},
+		requireCancelled(t, recvUpstream(t, p)))
+
+	close(w.release)
+	waitClosed(t, done, "the handler to end the stream")
+	assert.Empty(t, p.messageCh, "the handler must not send a second cancel")
+
+	frames := w.frames(t)
+	require.Len(t, frames, accepted+1, "every accepted notification and the error event")
+	for i, frame := range frames[:accepted] {
+		require.Equal(t, "notifications/events/event", frame["method"], "frame %d: %v", i, frame)
+		params, ok := frame["params"].(map[string]any)
+		require.True(t, ok, "frame %d: %v", i, frame)
+		require.Equal(t, fmt.Sprintf("c-%d", i), params["cursor"], "notifications must arrive in order")
+		meta, ok := params["_meta"].(map[string]any)
+		require.True(t, ok, "frame %d: %v", i, frame)
+		require.Equal(t, float64(7), meta[subscriptionIDMetaKey])
+	}
+	last := frames[accepted]
+	assert.Equal(t, float64(7), last["id"])
+	assert.NotContains(t, last, "result")
+	errObj, ok := last["error"].(map[string]any)
+	require.True(t, ok, "the stream must end with an error event, got %v", last)
+	assert.Equal(t, float64(-32000), errObj["code"])
+	assert.Equal(t, errSubscriptionStreamOverflow.Error(), errObj["message"])
 }

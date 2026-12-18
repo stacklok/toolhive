@@ -979,16 +979,18 @@ connection to the server. Every other request keeps `requestTimeout`.
 
 **Back-pressure.** Each subscription stream has a delivery buffer of 256
 notifications (`subscriptionStreamBufferSize`). The handler writes each one to
-the client as it arrives, so the buffer fills only when the client stops
-reading. A full buffer does not drop the notification, which would leave a
-silent gap: `subscriptionStreamRegistry.offer` removes the route, so later
-notifications for it are dropped as unmatched, and the routing side logs a
-warning and sends `notifications/cancelled` upstream at once, even if the
-handler is still blocked writing to the stalled client. The handler then
-returns as soon as it can, writing a final `-32000` error event ("stream ended:
-client not reading fast enough") and closing the client's response, without
-sending a second cancellation. The client reconnects with its cursor and the server
-replays what was missed.
+the client as it arrives, so the buffer fills when the client stops reading,
+or when the server sends faster than the client takes them, as in a replay
+burst. A full buffer does not leave a silent gap in the middle of the stream:
+`subscriptionStreamRegistry.offer` removes the route, so the notification that
+did not fit and every later one are dropped as unmatched, and the routing side
+logs a warning and sends `notifications/cancelled` upstream at once, even if
+the handler is still blocked writing to the stalled client. The handler then
+writes the notifications already queued, a final `-32000` error event ("stream
+ended: client not reading fast enough"), and closes the client's response,
+without sending a second cancellation. The client reconnects with the last
+cursor it received and the server replays from there. An event type without
+replay support has no cursor, so what was dropped is lost.
 
 **Cancellation on client abandonment.** Whenever the proxy stops waiting for a
 request before its response arrives, it sends the backend

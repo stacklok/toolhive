@@ -5,6 +5,7 @@
 package streamable
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -898,12 +899,7 @@ func (p *HTTPProxy) writeSingleRequestSSEFinalResponse(
 ) {
 	finalMsg := msg
 	if r, ok := msg.(*jsonrpc2.Response); ok && r.ID.IsValid() {
-		restored, err := p.restoreResponseID(r, ck)
-		if err != nil {
-			slog.Error("failed to restore response id", "error", err)
-			return
-		}
-		finalMsg = restored
+		finalMsg = p.restoreResponseID(r, ck)
 	}
 
 	data, err := jsonrpc2.EncodeMessage(finalMsg)
@@ -953,21 +949,12 @@ func writeSSEErrorEvent(w http.ResponseWriter, flusher http.Flusher, id jsonrpc2
 	}
 }
 
-func encodeRequestWithID(req *jsonrpc2.Request, newID string) (jsonrpc2.Message, error) {
-	data, err := jsonrpc2.EncodeMessage(req)
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, err
-	}
-	m["id"] = newID
-	data2, err := json.Marshal(m)
-	if err != nil {
-		return nil, err
-	}
-	return jsonrpc2.DecodeMessage(data2)
+func encodeRequestWithID(req *jsonrpc2.Request, newID string) jsonrpc2.Message {
+	// Rebuild the request with the new wire ID, keeping Params as the original
+	// raw bytes. The previous map[string]any round-trip sent every number
+	// through float64, which rounds integers above 2^53 and turns 1.0 into 1.
+	// Same approach as the SSE proxy (httpsse/http_proxy.go).
+	return &jsonrpc2.Request{ID: jsonrpc2.StringID(newID), Method: req.Method, Params: req.Params}
 }
 
 // progressDeliverBufferSize bounds how many not-yet-written progress
@@ -997,8 +984,13 @@ func rewriteMetaProgressToken(
 	if len(req.Params) == 0 {
 		return nil, false, req, nil
 	}
+	// Decode without going through float64 so numbers in the arguments (and a
+	// numeric progressToken) keep their exact value; json.Unmarshal would round
+	// integers above 2^53 and turn 1.0 into 1.
+	dec := json.NewDecoder(bytes.NewReader(req.Params))
+	dec.UseNumber()
 	var paramsMap map[string]any
-	if err := json.Unmarshal(req.Params, &paramsMap); err != nil {
+	if err := dec.Decode(&paramsMap); err != nil {
 		return nil, false, nil, err
 	}
 	meta, ok := paramsMap["_meta"].(map[string]any)
@@ -1063,28 +1055,18 @@ func (p *HTTPProxy) setupProgressRouting(req *jsonrpc2.Request) (*jsonrpc2.Reque
 	return rewritten, deliver, func() { p.routing.dropProgressToken(key) }
 }
 
-func (p *HTTPProxy) restoreResponseID(resp *jsonrpc2.Response, ck string) (jsonrpc2.Message, error) {
+func (p *HTTPProxy) restoreResponseID(resp *jsonrpc2.Response, ck string) jsonrpc2.Message {
 	orig, ok := p.idRestore.Load(ck)
 	if !ok {
 		// No restore information; return as-is
-		return resp, nil
+		return resp
 	}
 	origID, _ := orig.(jsonrpc2.ID)
 
-	data, err := jsonrpc2.EncodeMessage(resp)
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, err
-	}
-	m["id"] = origID.Raw()
-	data2, err := json.Marshal(m)
-	if err != nil {
-		return nil, err
-	}
-	return jsonrpc2.DecodeMessage(data2)
+	// Restore the client's original ID while keeping Result/Error as the raw
+	// bytes, so large integers in the result are not rounded through float64.
+	// Same approach as the SSE proxy (httpsse/routing.go).
+	return &jsonrpc2.Response{ID: origID, Result: resp.Result, Error: resp.Error}
 }
 
 // sendCorrelatedRequest mints the composite-key waiter for req, rewrites its
@@ -1105,11 +1087,7 @@ func (p *HTTPProxy) sendCorrelatedRequest(
 		return nil, "", nil, err
 	}
 
-	proxiedMsg, err := encodeRequestWithID(req, ck)
-	if err != nil {
-		cleanup()
-		return nil, "", nil, fmt.Errorf("encode request: %w", err)
-	}
+	proxiedMsg := encodeRequestWithID(req, ck)
 	if err := p.SendMessageToDestination(proxiedMsg); err != nil {
 		cleanup()
 		return nil, "", nil, fmt.Errorf("send message: %w", err)
@@ -1127,11 +1105,7 @@ func (p *HTTPProxy) doRequest(ctx context.Context, sessID string, req *jsonrpc2.
 	select {
 	case msg := <-waitCh:
 		if r, ok := msg.(*jsonrpc2.Response); ok && r.ID.IsValid() {
-			restored, err := p.restoreResponseID(r, ck)
-			if err != nil {
-				return nil, fmt.Errorf("restore id: %w", err)
-			}
-			return restored, nil
+			return p.restoreResponseID(r, ck), nil
 		}
 		return msg, nil
 	case <-ctx.Done():

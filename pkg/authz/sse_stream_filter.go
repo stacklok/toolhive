@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"golang.org/x/exp/jsonrpc2"
@@ -82,11 +83,13 @@ type sseStreamFilterWriter struct {
 	request          *http.Request
 	annotations      *sessionAnnotations
 	passThroughTools map[string]struct{}
-	// sessionID is the session a tools list answer on this stream is recorded for:
-	// the GET request's, or else the one in the legacy SSE endpoint event.
-	// sessionAmbiguous stops recording when the request is Modern or its carriers
-	// conflict, or an endpoint event names no session or a different one.
+	// sessionID and endpointPath identify the session and MCP endpoint path a
+	// tools list answer on this stream is recorded for: the GET request's, or
+	// else those in the legacy SSE endpoint event. sessionAmbiguous stops
+	// recording when the request is Modern or its carriers conflict, or an
+	// endpoint event names no session or a different session or path.
 	sessionID        string
+	endpointPath     string
 	sessionAmbiguous bool
 
 	buffer      []byte
@@ -113,6 +116,10 @@ func newSSEStreamFilterWriter(
 	annotations *sessionAnnotations, passThroughTools map[string]struct{},
 ) *sseStreamFilterWriter {
 	sessionID, err := sessionbinding.ResolveRequestID(r)
+	var endpointPath string
+	if sessionID != "" && r != nil && r.URL != nil {
+		endpointPath = normalizeAnnotationPath(r.URL.Path)
+	}
 	return &sseStreamFilterWriter{
 		ResponseWriter:   w,
 		authorizer:       a,
@@ -120,6 +127,7 @@ func newSSEStreamFilterWriter(
 		annotations:      annotations,
 		passThroughTools: passThroughTools,
 		sessionID:        sessionID,
+		endpointPath:     endpointPath,
 		sessionAmbiguous: err != nil || isModernRequest(r),
 	}
 }
@@ -531,30 +539,37 @@ func (w *sseStreamFilterWriter) newFilter(method string) *ResponseFilteringWrite
 	return f
 }
 
-// learnEndpointSession takes the stream's session from a legacy SSE endpoint
-// event. The first session named sticks; an endpoint naming no session or another
-// one stops recording for the rest of the stream.
+// learnEndpointSession takes the stream's session and message endpoint path
+// from a legacy SSE endpoint event. The first session and path named stick; an
+// endpoint naming no session or a different session or path stops recording for
+// the rest of the stream.
 func (w *sseStreamFilterWriter) learnEndpointSession(endpoint string) {
-	sessionID, ok := endpointSessionID(endpoint)
+	var base *url.URL
+	if w.request != nil {
+		base = w.request.URL
+	}
+	sessionID, endpointPath, ok := endpointSession(base, endpoint)
 	switch {
 	case !ok:
 		w.sessionAmbiguous = true
 	case w.sessionID == "":
 		w.sessionID = sessionID
-	case w.sessionID != sessionID:
+		w.endpointPath = endpointPath
+	case w.sessionID != sessionID || w.endpointPath != endpointPath:
 		w.sessionAmbiguous = true
 	}
 }
 
 // listingRecorder returns the recorder an answer to method on this stream writes
-// with: the stream session's for a tools list, or a nil interface otherwise or
-// when the session is unknown or ambiguous. Like sessionAnnotations.listingRecorder,
-// it creates no session entry until a list is recorded.
+// with: the stream session's for a tools list on a real event stream, or a nil
+// interface otherwise, for sniffed non-SSE bodies, or when the session is
+// unknown or ambiguous. Like sessionAnnotations.listingRecorder, it creates no
+// session entry until a list is recorded.
 func (w *sseStreamFilterWriter) listingRecorder(method string) toolsListRecorder {
-	if responseFilterForMethod(method) != responseFilterTools || w.sessionID == "" || w.sessionAmbiguous {
+	if w.sniff || responseFilterForMethod(method) != responseFilterTools || w.sessionID == "" || w.sessionAmbiguous {
 		return nil
 	}
-	scope, ok := newAnnotationScope(w.request, w.sessionID)
+	scope, ok := newAnnotationScope(w.request, w.sessionID, w.endpointPath)
 	if !ok {
 		return nil
 	}

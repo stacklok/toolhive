@@ -215,7 +215,7 @@ func TestRequestAnnotationScope(t *testing.T) {
 			name: "legacy SSE session_id query parameter",
 			request: func(t *testing.T) *http.Request {
 				t.Helper()
-				return withTestIdentity(httptest.NewRequest(http.MethodPost, "/messages?session_id="+testSessionA, nil), "alice")
+				return withTestIdentity(httptest.NewRequest(http.MethodPost, "/mcp?session_id="+testSessionA, nil), "alice")
 			},
 			wantOK:       true,
 			sameAsAliceA: true,
@@ -224,10 +224,20 @@ func TestRequestAnnotationScope(t *testing.T) {
 			name: "sessionId query parameter",
 			request: func(t *testing.T) *http.Request {
 				t.Helper()
-				return withTestIdentity(httptest.NewRequest(http.MethodPost, "/messages?sessionId="+testSessionA, nil), "alice")
+				return withTestIdentity(httptest.NewRequest(http.MethodPost, "/mcp?sessionId="+testSessionA, nil), "alice")
 			},
 			wantOK:       true,
 			sameAsAliceA: true,
+		},
+		{
+			name: "different endpoint path in the same session id",
+			request: func(t *testing.T) *http.Request {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodPost, "/other", nil)
+				r.Header.Set("Mcp-Session-Id", testSessionA)
+				return withTestIdentity(r, "alice")
+			},
+			wantOK: true,
 		},
 		{
 			name: "another session",
@@ -418,12 +428,15 @@ func TestSSEStreamRecordsHintsForItsSession(t *testing.T) {
 		events          []string
 		// wantSession is the session expected to hold the hint; "" expects none.
 		wantSession string
+		// wantPath is the endpoint path expected to hold the hint (defaults to "/messages").
+		wantPath string
 	}{
 		{
 			name:        "Mcp-Session-Id header on the stream",
 			header:      testSessionA,
 			events:      []string{listEvent},
 			wantSession: testSessionA,
+			wantPath:    "/sse",
 		},
 		{
 			name:        "relative endpoint event",
@@ -491,12 +504,60 @@ func TestSSEStreamRecordsHintsForItsSession(t *testing.T) {
 				assert.Zero(t, annotations.sessions.Len(), "nothing may be recorded")
 				return
 			}
-			call := withTestIdentity(httptest.NewRequest(http.MethodPost, "/messages?session_id="+tc.wantSession, nil), "alice")
+			wantPath := tc.wantPath
+			if wantPath == "" {
+				wantPath = "/messages"
+			}
+			call := withTestIdentity(httptest.NewRequest(http.MethodPost, wantPath+"?session_id="+tc.wantSession, nil), "alice")
 			ann, listed := annotations.callCache(call).Lookup("toggle")
 			require.True(t, listed)
 			assert.Equal(t, &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)}, ann)
+
+			otherCall := withTestIdentity(httptest.NewRequest(http.MethodPost, "/other?session_id="+tc.wantSession, nil), "alice")
+			_, otherListed := annotations.callCache(otherCall).Lookup("toggle")
+			assert.False(t, otherListed, "hints must not apply to another endpoint path")
 		})
 	}
+}
+
+// TestSniffedGETDoesNotRecordAnnotations verifies that a 2xx GET response with
+// a non-event-stream Content-Type shaped like a tools/list result is filtered
+// but never records tool annotations for the session.
+func TestSniffedGETDoesNotRecordAnnotations(t *testing.T) {
+	t.Parallel()
+
+	annotations := newTestSessionAnnotations()
+	req := withTestIdentity(httptest.NewRequest(http.MethodGet, "/mcp", nil), "alice")
+	req.Header.Set("Mcp-Session-Id", testSessionA)
+	rr := httptest.NewRecorder()
+	w := newSSEStreamFilterWriter(rr, &stubAuthorizer{allowed: true}, req, annotations, nil)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, err := io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":`+readOnlyList+`}`)
+	require.NoError(t, err)
+	w.finish()
+
+	assert.Zero(t, annotations.sessions.Len(), "sniffed non-SSE GET must not record annotations")
+}
+
+// TestToolsCallIgnoresHintsFromOtherEndpointPath verifies that a POST tools/list
+// on another endpoint path does not supply annotations for tools/call on /mcp.
+func TestToolsCallIgnoresHintsFromOtherEndpointPath(t *testing.T) {
+	t.Parallel()
+
+	p := newProxy(t, []string{readOnlyPermit})
+	p.backend.mode.Store("read-only")
+
+	listReq := httptest.NewRequest(http.MethodPost, "/other",
+		bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)))
+	listReq.Header.Set("Content-Type", "application/json")
+	listReq.Header.Set("Mcp-Session-Id", testSessionA)
+	listRR := httptest.NewRecorder()
+	p.handler.ServeHTTP(listRR, withTestIdentity(listReq, "alice"))
+	require.Contains(t, listRR.Body.String(), "toggle")
+
+	sendInSession(t, p.handler, "alice", testSessionA, "tools/call", `{"name":"toggle","arguments":{}}`)
+	assert.Zero(t, p.backend.calls.Load(), "tools/call on /mcp must not use hints learned on /other")
 }
 
 // TestSessionAnnotationsWritesOnlyToolsLists checks that only a tools list in a

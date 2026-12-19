@@ -292,13 +292,16 @@ func (m *HTTPMiddleware) finishRequest(
 	m.addMCPAttributes(finalCtx, span, r)
 
 	clientAborted := false
+	clientGone := isCanceled(r.Context()) || rw.writeFailed
 	switch {
-	case rec != nil && !isAbortPanic(rec):
+	case rec != nil && (!isAbortPanic(rec) || !clientGone):
 		// Any other panic is a server fault, whatever status was written
 		// before it: record it as the 500 the recovery middleware would have
-		// answered, not as the default 200.
+		// answered, not as the default 200. So is http.ErrAbortHandler with the
+		// client still there: httputil.ReverseProxy also raises it when the
+		// upstream body fails mid-copy.
 		rw.statusCode = http.StatusInternalServerError
-	case isAbortPanic(rec):
+	case rec != nil:
 		clientAborted = true
 	default:
 		// The client left before the response started: nothing was written,
@@ -751,6 +754,9 @@ func (m *HTTPMiddleware) finalizeSpan(span trace.Span, rw *responseWriter, durat
 		span.SetAttributes(attribute.String("error.type", strconv.Itoa(rw.statusCode)))
 	case rw.statusCode >= 400:
 		// 4xx: Client errors leave span status Unset (not server errors per OTEL semconv)
+	case clientAborted && !rw.headerWritten:
+		// The client left before any response: the 200 recorded is the default
+		// net/http would have sent, so the span does not claim a success.
 	default:
 		// 2xx/3xx: Success
 		span.SetStatus(codes.Ok, "")
@@ -770,6 +776,7 @@ type responseWriter struct {
 	// client received in full.
 	requestCtx         context.Context
 	startedAfterCancel bool
+	writeFailed        bool // a write to the client returned an error
 }
 
 // startResponse marks the response as started.
@@ -809,12 +816,16 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 
 	n, err := rw.ResponseWriter.Write(data)
 	rw.bytesWritten += int64(n)
+	rw.writeFailed = rw.writeFailed || err != nil
 	return n, err
 }
 
 // Flush implements http.Flusher if the underlying ResponseWriter supports it.
 func (rw *responseWriter) Flush() {
 	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
+		if !rw.headerWritten { // net/http commits a 200 on a flush before any header
+			rw.startResponse()
+		}
 		flusher.Flush()
 	}
 }
@@ -849,6 +860,12 @@ func truncateLabelValue(s string) string {
 		limit--
 	}
 	return s[:limit] + labelTruncationMarker
+}
+
+// isGETEventStream reports whether the request is a standalone SSE stream (a GET
+// with no MCP request), as long-lived as a push stream.
+func isGETEventStream(r *http.Request, rw *responseWriter) bool {
+	return r.Method == http.MethodGet && strings.HasPrefix(rw.Header().Get("Content-Type"), "text/event-stream")
 }
 
 // recordMetrics records request metrics.
@@ -890,7 +907,7 @@ func (m *HTTPMiddleware) recordMetrics(ctx context.Context, r *http.Request, rw 
 	// A push stream lasts as long as the client keeps it open, minutes to
 	// days, so its duration would skew the percentiles of every other method.
 	// It is counted above and tracked by the active-connections gauge instead.
-	recordDuration := !longLivedStreamMethods[mcpMethod]
+	recordDuration := !longLivedStreamMethods[mcpMethod] && !isGETEventStream(r, rw)
 
 	// Record request duration
 	if recordDuration {

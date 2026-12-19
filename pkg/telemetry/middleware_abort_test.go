@@ -6,10 +6,14 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -155,9 +159,10 @@ func TestHTTPMiddleware_FinalizesEveryExitPath(t *testing.T) {
 			name:   "push stream closed by the client",
 			method: "events/stream",
 			target: "clock-tick",
-			handler: func(context.CancelFunc) http.HandlerFunc {
+			handler: func(cancel context.CancelFunc) http.HandlerFunc {
 				return func(w http.ResponseWriter, _ *http.Request) {
 					w.WriteHeader(http.StatusOK)
+					cancel() // net/http cancels the context once the client is gone
 					panic(http.ErrAbortHandler)
 				}
 			},
@@ -165,6 +170,40 @@ func TestHTTPMiddleware_FinalizesEveryExitPath(t *testing.T) {
 			wantStatus:     codes.Ok,
 			wantStatusCode: http.StatusOK,
 			wantAborted:    true,
+		},
+		{
+			// httputil.ReverseProxy raises http.ErrAbortHandler when the
+			// upstream body fails mid-copy too, with the client still there:
+			// that is the server's fault, not an abandoned request.
+			name:   "upstream body failed with the client still connected",
+			method: "tools/call",
+			target: "fetch",
+			handler: func(context.CancelFunc) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					panic(http.ErrAbortHandler)
+				}
+			},
+			wantPanic:      http.ErrAbortHandler,
+			wantStatus:     codes.Error,
+			wantStatusCode: http.StatusInternalServerError,
+			wantAttribute:  map[string]any{"error.type": "500"},
+		},
+		{
+			// A flush before any header commits a 200 in net/http, so the
+			// stream had started when the client left.
+			name:   "client gone after the headers were flushed",
+			method: "events/stream",
+			target: "clock-tick",
+			handler: func(cancel context.CancelFunc) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.(http.Flusher).Flush()
+					cancel()
+				}
+			},
+			wantStatus:     codes.Ok,
+			wantStatusCode: http.StatusOK,
 		},
 		{
 			// The transparent proxy answers 502 once the client is gone and
@@ -190,7 +229,7 @@ func TestHTTPMiddleware_FinalizesEveryExitPath(t *testing.T) {
 			handler: func(cancel context.CancelFunc) http.HandlerFunc {
 				return func(http.ResponseWriter, *http.Request) { cancel() }
 			},
-			wantStatus:     codes.Ok,
+			wantStatus:     codes.Unset, // nothing was answered: no claim of success
 			wantStatusCode: http.StatusOK,
 			wantAborted:    true,
 		},
@@ -312,6 +351,164 @@ func TestHTTPMiddleware_PushStreamsSkipDurationHistograms(t *testing.T) {
 				"toolhive_mcp_request_duration")
 			assert.Equal(t, tt.wantDuration, h.hasPoint(t, "mcp.server.operation.duration", "mcp.method.name", tt.method),
 				"mcp.server.operation.duration")
+		})
+	}
+}
+
+// failingWriter is a ResponseWriter whose writes to the client fail, as when
+// the connection is gone.
+type failingWriter struct{ *httptest.ResponseRecorder }
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+// TestHTTPMiddleware_AbortAfterFailedWriteIsClientAbort checks that an
+// http.ErrAbortHandler after a failed write to the client counts as abandoned
+// even when the request context was not canceled yet: net/http may notice the
+// closed connection by the write before it cancels the context.
+func TestHTTPMiddleware_AbortAfterFailedWriteIsClientAbort(t *testing.T) {
+	t.Parallel()
+	h := newTelemetryHarness(t)
+	parsed := &mcpparser.ParsedMCPRequest{Method: "events/stream", ResourceID: "clock-tick", ID: "1", IsRequest: true}
+	req := httptest.NewRequestWithContext(
+		context.WithValue(t.Context(), mcpparser.MCPRequestContextKey, parsed), http.MethodPost, "/mcp", nil)
+
+	assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+		h.middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: x\n\n"))
+			panic(http.ErrAbortHandler)
+		})).ServeHTTP(failingWriter{httptest.NewRecorder()}, req)
+	})
+
+	spans := h.spans.Ended()
+	require.Len(t, spans, 1)
+	assert.Equal(t, codes.Ok, spans[0].Status().Code)
+	attrs := make(map[string]any)
+	for _, kv := range spans[0].Attributes() {
+		attrs[string(kv.Key)] = kv.Value.AsInterface()
+	}
+	assert.Equal(t, true, attrs["mcp.request.client_aborted"])
+}
+
+// TestHTTPMiddleware_StandaloneEventStreamSkipsDurationHistogram checks that a
+// GET that opens a standalone SSE stream, which can last hours, is counted but
+// kept out of toolhive_mcp_request_duration, while another GET is recorded.
+func TestHTTPMiddleware_StandaloneEventStreamSkipsDurationHistogram(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		contentType  string
+		wantDuration bool
+	}{
+		{name: "SSE stream", contentType: "text/event-stream"},
+		{name: "SSE stream with a charset", contentType: "text/event-stream; charset=utf-8"},
+		{name: "JSON answer", contentType: "application/json", wantDuration: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTelemetryHarness(t)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/mcp", nil)
+			h.middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				w.WriteHeader(http.StatusOK)
+			})).ServeHTTP(httptest.NewRecorder(), req)
+
+			assert.True(t, h.hasPoint(t, "toolhive_mcp_requests", "method", http.MethodGet))
+			assert.Equal(t, tt.wantDuration, h.hasPoint(t, "toolhive_mcp_request_duration", "method", http.MethodGet))
+		})
+	}
+}
+
+// TestHTTPMiddleware_ReverseProxyAbortAttribution drives a real
+// httputil.ReverseProxy, which raises http.ErrAbortHandler both when the
+// client leaves mid-stream and when the upstream body fails mid-copy, and
+// checks that only the first is recorded as a client abort.
+func TestHTTPMiddleware_ReverseProxyAbortAttribution(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// upstream writes the response; release is closed when the test ends.
+		upstream    func(w http.ResponseWriter, release <-chan struct{})
+		clientLeave bool
+		wantAborted bool
+		wantStatus  codes.Code
+	}{
+		{
+			name: "client closes a stream",
+			upstream: func(w http.ResponseWriter, release <-chan struct{}) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: first\n\n"))
+				w.(http.Flusher).Flush()
+				<-release
+			},
+			clientLeave: true,
+			wantAborted: true,
+			wantStatus:  codes.Ok,
+		},
+		{
+			name: "upstream body fails with the client connected",
+			upstream: func(w http.ResponseWriter, _ <-chan struct{}) {
+				w.Header().Set("Content-Length", "100")
+				_, _ = w.Write([]byte("short"))
+				w.(http.Flusher).Flush()
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+			},
+			wantStatus: codes.Error,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				tt.upstream(w, release)
+			}))
+			t.Cleanup(upstream.Close)
+			t.Cleanup(func() { close(release) }) // runs first: upstream.Close waits for its handlers
+			target, err := url.Parse(upstream.URL)
+			require.NoError(t, err)
+
+			h := newTelemetryHarness(t)
+			parsed := &mcpparser.ParsedMCPRequest{Method: "events/stream", ResourceID: "clock-tick", ID: "1", IsRequest: true}
+			withParse := func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), mcpparser.MCPRequestContextKey, parsed)))
+				})
+			}
+			proxy := httptest.NewServer(withParse(h.middleware(httputil.NewSingleHostReverseProxy(target))))
+			t.Cleanup(proxy.Close)
+
+			resp, err := http.Get(proxy.URL) //nolint:gosec,noctx // G107: the URL is the test's own server
+			if tt.clientLeave {
+				require.NoError(t, err)
+				_, _ = resp.Body.Read(make([]byte, 8))
+				require.NoError(t, resp.Body.Close())
+			} else if err == nil {
+				// Still connected until the proxy ends the response; it may close
+				// the connection before any header was flushed, which is an error.
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+
+			require.Eventually(t, func() bool { return len(h.spans.Ended()) == 1 }, 5*time.Second, 10*time.Millisecond)
+			span := h.spans.Ended()[0]
+			attrs := make(map[string]any)
+			for _, kv := range span.Attributes() {
+				attrs[string(kv.Key)] = kv.Value.AsInterface()
+			}
+			assert.Equal(t, tt.wantStatus, span.Status().Code)
+			if tt.wantAborted {
+				assert.Equal(t, true, attrs["mcp.request.client_aborted"])
+			} else {
+				assert.NotContains(t, attrs, "mcp.request.client_aborted")
+				assert.Equal(t, int64(500), attrs["http.response.status_code"])
+			}
 		})
 	}
 }

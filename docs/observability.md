@@ -386,7 +386,8 @@ Total number of MCP requests processed.
 
 A request is counted when it ends, however it ends: also when the client
 goes away before the response is complete, or when a panic reaches the
-telemetry middleware (counted as `status_code="500"`). A push stream
+telemetry middleware (counted as `status_code="500"`, except an abort by the
+client, which keeps the status written). A push stream
 (`events/stream`, `subscriptions/listen`) is therefore counted once, only when
 it closes; an open stream does not appear here yet.
 
@@ -401,7 +402,8 @@ Long-lived push streams, `events/stream` and `subscriptions/listen`, are not
 recorded: a stream stays open as long as the client keeps it, minutes to days,
 and would skew the percentiles of every other method. The exclusion is by
 method, so a short answer to one of them (a denial or a JSON-RPC error) is
-left out too. They are still counted in `toolhive_mcp_requests`, and
+left out too. A standalone `GET` that opens an SSE stream is left out for the
+same reason. They are still counted in `toolhive_mcp_requests`, and
 `toolhive_mcp_active_connections` tracks the streams that are open.
 
 #### `mcp.server.operation.duration` (Histogram, seconds)
@@ -719,7 +721,11 @@ replaced with `[REDACTED]` at any nesting depth, including inside arrays.
 A request counts as abandoned when:
 
 - the handler panics with `http.ErrAbortHandler`, which
-  `httputil.ReverseProxy` raises when it can no longer write to the client; or
+  `httputil.ReverseProxy` raises when it can no longer write to the client,
+  and the client is gone: its request context is canceled, or a write to it
+  failed. The same panic with the client still connected (the upstream body
+  failed mid-copy) is a server fault, recorded as HTTP 500 like any other
+  panic; or
 - the request context is canceled before the response started: the handler
   wrote nothing, or started writing only after the client had left.
 
@@ -729,7 +735,10 @@ The span still gets its MCP name and attributes, and the request is counted
 in the metrics.
 
 The span status keeps following the HTTP status, so a client-closed push
-stream is `Ok`: closing `events/stream` is how a client ends it. The one
+stream is `Ok`: closing `events/stream` is how a client ends it. A response
+starts at its first header, write or flush. When the client leaves before any
+of them, the request is recorded with the 200 that `net/http` would have sent,
+but the span status is left `Unset`: nothing was answered. The one
 exception is a 5xx answer: when the client leaves before the upstream server
 answers, the transparent proxy's upstream request fails and the proxy writes
 502. That is not a server fault, so the span status is left `Unset` and no
@@ -774,8 +783,8 @@ All proxy spans use `SpanKindServer`.
 An `events/stream` push stream gets one span for its whole life, named after
 the event, such as `"events/stream clock-tick"`. The span, like the stream's
 count in `toolhive_mcp_requests`, is exported only when the stream closes.
-Through the transparent proxy (a server on SSE or streamable HTTP), a stream
-the client closed ends with the `http.ErrAbortHandler` panic, so its span also
+Through the transparent proxy for a streamable HTTP server (a legacy SSE
+server answers a POST event stream with 502), a stream the client closed ends with the `http.ErrAbortHandler` panic, so its span also
 carries `mcp.request.client_aborted=true` (see
 [Abandoned Requests](#abandoned-requests)). Through the stdio proxy the
 stream handler returns normally when the client leaves, after the stream has

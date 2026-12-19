@@ -833,11 +833,12 @@ the JSON-RPC error `-32024` (Forbidden) without forwarding them:
 
 Two limits remain. A workload that accepts unauthenticated callers and forwards a
 fixed credential lets every caller share one webhook principal, so enable
-authentication on such a workload if callers must stay apart. On a remote workload
-that speaks the legacy SSE transport (`--transport sse` through the transparent
-proxy), the strip-auth and shared-credential refusals are written as the body of the
-POST, which a legacy SSE client does not read, so the client waits until its own
-timeout; the stdio SSE proxy sends them on the session's stream instead.
+authentication on such a workload if callers must stay apart. On a workload
+that speaks the legacy SSE transport through the transparent proxy (`--transport sse`,
+container or remote), the strip-auth and shared-credential refusals are written as the
+body of the POST, which a legacy SSE client does not read, so the client waits until
+its own timeout; only a `stdio` workload run with `--proxy-mode sse` sends them on the
+session's stream.
 
 The same methods sent as notifications get HTTP 400. Polling and push streams are not
 affected. Webhook subscriptions on an isolated workload behind the default Squid

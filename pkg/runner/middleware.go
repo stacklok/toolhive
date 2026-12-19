@@ -705,7 +705,9 @@ func injectUpstreamProviderIfNeeded(
 // validateCredentialStrippingMiddleware verifies that a pre-built middleware chain
 // cannot bypass the credential-stripping guarantees required when no upstream
 // credential is available or its injection is disabled. The chain must include
-// exactly one strip-auth middleware after authentication.
+// exactly one strip-auth middleware after authentication, and the MCP parser
+// after it: only the parser can refuse the Events webhook requests that the
+// backend, which no longer sees the caller, cannot tell apart.
 func validateCredentialStrippingMiddleware(
 	middlewares []types.MiddlewareConfig,
 	config *RunConfig,
@@ -729,6 +731,11 @@ func validateCredentialStrippingMiddleware(
 	}
 	if stripAuthIndex < authIndex {
 		return fmt.Errorf("credential stripping requires strip-auth middleware after auth middleware")
+	}
+	if !slices.ContainsFunc(middlewares[stripAuthIndex+1:], func(m types.MiddlewareConfig) bool {
+		return m.Type == mcp.ParserMiddlewareType
+	}) {
+		return fmt.Errorf("credential stripping requires mcp-parser middleware after strip-auth middleware")
 	}
 	return nil
 }

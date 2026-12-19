@@ -649,10 +649,10 @@ func (p *HTTPSSEProxy) handleOwnedPostRequest(w http.ResponseWriter, r *http.Req
 	case *jsonrpc2.Request:
 		switch {
 		case mcp.IsEventsWebhookMethod(m.Method):
-			p.refuseEventsRequest(w, sessionID, m, mcp.EncodeJSONRPCError(mcp.EventsWebhookRefusal(m.ID)))
+			p.refuseEventsRequest(r.Context(), w, sessionID, m, mcp.EncodeJSONRPCError(mcp.EventsWebhookRefusal(m.ID)))
 			return
 		case m.Method == methodEventsStream:
-			p.refuseEventsRequest(w, sessionID, m, mcp.EventsPushUnsupported(m.ID))
+			p.refuseEventsRequest(r.Context(), w, sessionID, m, mcp.EventsPushUnsupported(m.ID))
 			return
 		case m.ID.IsValid():
 			routed, err := encodeRoutedID(sessionID, m.ID)
@@ -695,19 +695,33 @@ func (p *HTTPSSEProxy) handleOwnedPostRequest(w http.ResponseWriter, r *http.Req
 //
 // A request gets the refusal on its session's SSE stream, where every response
 // travels on this transport, and the POST gets 202 as if it had been
-// forwarded. The method sent as a notification gets HTTP 400.
-func (p *HTTPSSEProxy) refuseEventsRequest(w http.ResponseWriter, sessionID string, req *jsonrpc2.Request, body []byte) {
+// forwarded, or 503 when the refusal could not be queued there, so the client
+// does not wait for an answer that was never sent. The method sent as a
+// notification gets HTTP 400.
+func (p *HTTPSSEProxy) refuseEventsRequest(
+	ctx context.Context, w http.ResponseWriter, sessionID string, req *jsonrpc2.Request, body []byte,
+) {
 	slog.Debug("refused an events request on a stdio workload", "method", req.Method)
+	reason := mcp.DenialReasonEventsPushUnsupported
+	if mcp.IsEventsWebhookMethod(req.Method) {
+		reason = mcp.DenialReasonEventsWebhookRefused
+	}
+	mcp.MarkDenied(ctx, reason)
 	if !req.ID.IsValid() {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write(body)
 		return
 	}
-	if sess, live := p.liveSession(sessionID); live {
-		if err := sess.SendMessage(ssecommon.NewSSEMessage("message", string(body)).ToSSEString()); err != nil {
-			slog.Debug("failed to deliver events refusal", "session_id", sessionID, "error", err)
-		}
+	sess, live := p.liveSession(sessionID)
+	if !live {
+		http.Error(w, "SSE connection not held by this instance", http.StatusServiceUnavailable)
+		return
+	}
+	if err := sess.SendMessage(ssecommon.NewSSEMessage("message", string(body)).ToSSEString()); err != nil {
+		slog.Debug("failed to deliver events refusal", "session_id", sessionID, "error", err)
+		http.Error(w, "Failed to queue the refusal on the event stream", http.StatusServiceUnavailable)
+		return
 	}
 	w.WriteHeader(http.StatusAccepted)
 	if _, err := w.Write([]byte("Accepted")); err != nil {

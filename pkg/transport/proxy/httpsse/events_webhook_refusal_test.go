@@ -7,14 +7,17 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/jsonrpc2"
 
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
@@ -250,4 +253,104 @@ func TestEventsWebhookRefusedOnStreamBehindParser(t *testing.T) {
 
 	h.post(client, `{"jsonrpc":"2.0","id":99,"method":"events/poll","params":{"name":"clock-tick"}}`)
 	assert.Equal(t, "events/poll", h.backendRequest().Method, "the refused request must never reach the backend")
+}
+
+// TestEventsRefusalNotQueuedIsAnError pins that the POST is accepted (202)
+// only when the refusal was queued on the session's event stream. A legacy SSE
+// client reads every answer from that stream, so a 202 for a refusal that was
+// never queued would leave it waiting for an answer that never comes: a
+// session that is gone, disconnected, or whose stream queue is full gets 503.
+func TestEventsRefusalNotQueuedIsAnError(t *testing.T) {
+	t.Parallel()
+
+	req := &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: "events/subscribe"}
+	body := mcp.EncodeJSONRPCError(mcp.EventsWebhookRefusal(req.ID))
+
+	tests := []struct {
+		name       string
+		prepare    func(p *HTTPSSEProxy)
+		wantStatus int
+		wantQueued bool
+	}{
+		{
+			name: "queued",
+			prepare: func(p *HTTPSSEProxy) {
+				p.liveSSESessions.Store("sid", session.NewSSESession("sid"))
+			},
+			wantStatus: http.StatusAccepted,
+			wantQueued: true,
+		},
+		{
+			name:       "session not held by this instance",
+			prepare:    func(*HTTPSSEProxy) {},
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name: "session disconnected",
+			prepare: func(p *HTTPSSEProxy) {
+				sess := session.NewSSESession("sid")
+				sess.Disconnect()
+				p.liveSSESessions.Store("sid", sess)
+			},
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name: "stream queue full",
+			prepare: func(p *HTTPSSEProxy) {
+				sess := session.NewSSESession("sid")
+				for range cap(sess.MessageCh) {
+					require.NoError(t, sess.SendMessage("queued"))
+				}
+				p.liveSSESessions.Store("sid", sess)
+			},
+			wantStatus: http.StatusServiceUnavailable,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := NewHTTPSSEProxy("127.0.0.1", 0, false, nil, nil)
+			tt.prepare(p)
+
+			rec := httptest.NewRecorder()
+			p.refuseEventsRequest(t.Context(), rec, "sid", req, body)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			if tt.wantQueued {
+				sess, _ := p.liveSession("sid")
+				assert.Len(t, sess.MessageCh, 1, "the refusal must be on the session's stream")
+			}
+		})
+	}
+}
+
+// TestEventsRefusalIsMarkedDenied pins that the legacy SSE proxy flags each
+// refusal it answers on the stream on the AuthzDenialMarker, with the reason
+// for its kind, so audit records it as denied (the POST itself is a 202).
+func TestEventsRefusalIsMarkedDenied(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		method     string
+		wantReason string
+	}{
+		{method: "events/subscribe", wantReason: mcp.DenialReasonEventsWebhookRefused},
+		{method: "events/unsubscribe", wantReason: mcp.DenialReasonEventsWebhookRefused},
+		{method: "events/stream", wantReason: mcp.DenialReasonEventsPushUnsupported},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method, func(t *testing.T) {
+			t.Parallel()
+			p := NewHTTPSSEProxy("127.0.0.1", 0, false, nil, nil)
+			p.liveSSESessions.Store("sid", session.NewSSESession("sid"))
+			marker := &mcp.AuthzDenialMarker{}
+			ctx := mcp.WithAuthzDenialMarker(t.Context(), marker)
+
+			p.refuseEventsRequest(ctx, httptest.NewRecorder(), "sid",
+				&jsonrpc2.Request{ID: jsonrpc2.Int64ID(1), Method: tt.method}, []byte(`{}`))
+
+			assert.True(t, marker.Denied)
+			assert.Equal(t, tt.wantReason, marker.Reason)
+		})
+	}
 }

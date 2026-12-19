@@ -172,6 +172,7 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 			callerIdentityWithheld(r.Context()) && !eventsRefusalOnStream(r.Context()) {
 			slog.DebugContext(r.Context(), "refused an events webhook request on a workload "+
 				"that strips client credentials", "method", req.Method)
+			MarkDenied(r.Context(), DenialReasonEventsWebhookRefused)
 			_ = WriteEventsWebhookRefusal(w, req.ID)
 			return
 		}
@@ -309,6 +310,12 @@ const (
 	// middleware refused because no authorization rule covers its method,
 	// before any policy was consulted.
 	DenialReasonUnsupportedMethod = "unsupported_method"
+	// DenialReasonEventsWebhookRefused marks an MCP Events webhook request the
+	// proxy refused because the backend cannot see the caller.
+	DenialReasonEventsWebhookRefused = "events_webhook_refused"
+	// DenialReasonEventsPushUnsupported marks an events/stream request the
+	// proxy refused because it cannot deliver the stream's notifications.
+	DenialReasonEventsPushUnsupported = "events_push_unsupported"
 )
 
 // MarkDenied flags the AuthzDenialMarker ctx carries, if any, as refused with

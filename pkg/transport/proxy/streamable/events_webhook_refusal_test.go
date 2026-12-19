@@ -9,12 +9,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/jsonrpc2"
+
+	"github.com/stacklok/toolhive/pkg/mcp"
 )
 
 // TestWebhookSubscriptionRefusedOnStdio pins that a stdio workload refuses
@@ -160,4 +163,82 @@ func postJSONRPC(t *testing.T, url, accept, body string) (int, []byte) {
 	data, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	return resp.StatusCode, data
+}
+
+// TestWebhookRefusalKeepsSessionRules pins that the webhook refusal of a
+// request (with an id) comes after its session resolved: a stale or foreign
+// Mcp-Session-Id still gets the 404 any other request gets, so the client
+// re-initializes, and only a request that passed session resolution gets the
+// -32024 refusal. A client with no session header is a sessionless request.
+func TestWebhookRefusalKeepsSessionRules(t *testing.T) {
+	t.Parallel()
+
+	port := pickFreePort(t)
+	_, _, cancel := startProxyWithBackend(t, port)
+	t.Cleanup(cancel)
+	live := establishSession(t, port)
+	body := `{"jsonrpc":"2.0","id":5,"method":"events/subscribe","params":{"name":"clock-tick",` +
+		`"delivery":{"mode":"webhook","url":"https://hook.example","secret":"s"}}}`
+
+	tests := []struct {
+		name       string
+		sessionID  string
+		wantStatus int
+		wantCode   int64
+	}{
+		{name: "stale session", sessionID: "no-such-session", wantStatus: http.StatusNotFound},
+		{name: "live session", sessionID: live, wantStatus: http.StatusOK, wantCode: -32024},
+		{name: "no session", wantStatus: http.StatusOK, wantCode: -32024},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			resp, data := postJSON(t, port, tt.sessionID, body)
+			assert.Equal(t, tt.wantStatus, resp.StatusCode, "body: %s", data)
+			if tt.wantCode == 0 {
+				return
+			}
+			var got struct {
+				Error *struct {
+					Code int64 `json:"code"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(data, &got), "body: %s", data)
+			require.NotNil(t, got.Error)
+			assert.Equal(t, tt.wantCode, got.Error.Code)
+		})
+	}
+}
+
+// TestWebhookRefusalIsMarkedDenied pins that the stdio proxy flags its webhook
+// refusal on the AuthzDenialMarker, so audit records it as denied, and leaves
+// any other message unmarked.
+func TestWebhookRefusalIsMarkedDenied(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		method     string
+		id         jsonrpc2.ID
+		wantDenied bool
+	}{
+		{method: "events/subscribe", id: jsonrpc2.Int64ID(1), wantDenied: true},
+		{method: "events/unsubscribe", id: jsonrpc2.Int64ID(2), wantDenied: true},
+		{method: "events/subscribe", wantDenied: true}, // a notification
+		{method: "events/poll", id: jsonrpc2.Int64ID(3)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method, func(t *testing.T) {
+			t.Parallel()
+			marker := &mcp.AuthzDenialMarker{}
+			ctx := mcp.WithAuthzDenialMarker(t.Context(), marker)
+
+			refused := refuseEventsWebhook(ctx, httptest.NewRecorder(), &jsonrpc2.Request{ID: tt.id, Method: tt.method})
+
+			assert.Equal(t, tt.wantDenied, refused)
+			assert.Equal(t, tt.wantDenied, marker.Denied)
+			if tt.wantDenied {
+				assert.Equal(t, mcp.DenialReasonEventsWebhookRefused, marker.Reason)
+			}
+		})
+	}
 }

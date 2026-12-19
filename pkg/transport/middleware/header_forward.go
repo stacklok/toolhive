@@ -152,7 +152,9 @@ func createHeaderForwardHandler(addHeaders map[string]string) (types.MiddlewareF
 // share, re-key and remove each other's webhook subscriptions. A caller with
 // no token (no client authentication, or the anonymous or local identity) is
 // not refused: every caller is then the same principal anyway, as on a
-// single-user local workload.
+// single-user local workload. An authenticator that identified callers without
+// a token (such as client certificates) is not covered: it would need its own
+// check here.
 func refuseSharedCredentialWebhook(w http.ResponseWriter, r *http.Request) bool {
 	identity, ok := auth.IdentityFromContext(r.Context())
 	if !ok || identity == nil || identity.Token == "" {

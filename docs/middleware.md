@@ -296,7 +296,7 @@ This order is critical because:
 - Extract MCP method names (e.g., `tools/call`, `resources/read`)
 - Extract resource IDs and arguments based on method type
 - Store parsed data in request context
-- On a workload that strips client credentials (the strip-auth middleware, which runs before the parser and marks the request), answer `events/subscribe` and `events/unsubscribe` with JSON-RPC error `-32024` (Forbidden) instead of forwarding them, with HTTP 200 for a request and 400 for a notification. The server cannot tell callers apart there, and the MCP Events extension requires it to refuse webhook subscriptions then (see [Events](authz.md#events-mcp-events-extension)). The parse is still published, so audit records the method and event name. On the legacy SSE transport the parser leaves the refusal to the proxy, which sends it on the session's event stream with HTTP 202 for the POST, since a legacy SSE client reads every response from its stream; the same applies to the Header Forward and token injection refusals.
+- On a workload that strips client credentials (the strip-auth middleware, which runs before the parser and marks the request), answer `events/subscribe` and `events/unsubscribe` with JSON-RPC error `-32024` (Forbidden) instead of forwarding them, with HTTP 200 for a request and 400 for a notification. The server cannot tell callers apart there, and the MCP Events extension requires it to refuse webhook subscriptions then (see [Events](authz.md#events-mcp-events-extension)). The parse is still published, so audit records the method and event name, as a denial with reason `events_webhook_refused`. Because the parser runs before Telemetry and Rate Limit, this refusal is not counted in telemetry and spends no Events rate-limit token; the refusals of Header Forward, token injection and the stdio proxies come after them. A `stdio` workload run with `--proxy-mode sse` serves the legacy SSE transport itself: the parser leaves the refusal to that proxy, which sends it on the session's event stream with HTTP 202 for the POST, since a legacy SSE client reads every response from its stream, and the same applies to the Header Forward and token injection refusals. A workload on `--transport sse` behind the transparent proxy, container or remote, gets the refusal as the body of the POST, which a legacy SSE client does not read (see the limits in [Events](authz.md#events-mcp-events-extension)).
 
 **POST compatibility**: Every transparent proxy POST routed to the backend-forwarding MCP handler requires an MCP envelope, regardless of path or Content-Type. Locally handled routes sit outside that handler's MCP admission and middleware chain and retain their own method, body, and authentication behavior. See [POST compatibility in the transport architecture](arch/03-transport-architecture.md#post-compatibility) for the full contract and local route scope. Where it forwards to the backend (innermost, so the middleware see the result), the transparent proxy also checks the backend's `200 application/json` answer to an id-bearing request and replaces a structurally invalid one with `502 Bad Gateway` and a JSON-RPC error; see [Upstream response validation](arch/03-transport-architecture.md#upstream-response-validation).
 
@@ -1115,6 +1115,7 @@ mode writes the differences described in
     - `invalid_token`: the token validator answered 401, for a missing token, a token it did not accept, or a token session whose upstream credentials are unusable. Recorded when the audit middleware wraps the authentication middleware, as in the vMCP
     - `policy_denied`: the authorization middleware, or the vMCP's authorization gate, refused the request with 403. A request the authorization middleware refuses with 400, because it carries no parsed MCP message or because the arguments it would authorize hold a number a float64 round trip changes, is denied with no reason, and so is a vMCP insufficient-scope refusal (the scope challenge), including the tool-result rendering that answers HTTP 200
     - `unsupported_method`: the authorization middleware refused the request with 403 because its method has no authorization rule (methods not listed in its method table are denied by default), before any policy was consulted
+    - `events_webhook_refused`: ToolHive refused an MCP Events `events/subscribe` or `events/unsubscribe` itself, answering `-32024`, because the MCP server cannot see which caller sent it (see [Events](authz.md#events-mcp-events-extension)); `events_push_unsupported`: the legacy SSE proxy refused an `events/stream`, answering `-32026`, because it cannot deliver its notifications
     - a vMCP call-binding refusal: `token_reused` or `token_expired`, answered with 401, or `arguments_mismatch`, answered with 403
 
     The vMCP loopback Host guard's 403 is denied with no reason too. A 401 or 403 that a backend returned has no `denial_reason`: the call reached the backend.
@@ -1250,7 +1251,8 @@ checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
   token validator's 401s, `invalid_token`; the authorization middleware's and
   the vMCP gate's policy denials, `policy_denied`; the authorization
   middleware's refusal of a method it has no rule for, `unsupported_method`;
-  the vMCP call binding's
+  the proxy's own refusals of MCP Events webhook and push requests,
+  `events_webhook_refused` and `events_push_unsupported`; the vMCP call binding's
   refusals; the vMCP scope challenge and loopback Host guard, with no reason)
   is a **refusal**: one
   event with outcome `denied`, the marked reason in `metadata.extra.reason`
@@ -1401,7 +1403,7 @@ thv run --transport sse --name my-server --audit-config <(echo '{"component":"my
 - Inject configured headers into outgoing requests to remote MCP servers
 - Validate headers against a security blocklist
 - Pre-canonicalize header names at creation time for efficiency
-- When it forwards a fixed `Authorization`, answer `events/subscribe` and `events/unsubscribe` from an authenticated caller with JSON-RPC error `-32024` (Forbidden) instead of forwarding them: every caller reaches the server as the same principal, so their webhook subscriptions would not be kept apart. The token injection of `--remote-auth` does the same (see [Events](authz.md#events-mcp-events-extension))
+- When it forwards a fixed `Authorization`, answer `events/subscribe` and `events/unsubscribe` from an authenticated caller with JSON-RPC error `-32024` (Forbidden) instead of forwarding them: every caller reaches the server as the same principal, so their webhook subscriptions would not be kept apart. The token injection of `--remote-auth` does the same (see [Events](authz.md#events-mcp-events-extension)). An authenticated caller is one whose identity carries a token, which every authenticator that identifies callers sets today; one that identified callers without a token would count as unauthenticated here and not be refused
 
 **Configuration**:
 - `AddHeaders`: Map of header names to values to inject into requests

@@ -458,3 +458,51 @@ func TestEventsRefusalOnStreamLeavesRefusalToTransport(t *testing.T) {
 		assert.Zero(t, rec.Body.Len())
 	})
 }
+
+// TestEventsWebhookRefusalIsMarkedDenied pins that a refusal written by the
+// proxy itself is flagged on the AuthzDenialMarker before it is written, so
+// audit records it as denied with a reason, not as the backend answering with
+// an error. A message that is not refused leaves the marker alone.
+func TestEventsWebhookRefusalIsMarkedDenied(t *testing.T) {
+	t.Parallel()
+
+	const subscribe = `{"jsonrpc":"2.0","id":1,"method":"events/subscribe","params":` + eventsWebhookParams + `}`
+	const poll = `{"jsonrpc":"2.0","id":2,"method":"events/poll","params":{"name":"clock-tick"}}`
+
+	t.Run("parser, identity withheld", func(t *testing.T) {
+		t.Parallel()
+		marker := &AuthzDenialMarker{}
+		ctx := WithAuthzDenialMarker(WithCallerIdentityWithheld(context.Background()), marker)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(subscribe))
+		req.Header.Set("Content-Type", "application/json")
+		ParsingMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("a refused request must not reach the next handler")
+		})).ServeHTTP(httptest.NewRecorder(), req)
+
+		assert.True(t, marker.Denied)
+		assert.Equal(t, DenialReasonEventsWebhookRefused, marker.Reason)
+	})
+
+	tests := []struct {
+		name       string
+		body       string
+		wantDenied bool
+	}{
+		{name: "RefuseParsedEventsWebhook, webhook method", body: subscribe, wantDenied: true},
+		{name: "RefuseParsedEventsWebhook, other method", body: poll},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			marker := &AuthzDenialMarker{}
+			req := parsedRequest(t, tt.body)
+			req = req.WithContext(WithAuthzDenialMarker(req.Context(), marker))
+
+			assert.Equal(t, tt.wantDenied, RefuseParsedEventsWebhook(httptest.NewRecorder(), req))
+			assert.Equal(t, tt.wantDenied, marker.Denied)
+			if tt.wantDenied {
+				assert.Equal(t, DenialReasonEventsWebhookRefused, marker.Reason)
+			}
+		})
+	}
+}

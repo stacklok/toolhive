@@ -6,6 +6,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 
 	"golang.org/x/exp/jsonrpc2"
@@ -80,6 +81,9 @@ func RefuseParsedEventsWebhook(w http.ResponseWriter, r *http.Request) bool {
 	if parsed == nil || !IsEventsWebhookMethod(parsed.Method) || eventsRefusalOnStream(r.Context()) {
 		return false
 	}
+	slog.DebugContext(r.Context(), "refused an events webhook request: the server cannot see the caller",
+		"method", parsed.Method)
+	MarkDenied(r.Context(), DenialReasonEventsWebhookRefused)
 	// An id the parser accepted always converts; a failure leaves it invalid.
 	id, _ := ConvertToJSONRPC2ID(parsed.ID)
 	_ = WriteEventsWebhookRefusal(w, id)

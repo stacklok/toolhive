@@ -2164,14 +2164,34 @@ func TestValidateCredentialStrippingMiddleware(t *testing.T) {
 			wantErr: "requires strip-auth",
 		},
 		{
-			name:    "token-only accepts auth before strip-auth",
-			config:  &RunConfig{EmbeddedAuthServerConfig: &authserver.RunConfig{}},
-			configs: []types.MiddlewareConfig{{Type: auth.MiddlewareType}, {Type: headerfwd.StripAuthMiddlewareName}},
+			name:   "token-only accepts auth before strip-auth before the parser",
+			config: &RunConfig{EmbeddedAuthServerConfig: &authserver.RunConfig{}},
+			configs: []types.MiddlewareConfig{
+				{Type: auth.MiddlewareType}, {Type: headerfwd.StripAuthMiddlewareName}, {Type: mcp.ParserMiddlewareType},
+			},
 		},
 		{
-			name:    "disabled injection accepts auth before strip-auth",
+			name:   "disabled injection accepts auth before strip-auth before the parser",
+			config: disabledInjectionConfig,
+			configs: []types.MiddlewareConfig{
+				{Type: auth.MiddlewareType}, {Type: headerfwd.StripAuthMiddlewareName}, {Type: mcp.ParserMiddlewareType},
+			},
+		},
+		{
+			// Only the parser refuses Events webhook requests on a workload whose
+			// backend no longer sees the caller: without it they are forwarded.
+			name:    "rejects strip-auth with no parser",
 			config:  disabledInjectionConfig,
 			configs: []types.MiddlewareConfig{{Type: auth.MiddlewareType}, {Type: headerfwd.StripAuthMiddlewareName}},
+			wantErr: "mcp-parser middleware after strip-auth",
+		},
+		{
+			name:   "rejects a parser before strip-auth",
+			config: disabledInjectionConfig,
+			configs: []types.MiddlewareConfig{
+				{Type: auth.MiddlewareType}, {Type: mcp.ParserMiddlewareType}, {Type: headerfwd.StripAuthMiddlewareName},
+			},
+			wantErr: "mcp-parser middleware after strip-auth",
 		},
 		{
 			name:    "requires auth",

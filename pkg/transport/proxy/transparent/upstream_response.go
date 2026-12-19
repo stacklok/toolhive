@@ -60,41 +60,53 @@ func (t *tracingTransport) validateUpstreamResponse(
 }
 
 // refuseUnexpectedEventStream replaces a 2xx text/event-stream response to a
-// request method that should not receive one with a plain-text 502 Bad Gateway,
-// so none of the stream reaches the client. The methods allowed an event stream depend on the transport:
+// request that should not receive one with a plain-text 502 Bad Gateway, so
+// none of the stream reaches the client. The requests allowed an event stream
+// depend on the transport:
 //
 //   - Legacy HTTP+SSE (transport "sse") serves its event stream only on GET.
 //     It answers a POST with 202 and delivers the result on that stream, so an
 //     event stream on any other method, POST included, is refused.
 //   - Every other transport type (streamable-http, and the empty type of
-//     thv proxy) streams on GET and POST; an event stream answering OPTIONS,
-//     DELETE or HEAD is refused.
+//     thv proxy) streams on GET and on a POST that carries a JSON-RPC request.
+//     An event stream answering OPTIONS, DELETE or HEAD is refused, and so is
+//     one answering a POST whose body has no request id (postWithoutID: a
+//     notification or a response), which the MCP specification says the
+//     server must answer with 202 Accepted and no body.
 //
 // The middleware that act on the event stream (the authorization stream
 // filter, the instructions middleware, audit) recognize it by an exact GET,
-// and POST responses are filtered by the JSON-RPC method they answer. A backend
-// that serves its stream whatever the method would otherwise hand it out past
-// them. Every Content-Type value is checked, so a duplicated header cannot hide
-// the media type.
+// and POST responses are filtered by the JSON-RPC method they answer. A POST
+// without a request id answers no method, so nothing on its stream would be
+// filtered. A backend that serves its stream on any of these requests would
+// otherwise hand it out past them. Every Content-Type value is checked, so a
+// duplicated header cannot hide the media type.
 //
 // The upstream body is closed without draining: an event stream may never end.
-func (t *tracingTransport) refuseUnexpectedEventStream(req *http.Request, resp *http.Response) *http.Response {
+func (t *tracingTransport) refuseUnexpectedEventStream(
+	req *http.Request, resp *http.Response, postWithoutID bool,
+) *http.Response {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !hasEventStreamMediaType(resp.Header) {
 		return resp
 	}
 	legacySSE := t.p.transportType == types.TransportTypeSSE.String()
 	allowed := func() bool {
-		if legacySSE {
+		switch {
+		case legacySSE:
 			return req.Method == http.MethodGet
+		case req.Method == http.MethodPost:
+			return !postWithoutID
+		default:
+			return req.Method != http.MethodOptions && req.Method != http.MethodDelete && req.Method != http.MethodHead
 		}
-		return req.Method != http.MethodOptions && req.Method != http.MethodDelete && req.Method != http.MethodHead
 	}()
 	if allowed {
 		return resp
 	}
 	// Request-rate traffic a caller controls, so DEBUG; no request or response content.
-	slog.Debug("refused an event-stream response to a method that does not carry one",
-		"method", req.Method, "status", resp.StatusCode, "transport", t.p.transportType)
+	slog.Debug("refused an event-stream response to a request that does not carry one",
+		"method", req.Method, "post_without_id", postWithoutID,
+		"status", resp.StatusCode, "transport", t.p.transportType)
 	_ = resp.Body.Close()
 	return plainResponse(req, http.StatusBadGateway, http.StatusText(http.StatusBadGateway))
 }

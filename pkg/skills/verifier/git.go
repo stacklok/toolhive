@@ -13,6 +13,7 @@ import (
 	"time"
 
 	cms "github.com/github/smimesign/ietf-cms"
+	"github.com/github/smimesign/ietf-cms/protocol"
 	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/verify"
@@ -91,6 +92,12 @@ func (*Default) VerifyGit(
 // validity window — Fulcio certificates live for minutes, so "valid at
 // time.Now" would reject every real signature; proving the actual signing
 // time is the transparency log's job (tracked follow-up).
+//
+// Only a signature with exactly one signer is accepted, and both the
+// verification time and the returned identity come from that signer's own
+// certificate (matched by the SignerInfo's signer identifier), never from
+// another entry in the unsigned certificate bag or from the order of
+// entries in the CMS structure.
 func verifyGitSignature(
 	_ context.Context,
 	payload, signature []byte,
@@ -107,51 +114,66 @@ func verifyGitSignature(
 	if blk, _ := pem.Decode(signature); blk != nil {
 		der = blk.Bytes
 	}
+	signer, err := soleSignerCertificate(der)
+	if err != nil {
+		return nil, err
+	}
 	sd, err := cms.ParseSignedData(der)
 	if err != nil {
 		return nil, fmt.Errorf("parsing CMS signature: %w", err)
-	}
-	certs, err := sd.GetCertificates()
-	if err != nil {
-		return nil, fmt.Errorf("reading signature certificates: %w", err)
-	}
-	leaf := leafCertificate(certs)
-	if leaf == nil {
-		return nil, errors.New("no signing certificate found in signature")
 	}
 
 	chains, err := sd.VerifyDetached(payload, x509.VerifyOptions{
 		Roots:         roots,
 		Intermediates: intermediates,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
-		CurrentTime:   leaf.NotBefore.Add(time.Minute),
+		CurrentTime:   signer.NotBefore.Add(time.Minute),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("verifying signature: %w", err)
 	}
-	// Return the leaf of the first verified chain — the certificate the
-	// CMS verifier actually authenticated the signature against.
-	if len(chains) == 0 || len(chains[0]) == 0 || len(chains[0][0]) == 0 {
+	// With exactly one SignerInfo there is exactly one set of chains, and
+	// its leaf is the certificate the signature was checked against. It must
+	// be the signer certificate the verification time was taken from.
+	if len(chains) != 1 || len(chains[0]) == 0 || len(chains[0][0]) == 0 {
 		return nil, errors.New("no verified certificate chains returned")
 	}
-	return chains[0][0][0], nil
+	if !chains[0][0][0].Equal(signer) {
+		return nil, errors.New("verified certificate is not the signer's certificate")
+	}
+	return signer, nil
 }
 
 // cmsMu serializes ietf-cms parsing/verification; see verifyGitSignature.
 var cmsMu sync.Mutex
 
-// leafCertificate picks the end-entity certificate from a CMS certificate
-// bag (the one that is not a CA), falling back to the first entry.
-func leafCertificate(certs []*x509.Certificate) *x509.Certificate {
-	for _, c := range certs {
-		if !c.IsCA {
-			return c
-		}
+// soleSignerCertificate returns the certificate of the only signer of a
+// DER-encoded CMS SignedData. It rejects signatures with zero or several
+// SignerInfos, and finds the certificate by the SignerInfo's signer
+// identifier (issuer and serial number, or subject key identifier) rather
+// than by its position in the certificate bag, which the signature does not
+// cover. The caller must hold cmsMu.
+func soleSignerCertificate(der []byte) (*x509.Certificate, error) {
+	ci, err := protocol.ParseContentInfo(der)
+	if err != nil {
+		return nil, fmt.Errorf("parsing CMS signature: %w", err)
 	}
-	if len(certs) > 0 {
-		return certs[0]
+	psd, err := ci.SignedDataContent()
+	if err != nil {
+		return nil, fmt.Errorf("parsing CMS signature: %w", err)
 	}
-	return nil
+	if n := len(psd.SignerInfos); n != 1 {
+		return nil, fmt.Errorf("signature has %d signers, want exactly one", n)
+	}
+	certs, err := psd.X509Certificates()
+	if err != nil {
+		return nil, fmt.Errorf("reading signature certificates: %w", err)
+	}
+	cert, err := psd.SignerInfos[0].FindCertificate(certs)
+	if err != nil {
+		return nil, fmt.Errorf("finding the signer's certificate: %w", err)
+	}
+	return cert, nil
 }
 
 // fulcioPools builds root and intermediate certificate pools from the

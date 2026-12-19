@@ -4,6 +4,7 @@
 package verifier
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -92,7 +93,7 @@ func (ca *testCA) issueSigningCert(
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	tmpl := &x509.Certificate{
-		SerialNumber:   big.NewInt(2),
+		SerialNumber:   randomSerial(t),
 		EmailAddresses: []string{email},
 		// Fulcio certificates live for minutes.
 		NotBefore:       time.Now().Add(-time.Minute),
@@ -115,7 +116,7 @@ func (ca *testCA) issueExpiredSigningCert(t *testing.T, email string) (*x509.Cer
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	tmpl := &x509.Certificate{
-		SerialNumber:   big.NewInt(3),
+		SerialNumber:   randomSerial(t),
 		EmailAddresses: []string{email},
 		NotBefore:      time.Now().Add(-24 * time.Hour),
 		NotAfter:       time.Now().Add(-23 * time.Hour),
@@ -130,6 +131,14 @@ func (ca *testCA) issueExpiredSigningCert(t *testing.T, email string) (*x509.Cer
 	cert, err := x509.ParseCertificate(der)
 	require.NoError(t, err)
 	return cert, key
+}
+
+// randomSerial returns a random certificate serial number, as Fulcio issues.
+func randomSerial(t *testing.T) *big.Int {
+	t.Helper()
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	require.NoError(t, err)
+	return serial
 }
 
 func (ca *testCA) pool() *x509.CertPool {
@@ -354,4 +363,84 @@ func TestGitCertificateRefAndRunner(t *testing.T) {
 			CertIssuer:     testGitIssuer,
 		})), "an entry pinning neither field must keep verifying")
 	})
+}
+
+// TestVerifyGitSignatureUsesSignerCertificateTime covers a certificate bag
+// with another end-entity certificate ahead of the signer's. The
+// verification time and the returned identity must come from the
+// certificate named by the SignerInfo, not from the first bag entry.
+func TestVerifyGitSignatureUsesSignerCertificateTime(t *testing.T) {
+	t.Parallel()
+	ca := newTestCA(t)
+	cert, key := ca.issueSigningCert(t, "dev@example.com")
+	// An unrelated certificate whose validity window ended long before the
+	// signer's began. Anchoring verification time to it would make the
+	// signer's certificate appear not yet valid.
+	// The bag is a DER SET OF, encoded in sorted order, so pick one that
+	// sorts ahead of the signer's certificate.
+	var other *x509.Certificate
+	for other == nil || bytes.Compare(other.Raw, cert.Raw) >= 0 {
+		other, _ = ca.issueExpiredSigningCert(t, "other@example.com")
+	}
+	payload := []byte(testCommitPayload)
+
+	sd, err := cms.NewSignedData(payload)
+	require.NoError(t, err)
+	require.NoError(t, sd.Sign([]*x509.Certificate{cert}, key))
+	sd.Detached()
+	require.NoError(t, sd.SetCertificates([]*x509.Certificate{other, cert}))
+	der, err := sd.ToDER()
+	require.NoError(t, err)
+	sig := pem.EncodeToMemory(&pem.Block{Type: "SIGNED MESSAGE", Bytes: der})
+
+	got, err := verifyGitSignature(t.Context(), payload, sig, ca.pool(), x509.NewCertPool())
+	require.NoError(t, err, "the signer's own validity window must anchor verification")
+	assert.True(t, got.Equal(cert), "the returned certificate must be the signer's")
+}
+
+// TestVerifyGitSignatureRejectsMultipleSigners covers a signature with two
+// SignerInfos that both verify. Which identity is reported would otherwise
+// depend on their order in the CMS structure.
+func TestVerifyGitSignatureRejectsMultipleSigners(t *testing.T) {
+	t.Parallel()
+	ca := newTestCA(t)
+	devCert, devKey := ca.issueSigningCert(t, "dev@example.com")
+	otherCert, otherKey := ca.issueSigningCert(t, "other@example.com")
+	payload := []byte(testCommitPayload)
+
+	sd, err := cms.NewSignedData(payload)
+	require.NoError(t, err)
+	require.NoError(t, sd.Sign([]*x509.Certificate{otherCert}, otherKey))
+	require.NoError(t, sd.Sign([]*x509.Certificate{devCert}, devKey))
+	sd.Detached()
+	der, err := sd.ToDER()
+	require.NoError(t, err)
+	sig := pem.EncodeToMemory(&pem.Block{Type: "SIGNED MESSAGE", Bytes: der})
+
+	_, err = verifyGitSignature(t.Context(), payload, sig, ca.pool(), x509.NewCertPool())
+	require.ErrorContains(t, err, "want exactly one")
+}
+
+// TestVerifyGitSignatureRejectsMissingSignerCertificate covers a signature
+// whose certificate bag does not contain the signer's certificate.
+func TestVerifyGitSignatureRejectsMissingSignerCertificate(t *testing.T) {
+	t.Parallel()
+	ca := newTestCA(t)
+	cert, key := ca.issueSigningCert(t, "dev@example.com")
+	// A different serial number from the signer's, so it cannot match the
+	// SignerInfo's issuer-and-serial identifier.
+	other, _ := ca.issueExpiredSigningCert(t, "other@example.com")
+	payload := []byte(testCommitPayload)
+
+	sd, err := cms.NewSignedData(payload)
+	require.NoError(t, err)
+	require.NoError(t, sd.Sign([]*x509.Certificate{cert}, key))
+	sd.Detached()
+	require.NoError(t, sd.SetCertificates([]*x509.Certificate{other}))
+	der, err := sd.ToDER()
+	require.NoError(t, err)
+	sig := pem.EncodeToMemory(&pem.Block{Type: "SIGNED MESSAGE", Bytes: der})
+
+	_, err = verifyGitSignature(t.Context(), payload, sig, ca.pool(), x509.NewCertPool())
+	require.ErrorContains(t, err, "signer's certificate")
 }

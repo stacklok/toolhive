@@ -764,6 +764,16 @@ func TestValidateEndpointURL(t *testing.T) {
 
 		// Invalid URLs (should error)
 		{
+			name:        "HTTPS without a host",
+			endpoint:    "https:///authorize",
+			expectError: true,
+		},
+		{
+			name:        "HTTPS with a port but no hostname",
+			endpoint:    "https://:443/authorize",
+			expectError: true,
+		},
+		{
 			name:        "invalid URL format",
 			endpoint:    "not-a-url",
 			expectError: true,
@@ -778,19 +788,48 @@ func TestValidateEndpointURL(t *testing.T) {
 			endpoint:    "ftp://example.com",
 			expectError: true,
 		},
+		{
+			name:        "javascript URL on loopback",
+			endpoint:    "javascript://localhost/",
+			expectError: true,
+		},
+		{
+			name:        "javascript URL with encoded newline on loopback",
+			endpoint:    "javascript://localhost/%0aalert(1)",
+			expectError: true,
+		},
+		{
+			name:        "data URL",
+			endpoint:    "data:text/html,<script>alert(1)</script>",
+			expectError: true,
+		},
+		{
+			name:        "file URL on loopback",
+			endpoint:    "file://localhost/unused",
+			expectError: true,
+		},
+		{
+			name:        "file URL with an absolute path",
+			endpoint:    "file://localhost/etc/passwd",
+			expectError: true,
+		},
+		{
+			name:        "non-HTTP scheme on localhost",
+			endpoint:    "ftp://localhost:21",
+			expectError: true,
+		},
 
-		// Skip validation cases (should not error)
+		// The development opt-out bypasses endpoint validation; structural
+		// checks for these inputs live with the callers that still need them.
 		{
 			name:           "HTTP URL with validation skipped",
 			endpoint:       "http://example.com",
 			skipValidation: true,
-			expectError:    false,
 		},
 		{
 			name:           "invalid URL with validation skipped",
 			endpoint:       "not-a-url",
 			skipValidation: true,
-			expectError:    false,
 		},
 	}
 

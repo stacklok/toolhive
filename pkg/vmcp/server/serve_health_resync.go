@@ -41,14 +41,16 @@ import (
 // or run the lazy prune below) and removed eagerly on every termination
 // path the server observes — registration failure, binding-failure
 // termination, and SDK-initiated termination (HTTP DELETE), the last via
-// pruneOnTerminateSessionIDManager. Sessions that end without any Terminate
-// call (TTL expiry, or termination on another replica) are pruned by the
-// session manager's background cache sweep, which Serve hooks up through
-// sessionmanager.WithSweptSessionHook, so cleanup does not depend on backend
-// activity. A session the sweep never sees (already evicted from the
-// node-local cache by LRU pressure, or the sweep disabled) is pruned lazily
-// by runListChangedResync when a triggered resync finds it gone. Until one of
-// those runs, an entry for an ended session retains the worker closure (the
+// pruneOnTerminateSessionIDManager (which calls Server.forgetSessionState so
+// the tool→backend map is dropped too). Sessions that end without any
+// Terminate call (TTL expiry, or termination on another replica) are pruned
+// by the session manager's background cache sweep, which Serve hooks up
+// through sessionmanager.WithSweptSessionHook(srv.forgetSessionState), so
+// cleanup does not depend on backend activity. A session the sweep never
+// sees (already evicted from the node-local cache by LRU pressure, or the
+// sweep disabled) is pruned lazily by runListChangedResync when a triggered
+// resync finds it gone. Until one of those runs, an entry for an ended
+// session retains the worker closure (the
 // SDK ClientSession and the registration-time identity + forwarded headers)
 // and is skipped harmlessly by the worker's liveness guard.
 type healthResyncRegistry struct {
@@ -59,19 +61,20 @@ type healthResyncRegistry struct {
 // pruneOnTerminateSessionIDManager wraps the vMCP session manager in its role
 // as the SDK's SessionIdManager so that an SDK-initiated termination (the
 // client's HTTP DELETE, which reaches Terminate without passing through any
-// other server code) eagerly deregisters the session's health-resync worker.
+// other server code) eagerly drops per-session Server state (health-resync
+// worker and the tool→backend map; see Server.forgetSessionState).
 // Deregistration happens only when the underlying Terminate actually
 // terminated the session; a disallowed or failed termination leaves the
 // (still live) session registered.
 type pruneOnTerminateSessionIDManager struct {
 	server.SessionIdManager
-	registry *healthResyncRegistry
+	prune func(sessionID string)
 }
 
 func (m *pruneOnTerminateSessionIDManager) Terminate(sessionID string) (bool, error) {
 	isNotAllowed, err := m.SessionIdManager.Terminate(sessionID)
-	if !isNotAllowed && err == nil {
-		m.registry.remove(sessionID)
+	if !isNotAllowed && err == nil && m.prune != nil {
+		m.prune(sessionID)
 	}
 	return isNotAllowed, err
 }

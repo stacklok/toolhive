@@ -385,12 +385,13 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 	}()
 
 	// Assemble the server before the vMCP session manager so the manager's
-	// background cache sweep can be handed srv.healthResync.remove: a session the
+	// background cache sweep can be handed srv.forgetSessionState: a session the
 	// sweep reclaims (expired or terminated) is gone for good, so its health-resync
-	// registration is dropped right away instead of waiting for the next health or
-	// list_changed trigger to prune it (#5786). The method value binds
-	// &srv.healthResync before the sweep goroutine starts, and the registry has its
-	// own lock, so filling in the remaining fields below does not race with it.
+	// registration and tool→backend map are dropped right away instead of
+	// waiting for the next health or list_changed trigger to prune them
+	// (#5786, #6829). The method value binds srv before the sweep goroutine
+	// starts; healthResync and sessionToolBackends each have their own lock,
+	// so filling in the remaining fields below does not race with it.
 	srv = &Server{
 		config:             serveCfg,
 		core:               v,
@@ -409,7 +410,7 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 	sessionCfg := serveCfg.ScopeChallenge.sessionManagerConfig(sessMgrCfg)
 	vmcpSessMgr, optimizerCleanup, err := sessionmanager.New(
 		sessionDataStorage, sessionCfg, cfg.BackendRegistry,
-		sessionmanager.WithSweptSessionHook(srv.healthResync.remove),
+		sessionmanager.WithSweptSessionHook(srv.forgetSessionState),
 	)
 	if err != nil {
 		return nil, err

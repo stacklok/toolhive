@@ -5,7 +5,9 @@ package fileutils
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -46,6 +48,12 @@ func getProcessLock(path string) *sync.Mutex {
 // OS-level advisory file lock on path + ".lock".
 // The in-process mutex serializes goroutines within the same process (where
 // flock is ineffective), and the file lock serializes across processes.
+//
+// The lock file is opened with O_CREATE, which follows symlinks. So that a
+// symlink planted at path + ".lock" (for example one committed to a project
+// directory ToolHive writes into) cannot make ToolHive create or open a file
+// somewhere else, WithFileLock refuses a lock path that exists and is not a
+// regular file.
 func WithFileLock(path string, fn func() error) error {
 	// Acquire in-process lock first to serialize goroutines.
 	mu := getProcessLock(path)
@@ -53,6 +61,9 @@ func WithFileLock(path string, fn func() error) error {
 	defer mu.Unlock()
 
 	lockPath := path + ".lock"
+	if err := checkLockPath(lockPath); err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultLockTimeout)
 	defer cancel()
@@ -66,5 +77,28 @@ func WithFileLock(path string, fn func() error) error {
 	}
 	defer lockfile.ReleaseTrackedLock(lockPath, fileLock)
 
+	// Check again now the lock is held: if the lock path was replaced with a
+	// symlink between the check above and the open, fn must not run under a
+	// lock other processes may not share.
+	if err := checkLockPath(lockPath); err != nil {
+		return err
+	}
+
 	return fn()
+}
+
+// checkLockPath returns an error if lockPath exists and is not a regular
+// file. It uses Lstat, so a symlink is reported rather than followed.
+func checkLockPath(lockPath string) error {
+	info, err := os.Lstat(lockPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("checking lock file %q: %w", lockPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to use lock file %q: not a regular file", lockPath)
+	}
+	return nil
 }

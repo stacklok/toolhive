@@ -22,6 +22,14 @@ func WriteFiles(files []FileEntry, targetDir string, force bool) error {
 	// Sanitize targetDir early so all downstream os calls use the clean path.
 	targetDir = filepath.Clean(targetDir)
 
+	// Validate that no existing path component is a symlink before creating
+	// the parent, taking the lock or removing anything, so a symlink at a
+	// parent directory cannot redirect any of those operations. Reuses the
+	// same check as the OCI installer (pkg/skills/installer.go).
+	if err := skills.ValidatePathNoSymlinks(targetDir); err != nil {
+		return fmt.Errorf("target path validation: %w", err)
+	}
+
 	// Ensure the parent directory exists before acquiring the lock.
 	// WithFileLock opens targetDir+".lock", which requires the parent to exist.
 	if err := os.MkdirAll(filepath.Dir(targetDir), skills.DirPermissions); err != nil {
@@ -29,20 +37,21 @@ func WriteFiles(files []FileEntry, targetDir string, force bool) error {
 	}
 
 	return fileutils.WithFileLock(targetDir, func() error {
-		// Handle existing directory
-		if _, statErr := os.Stat(targetDir); statErr == nil { // lgtm[go/path-injection] #nosec G304
+		// Re-validate under the lock, in case a component changed while
+		// waiting for it.
+		if err := skills.ValidatePathNoSymlinks(targetDir); err != nil {
+			return fmt.Errorf("target path validation: %w", err)
+		}
+
+		// Handle existing directory. skills.Remove refuses a symlink at
+		// targetDir itself and dangerous paths.
+		if _, statErr := os.Lstat(targetDir); statErr == nil { // lgtm[go/path-injection] #nosec G304
 			if !force {
 				return fmt.Errorf("target directory %q already exists; use force to overwrite", targetDir)
 			}
-			if err := os.RemoveAll(targetDir); err != nil { // lgtm[go/path-injection] #nosec G304 -- targetDir is cleaned above
+			if err := skills.Remove(targetDir); err != nil {
 				return fmt.Errorf("removing existing directory: %w", err)
 			}
-		}
-
-		// Pre-extraction: validate that no existing path components are symlinks.
-		// Reuses the same check as the OCI installer (pkg/skills/installer.go).
-		if err := skills.ValidatePathNoSymlinks(targetDir); err != nil {
-			return fmt.Errorf("target path validation: %w", err)
 		}
 
 		if err := os.MkdirAll(targetDir, skills.DirPermissions); err != nil { // lgtm[go/path-injection] #nosec G304

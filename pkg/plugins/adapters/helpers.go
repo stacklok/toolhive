@@ -4,6 +4,8 @@
 package adapters
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/stacklok/toolhive/pkg/plugins"
@@ -28,6 +30,27 @@ func droppedComponents(inv plugins.ComponentInventory, supported []plugins.Compo
 		}
 	}
 	return out
+}
+
+// checkNoSymlinks validates that no existing component of dir is a symlink,
+// using the same check the installer applies to plugin and skill
+// directories. Adapters call it before creating, locking, writing or removing
+// a file in dir, so a symlink committed to a project (for example
+// .claude/plugins/.claude-plugin pointing elsewhere) cannot redirect those
+// operations outside the project.
+func checkNoSymlinks(dir string) error {
+	if err := skills.ValidatePathNoSymlinks(dir); err != nil {
+		return fmt.Errorf("validating %q: %w", dir, err)
+	}
+	return nil
+}
+
+// mkdirNoSymlinks is os.MkdirAll preceded by checkNoSymlinks.
+func mkdirNoSymlinks(dir string, perm os.FileMode) error {
+	if err := checkNoSymlinks(dir); err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, perm)
 }
 
 // cleanupAfterRemove walks up from dir's parent removing empty directories,

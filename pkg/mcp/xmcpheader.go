@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -481,4 +482,81 @@ func isTokenChar(c byte) bool {
 		return true
 	}
 	return false
+}
+
+// CheckParamHeaders validates the Mcp-Param-* headers a client sent with a
+// tools/call against the call's arguments, as SEP-2243 requires of any server
+// or intermediary that processes the message body. schema is the called tool's
+// inputSchema. For each parameter the schema marks with x-mcp-header:
+//
+//   - argument present and not null: the header must be present, appear once,
+//     and decode (Base64 sentinel form included) to the argument's value as
+//     MirrorParamHeaders renders it;
+//   - argument absent or null: the header must be absent.
+//
+// Any other combination returns a *RequestHeaderMismatchError (JSON-RPC -32020,
+// HTTP 400). Headers for parameters the schema does not mark are ignored, as
+// are annotations reached through an array element, which MirrorParamHeaders
+// never mirrors either.
+//
+// A malformed annotation, or an argument whose value cannot be rendered as a
+// header, returns nil: the first is rejected when the tool is ingested and the
+// second when the call's own headers are derived, each with its own error.
+func CheckParamHeaders(schema map[string]any, args map[string]any, header http.Header) error {
+	annotations, err := ParamHeaders(schema)
+	if err != nil || len(annotations) == 0 {
+		return nil
+	}
+	for _, h := range annotations {
+		if slices.Contains(h.Path, "[]") {
+			continue
+		}
+		if err := checkParamHeader(h, args, header.Values(h.HeaderName())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkParamHeader checks one annotated parameter's header values against its
+// argument; see CheckParamHeaders.
+func checkParamHeader(h ParamHeader, args map[string]any, values []string) error {
+	name := h.HeaderName()
+	value, present := resolveArg(args, h.Path)
+	if !present || value == nil {
+		if len(values) == 0 {
+			return nil
+		}
+		return &RequestHeaderMismatchError{Header: name, HeaderValue: values[0]}
+	}
+
+	rendered, err := renderHeaderValue(h, value)
+	if err != nil {
+		return nil
+	}
+	// The body value the header must carry: the argument itself for a string
+	// (rendering only sentinel-encodes an empty one), its rendered spelling for
+	// a boolean or an integer.
+	want := rendered
+	if s, ok := value.(string); ok {
+		want = s
+	}
+
+	switch len(values) {
+	case 0:
+		return &RequestHeaderMismatchError{Header: name, BodyValue: want, reason: headerMismatchReasonMissing}
+	case 1:
+	default:
+		return &RequestHeaderMismatchError{Header: name, HeaderValue: strings.Join(values, ", "), BodyValue: want,
+			reason: headerMismatchReasonMalformed}
+	}
+	got, err := decodeSentinelName(values[0])
+	if err != nil {
+		return &RequestHeaderMismatchError{Header: name, HeaderValue: values[0], BodyValue: want,
+			reason: headerMismatchReasonMalformed}
+	}
+	if got != want {
+		return &RequestHeaderMismatchError{Header: name, HeaderValue: got, BodyValue: want}
+	}
+	return nil
 }

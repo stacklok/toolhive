@@ -419,10 +419,10 @@ func TestRouteSubscriptionNotification_OverflowCancelsOnce(t *testing.T) {
 	assert.False(t, handlerRan)
 }
 
-// TestRouteResponseToWaiter_ResponseClaimsCancel pins that a routed response
-// claims the stream's cancellation, so an overflow afterwards (the handler has
-// not removed the route yet) ends the stream without cancelling upstream.
-func TestRouteResponseToWaiter_ResponseClaimsCancel(t *testing.T) {
+// TestRouteResponseToWaiter_ResponseRetiresRoute pins that a routed response
+// retires the stream's route: a notification after it is dropped, so it can
+// neither overflow the stream nor cancel a request that got its response.
+func TestRouteResponseToWaiter_ResponseRetiresRoute(t *testing.T) {
 	t.Parallel()
 
 	p := NewHTTPProxy("localhost", 0, nil, nil)
@@ -435,12 +435,19 @@ func TestRouteResponseToWaiter_ResponseClaimsCancel(t *testing.T) {
 	require.NoError(t, err)
 	p.routeResponseToWaiter(resp)
 	require.Len(t, waitCh, 1)
+	_, ok := p.subStreams.lookup(ck)
+	assert.False(t, ok, "the response must retire the route")
 
 	n := taggedNotification(t, "notifications/events/event", ck)
 	for i := 0; i <= subscriptionStreamBufferSize; i++ {
 		p.routeSubscriptionNotification(n)
 	}
-	waitClosed(t, s.ended(), "the overflowed stream to end")
+	select {
+	case <-s.ended():
+		t.Fatal("a notification after the response must not overflow the stream")
+	default:
+	}
+	assert.Empty(t, s.deliver, "a notification after the response must be dropped")
 	assert.Empty(t, p.messageCh, "a request that got its response must never be cancelled")
 }
 
@@ -760,7 +767,7 @@ func TestHandleSingleRequestSSE_BackPressure(t *testing.T) {
 			failAfterRelease: true,
 		},
 		{
-			name:         "response then overflow sends no cancel",
+			name:         "response then notifications: no overflow, no cancel",
 			respondFirst: true,
 		},
 	}
@@ -789,6 +796,24 @@ func TestHandleSingleRequestSSE_BackPressure(t *testing.T) {
 			}
 			for i := 0; i <= subscriptionStreamBufferSize; i++ {
 				sendFromBackend(t, p, n)
+			}
+			if tt.respondFirst {
+				// The response retired the route: the later notifications are
+				// dropped, nothing overflows or cancels, and the client gets
+				// the notification it was sent before the result.
+				syncDispatcher(t, p)
+				select {
+				case <-s.ended():
+					t.Fatal("a notification after the response must not overflow the stream")
+				default:
+				}
+				close(w.release)
+				waitClosed(t, done, "the handler to end the stream")
+				assert.Empty(t, p.messageCh, "a request that got its response must never be cancelled")
+				frames := w.frames(t)
+				require.Len(t, frames, 2)
+				assert.Contains(t, frames[1], "result")
+				return
 			}
 			waitClosed(t, s.ended(), "the stream to overflow")
 			// The routing side claims the cancel before closing ended; wait
@@ -1058,4 +1083,83 @@ func TestHandleSingleRequestSSE_OverflowDrainsQueueFirst(t *testing.T) {
 	require.True(t, ok, "the stream must end with an error event, got %v", last)
 	assert.Equal(t, float64(-32000), errObj["code"])
 	assert.Equal(t, errSubscriptionStreamOverflow.Error(), errObj["message"])
+}
+
+// TestHandleSingleRequestSSE_OverflowWinsOverFinalResponse pins that when the
+// backend answers right after the stream overflowed (as it does once it is
+// cancelled), the client still gets the overflow error, not the final result
+// that would hide the dropped notifications. The handler sees the overflowed
+// stream and the response ready at once, and select picks at random, so the
+// case runs many times.
+func TestHandleSingleRequestSSE_OverflowWinsOverFinalResponse(t *testing.T) {
+	t.Parallel()
+
+	for i := range 40 {
+		t.Run(fmt.Sprintf("run %d", i), func(t *testing.T) {
+			t.Parallel()
+			p := newDispatcherTestProxy(t)
+			w := newSSETestWriter()
+			req := &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: methodEventsStream, Params: json.RawMessage(`{}`)}
+			done, sent := serveSSE(t.Context(), t, p, w, req)
+			ck := sent.ID.Raw().(string)
+			s, ok := p.subStreams.lookup(ck)
+			require.True(t, ok)
+
+			event := &jsonrpc2.Request{Method: "notifications/events/event", Params: subscriptionTag(t, ck, nil)}
+			sendFromBackend(t, p, event)
+			waitClosed(t, w.blocked, "the handler to block writing to the client")
+			for range subscriptionStreamBufferSize + 1 {
+				sendFromBackend(t, p, event)
+			}
+			waitClosed(t, s.ended(), "the stream to overflow")
+			final, err := jsonrpc2.NewResponse(jsonrpc2.StringID(ck), map[string]any{"done": true}, nil)
+			require.NoError(t, err)
+			sendFromBackend(t, p, final)
+			syncDispatcher(t, p)
+
+			close(w.release)
+			waitClosed(t, done, "the handler to end the stream")
+			frames := w.frames(t)
+			last := frames[len(frames)-1]
+			assert.NotContains(t, last, "result", "the final result must not hide the overflow")
+			errObj, ok := last["error"].(map[string]any)
+			require.True(t, ok, "the stream must end with the overflow error, got %v", last)
+			assert.Equal(t, errSubscriptionStreamOverflow.Error(), errObj["message"])
+		})
+	}
+}
+
+// TestHandleSingleRequestSSE_ClientLeftWritesNoErrorFrame pins that a request
+// whose client disconnected before any frame gets no synthetic -32000 Timeout
+// event (an audit middleware would record it as the stream's first frame, a
+// backend error), while a request that timed out still does.
+func TestHandleSingleRequestSSE_ClientLeftWritesNoErrorFrame(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		end        func(cancel context.CancelFunc)
+		wantFrames int
+	}{
+		{name: "client disconnect", end: func(cancel context.CancelFunc) { cancel() }},
+		{name: "deadline exceeded", end: nil, wantFrames: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := newDispatcherTestProxy(t)
+			p.requestTimeout = 100 * time.Millisecond
+			w := newSSETestWriter()
+			close(w.release)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req := &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: "tools/call", Params: json.RawMessage(`{}`)}
+			done, _ := serveSSE(ctx, t, p, w, req)
+			if tt.end != nil {
+				tt.end(cancel)
+			}
+			waitClosed(t, done, "the handler to return")
+			assert.Len(t, w.frames(t), tt.wantFrames)
+		})
+	}
 }

@@ -86,9 +86,8 @@ func (p *HTTPProxy) dispatchResponses() {
 //     to sessions currently subscribed to the notification's uri, via
 //     routeResourceUpdated.
 //   - notifications/events/* other than list_changed: stream-scoped --
-//     delivered ONLY to the in-flight events/stream request named by the
-//     notification's _meta subscriptionId tag, via
-//     routeSubscriptionNotification. Never broadcast or fanned out.
+//     delivered ONLY to the events/stream request its _meta subscriptionId tag
+//     names, via routeSubscriptionNotification. Never fanned out.
 //   - notifications/message (logging): SECURE-DROP. The shared backend is one
 //     process serving every session; a log message it emits carries no
 //     session attribution, so there is no way to deliver it to the session
@@ -219,7 +218,6 @@ func (p *HTTPProxy) routeResponseToWaiter(resp *jsonrpc2.Response) {
 
 	chVal, ok := p.waiters.Load(sID)
 	if !ok {
-		// Expected after a cancel (see abandonRequest).
 		slog.Debug("no waiter found for composite key; dropping", "composite_key", sID)
 		return
 	}
@@ -229,10 +227,10 @@ func (p *HTTPProxy) routeResponseToWaiter(resp *jsonrpc2.Response) {
 		return
 	}
 
-	// A request that got its response must never be cancelled: claim the
-	// subscription stream's cancellation, if any, before delivering, on this
-	// same goroutine that detects stream overflow (see claimCancel).
-	if s, ok := p.subStreams.lookup(sID); ok {
+	// A request that got its response must never be cancelled, and its stream
+	// takes no more notifications: retire the route, claiming the cancel first,
+	// on the goroutine that detects overflow (see claimCancel).
+	if s, ok := p.subStreams.take(sID); ok {
 		s.claimCancel(func() {})
 	}
 

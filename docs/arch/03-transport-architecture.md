@@ -966,7 +966,11 @@ the request is sent, because the server may notify before it answers.
 A notification with no tag, or a tag that matches no in-flight stream, is
 dropped, never fanned out. Because the key is unique per request, two clients
 that open streams with the same JSON-RPC id each receive only their own
-notifications. The route is removed with the request's waiter.
+notifications. The route is retired when the stream's final response is routed,
+so a notification after it is dropped, and removed with the request's waiter.
+The string id of a request that opens a stream over SSE is limited to 256
+bytes (the proxy answers 400 beyond it): every queued notification carries it, so one as
+large as the request body limit would be copied 256 times per stalled stream.
 `notifications/events/list_changed` carries no subscription id and is not
 routed. A plain JSON POST of `events/stream` gets no route and keeps
 `requestTimeout`, since it has no stream to push notifications on.
@@ -988,7 +992,9 @@ logs a warning and sends `notifications/cancelled` upstream at once, even if
 the handler is still blocked writing to the stalled client. The handler then
 writes the notifications already queued, a final `-32000` error event ("stream
 ended: client not reading fast enough"), and closes the client's response,
-without sending a second cancellation. The client reconnects with the last
+without sending a second cancellation. If the server answers right after the
+overflow, as it does once cancelled, the overflow error still ends the stream:
+the result does not hide the gap. The client reconnects with the last
 cursor it received and the server replays from there. An event type without
 replay support has no cursor, so what was dropped is lost.
 
@@ -1024,7 +1030,17 @@ server message to the proxy over one channel shared by every session. If that
 channel is full, for example during a large replay burst, the message is
 dropped with an error log before it reaches a stream's buffer, so the stream
 does not see the gap. This is the same channel, and the same drop, as for any
-other server message on stdio.
+other server message on stdio. When the dropped message is the final response
+of an `events/stream`, which has no `requestTimeout`, the proxy keeps the
+stream open until the client closes it, which a client that watches the
+server's heartbeat does when they stop.
+
+**Limit: a stalled writer.** The proxy sets no write deadline on SSE responses
+(they end through request contexts, see `WriteTimeout`). A client that keeps
+its connection open but stops reading blocks the handler in `Write`, so the
+overflow cancel reaches the server but the handler, its waiter and the
+notifications queued for it stay until the connection closes. This holds for
+every SSE response of the proxy, not only `events/stream`.
 
 **Subscriptions.** `resources/subscribe` and `resources/unsubscribe` are
 ref-counted per `uri` in `sessionRouter`'s subscription table, for **Legacy,

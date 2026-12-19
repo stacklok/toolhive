@@ -13,49 +13,41 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
-// errSubscriptionStreamOverflow ends a subscription stream whose client is not
-// reading fast enough; the client should reconnect with its cursor.
+// errSubscriptionStreamOverflow ends a stream whose client reads too slowly.
 var errSubscriptionStreamOverflow = errors.New("stream ended: client not reading fast enough; reconnect with the last cursor")
 
 const (
-	// subscriptionIDMetaKey tags each subscription stream notification with
-	// the opening request's id: the composite key on the backend side.
+	// subscriptionIDMetaKey tags each stream notification with the request's id.
 	subscriptionIDMetaKey = "io.modelcontextprotocol/subscriptionId"
 
-	// eventNotificationPrefix is the method prefix of the notifications an
-	// MCP Events server sends on an events/stream response.
+	// eventNotificationPrefix is the method prefix of events/stream notifications.
 	eventNotificationPrefix = "notifications/events/"
 
-	// subscriptionStreamBufferSize bounds the notifications queued for one
-	// stream, sized for a replay burst. A full buffer ends the stream rather
-	// than leave a silent gap, so the client reconnects with its cursor (see
-	// subscriptionStreamRegistry.offer).
+	// subscriptionStreamBufferSize bounds the notifications queued per stream,
+	// sized for a replay burst; a full buffer ends the stream (see offer).
 	subscriptionStreamBufferSize = 256
+
+	// maxSubscriptionRequestIDLen bounds a stream request's string id, which
+	// every queued notification carries: 8 MiB (the body limit) times the buffer.
+	maxSubscriptionRequestIDLen = 256
 )
 
-// opensSubscriptionStream reports whether method opens a subscription stream:
-// a long-lived POST-SSE response carrying tagged notifications, exempt from
-// requestTimeout (the server's heartbeat is its liveness signal).
+// opensSubscriptionStream reports whether method opens a stream (no requestTimeout).
 func opensSubscriptionStream(method string) bool {
 	return method == methodEventsStream
 }
 
-// isSubscriptionStreamNotification reports whether method is a notification
-// that belongs to one subscription stream and is routed by its
-// subscriptionIDMetaKey tag. notifications/events/list_changed is excluded:
-// it describes the server's event catalogue, not any one stream.
+// isSubscriptionStreamNotification reports whether method is routed to one stream
+// by its tag. list_changed is not: it describes the catalogue, not a stream.
 func isSubscriptionStreamNotification(method string) bool {
 	return strings.HasPrefix(method, eventNotificationPrefix) && method != methodEventsListChanged
 }
 
-// subscriptionStream is the delivery route of one in-flight request that
-// opened a subscription stream (see opensSubscriptionStream).
+// subscriptionStream is the delivery route of one in-flight stream request.
 type subscriptionStream struct {
-	// deliver carries notifications, with the client's id restored, to the
-	// handler. Only dispatchResponses sends to it; it is never closed.
+	// deliver carries notifications to the handler; never closed.
 	deliver chan jsonrpc2.Message
-	// overflowed is closed once, when deliver was full; the handler then
-	// ends the stream.
+	// overflowed is closed once, when deliver was full.
 	overflowed chan struct{}
 	// originalID is the client's own JSON-RPC id, restored into the tag.
 	originalID jsonrpc2.ID
@@ -63,8 +55,13 @@ type subscriptionStream struct {
 	cancelOnce sync.Once
 }
 
-// newSubscriptionStreamFor returns a route for req if req opens a
-// subscription stream, and nil otherwise.
+// streamIDTooLong reports whether req opens a stream with a string id over the limit.
+func streamIDTooLong(req *jsonrpc2.Request) bool {
+	id, _ := req.ID.Raw().(string)
+	return opensSubscriptionStream(req.Method) && len(id) > maxSubscriptionRequestIDLen
+}
+
+// newSubscriptionStreamFor returns a route for req if it opens a stream, else nil.
 func newSubscriptionStreamFor(req *jsonrpc2.Request) *subscriptionStream {
 	if !opensSubscriptionStream(req.Method) {
 		return nil
@@ -76,8 +73,7 @@ func newSubscriptionStreamFor(req *jsonrpc2.Request) *subscriptionStream {
 	}
 }
 
-// messages returns the stream's delivery channel, or nil for a nil stream, so
-// a select on it never fires for a request that opened no stream.
+// messages returns the delivery channel, nil for a nil stream (never selected).
 func (s *subscriptionStream) messages() <-chan jsonrpc2.Message {
 	if s == nil {
 		return nil
@@ -85,8 +81,7 @@ func (s *subscriptionStream) messages() <-chan jsonrpc2.Message {
 	return s.deliver
 }
 
-// ended returns the channel closed when the stream overflowed, or nil for a
-// nil stream.
+// ended returns the channel closed on overflow, nil for a nil stream.
 func (s *subscriptionStream) ended() <-chan struct{} {
 	if s == nil {
 		return nil
@@ -94,10 +89,8 @@ func (s *subscriptionStream) ended() <-chan struct{} {
 	return s.overflowed
 }
 
-// claimCancel runs fn (the upstream cancel) unless the stream's cancel was
-// already claimed: by the overflow path, the abandoning handler, or
-// routeResponseToWaiter with a no-op once the response arrived. On a nil
-// stream fn always runs.
+// claimCancel runs fn (the upstream cancel) unless the overflow path, the
+// handler or the response (a no-op) claimed it. On a nil stream fn always runs.
 func (s *subscriptionStream) claimCancel(fn func()) {
 	if s == nil {
 		fn()
@@ -106,21 +99,18 @@ func (s *subscriptionStream) claimCancel(fn func()) {
 	s.cancelOnce.Do(fn)
 }
 
-// subscriptionStreamRegistry maps composite keys, unique per request (see
-// createWaiter), to their subscriptionStream.
+// subscriptionStreamRegistry maps composite keys (see createWaiter) to streams.
 type subscriptionStreamRegistry struct {
 	mu      sync.Mutex
 	streams map[string]*subscriptionStream
 }
 
-// newSubscriptionStreamRegistry creates an empty subscriptionStreamRegistry.
 func newSubscriptionStreamRegistry() *subscriptionStreamRegistry {
 	return &subscriptionStreamRegistry{streams: make(map[string]*subscriptionStream)}
 }
 
-// registerHook returns a sendCorrelatedRequest hook that registers s under the
-// composite key before the request is sent (an early notification must find
-// it); the func it returns removes the route. It is nil for a nil s.
+// registerHook returns a sendCorrelatedRequest hook that registers s before the
+// request is sent, and undoes it; nil for a nil s.
 func (r *subscriptionStreamRegistry) registerHook(s *subscriptionStream) func(ck string) func() {
 	if s == nil {
 		return nil
@@ -139,6 +129,15 @@ func (r *subscriptionStreamRegistry) registerHook(s *subscriptionStream) func(ck
 	}
 }
 
+// take removes and returns the stream under ck, if any.
+func (r *subscriptionStreamRegistry) take(ck string) (*subscriptionStream, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s, ok := r.streams[ck]
+	delete(r.streams, ck)
+	return s, ok
+}
+
 // lookup returns the stream registered under ck, if any.
 func (r *subscriptionStreamRegistry) lookup(ck string) (*subscriptionStream, bool) {
 	r.mu.Lock()
@@ -147,11 +146,8 @@ func (r *subscriptionStreamRegistry) lookup(ck string) (*subscriptionStream, boo
 	return s, ok
 }
 
-// offer queues msg on s without blocking and reports whether this call
-// overflowed it. On a full buffer, s is removed from the registry, onOverflow
-// runs (so the cancel is claimed before the handler sees the overflow), and
-// overflowed is closed. Only the call that removes s closes it, so it is
-// closed at most once.
+// offer queues msg on s without blocking and reports whether it overflowed s: s is
+// removed, onOverflow runs (before the handler sees it), and overflowed is closed once.
 func (r *subscriptionStreamRegistry) offer(
 	ck string, s *subscriptionStream, msg jsonrpc2.Message, onOverflow func(),
 ) (overflowed bool) {
@@ -174,16 +170,12 @@ func (r *subscriptionStreamRegistry) offer(
 	return true
 }
 
-// routeSubscriptionNotification delivers m to the subscription stream whose
-// composite key equals m's _meta[subscriptionIDMetaKey], with the client's
-// own request id restored in that key. A notification without the tag, or
-// whose tag matches no in-flight stream, is dropped: delivering it anywhere
-// else would leak one client's notifications to another.
-// On overflow the request is cancelled here, not by the handler, which may be
-// blocked writing to the stalled client.
+// routeSubscriptionNotification delivers m to the stream its tag names, with the
+// client's id restored there. One with no tag or no in-flight stream is dropped,
+// never fanned out. On overflow the request is cancelled here: the handler may
+// be blocked writing to a stalled client.
 func (p *HTTPProxy) routeSubscriptionNotification(m *jsonrpc2.Request) {
-	// Only _meta's subscriptionId is rewritten; every other value is kept as
-	// raw JSON, so event data (e.g. integers above 2^53) passes through exact.
+	// Only the tag is rewritten; the rest stays raw JSON, so event data passes exact.
 	var params, meta map[string]json.RawMessage
 	var ck string
 	if err := json.Unmarshal(m.Params, &params); err != nil {
@@ -210,8 +202,7 @@ func (p *HTTPProxy) routeSubscriptionNotification(m *jsonrpc2.Request) {
 	})
 }
 
-// restoreSubscriptionID returns params re-encoded with
-// _meta[subscriptionIDMetaKey] set to the client's id.
+// restoreSubscriptionID returns params with the client's id in the tag.
 func restoreSubscriptionID(params, meta map[string]json.RawMessage, id jsonrpc2.ID) ([]byte, error) {
 	rawID, err := json.Marshal(id.Raw())
 	if err != nil {

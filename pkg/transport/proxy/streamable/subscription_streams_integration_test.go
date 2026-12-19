@@ -707,3 +707,52 @@ func TestInitializeNeverCancelledUpstream(t *testing.T) {
 	assert.Contains(t, string(res.body), "Timeout", "the proxy must have given up on initialize")
 	assert.Empty(t, b.settledCancels(t))
 }
+
+// TestEventsStream_RefusesOverlongStringID pins that a string id longer than
+// maxSubscriptionRequestIDLen is refused with a 400 before it reaches the
+// backend, for the methods that open a stream only: every notification of the
+// stream carries the id, so a huge one multiplies in the queue.
+func TestEventsStream_RefusesOverlongStringID(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		method     string
+		idLen      int
+		wantStatus int
+		wantSent   bool
+	}{
+		{name: "events/stream, id at the limit", method: "events/stream", idLen: maxSubscriptionRequestIDLen, wantStatus: http.StatusOK, wantSent: true},
+		{name: "events/stream, id over the limit", method: "events/stream", idLen: maxSubscriptionRequestIDLen + 1, wantStatus: http.StatusBadRequest},
+		{name: "tools/list, id over the limit", method: "tools/list", idLen: 4 * maxSubscriptionRequestIDLen, wantStatus: http.StatusOK, wantSent: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sent := make(chan string, 4)
+			port := pickFreePort(t)
+			_, _, cancel := startProxyWithBackend(t, port, func(msg jsonrpc2.Message) {
+				if req, ok := msg.(*jsonrpc2.Request); ok {
+					sent <- req.Method
+				}
+			})
+			t.Cleanup(cancel)
+
+			status, body := postJSONRPC(t, fmt.Sprintf("http://127.0.0.1:%d%s", port, StreamableHTTPEndpoint),
+				"application/json, text/event-stream",
+				`{"jsonrpc":"2.0","id":"`+strings.Repeat("a", tt.idLen)+`","method":"`+tt.method+`","params":{"name":"x"}}`)
+
+			assert.Equal(t, tt.wantStatus, status, "body: %.200s", body)
+			if tt.wantSent {
+				select {
+				case got := <-sent:
+					assert.Equal(t, tt.method, got)
+				case <-time.After(5 * time.Second):
+					t.Fatal("the request did not reach the backend")
+				}
+			} else {
+				assert.Empty(t, sent, "a refused request must never reach the backend")
+			}
+		})
+	}
+}

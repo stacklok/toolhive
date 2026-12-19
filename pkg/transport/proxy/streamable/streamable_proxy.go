@@ -776,8 +776,7 @@ func (p *HTTPProxy) rejectUnservedInitialize(
 // dispatcher.go's routeProgress and be dropped, which is correct: this
 // non-streaming client could never have received them anyway.
 //
-// Every request here, events/stream included (a JSON response has no stream to
-// push on), is bounded by requestTimeout; doRequest cancels it upstream on expiry.
+// Every request here, events/stream included, is bounded by requestTimeout.
 func (p *HTTPProxy) handleSingleRequest(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -825,12 +824,10 @@ func (p *HTTPProxy) handleSingleRequest(
 // as its own SSE data: frame, and only returns once the final response (or a
 // context/shutdown signal) arrives.
 //
-// A request that opens a subscription stream (see opensSubscriptionStream)
-// gets its route before it is sent, is exempt from requestTimeout, and is
-// ended if its buffer fills (see subscriptionStreamRegistry.offer).
-//
-// If the handler returns before the final response, the backend is sent one
-// notifications/cancelled (see abandonRequest and claimCancel).
+// A subscription stream (see opensSubscriptionStream) gets its route before it
+// is sent, is exempt from requestTimeout, and ends if its buffer fills (see
+// offer). If the handler returns before the final response, the backend is
+// sent one notifications/cancelled (see abandonRequest).
 func (p *HTTPProxy) handleSingleRequestSSE(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -838,6 +835,10 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 	req *jsonrpc2.Request,
 	setSessionHeader bool,
 ) {
+	if streamIDTooLong(req) {
+		writeHTTPError(w, http.StatusBadRequest, "Request id too long for a subscription stream")
+		return
+	}
 	ctx, cancel := p.requestContext(ctx, req.Method)
 	defer cancel()
 
@@ -859,7 +860,6 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 	}
 	defer cleanup()
 
-	// abandon cancels the request upstream at most once per stream.
 	abandon := func(reason string) {
 		stream.claimCancel(func() { p.abandonRequest(req.Method, ck, waitCh, reason) })
 	}
@@ -877,32 +877,25 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 			// Progress does not end the request; keep waiting for more
 			// progress or the final response.
 		case streamMsg := <-stream.messages():
-			// Nil, and never selected, unless req opened a subscription stream.
 			if !writeSSEProgressMessage(w, flusher, streamMsg) {
 				abandon(cancelReasonWriteFailed)
 				return
 			}
 		case msg := <-waitCh:
-			// dispatchResponses preserves backend message order. Therefore, any
-			// progress or stream notification sent before this final response
-			// is already buffered and must be emitted before returning.
-			if !drainPendingSSEProgress(w, flusher, deliverCh) ||
-				!drainPendingSSEProgress(w, flusher, stream.messages()) {
-				return
-			}
-			p.writeSingleRequestSSEFinalResponse(w, flusher, msg, ck)
+			p.finishSSERequest(w, flusher, msg, ck, req.ID, deliverCh, stream)
 			return
 		case <-stream.ended():
-			// routeSubscriptionNotification already cancelled upstream. Write what
-			// was queued before the overflow (select picks ready cases at random),
-			// then why the stream ends, so the client resumes from its last cursor.
+			// Upstream is already cancelled. Write what was queued before the
+			// overflow, then why the stream ends, so the client resumes at its cursor.
 			if drainPendingSSEProgress(w, flusher, stream.messages()) {
 				writeSSEErrorEvent(w, flusher, req.ID, errSubscriptionStreamOverflow)
 			}
 			return
 		case <-ctx.Done():
 			abandon(cancelReasonFor(ctx.Err()))
-			writeSSEErrorEvent(w, flusher, req.ID, ctx.Err())
+			if !errors.Is(ctx.Err(), context.Canceled) { // a client that left reads no error
+				writeSSEErrorEvent(w, flusher, req.ID, ctx.Err())
+			}
 			return
 		case <-p.shutdownCh:
 			// Matches the prior (pre-progress) behavior: proxy shutdown while a
@@ -915,9 +908,25 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 	}
 }
 
-// requestContext derives the context an in-flight request waits under: ctx
-// bounded by requestTimeout, except for a request that opens a subscription
-// stream, which lives until the client closes it or the server ends it.
+// finishSSERequest ends a request's stream with its final response msg, after
+// the notifications queued before it. A stream that overflowed first ends with
+// the overflow error instead: the result does not hide the gap.
+func (p *HTTPProxy) finishSSERequest(
+	w http.ResponseWriter, flusher http.Flusher, msg jsonrpc2.Message, ck string, id jsonrpc2.ID,
+	deliverCh <-chan jsonrpc2.Message, stream *subscriptionStream,
+) {
+	if !drainPendingSSEProgress(w, flusher, deliverCh) || !drainPendingSSEProgress(w, flusher, stream.messages()) {
+		return
+	}
+	select {
+	case <-stream.ended():
+		writeSSEErrorEvent(w, flusher, id, errSubscriptionStreamOverflow)
+	default:
+		p.writeSingleRequestSSEFinalResponse(w, flusher, msg, ck)
+	}
+}
+
+// requestContext bounds ctx by requestTimeout, except for a subscription stream.
 func (p *HTTPProxy) requestContext(ctx context.Context, method string) (context.Context, context.CancelFunc) {
 	if opensSubscriptionStream(method) {
 		return context.WithCancel(ctx)
@@ -925,8 +934,6 @@ func (p *HTTPProxy) requestContext(ctx context.Context, method string) (context.
 	return context.WithTimeout(ctx, p.requestTimeout)
 }
 
-// startRequestSSEStream starts the SSE response for handleSingleRequestSSE,
-// setting Mcp-Session-Id first when setSessionHeader is true.
 func startRequestSSEStream(w http.ResponseWriter, sessID string, setSessionHeader bool) (http.Flusher, bool) {
 	if !setSessionHeader {
 		return startSSEStream(w, nil)
@@ -1176,7 +1183,6 @@ func (p *HTTPProxy) restoreResponseID(resp *jsonrpc2.Response, ck string) (jsonr
 // channel and ck (needed to restore the original ID on the eventual response,
 // see restoreResponseID), plus a cleanup func the caller MUST call (typically
 // via defer) to release the waiter/idRestore entries once done waiting.
-//
 // A non-nil beforeSend runs once ck is known, before the request is sent, so a
 // route keyed by ck exists before the backend answers; cleanup runs its undo.
 //
@@ -1240,7 +1246,7 @@ func (p *HTTPProxy) doRequest(ctx context.Context, sessID string, req *jsonrpc2.
 	}
 }
 
-// Fixed reasons for notifications/cancelled; nothing client-controlled is sent.
+// Fixed reasons for notifications/cancelled: nothing client-controlled.
 const (
 	cancelReasonClientClosed = "client closed the request"
 	cancelReasonTimeout      = "request timed out in the proxy"
@@ -1249,8 +1255,7 @@ const (
 	cancelReasonShutdown     = "proxy is shutting down"
 )
 
-// cancelReasonFor maps the error of a context that ended before the response
-// to its cancellation reason.
+// cancelReasonFor maps the error of a context that ended early to a reason.
 func cancelReasonFor(err error) string {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return cancelReasonTimeout
@@ -1258,12 +1263,11 @@ func cancelReasonFor(err error) string {
 	return cancelReasonClientClosed
 }
 
-// abandonRequest sends notifications/cancelled for the request the backend
-// knows by ck, because the proxy stopped waiting before its response. Nothing
-// is sent if the response is already queued on waitCh, for initialize (MCP
-// forbids cancelling it), or when the client went away from a request other
-// than a subscription stream: MCP Streamable HTTP says a disconnect is not a
-// cancellation, while a push stream has no other way to end.
+// abandonRequest sends notifications/cancelled for ck, as the proxy stopped
+// waiting before the response. Not sent if the response is already on waitCh,
+// for initialize (MCP forbids it), or when the client left a request that is
+// not a subscription stream: a disconnect is not a cancellation there, but a
+// push stream has no other way to end.
 func (p *HTTPProxy) abandonRequest(method, ck string, waitCh <-chan jsonrpc2.Message, reason string) {
 	gone := reason == cancelReasonClientClosed || reason == cancelReasonWriteFailed
 	if method == string(sdkmcp.MethodInitialize) || len(waitCh) > 0 || (gone && !opensSubscriptionStream(method)) {
@@ -1272,8 +1276,7 @@ func (p *HTTPProxy) abandonRequest(method, ck string, waitCh <-chan jsonrpc2.Mes
 	p.sendCancelled(ck, reason)
 }
 
-// sendCancelled sends notifications/cancelled for ck. It never blocks or
-// panics if the backend is gone; a failure is only logged (best effort).
+// sendCancelled sends notifications/cancelled for ck, best effort.
 func (p *HTTPProxy) sendCancelled(ck, reason string) {
 	n, err := jsonrpc2.NewNotification(methodCancelled, map[string]any{"requestId": ck, "reason": reason})
 	if err != nil {
@@ -1285,8 +1288,7 @@ func (p *HTTPProxy) sendCancelled(ck, reason string) {
 	}
 }
 
-// restoreResultSubscriptionID restores the client's id in result._meta's
-// subscriptionId tag when it is ck: an events/stream result is tagged too.
+// restoreResultSubscriptionID restores the client's id in the result's tag, if ck.
 func restoreResultSubscriptionID(m map[string]any, ck string, origID jsonrpc2.ID) {
 	result, _ := m["result"].(map[string]any)
 	meta, _ := result["_meta"].(map[string]any)

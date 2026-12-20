@@ -1435,6 +1435,26 @@ func TestMiddlewareDetectsJSONRPCErrorsBeyondBuffer(t *testing.T) {
 	}
 }
 
+func TestMiddlewareTruncatesJSONRPCErrorMessageOnRuneBoundary(t *testing.T) {
+	t.Parallel()
+
+	// The two-byte "é" straddles the length cap.
+	prefix := strings.Repeat("a", maxAuditErrorMessageLength-1)
+	auditor, logBuf := newBufferAuditorWithConfig(t, &Config{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, err := w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"` + prefix + `é tail"}}`))
+		require.NoError(t, err)
+	})
+
+	auditor.Middleware(handler).ServeHTTP(httptest.NewRecorder(), newToolsCallRequest())
+
+	events := decodeAuditEvents(t, logBuf)
+	require.Len(t, events, 1)
+	extra, ok := events[0]["metadata"].(map[string]any)["extra"].(map[string]any)
+	require.True(t, ok, "metadata.extra missing")
+	assert.Equal(t, prefix, extra["jsonrpc_error_message"])
+}
+
 func TestAuditLoggerLevelFormat(t *testing.T) {
 	t.Parallel()
 

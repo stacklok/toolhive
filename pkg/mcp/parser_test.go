@@ -1019,6 +1019,17 @@ func TestExtractResourceAndArguments(t *testing.T) {
 			},
 		},
 		{
+			name:               "sampling/createMessage with multi-byte character across the cut",
+			method:             "sampling/createMessage",
+			params:             `{"systemPrompt":"` + strings.Repeat("a", 49) + `é and more","messages":[],"maxTokens":100}`,
+			expectedResourceID: strings.Repeat("a", 49),
+			expectedArguments: map[string]interface{}{
+				"systemPrompt": strings.Repeat("a", 49) + "é and more",
+				"messages":     []interface{}{},
+				"maxTokens":    float64(100),
+			},
+		},
+		{
 			name:               "resources/subscribe with missing uri",
 			method:             "resources/subscribe",
 			params:             `{"other":"value"}`,

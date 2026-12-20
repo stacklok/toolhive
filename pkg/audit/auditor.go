@@ -410,7 +410,8 @@ func (a *Auditor) logAuditEvent(
 		event.Metadata.Extra["jsonrpc_error_code"] = mcpResponse.ErrorCode
 		msg := mcpResponse.ErrorMessage
 		if len(msg) > maxAuditErrorMessageLength {
-			msg = msg[:maxAuditErrorMessageLength]
+			// ToValidUTF8 drops the partial rune the byte cut can leave behind.
+			msg = strings.ToValidUTF8(msg[:maxAuditErrorMessageLength], "")
 		}
 		event.Metadata.Extra["jsonrpc_error_message"] = msg
 	}

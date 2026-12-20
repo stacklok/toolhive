@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"golang.org/x/exp/jsonrpc2"
 )
@@ -662,7 +663,8 @@ func handleSamplingMethod(paramsMap map[string]interface{}) (string, map[string]
 		// Use first 50 chars of system prompt as identifier
 		// This provides a reasonable balance between uniqueness and readability
 		if len(systemPrompt) > 50 {
-			return systemPrompt[:50], paramsMap
+			// ToValidUTF8 drops the partial rune the byte cut can leave behind.
+			return strings.ToValidUTF8(systemPrompt[:50], ""), paramsMap
 		}
 		return systemPrompt, paramsMap
 	}

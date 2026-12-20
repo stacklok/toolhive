@@ -526,3 +526,15 @@ func TestParseSkillMD_RequiresMode(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSkillMD_UTF8BOM(t *testing.T) {
+	t.Parallel()
+
+	content := "\ufeff---\nname: my-skill\ndescription: A skill\n---\n# Body\n"
+
+	result, err := ParseSkillMD([]byte(content))
+	require.NoError(t, err)
+	assert.Equal(t, "my-skill", result.Name)
+	assert.Equal(t, "# Body", string(result.Body))
+	assert.Equal(t, 5, result.bodyLine)
+}

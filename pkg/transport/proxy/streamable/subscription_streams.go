@@ -169,33 +169,42 @@ func (r *subscriptionStreamRegistry) offer(
 	return true
 }
 
-// endStreamOfDroppedResponse ends the stream of a dropped final response: it has no timeout.
-func (p *HTTPProxy) endStreamOfDroppedResponse(msg jsonrpc2.Message) {
-	if resp, ok := msg.(*jsonrpc2.Response); ok {
-		ck, _ := resp.ID.Raw().(string)
-		if s, ok := p.subStreams.take(ck); ok {
-			s.claimCancel(func() {})
-			close(s.overflowed)
-		}
+// endStreamOfDroppedMessage ends, as on overflow, the stream a dropped message is
+// for: a final response it would never get, or an event its cursor would skip.
+func (p *HTTPProxy) endStreamOfDroppedMessage(msg jsonrpc2.Message) {
+	ck, cancel := "", func() {} // the backend has finished a response's request
+	if m, ok := msg.(*jsonrpc2.Response); ok {
+		ck, _ = m.ID.Raw().(string)
+	} else if m, ok := msg.(*jsonrpc2.Request); ok && isSubscriptionStreamNotification(m.Method) {
+		_, _, ck, _ = decodeSubscriptionTag(m.Params)
+		cancel = func() { p.sendCancelled(ck, cancelReasonDropped) }
 	}
+	if s, ok := p.subStreams.take(ck); ok {
+		s.claimCancel(cancel)
+		close(s.overflowed)
+	}
+}
+
+// decodeSubscriptionTag decodes stream notification params, or a result, and
+// returns its members, their _meta and the stream key its tag names, "" if none.
+func decodeSubscriptionTag(raw json.RawMessage) (params, meta map[string]json.RawMessage, ck string, err error) {
+	if err = json.Unmarshal(raw, &params); err != nil {
+		return nil, nil, "", err
+	}
+	if json.Unmarshal(params["_meta"], &meta) != nil || json.Unmarshal(meta[subscriptionIDMetaKey], &ck) != nil {
+		ck = ""
+	}
+	return params, meta, ck, nil
 }
 
 // routeSubscriptionNotification delivers m, its id restored, to the stream its tag
 // names, else drops it. On overflow it cancels: the handler may be stuck writing.
 func (p *HTTPProxy) routeSubscriptionNotification(m *jsonrpc2.Request) {
 	// Only the tag is rewritten; the rest stays raw JSON, so event data passes exact.
-	var params, meta map[string]json.RawMessage
-	var ck string
-	if err := json.Unmarshal(m.Params, &params); err != nil {
-		slog.Debug("dropping subscription notification with undecodable params", "method", m.Method)
-		return
-	}
-	if json.Unmarshal(params["_meta"], &meta) != nil || json.Unmarshal(meta[subscriptionIDMetaKey], &ck) != nil {
-		ck = ""
-	}
+	params, meta, ck, err := decodeSubscriptionTag(m.Params)
 	s, ok := p.subStreams.lookup(ck)
-	if !ok {
-		slog.Debug("dropping subscription notification for no in-flight stream", "method", m.Method)
+	if err != nil || !ok {
+		slog.Debug("dropping subscription notification: undecodable, or for no in-flight stream", "method", m.Method)
 		return
 	}
 

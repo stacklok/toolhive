@@ -1131,33 +1131,95 @@ func TestHandleSingleRequestSSE_ClientLeftWritesNoErrorFrame(t *testing.T) {
 	}
 }
 
-// TestForwardResponseToClients_DroppedFinalResponseEndsStream pins that a
-// stream whose final response is dropped on a full response channel ends as
-// on overflow, instead of waiting with no timeout, and is not cancelled
-// upstream: the backend already answered.
-func TestForwardResponseToClients_DroppedFinalResponseEndsStream(t *testing.T) {
+// TestForwardResponseToClients_DroppedMessageEndsStream pins that a stream
+// whose final response or tagged event is dropped on a full response channel
+// ends as on overflow, instead of waiting with no timeout or letting the
+// client's cursor skip the event. Only the event's stream is cancelled
+// upstream: for a final response the backend already answered.
+func TestForwardResponseToClients_DroppedMessageEndsStream(t *testing.T) {
 	t.Parallel()
-	p := NewHTTPProxy("localhost", 0, nil, nil) // no dispatcher: responseCh stays full
-	t.Cleanup(func() { _ = p.Stop(context.Background()) })
-	w := newSSETestWriter()
-	close(w.release)
 
-	req := &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: methodEventsStream, Params: json.RawMessage(`{}`)}
-	done, sent := serveSSE(t.Context(), t, p, w, req)
-	for len(p.responseCh) < cap(p.responseCh) {
-		p.responseCh <- &jsonrpc2.Request{Method: "notifications/message"}
+	tests := []struct {
+		name string
+		// msg builds the message dropped on the full channel, for the stream under ck.
+		msg       func(t *testing.T, ck string) jsonrpc2.Message
+		wantEnded bool
+		// wantCancel is the reason of the one notifications/cancelled sent, if any.
+		wantCancel string
+	}{
+		{
+			name: "final response: no cancel, the backend answered",
+			msg: func(t *testing.T, ck string) jsonrpc2.Message {
+				t.Helper()
+				resp, err := jsonrpc2.NewResponse(jsonrpc2.StringID(ck), map[string]any{}, nil)
+				require.NoError(t, err)
+				return resp
+			},
+			wantEnded: true,
+		},
+		{
+			name: "tagged event notification: one cancel, the cursor would skip it",
+			msg: func(t *testing.T, ck string) jsonrpc2.Message {
+				t.Helper()
+				return taggedNotification(t, "notifications/events/active", ck)
+			},
+			wantEnded:  true,
+			wantCancel: cancelReasonDropped,
+		},
+		{
+			name: "event notification for another stream",
+			msg: func(t *testing.T, _ string) jsonrpc2.Message {
+				t.Helper()
+				return taggedNotification(t, "notifications/events/active", "sess:other")
+			},
+		},
+		{
+			name: "list_changed is not a stream's",
+			msg: func(t *testing.T, ck string) jsonrpc2.Message {
+				t.Helper()
+				return taggedNotification(t, methodEventsListChanged, ck)
+			},
+		},
 	}
-	resp, err := jsonrpc2.NewResponse(sent.ID, map[string]any{}, nil)
-	require.NoError(t, err)
 
-	require.Error(t, p.ForwardResponseToClients(t.Context(), resp))
-	waitClosed(t, done, "the stream to end")
-	frames := w.frames(t)
-	require.Len(t, frames, 1)
-	errObj, ok := frames[0]["error"].(map[string]any)
-	require.True(t, ok, "frame: %v", frames[0])
-	assert.Equal(t, errSubscriptionStreamOverflow.Error(), errObj["message"])
-	assert.Empty(t, p.messageCh, "the backend answered: no cancel")
-	_, ok = p.subStreams.lookup(sent.ID.Raw().(string))
-	assert.False(t, ok, "the route is retired")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := NewHTTPProxy("localhost", 0, nil, nil) // no dispatcher: responseCh stays full
+			t.Cleanup(func() { _ = p.Stop(context.Background()) })
+			w := newSSETestWriter()
+			close(w.release)
+
+			req := &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: methodEventsStream, Params: json.RawMessage(`{}`)}
+			done, sent := serveSSE(t.Context(), t, p, w, req)
+			for len(p.responseCh) < cap(p.responseCh) {
+				p.responseCh <- &jsonrpc2.Request{Method: "notifications/message"}
+			}
+			ck := sent.ID.Raw().(string)
+
+			require.Error(t, p.ForwardResponseToClients(t.Context(), tt.msg(t, ck)))
+			_, routed := p.subStreams.lookup(ck)
+			if !tt.wantEnded {
+				assert.True(t, routed, "the stream goes on")
+				assert.Empty(t, p.messageCh, "no cancel")
+				return
+			}
+			waitClosed(t, done, "the stream to end")
+			frames := w.frames(t)
+			require.Len(t, frames, 1)
+			errObj, ok := frames[0]["error"].(map[string]any)
+			require.True(t, ok, "frame: %v", frames[0])
+			assert.Equal(t, errSubscriptionStreamOverflow.Error(), errObj["message"])
+			assert.False(t, routed, "the route is retired")
+			if tt.wantCancel == "" {
+				assert.Empty(t, p.messageCh, "no cancel")
+				return
+			}
+			require.Len(t, p.messageCh, 1, "one cancel")
+			cancelled, ok := (<-p.messageCh).(*jsonrpc2.Request)
+			require.True(t, ok)
+			assert.Equal(t, methodCancelled, cancelled.Method)
+			assert.JSONEq(t, `{"requestId":"`+ck+`","reason":"`+tt.wantCancel+`"}`, string(cancelled.Params))
+		})
+	}
 }

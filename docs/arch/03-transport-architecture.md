@@ -1000,8 +1000,12 @@ replay support has no cursor, so what was dropped is lost.
 
 When the client disconnects from an SSE response before the final response,
 the handler aborts with `http.ErrAbortHandler`, as `httputil.ReverseProxy` does
-for a cut-off response, so audit records a failure; it writes no error event,
-since nobody reads it.
+for a cut-off response; it writes no error event, since nobody reads it. Audit
+records that abort as a failure for an ordinary SSE request, and for an
+`events/stream` whose client leaves before its first data event. An
+`events/stream` already recorded at that first event keeps its opening record:
+closing a push stream writes no second record (see the audit middleware in
+`docs/middleware.md`).
 
 **Cancellation on client abandonment.** When the proxy stops waiting for a
 request before its response arrives, it can send the backend
@@ -1030,16 +1034,24 @@ request, or the response arriving, which claims it without sending anything.
 The send never blocks: if the backend is gone or its channel is full, the
 failure is logged at Warn.
 
-**Limit: messages dropped before routing.** The stdio transport hands each
-server message to the proxy over one channel shared by every session. If that
-channel is full, for example during a large replay burst, the message is
-dropped with an error log before it reaches a stream's buffer, so the stream
-does not see the gap. This is the same channel, and the same drop, as for any
-other server message on stdio. When the dropped message is the final response
-of an `events/stream`, which has no `requestTimeout` to end the wait, the proxy
-ends the stream as on overflow (`endStreamOfDroppedResponse`): the client gets
-the queued notifications and the same `-32000` error event, and reconnects with
-its last cursor. No cancellation is sent, since the server already answered.
+**Messages dropped before routing.** The stdio transport hands each server
+message to the proxy over one channel shared by every session. If that channel
+is full, for example during a large replay burst, the message is dropped with
+an error log before it reaches a stream's buffer. This is the same channel, and
+the same drop, as for any other server message on stdio. When the dropped
+message belongs to an `events/stream`, the proxy ends that stream as on
+overflow (`endStreamOfDroppedMessage`): the client gets the queued
+notifications and the same `-32000` error event, and reconnects with its last
+cursor, so the gap is replayed rather than skipped. That holds for:
+
+- a stream notification (`notifications/events/*` other than `list_changed`),
+  found by its `_meta` subscription tag: the stream is also cancelled upstream
+  once, with the reason "proxy dropped a message for the stream";
+- the stream's final response, which has no `requestTimeout` to end the wait:
+  no cancellation is sent, since the server already answered.
+
+Other dropped messages, such as `list_changed` or a notification for no
+in-flight stream, are lost as before.
 
 **Limit: a stalled writer.** The proxy sets no write deadline on SSE responses
 (they end through request contexts, see `WriteTimeout`). A client that keeps

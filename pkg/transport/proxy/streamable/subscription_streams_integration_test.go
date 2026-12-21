@@ -22,6 +22,7 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 
 	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
@@ -781,29 +782,69 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// TestEventsStream_ClientLeftBeforeFirstFrameAuditsFailure pins that an
-// events/stream whose client leaves before any frame is audited as a failure,
-// not a success (its 200 header is already sent), and gets no synthetic error.
-func TestEventsStream_ClientLeftBeforeFirstFrameAuditsFailure(t *testing.T) {
+// TestEventsStream_ClientLeftAudit pins the audit record of an events/stream
+// whose client leaves, behind the MCP parser as in a real chain. Before any
+// frame, the stream is audited once as a failure, not a success (its 200
+// header is already sent), and gets no synthetic error. After its first frame,
+// it keeps the record written then: closing a push stream is not a failure.
+func TestEventsStream_ClientLeftAudit(t *testing.T) {
 	t.Parallel()
-	logs := &syncBuffer{}
-	auditor, err := audit.NewAuditorWithTransport(&audit.Config{}, "streamable-http",
-		audit.WithLogger(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.Level(-100)}))))
-	require.NoError(t, err)
-	b := startEventsBackend(t, 0, types.NamedMiddleware{Name: "audit", Function: auditor.Middleware})
 
-	ctx, cancelClient := context.WithCancel(t.Context())
-	t.Cleanup(cancelClient)
-	b.openSSE(ctx, t, rpcBody(`7`, "events/stream", `{"name":"clock-tick"}`))
-	_, ck := b.nextRequest(t)
-	cancelClient()
-	assert.Equal(t, ck, b.nextCancel(t).RequestID, "the stream is cancelled upstream")
+	tests := []struct {
+		name        string
+		firstFrame  bool
+		wantOutcome string
+	}{
+		{name: "before the first frame", wantOutcome: audit.OutcomeFailure},
+		{name: "after the first frame", firstFrame: true, wantOutcome: audit.OutcomeSuccess},
+	}
 
-	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"outcome"`) },
-		5*time.Second, 10*time.Millisecond, "the stream's audit event")
-	assert.Contains(t, logs.String(), `"outcome":"failure"`)
-	assert.NotContains(t, logs.String(), `"outcome":"success"`)
-	assert.NotContains(t, logs.String(), "application_error")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			logs := &syncBuffer{}
+			auditor, err := audit.NewAuditorWithTransport(&audit.Config{}, "streamable-http",
+				audit.WithLogger(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.Level(-100)}))))
+			require.NoError(t, err)
+			b := startEventsBackend(t, 0,
+				types.NamedMiddleware{Name: "audit", Function: auditor.Middleware},
+				types.NamedMiddleware{Name: mcp.ParserMiddlewareType, Function: mcp.ParsingMiddleware})
+
+			ctx, cancelClient := context.WithCancel(t.Context())
+			t.Cleanup(cancelClient)
+			frames := b.openSSE(ctx, t, rpcBody(`7`, "events/stream", `{"name":"clock-tick"}`))
+			_, ck := b.nextRequest(t)
+			if tt.firstFrame {
+				b.notify(t, "notifications/events/active", ck, nil)
+				nextFrame(t, frames)
+			}
+			cancelClient()
+			assert.Equal(t, ck, b.nextCancel(t).RequestID, "the stream is cancelled upstream")
+			b.waitRequestDone(t, ck)
+
+			require.Eventually(t, func() bool { return len(auditRecords(t, logs.String())) > 0 },
+				5*time.Second, 10*time.Millisecond, "the stream's audit record")
+			assert.Never(t, func() bool { return len(auditRecords(t, logs.String())) > 1 },
+				100*time.Millisecond, 10*time.Millisecond, "a second record")
+			records := auditRecords(t, logs.String())
+			require.Len(t, records, 1, "logs: %s", logs)
+			assert.Equal(t, audit.EventTypeMCPEventSubscribe, records[0]["type"])
+			assert.Equal(t, tt.wantOutcome, records[0]["outcome"])
+		})
+	}
+}
+
+// auditRecords returns the audit records among the JSON log lines in logs.
+func auditRecords(t *testing.T, logs string) []map[string]any {
+	t.Helper()
+	var records []map[string]any
+	for _, line := range strings.Split(logs, "\n") {
+		var record map[string]any
+		if json.Unmarshal([]byte(line), &record) == nil && record["outcome"] != nil {
+			records = append(records, record)
+		}
+	}
+	return records
 }
 
 // TestEventsStream_BigIntegerIDKeptExact pins that an id above 2^53 reaches

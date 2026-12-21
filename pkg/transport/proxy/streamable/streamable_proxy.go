@@ -400,7 +400,7 @@ func (p *HTTPProxy) ForwardResponseToClients(_ context.Context, msg jsonrpc2.Mes
 	case p.responseCh <- msg:
 		return nil
 	default:
-		p.endStreamOfDroppedResponse(msg)
+		p.endStreamOfDroppedMessage(msg)
 		return fmt.Errorf("failed to forward response to client")
 	}
 }
@@ -1182,10 +1182,7 @@ func (p *HTTPProxy) sendCorrelatedRequest(
 	cleanup = cleanupWaiter
 	if beforeSend != nil {
 		undo := beforeSend(ck)
-		cleanup = func() {
-			undo()
-			cleanupWaiter()
-		}
+		cleanup = func() { undo(); cleanupWaiter() }
 	}
 
 	proxiedMsg, err := encodeRequestWithID(req, ck)
@@ -1230,6 +1227,7 @@ const (
 	cancelReasonTimeout      = "request timed out in the proxy"
 	cancelReasonWriteFailed  = "proxy could not write to the client"
 	cancelReasonSlowClient   = "client is not reading the stream fast enough"
+	cancelReasonDropped      = "proxy dropped a message for the stream"
 	cancelReasonShutdown     = "proxy is shutting down"
 )
 
@@ -1266,17 +1264,12 @@ func (p *HTTPProxy) sendCancelled(ck, reason string) {
 
 // restoreResultSubscriptionID returns result with the client's id in its tag, if the tag is ck.
 func restoreResultSubscriptionID(result json.RawMessage, ck string, origID jsonrpc2.ID) json.RawMessage {
-	var fields, meta map[string]json.RawMessage
-	var tag string
-	if json.Unmarshal(result, &fields) != nil || json.Unmarshal(fields["_meta"], &meta) != nil ||
-		json.Unmarshal(meta[subscriptionIDMetaKey], &tag) != nil || tag == "" || tag != ck {
-		return result
+	if fields, meta, tag, err := decodeSubscriptionTag(result); err == nil && tag != "" && tag == ck {
+		if data, err := restoreSubscriptionID(fields, meta, origID); err == nil {
+			return data
+		}
 	}
-	data, err := restoreSubscriptionID(fields, meta, origID)
-	if err != nil {
-		return result
-	}
-	return data
+	return result
 }
 
 // ------------------------- Helpers: middleware, parsing, correlation -------------------------

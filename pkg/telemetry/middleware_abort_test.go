@@ -234,6 +234,22 @@ func TestHTTPMiddleware_FinalizesEveryExitPath(t *testing.T) {
 			wantAborted:    true,
 		},
 		{
+			// An intercepted answer, such as the stdio proxy's own
+			// resources/subscribe error, can be written after the client left.
+			name:   "200 written after the client left",
+			method: "resources/subscribe",
+			target: "file:///a",
+			handler: func(cancel context.CancelFunc) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					cancel()
+					writeOK(w)
+				}
+			},
+			wantStatus:     codes.Unset, // nobody got the 200: no claim of success
+			wantStatusCode: http.StatusOK,
+			wantAborted:    true,
+		},
+		{
 			name:   "client gone after the result was written",
 			method: "tools/call",
 			target: "fetch",
@@ -357,37 +373,65 @@ func TestHTTPMiddleware_PushStreamsSkipDurationHistograms(t *testing.T) {
 
 // failingWriter is a ResponseWriter whose writes to the client fail, as when
 // the connection is gone.
+// errWithheld stands for a wrapping middleware's own write error, such as the
+// instructions middleware withholding an invalid response.
+var errWithheld = errors.New("response withheld")
+
 type failingWriter struct{ *httptest.ResponseRecorder }
 
-func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+func (failingWriter) Write([]byte) (int, error) { return 0, errWithheld }
 
-// TestHTTPMiddleware_AbortAfterFailedWriteIsClientAbort checks that an
-// http.ErrAbortHandler after a failed write to the client counts as abandoned
-// even when the request context was not canceled yet: net/http may notice the
-// closed connection by the write before it cancels the context.
-func TestHTTPMiddleware_AbortAfterFailedWriteIsClientAbort(t *testing.T) {
+// TestHTTPMiddleware_AbortAfterFailedWrite checks that an http.ErrAbortHandler
+// after a failed write counts as a client abort only when the request context
+// is canceled, which net/http does when the client goes away. A write error
+// with the client still connected came from a wrapping writer, a server fault.
+func TestHTTPMiddleware_AbortAfterFailedWrite(t *testing.T) {
 	t.Parallel()
-	h := newTelemetryHarness(t)
-	parsed := &mcpparser.ParsedMCPRequest{Method: "events/stream", ResourceID: "clock-tick", ID: "1", IsRequest: true}
-	req := httptest.NewRequestWithContext(
-		context.WithValue(t.Context(), mcpparser.MCPRequestContextKey, parsed), http.MethodPost, "/mcp", nil)
 
-	assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
-		h.middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("data: x\n\n"))
-			panic(http.ErrAbortHandler)
-		})).ServeHTTP(failingWriter{httptest.NewRecorder()}, req)
-	})
-
-	spans := h.spans.Ended()
-	require.Len(t, spans, 1)
-	assert.Equal(t, codes.Ok, spans[0].Status().Code)
-	attrs := make(map[string]any)
-	for _, kv := range spans[0].Attributes() {
-		attrs[string(kv.Key)] = kv.Value.AsInterface()
+	tests := []struct {
+		name        string
+		clientGone  bool
+		wantStatus  codes.Code
+		wantCode    int64
+		wantAborted bool
+	}{
+		{name: "client gone", clientGone: true, wantStatus: codes.Ok, wantCode: http.StatusOK, wantAborted: true},
+		{name: "middleware write error, client connected", wantStatus: codes.Error, wantCode: http.StatusInternalServerError},
 	}
-	assert.Equal(t, true, attrs["mcp.request.client_aborted"])
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTelemetryHarness(t)
+			parsed := &mcpparser.ParsedMCPRequest{Method: "events/stream", ResourceID: "clock-tick", ID: "1", IsRequest: true}
+			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), mcpparser.MCPRequestContextKey, parsed))
+			t.Cleanup(cancel)
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", nil)
+
+			assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+				h.middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					if _, err := w.Write([]byte("data: x\n\n")); err != nil && tt.clientGone {
+						cancel() // net/http cancels the context in the failed write
+					}
+					panic(http.ErrAbortHandler)
+				})).ServeHTTP(failingWriter{httptest.NewRecorder()}, req)
+			})
+
+			spans := h.spans.Ended()
+			require.Len(t, spans, 1)
+			assert.Equal(t, tt.wantStatus, spans[0].Status().Code)
+			attrs := make(map[string]any)
+			for _, kv := range spans[0].Attributes() {
+				attrs[string(kv.Key)] = kv.Value.AsInterface()
+			}
+			assert.Equal(t, tt.wantCode, attrs["http.response.status_code"])
+			if tt.wantAborted {
+				assert.Equal(t, true, attrs["mcp.request.client_aborted"])
+			} else {
+				assert.NotContains(t, attrs, "mcp.request.client_aborted")
+			}
+		})
+	}
 }
 
 // TestHTTPMiddleware_StandaloneEventStreamSkipsDurationHistogram checks that a
@@ -403,6 +447,8 @@ func TestHTTPMiddleware_StandaloneEventStreamSkipsDurationHistogram(t *testing.T
 	}{
 		{name: "SSE stream", contentType: "text/event-stream"},
 		{name: "SSE stream with a charset", contentType: "text/event-stream; charset=utf-8"},
+		{name: "SSE stream in mixed case", contentType: "Text/Event-Stream; charset=utf-8"},
+		{name: "lookalike media type", contentType: "text/event-stream-extra", wantDuration: true},
 		{name: "JSON answer", contentType: "application/json", wantDuration: true},
 	}
 	for _, tt := range tests {

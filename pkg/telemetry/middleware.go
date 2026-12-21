@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -291,8 +292,12 @@ func (m *HTTPMiddleware) finishRequest(
 	}
 	m.addMCPAttributes(finalCtx, span, r)
 
+	// net/http cancels the request context when the client goes away, and on
+	// HTTP/1 in the very Write to the connection that fails. A write error with
+	// the context live came from a wrapping writer, such as a middleware that
+	// withholds the response: a server-side failure, not a client abort.
 	clientAborted := false
-	clientGone := isCanceled(r.Context()) || rw.writeFailed
+	clientGone := isCanceled(r.Context())
 	switch {
 	case rec != nil && (!isAbortPanic(rec) || !clientGone):
 		// Any other panic is a server fault, whatever status was written
@@ -754,9 +759,9 @@ func (m *HTTPMiddleware) finalizeSpan(span trace.Span, rw *responseWriter, durat
 		span.SetAttributes(attribute.String("error.type", strconv.Itoa(rw.statusCode)))
 	case rw.statusCode >= 400:
 		// 4xx: Client errors leave span status Unset (not server errors per OTEL semconv)
-	case clientAborted && !rw.headerWritten:
-		// The client left before any response: the 200 recorded is the default
-		// net/http would have sent, so the span does not claim a success.
+	case clientAborted && (!rw.headerWritten || rw.startedAfterCancel):
+		// The client left before any response, or the response started after
+		// it left: nobody got the 200, so the span does not claim a success.
 	default:
 		// 2xx/3xx: Success
 		span.SetStatus(codes.Ok, "")
@@ -776,7 +781,6 @@ type responseWriter struct {
 	// client received in full.
 	requestCtx         context.Context
 	startedAfterCancel bool
-	writeFailed        bool // a write to the client returned an error
 }
 
 // startResponse marks the response as started.
@@ -816,7 +820,6 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 
 	n, err := rw.ResponseWriter.Write(data)
 	rw.bytesWritten += int64(n)
-	rw.writeFailed = rw.writeFailed || err != nil
 	return n, err
 }
 
@@ -865,7 +868,8 @@ func truncateLabelValue(s string) string {
 // isGETEventStream reports whether the request is a standalone SSE stream (a GET
 // with no MCP request), as long-lived as a push stream.
 func isGETEventStream(r *http.Request, rw *responseWriter) bool {
-	return r.Method == http.MethodGet && strings.HasPrefix(rw.Header().Get("Content-Type"), "text/event-stream")
+	mediaType, _, _ := mime.ParseMediaType(rw.Header().Get("Content-Type"))
+	return r.Method == http.MethodGet && mediaType == "text/event-stream"
 }
 
 // recordMetrics records request metrics.

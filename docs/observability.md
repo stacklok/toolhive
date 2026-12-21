@@ -722,10 +722,12 @@ A request counts as abandoned when:
 
 - the handler panics with `http.ErrAbortHandler`, which
   `httputil.ReverseProxy` raises when it can no longer write to the client,
-  and the client is gone: its request context is canceled, or a write to it
-  failed. The same panic with the client still connected (the upstream body
-  failed mid-copy) is a server fault, recorded as HTTP 500 like any other
-  panic; or
+  and the client is gone: its request context is canceled, which `net/http`
+  does when the client disconnects, and on HTTP/1 within the write to the
+  connection that fails. The same panic with the client still connected is a
+  server fault, recorded as HTTP 500 like any other panic: the upstream body
+  failed mid-copy, or a wrapping middleware refused the write (the
+  instructions middleware withholding an invalid response); or
 - the request context is canceled before the response started: the handler
   wrote nothing, or started writing only after the client had left.
 
@@ -738,7 +740,9 @@ The span status keeps following the HTTP status, so a client-closed push
 stream is `Ok`: closing `events/stream` is how a client ends it. A response
 starts at its first header, write or flush. When the client leaves before any
 of them, the request is recorded with the 200 that `net/http` would have sent,
-but the span status is left `Unset`: nothing was answered. The one
+but the span status is left `Unset`: nothing was answered. The same holds for
+a response that starts only after the client left, such as an answer the
+stdio proxy builds itself: nobody received the 200. The one
 exception is a 5xx answer: when the client leaves before the upstream server
 answers, the transparent proxy's upstream request fails and the proxy writes
 502. That is not a server fault, so the span status is left `Unset` and no

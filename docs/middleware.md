@@ -532,8 +532,9 @@ spec:
 
 **Behavior**:
 - Names the span and records the metrics in a `defer`, so a request that ends in a panic is still named `"<method> <target>"`, attributed and counted. That includes the `http.ErrAbortHandler` panic `httputil.ReverseProxy` raises when the client goes away, which is how every HTTP push stream (`events/stream`) ends. The panic is re-raised afterwards
-- Marks a request the client abandoned with the span attribute `mcp.request.client_aborted=true`: that panic, or a request context canceled before the response started (nothing written, or only what the handler wrote after the client left, such as the transparent proxy's 502). The span status still follows the HTTP status, except that a 5xx answer to an abandoned request leaves it `Unset`. Any other panic is recorded as HTTP 500
-- Leaves long-lived push streams (`events/stream`, `subscriptions/listen`) out of the request-duration histograms and counts them in the request counter only; see [Observability](./observability.md)
+- Marks a request the client abandoned with the span attribute `mcp.request.client_aborted=true`: that panic with the request context canceled (the client is gone), or a request context canceled before the response started (nothing written, or only what the handler wrote after the client left, such as the transparent proxy's 502). The same panic with the client still connected, as when the upstream body fails mid-copy or a wrapping middleware refuses the write, is a server fault recorded as HTTP 500, like any other panic
+- Leaves the span status `Unset` for an abandoned request that got no response, or whose response started only after the client left, and for a 5xx answer to an abandoned request; otherwise the status follows the HTTP status
+- Leaves long-lived streams out of the request-duration histograms and counts them in the request counter only: push streams (`events/stream`, `subscriptions/listen`) and a standalone `GET` answered with `text/event-stream` (media type compared case-insensitively, parameters ignored); see [Observability](./observability.md)
 
 **Configuration**:
 - OTLP endpoint

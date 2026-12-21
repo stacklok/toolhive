@@ -312,7 +312,7 @@ func TestRoundTripReturns404ForUnknownSession(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	tt := newTracingTransport(http.DefaultTransport, NewTransparentProxyWithOptions(
+	tt := newTracingTransport(newTestTransport(t), NewTransparentProxyWithOptions(
 		"localhost", 0, backend.URL,
 		nil, nil, nil,
 		false, false, "sse",
@@ -392,7 +392,7 @@ func TestRoundTrip404EchoesRequestID(t *testing.T) {
 			}))
 			defer backend.Close()
 
-			tt2 := newTracingTransport(http.DefaultTransport, NewTransparentProxyWithOptions(
+			tt2 := newTracingTransport(newTestTransport(t), NewTransparentProxyWithOptions(
 				"localhost", 0, backend.URL,
 				nil, nil, nil,
 				false, false, "sse",
@@ -445,7 +445,7 @@ func TestRoundTripAllowsInitializeWithUnknownSession(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	tt := newTracingTransport(http.DefaultTransport, NewTransparentProxyWithOptions(
+	tt := newTracingTransport(newTestTransport(t), NewTransparentProxyWithOptions(
 		"localhost", 0, backend.URL,
 		nil, nil, nil,
 		false, false, "streamable-http",
@@ -505,7 +505,7 @@ func TestRoundTripRejectsBatch(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			transport := newTracingTransport(http.DefaultTransport, NewTransparentProxyWithOptions(
+			transport := newTracingTransport(newTestTransport(t), NewTransparentProxyWithOptions(
 				"localhost", 0, backend.URL,
 				nil, nil, nil,
 				false, false, "sse",
@@ -971,12 +971,18 @@ func TestInitializeDoesNotConsultSuppliedSession(t *testing.T) {
 		"initialize must not mutate the owner session even when its pin is stale")
 }
 
-// newTestClient returns a client with its own transport. httptest.Server.Close
+// newTestTransport returns a transport of the test's own. httptest.Server.Close
 // calls CloseIdleConnections on http.DefaultTransport, which breaks requests
 // that other parallel tests in this package have in flight on that transport.
+func newTestTransport(t *testing.T) *http.Transport {
+	t.Helper()
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	return transport
+}
+
+// newTestClient returns a client that sends through newTestTransport.
 func newTestClient(t *testing.T) *http.Client {
 	t.Helper()
-	client := &http.Client{Transport: &http.Transport{}}
-	t.Cleanup(client.CloseIdleConnections)
-	return client
+	return &http.Client{Transport: newTestTransport(t)}
 }

@@ -49,7 +49,7 @@ func TestStreamingSessionIDDetection(t *testing.T) {
 	parsedURL, _ := http.NewRequest("GET", target.URL, nil)
 	proxyURL := httputil.NewSingleHostReverseProxy(parsedURL.URL)
 	proxyURL.FlushInterval = -1
-	proxyURL.Transport = newTracingTransport(http.DefaultTransport, proxy)
+	proxyURL.Transport = newTracingTransport(newTestTransport(t), proxy)
 	proxyURL.ModifyResponse = proxy.modifyResponse
 
 	// hit the proxy
@@ -97,14 +97,15 @@ func TestSSEEndpointWithoutSessionIDIsNotExposed(t *testing.T) {
 	}
 }
 
-func createBasicProxy(p *TransparentProxy, targetURL *url.URL) *httputil.ReverseProxy {
+func createBasicProxy(t *testing.T, p *TransparentProxy, targetURL *url.URL) *httputil.ReverseProxy {
+	t.Helper()
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
 			pr.SetXForwarded()
 		},
 		FlushInterval:  -1,
-		Transport:      newTracingTransport(http.DefaultTransport, p),
+		Transport:      newTracingTransport(newTestTransport(t), p),
 		ModifyResponse: p.modifyResponse,
 	}
 	return proxy
@@ -147,7 +148,7 @@ func TestNoSessionIDInNonSSE(t *testing.T) {
 	defer target.Close()
 
 	targetURL, _ := url.Parse(target.URL)
-	proxy := createBasicProxy(p, targetURL)
+	proxy := createBasicProxy(t, p, targetURL)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", target.URL, nil)
@@ -202,7 +203,7 @@ func TestStreamableHTTPTransparentProxyForwardsClientResponse(t *testing.T) {
 	)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newTestClient(t).Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	responseBody, err := io.ReadAll(resp.Body)
@@ -236,7 +237,7 @@ func TestHeaderBasedSessionInitialization(t *testing.T) {
 	defer target.Close()
 
 	targetURL, _ := url.Parse(target.URL)
-	proxy := createBasicProxy(p, targetURL)
+	proxy := createBasicProxy(t, p, targetURL)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", target.URL, nil)
@@ -284,7 +285,7 @@ func TestTracePropagationHeaders(t *testing.T) {
 		},
 	}
 
-	reverseProxy.Transport = newTracingTransport(http.DefaultTransport, proxy)
+	reverseProxy.Transport = newTracingTransport(newTestTransport(t), proxy)
 
 	// Create request with trace context
 	ctx, span := otel.Tracer("test").Start(context.Background(), "test-operation")
@@ -540,7 +541,7 @@ func TestTransparentProxy_UnauthorizedResponseCallback(t *testing.T) {
 	// Create reverse proxy with tracing transport
 	reverseProxy := httputil.NewSingleHostReverseProxy(targetURL)
 	reverseProxy.FlushInterval = -1
-	tracingTrans := newTracingTransport(http.DefaultTransport, proxy)
+	tracingTrans := newTracingTransport(newTestTransport(t), proxy)
 	reverseProxy.Transport = tracingTrans
 
 	// Make a request through the proxy
@@ -586,7 +587,7 @@ func TestTransparentProxy_UnauthorizedResponseCallback_Multiple401s(t *testing.T
 	// Create reverse proxy with tracing transport
 	reverseProxy := httputil.NewSingleHostReverseProxy(targetURL)
 	reverseProxy.FlushInterval = -1
-	reverseProxy.Transport = newTracingTransport(http.DefaultTransport, proxy)
+	reverseProxy.Transport = newTracingTransport(newTestTransport(t), proxy)
 
 	// Make multiple requests through the proxy
 	for i := 0; i < 5; i++ {
@@ -631,7 +632,7 @@ func TestTransparentProxy_NoUnauthorizedCallbackOnSuccess(t *testing.T) {
 	// Create reverse proxy with tracing transport
 	reverseProxy := httputil.NewSingleHostReverseProxy(targetURL)
 	reverseProxy.FlushInterval = -1
-	reverseProxy.Transport = newTracingTransport(http.DefaultTransport, proxy)
+	reverseProxy.Transport = newTracingTransport(newTestTransport(t), proxy)
 
 	// Make a request through the proxy
 	rec := httptest.NewRecorder()
@@ -668,7 +669,7 @@ func TestTransparentProxy_NilUnauthorizedCallback(t *testing.T) {
 	// Create reverse proxy with tracing transport
 	reverseProxy := httputil.NewSingleHostReverseProxy(targetURL)
 	reverseProxy.FlushInterval = -1
-	reverseProxy.Transport = newTracingTransport(http.DefaultTransport, proxy)
+	reverseProxy.Transport = newTracingTransport(newTestTransport(t), proxy)
 
 	// Make a request through the proxy - should not panic
 	rec := httptest.NewRecorder()
@@ -1093,7 +1094,7 @@ func TestSSEEndpointRewriting(t *testing.T) {
 	parsedURL, _ := http.NewRequest("GET", target.URL, nil)
 	proxyURL := httputil.NewSingleHostReverseProxy(parsedURL.URL)
 	proxyURL.FlushInterval = -1
-	proxyURL.Transport = newTracingTransport(http.DefaultTransport, proxy)
+	proxyURL.Transport = newTracingTransport(newTestTransport(t), proxy)
 	proxyURL.ModifyResponse = proxy.modifyResponse
 
 	// Create request with X-Forwarded-Prefix header
@@ -1142,7 +1143,7 @@ func TestSSEEndpointRewritingWithExplicitPrefix(t *testing.T) {
 	parsedURL, _ := http.NewRequest("GET", target.URL, nil)
 	proxyURL := httputil.NewSingleHostReverseProxy(parsedURL.URL)
 	proxyURL.FlushInterval = -1
-	proxyURL.Transport = newTracingTransport(http.DefaultTransport, proxy)
+	proxyURL.Transport = newTracingTransport(newTestTransport(t), proxy)
 	proxyURL.ModifyResponse = proxy.modifyResponse
 
 	rec := httptest.NewRecorder()
@@ -1190,7 +1191,7 @@ func TestSSEMessageEventNotRewritten(t *testing.T) {
 	parsedURL, _ := http.NewRequest("GET", target.URL, nil)
 	proxyURL := httputil.NewSingleHostReverseProxy(parsedURL.URL)
 	proxyURL.FlushInterval = -1
-	proxyURL.Transport = newTracingTransport(http.DefaultTransport, proxy)
+	proxyURL.Transport = newTracingTransport(newTestTransport(t), proxy)
 	proxyURL.ModifyResponse = proxy.modifyResponse
 
 	rec := httptest.NewRecorder()
@@ -1927,7 +1928,7 @@ func TestPrefixHandlers_MountingAndRouting(t *testing.T) {
 			actualPort := proxy.listener.Addr().(*net.TCPAddr).Port
 
 			// Make request to the proxy
-			resp, err := http.Get(fmt.Sprintf("http://%s:%d%s", proxy.host, actualPort, tt.requestPath))
+			resp, err := newTestClient(t).Get(fmt.Sprintf("http://%s:%d%s", proxy.host, actualPort, tt.requestPath))
 			require.NoError(t, err)
 			defer resp.Body.Close()
 
@@ -1982,7 +1983,7 @@ func TestMetricsNotServedWithoutHandler(t *testing.T) {
 
 	actualPort := proxy.listener.Addr().(*net.TCPAddr).Port
 
-	resp, err := http.Get(fmt.Sprintf("http://%s:%d/metrics", proxy.host, actualPort))
+	resp, err := newTestClient(t).Get(fmt.Sprintf("http://%s:%d/metrics", proxy.host, actualPort))
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
@@ -2038,7 +2039,7 @@ func TestPrefixHandlers_NilMapDoesNotPanic(t *testing.T) {
 	actualPort := proxy.listener.Addr().(*net.TCPAddr).Port
 
 	// Make a request to verify proxy works normally
-	resp, err := http.Get(fmt.Sprintf("http://%s:%d/test", proxy.host, actualPort))
+	resp, err := newTestClient(t).Get(fmt.Sprintf("http://%s:%d/test", proxy.host, actualPort))
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
@@ -2083,7 +2084,7 @@ func TestPrefixHandlers_EmptyMapWorks(t *testing.T) {
 	actualPort := proxy.listener.Addr().(*net.TCPAddr).Port
 
 	// Make a request to verify proxy works normally
-	resp, err := http.Get(fmt.Sprintf("http://%s:%d/test", proxy.host, actualPort))
+	resp, err := newTestClient(t).Get(fmt.Sprintf("http://%s:%d/test", proxy.host, actualPort))
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
@@ -2158,7 +2159,7 @@ func TestPrefixHandlers_LongestMatchRouting(t *testing.T) {
 		handlerCalled = ""
 		mu.Unlock()
 
-		resp, err := http.Get(fmt.Sprintf("http://%s:%d%s", proxy.host, actualPort, tt.path))
+		resp, err := newTestClient(t).Get(fmt.Sprintf("http://%s:%d%s", proxy.host, actualPort, tt.path))
 		require.NoError(t, err)
 		resp.Body.Close()
 

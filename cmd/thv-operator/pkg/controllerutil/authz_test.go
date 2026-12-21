@@ -6,6 +6,9 @@ package controllerutil
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -683,11 +686,73 @@ func getKey(namespace, name string) struct {
 
 // TestBuildInlineCedarAuthzConfig verifies that the JWT-claim mapping fields
 // declared on the parent AuthzConfigRef (GroupClaimName, RoleClaimName,
-// GroupEntityType) are threaded into the cedar.ConfigOptions of the inline
+// GroupEntityType, MultiValuedClaims) are threaded into the cedar.ConfigOptions of the inline
 // runner path. The CRD docstring on AuthzConfigRef promises spec-over-ConfigMap
 // override semantics for these fields; this test locks the inline half of that
 // promise on the MCPServer / MCPRemoteProxy runner code path, where they were
 // previously dropped on the floor.
+func TestLoadAuthzConfigFromConfigMap_YAMLAliases(t *testing.T) {
+	t.Parallel()
+
+	const header = "version: \"1.0\"\ntype: cedarv1\ncedar:\n  entities_json: \"[]\"\n  policies:\n"
+	scheme := testutil.NewScheme(t)
+
+	tests := []struct {
+		name         string
+		data         string
+		wantErr      string
+		wantPolicies int
+	}{
+		{
+			name: "YAML config parses",
+			data: header +
+				"  - permit(principal, action == Action::\"call_tool\", resource);\n" +
+				"  - permit(principal, action == Action::\"list_tools\", resource);\n",
+			wantPolicies: 2,
+		},
+		{
+			name:         "small aliases still parse",
+			data:         header + "  - &p permit(principal, action, resource);\n  - *p\n",
+			wantPolicies: 2,
+		},
+		{
+			// About 200 KiB that expands to 200 MB of JSON in
+			// sigs.k8s.io/yaml, enough to OOM the operator.
+			name: "alias bomb is rejected before expansion",
+			data: header + "  - &p \"// " + strings.Repeat("A", 20<<10) + "\"\n" +
+				strings.Repeat("  - *p\n", 10000),
+			wantErr: "with its aliases expanded",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "authz", Namespace: "default"},
+				Data:       map[string]string{DefaultAuthzKey: tt.data},
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
+			ref := &mcpv1beta1.AuthzConfigRef{
+				Type:      mcpv1beta1.AuthzConfigTypeConfigMap,
+				ConfigMap: &mcpv1beta1.ConfigMapAuthzRef{Name: "authz"},
+			}
+
+			cfg, err := LoadAuthzConfigFromConfigMap(context.Background(), c, "default", ref)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, cfg)
+				return
+			}
+			require.NoError(t, err)
+			opts, err := ExtractCedarAuthzOptions(cfg)
+			require.NoError(t, err)
+			assert.Len(t, opts.Policies, tt.wantPolicies)
+		})
+	}
+}
+
 func TestBuildInlineCedarAuthzConfig(t *testing.T) {
 	t.Parallel()
 
@@ -717,16 +782,18 @@ func TestBuildInlineCedarAuthzConfig(t *testing.T) {
 					Policies:     []string{`permit(principal, action, resource);`},
 					EntitiesJSON: `[{"uid":{"type":"ClaimGroup","id":"eng"}}]`,
 				},
-				GroupClaimName:  "groups",
-				RoleClaimName:   "roles",
-				GroupEntityType: "ClaimGroup",
+				GroupClaimName:    "groups",
+				RoleClaimName:     "roles",
+				GroupEntityType:   "ClaimGroup",
+				MultiValuedClaims: []string{"scope"},
 			},
 			wantOpts: &cedar.ConfigOptions{
-				Policies:        []string{`permit(principal, action, resource);`},
-				EntitiesJSON:    `[{"uid":{"type":"ClaimGroup","id":"eng"}}]`,
-				GroupClaimName:  "groups",
-				RoleClaimName:   "roles",
-				GroupEntityType: "ClaimGroup",
+				Policies:          []string{`permit(principal, action, resource);`},
+				EntitiesJSON:      `[{"uid":{"type":"ClaimGroup","id":"eng"}}]`,
+				GroupClaimName:    "groups",
+				RoleClaimName:     "roles",
+				GroupEntityType:   "ClaimGroup",
+				MultiValuedClaims: []string{"scope"},
 			},
 		},
 		{
@@ -760,6 +827,7 @@ func TestBuildInlineCedarAuthzConfig(t *testing.T) {
 			assert.Equal(t, tt.wantOpts.GroupClaimName, got.GroupClaimName)
 			assert.Equal(t, tt.wantOpts.RoleClaimName, got.RoleClaimName)
 			assert.Equal(t, tt.wantOpts.GroupEntityType, got.GroupEntityType)
+			assert.Equal(t, tt.wantOpts.MultiValuedClaims, got.MultiValuedClaims)
 		})
 	}
 }
@@ -840,27 +908,30 @@ func TestApplyClaimMappingOverrides(t *testing.T) {
 			},
 		},
 		{
-			name: "all three spec fields override; unset fields keep ConfigMap value",
+			name: "spec fields override; unset fields keep ConfigMap value",
 			cfg: func(t *testing.T) *authz.Config {
 				t.Helper()
 				return baseCfg(t, cedar.ConfigOptions{
-					Policies:        []string{`permit(principal, action, resource);`},
-					GroupClaimName:  "cm-groups",
-					RoleClaimName:   "cm-roles",
-					GroupEntityType: "CMGroup",
+					Policies:          []string{`permit(principal, action, resource);`},
+					GroupClaimName:    "cm-groups",
+					RoleClaimName:     "cm-roles",
+					GroupEntityType:   "CMGroup",
+					MultiValuedClaims: []string{"cm-scope"},
 				})
 			},
 			authzRef: &mcpv1beta1.AuthzConfigRef{
 				Type:            mcpv1beta1.AuthzConfigTypeConfigMap,
 				GroupClaimName:  "spec-groups",
 				GroupEntityType: "SpecGroup",
-				// RoleClaimName intentionally left unset to verify CM fallback.
+				// RoleClaimName and MultiValuedClaims intentionally left unset to
+				// verify CM fallback.
 			},
 			wantOpts: cedar.ConfigOptions{
-				Policies:        []string{`permit(principal, action, resource);`},
-				GroupClaimName:  "spec-groups",
-				RoleClaimName:   "cm-roles",
-				GroupEntityType: "SpecGroup",
+				Policies:          []string{`permit(principal, action, resource);`},
+				GroupClaimName:    "spec-groups",
+				RoleClaimName:     "cm-roles",
+				GroupEntityType:   "SpecGroup",
+				MultiValuedClaims: []string{"cm-scope"},
 			},
 		},
 	}
@@ -878,6 +949,7 @@ func TestApplyClaimMappingOverrides(t *testing.T) {
 			assert.Equal(t, tt.wantOpts.GroupClaimName, opts.GroupClaimName)
 			assert.Equal(t, tt.wantOpts.RoleClaimName, opts.RoleClaimName)
 			assert.Equal(t, tt.wantOpts.GroupEntityType, opts.GroupEntityType)
+			assert.Equal(t, tt.wantOpts.MultiValuedClaims, opts.MultiValuedClaims)
 		})
 	}
 }
@@ -926,4 +998,292 @@ func TestExtractCedarAuthzOptions(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, opts)
 	})
+}
+
+// TestAddAuthzConfigOptions_MultiValuedClaims drives the MCPServer /
+// MCPRemoteProxy runner path end to end (AddAuthzConfigOptions into a built
+// RunConfig) and checks that spec.authzConfig.multiValuedClaims reaches the
+// Cedar options on both the inline and ConfigMap sources, with the
+// spec-over-ConfigMap precedence AuthzConfigRef documents.
+func TestAddAuthzConfigOptions_MultiValuedClaims(t *testing.T) {
+	t.Parallel()
+
+	const policy = `permit(principal, action, resource);`
+	scheme := testutil.NewScheme(t)
+
+	// configMapWith builds a ConfigMap whose Cedar payload carries the given
+	// claim-mapping baseline.
+	configMapWith := func(t *testing.T, cedarOpts map[string]any) *corev1.ConfigMap {
+		t.Helper()
+		opts := maps.Clone(cedarOpts)
+		opts["policies"] = []string{policy}
+		opts["entities_json"] = "[]"
+		payload, err := json.Marshal(map[string]any{
+			"version": AuthzConfigVersion,
+			"type":    cedar.ConfigType,
+			"cedar":   opts,
+		})
+		require.NoError(t, err)
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "authz-cm", Namespace: "default"},
+			Data:       map[string]string{DefaultAuthzKey: string(payload)},
+		}
+	}
+	configMapRef := func(mutate func(*mcpv1beta1.AuthzConfigRef)) *mcpv1beta1.AuthzConfigRef {
+		ref := &mcpv1beta1.AuthzConfigRef{
+			Type:      mcpv1beta1.AuthzConfigTypeConfigMap,
+			ConfigMap: &mcpv1beta1.ConfigMapAuthzRef{Name: "authz-cm"},
+		}
+		mutate(ref)
+		return ref
+	}
+
+	tests := []struct {
+		name               string
+		configMapOpts      map[string]any
+		authzRef           *mcpv1beta1.AuthzConfigRef
+		wantMultiValued    []string
+		wantGroupClaimName string
+	}{
+		{
+			name: "inline: spec list flows into cedar options",
+			authzRef: &mcpv1beta1.AuthzConfigRef{
+				Type:              mcpv1beta1.AuthzConfigTypeInline,
+				Inline:            &mcpv1beta1.InlineAuthzConfig{Policies: []string{policy}},
+				MultiValuedClaims: []string{"scp", "scope"},
+			},
+			wantMultiValued: []string{"scp", "scope"},
+		},
+		{
+			name:            "configMap: list is carried through when spec is silent",
+			configMapOpts:   map[string]any{"multi_valued_claims": []string{"cm-scope"}},
+			authzRef:        configMapRef(func(*mcpv1beta1.AuthzConfigRef) {}),
+			wantMultiValued: []string{"cm-scope"},
+		},
+		{
+			name:          "configMap: spec list overrides ConfigMap list",
+			configMapOpts: map[string]any{"multi_valued_claims": []string{"cm-scope"}},
+			authzRef: configMapRef(func(r *mcpv1beta1.AuthzConfigRef) {
+				r.GroupClaimName = "spec-groups"
+				r.MultiValuedClaims = []string{"spec-scope"}
+			}),
+			wantMultiValued:    []string{"spec-scope"},
+			wantGroupClaimName: "spec-groups",
+		},
+		{
+			name: "configMap: spec setting only multiValuedClaims still triggers the override",
+			configMapOpts: map[string]any{
+				"group_claim_name":    "cm-groups",
+				"multi_valued_claims": []string{"cm-scope"},
+			},
+			authzRef: configMapRef(func(r *mcpv1beta1.AuthzConfigRef) {
+				r.MultiValuedClaims = []string{"spec-scope"}
+			}),
+			wantMultiValued:    []string{"spec-scope"},
+			wantGroupClaimName: "cm-groups",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			if tt.configMapOpts != nil {
+				builder = builder.WithObjects(configMapWith(t, tt.configMapOpts))
+			}
+
+			options := []runner.RunConfigBuilderOption{
+				runner.WithName("authz-test"),
+				runner.WithImage("ghcr.io/example/mcp:latest"),
+			}
+			require.NoError(t, AddAuthzConfigOptions(t.Context(), builder.Build(), "default", tt.authzRef, &options))
+
+			rc, err := runner.NewOperatorRunConfigBuilder(t.Context(), nil, nil, nil, options...)
+			require.NoError(t, err)
+			opts, err := ExtractCedarAuthzOptions(rc.AuthzConfig)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMultiValued, opts.MultiValuedClaims)
+			assert.Equal(t, tt.wantGroupClaimName, opts.GroupClaimName)
+		})
+	}
+}
+
+// TestApplyClaimMappingOverridesToOptions covers the shared precedence helper
+// used by the runner path and the vMCP converter.
+func TestApplyClaimMappingOverridesToOptions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		base     *cedar.ConfigOptions
+		authzRef *mcpv1beta1.AuthzConfigRef
+		want     *cedar.ConfigOptions
+	}{
+		{
+			name: "nil base and nil ref yield empty options",
+			want: &cedar.ConfigOptions{},
+		},
+		{
+			name: "nil base yields only the spec-level fields",
+			authzRef: &mcpv1beta1.AuthzConfigRef{
+				GroupClaimName:    "spec-groups",
+				MultiValuedClaims: []string{"scope"},
+			},
+			want: &cedar.ConfigOptions{
+				GroupClaimName:    "spec-groups",
+				MultiValuedClaims: []string{"scope"},
+			},
+		},
+		{
+			name: "nil ref copies base unchanged",
+			base: &cedar.ConfigOptions{
+				Policies:                []string{`permit(principal, action, resource);`},
+				PrimaryUpstreamProvider: "google",
+				GroupClaimName:          "cm-groups",
+			},
+			want: &cedar.ConfigOptions{
+				Policies:                []string{`permit(principal, action, resource);`},
+				PrimaryUpstreamProvider: "google",
+				GroupClaimName:          "cm-groups",
+			},
+		},
+		{
+			name: "non-empty spec fields override base; empty ones keep base",
+			base: &cedar.ConfigOptions{
+				Policies:          []string{`permit(principal, action, resource);`},
+				EntitiesJSON:      "[]",
+				GroupClaimName:    "cm-groups",
+				RoleClaimName:     "cm-roles",
+				GroupEntityType:   "CMGroup",
+				MultiValuedClaims: []string{"cm-scope"},
+			},
+			authzRef: &mcpv1beta1.AuthzConfigRef{
+				RoleClaimName:     "spec-roles",
+				MultiValuedClaims: []string{"spec-scope"},
+			},
+			want: &cedar.ConfigOptions{
+				Policies:          []string{`permit(principal, action, resource);`},
+				EntitiesJSON:      "[]",
+				GroupClaimName:    "cm-groups",
+				RoleClaimName:     "spec-roles",
+				GroupEntityType:   "CMGroup",
+				MultiValuedClaims: []string{"spec-scope"},
+			},
+		},
+		{
+			name:     "empty spec list does not clear base list",
+			base:     &cedar.ConfigOptions{MultiValuedClaims: []string{"cm-scope"}},
+			authzRef: &mcpv1beta1.AuthzConfigRef{MultiValuedClaims: []string{}},
+			want:     &cedar.ConfigOptions{MultiValuedClaims: []string{"cm-scope"}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := ApplyClaimMappingOverridesToOptions(tt.base, tt.authzRef)
+			assert.Equal(t, tt.want, got)
+			if tt.base != nil {
+				assert.NotSame(t, tt.base, got, "result must be a copy, not the caller's base")
+			}
+		})
+	}
+
+	t.Run("does not mutate its inputs", func(t *testing.T) {
+		t.Parallel()
+		base := &cedar.ConfigOptions{GroupClaimName: "cm-groups", MultiValuedClaims: []string{"cm-scope"}}
+		authzRef := &mcpv1beta1.AuthzConfigRef{GroupClaimName: "spec-groups", MultiValuedClaims: []string{"spec-scope"}}
+
+		got := ApplyClaimMappingOverridesToOptions(base, authzRef)
+		got.MultiValuedClaims[0] = "mutated"
+
+		assert.Equal(t, &cedar.ConfigOptions{GroupClaimName: "cm-groups", MultiValuedClaims: []string{"cm-scope"}}, base)
+		assert.Equal(t, []string{"spec-scope"}, authzRef.MultiValuedClaims)
+	})
+}
+
+// authzConfigRefSourceFields are the AuthzConfigRef fields that select where
+// the authz config comes from. Every other AuthzConfigRef field is a
+// spec-level JWT-claim mapping override.
+var authzConfigRefSourceFields = map[string]bool{
+	"Type":      true,
+	"ConfigMap": true,
+	"Inline":    true,
+}
+
+// TestClaimMappingOverrides_CoverEveryAuthzConfigRefField guards the runner
+// path against dropping a claim-mapping field added to AuthzConfigRef, the way
+// MultiValuedClaims was dropped for MCPServer/MCPRemoteProxy. Each override
+// field is set on its own and must land in the Cedar option of the same name
+// via both BuildInlineCedarAuthzConfig and ApplyClaimMappingOverrides. A new
+// field fails the pinned list first; extend ApplyClaimMappingOverridesToOptions
+// and hasClaimMappingOverrides, then add it there.
+func TestClaimMappingOverrides_CoverEveryAuthzConfigRefField(t *testing.T) {
+	t.Parallel()
+
+	const policy = `permit(principal, action, resource);`
+
+	var overrideFields []reflect.StructField
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[mcpv1beta1.AuthzConfigRef]()) {
+		if !authzConfigRefSourceFields[field.Name] {
+			overrideFields = append(overrideFields, field)
+		}
+	}
+	names := make([]string, 0, len(overrideFields))
+	for _, field := range overrideFields {
+		names = append(names, field.Name)
+	}
+	require.ElementsMatch(t,
+		[]string{"GroupClaimName", "RoleClaimName", "GroupEntityType", "MultiValuedClaims"}, names,
+		"AuthzConfigRef claim-mapping fields changed; plumb the new field through "+
+			"ApplyClaimMappingOverridesToOptions and hasClaimMappingOverrides, then update this list "+
+			"(or, if it selects the authz source, add it to authzConfigRefSourceFields)")
+
+	configMapCfg, err := authz.NewConfig(cedar.Config{
+		Version: AuthzConfigVersion,
+		Type:    cedar.ConfigType,
+		Options: &cedar.ConfigOptions{Policies: []string{policy}},
+	})
+	require.NoError(t, err)
+
+	for _, field := range overrideFields {
+		t.Run(field.Name, func(t *testing.T) {
+			t.Parallel()
+
+			value := func() reflect.Value {
+				switch field.Type {
+				case reflect.TypeFor[string]():
+					return reflect.ValueOf("Override")
+				case reflect.TypeFor[[]string]():
+					return reflect.ValueOf([]string{"Override"})
+				}
+				require.FailNowf(t, "unsupported field type", "extend this guard for %s (%s)", field.Name, field.Type)
+				return reflect.Value{}
+			}()
+
+			authzRef := &mcpv1beta1.AuthzConfigRef{
+				Type:   mcpv1beta1.AuthzConfigTypeInline,
+				Inline: &mcpv1beta1.InlineAuthzConfig{Policies: []string{policy}},
+			}
+			reflect.ValueOf(authzRef).Elem().FieldByIndex(field.Index).Set(value)
+
+			inlineCfg, err := BuildInlineCedarAuthzConfig(authzRef)
+			require.NoError(t, err)
+			overriddenCfg, err := ApplyClaimMappingOverrides(configMapCfg, authzRef)
+			require.NoError(t, err)
+
+			for path, cfg := range map[string]*authz.Config{
+				"BuildInlineCedarAuthzConfig": inlineCfg,
+				"ApplyClaimMappingOverrides":  overriddenCfg,
+			} {
+				opts, err := ExtractCedarAuthzOptions(cfg)
+				require.NoError(t, err)
+				got := reflect.ValueOf(opts).Elem().FieldByName(field.Name)
+				require.Truef(t, got.IsValid(), "cedar.ConfigOptions has no field %s", field.Name)
+				assert.Equalf(t, value.Interface(), got.Interface(),
+					"%s dropped AuthzConfigRef.%s", path, field.Name)
+			}
+		})
+	}
 }

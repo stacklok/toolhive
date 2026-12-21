@@ -322,3 +322,47 @@ func requireNoAuditFD(t *testing.T, path string) {
 		require.NotEqual(t, resolvedPath, target, "workflow audit file descriptor must be released")
 	}
 }
+
+func TestStopReleasesRequestAuditLogFile(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// serve puts srv to work the way its owner would and returns how
+		// that owner stops it.
+		serve func(t *testing.T, srv *Server) (stop func() error)
+	}{
+		{
+			name:  "served by Start",
+			serve: startServeInBackground,
+		},
+		{
+			name: "embedded through Handler",
+			serve: func(t *testing.T, srv *Server) func() error {
+				t.Helper()
+				_, err := srv.Handler(t.Context())
+				require.NoError(t, err)
+				return func() error { return srv.Stop(context.Background()) }
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "audit.log")
+			cfg := testMinimalServeConfig()
+			cfg.AuditConfig = &audit.Config{LogFile: path}
+			srv, err := Serve(context.Background(), &stubVMCP{}, cfg)
+			require.NoError(t, err)
+
+			stop := tc.serve(t, srv)
+			require.NoError(t, audit.ReopenLogFile(path), "the running server holds its audit log open")
+
+			require.NoError(t, stop())
+			assert.ErrorIs(t, audit.ReopenLogFile(path), audit.ErrLogFileNotOpen,
+				"a stopped server must not keep its audit log open")
+		})
+	}
+}

@@ -10,15 +10,21 @@ import (
 	"go.starlark.net/starlark"
 
 	"github.com/stacklok/toolhive/pkg/foreach"
+	"github.com/stacklok/toolhive/pkg/script/internal/core"
 )
 
 // newParallel creates a parallel() Starlark builtin that executes a list
 // of zero-arg callables concurrently and returns results in order.
 //
+// The list is snapshotted at call time, so later changes to it (including
+// by the callables themselves) do not affect which callables run. The
+// callables run under the limits core.NewParallel sets: they share the
+// script's step budget, cannot call parallel() themselves, and see the values
+// they reach frozen.
+//
 // Uses a bounded worker pool (via foreach.Concurrent) so the goroutine
-// count matches maxConcurrency, not the task count. The step budget is
-// divided evenly across children to prevent amplification.
-func newParallel(ctx context.Context, stepLimit uint64, maxConcurrency int) *starlark.Builtin {
+// count matches maxConcurrency, not the task count.
+func newParallel(ctx context.Context, maxConcurrency int) *starlark.Builtin {
 	return starlark.NewBuiltin("parallel", func(
 		thread *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple,
 	) (starlark.Value, error) {
@@ -27,44 +33,40 @@ func newParallel(ctx context.Context, stepLimit uint64, maxConcurrency int) *sta
 			return nil, err
 		}
 
-		n := fns.Len()
+		callables := make([]starlark.Callable, fns.Len())
+		for i := range callables {
+			v := fns.Index(i)
+			c, ok := v.(starlark.Callable)
+			if !ok {
+				return nil, fmt.Errorf("parallel: element %d is not callable (got %s)", i, v.Type())
+			}
+			callables[i] = c
+		}
+
+		// Return before NewParallel: with nothing to run there is nothing to
+		// count, and no reason to freeze the script's values.
+		n := len(callables)
 		if n == 0 {
 			return starlark.NewList(nil), nil
 		}
-
-		// Divide step budget evenly across children to prevent amplification.
-		// With N children, each gets stepLimit/N steps. Floor at 1: when n > stepLimit
-		// the division truncates to 0, which would skip SetMaxExecutionSteps and leave
-		// child threads unbounded — the opposite of the intended cap.
-		childStepLimit := max(1, stepLimit/uint64(n)) //nolint:gosec // n is from starlark.List.Len(), always non-negative
+		group, err := core.NewParallel(thread, callables)
+		if err != nil {
+			return nil, fmt.Errorf("parallel: %w", err)
+		}
 
 		childLogs := make([][]string, n)
-
 		results, err := foreach.Concurrent(ctx, n, maxConcurrency,
 			func(_ context.Context, idx int) (starlark.Value, error) {
-				callable, ok := fns.Index(idx).(starlark.Callable)
-				if !ok {
-					return nil, fmt.Errorf("parallel: element %d is not callable (got %s)",
-						idx, fns.Index(idx).Type())
-				}
-
 				// Each child gets its own log buffer to avoid data races
 				var logs []string
-				childThread := &starlark.Thread{
-					Name: fmt.Sprintf("%s/parallel-%d", thread.Name, idx),
-					Print: func(_ *starlark.Thread, msg string) {
-						logs = append(logs, msg)
-					},
-				}
-				if childStepLimit > 0 {
-					childThread.SetMaxExecutionSteps(childStepLimit)
-				}
-
-				result, callErr := starlark.Call(childThread, callable, nil, nil)
+				result, callErr := group.Run(idx, func(_ *starlark.Thread, msg string) {
+					logs = append(logs, msg)
+				})
 				childLogs[idx] = logs
 				return result, callErr
 			},
 		)
+		group.Finish()
 		if err != nil {
 			return nil, fmt.Errorf("parallel: %w", err)
 		}

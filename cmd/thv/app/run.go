@@ -19,6 +19,7 @@ import (
 
 	httpval "github.com/stacklok/toolhive-core/validation/http"
 	"github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/groups"
 	"github.com/stacklok/toolhive/pkg/networking"
@@ -58,7 +59,9 @@ ToolHive supports five ways to run an MCP server:
    Automatically generates a container that runs the specified package
    using either uvx (Python with uv package manager), npx (Node.js),
    or go (Golang). For Go, you can also specify local paths starting
-   with './' or '../' to build and run local Go projects.
+   with './' or '../' to build and run local Go projects. Without
+   --transport or a registry entry, uvx:// packages use the stdio
+   transport, unless --target-port or --stateless is set.
 
 4. From an exported configuration:
 
@@ -94,7 +97,10 @@ You can specify the network mode for the container using the --network flag:
 - Custom network: $ thv run --network my-network <image>
 - Default (bridge): $ thv run <image>
 
-The --network flag accepts any Docker-compatible network mode.
+The --network flag accepts a Docker-compatible network mode, except one that
+joins a container or network ToolHive manages: "container:<name>" naming a
+ToolHive container, or a ToolHive network (toolhive-external, or any network
+whose name starts with "toolhive-").
 
 Examples:
   # Run a server from the registry

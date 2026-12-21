@@ -4,7 +4,7 @@
 # The Virtual MCP Server aggregates multiple MCP server workloads from a ToolHive group
 # into a single unified MCP endpoint.
 #
-# References: https://github.com/stacklok/toolhive-rfcs/blob/main/rfcs/THV-0008-virtual-mcp-server.md
+# References: https://github.com/stacklok/toolhive-rfcs/blob/main/toolhive/THV-0008-virtual-mcp-server.md
 #
 # Usage:
 #   vmcp serve --config vmcp-config.yaml
@@ -103,12 +103,6 @@ aggregation:
 
     # For 'priority' strategy: explicit ordering (commented out)
     # priorityOrder: ["github", "jira", "slack"]
-
-  # Forward the backends' server-level `instructions` text to clients, one
-  # block per backend the caller may use (off by default).
-  # instructions:
-  #   forward: true
-  #   maxLength: 16384  # bytes, cap on the merged text
 
   # Tool filtering and overrides (per workload in the group)
   tools:

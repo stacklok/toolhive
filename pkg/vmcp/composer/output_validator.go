@@ -10,12 +10,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
 
-const (
-	// maxOutputPropertyDepth is the maximum nesting depth for output properties.
-	// This prevents resource exhaustion from deeply nested configurations.
-	maxOutputPropertyDepth = 10
-)
-
 // ValidateOutputConfig validates an output configuration at definition load time.
 // This performs structural validation of the output schema including:
 // - Type validation (valid JSON Schema types)
@@ -56,9 +50,9 @@ func ValidateOutputConfig(output *config.OutputConfig) error {
 //nolint:gocyclo // Validation logic naturally has many branches
 func validateOutputProperty(name string, prop config.OutputProperty, depth int) error {
 	// Check maximum nesting depth
-	if depth > maxOutputPropertyDepth {
+	if depth > config.MaxOutputPropertyDepth {
 		return NewValidationError("output.properties",
-			fmt.Sprintf("property %q exceeds maximum nesting depth %d", name, maxOutputPropertyDepth),
+			fmt.Sprintf("property %q exceeds maximum nesting depth %d", name, config.MaxOutputPropertyDepth),
 			nil)
 	}
 

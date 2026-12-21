@@ -29,7 +29,8 @@ type installSkillRequest struct {
 	// or ["all"] to target every skill-supporting client.
 	// Omitting this field installs to all available clients.
 	Clients []string `json:"clients,omitempty"`
-	// Force allows overwriting unmanaged skill directories
+	// Force allows overwriting unmanaged skill directories and replacing a
+	// skill installed from a different source
 	Force bool `json:"force,omitempty"`
 	// AllowUnsigned permits installing a project-scoped skill without a
 	// verified signature; the exception is recorded in the project's lock
@@ -72,8 +73,10 @@ type validateSkillRequest struct {
 type buildSkillRequest struct {
 	// Path to the skill definition directory
 	Path string `json:"path"`
-	// OCI tag for the built artifact
+	// Tag or OCI reference for the built artifact (bare tags are scoped to <name>:<tag>)
 	Tag string `json:"tag,omitempty"`
+	// Force overwrites an existing local tag even if it points to a different skill or non-local artifact
+	Force bool `json:"force,omitempty"`
 }
 
 // pushSkillRequest represents the request to push a skill.

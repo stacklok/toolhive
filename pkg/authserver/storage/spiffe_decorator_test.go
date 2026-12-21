@@ -8,24 +8,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/authserver/internal/spiffetest"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
-func testSPIFFEClients(t *testing.T) map[string]fosite.Client {
+func testSPIFFEClients(t *testing.T) map[string]oauth2.Client {
 	t.Helper()
-	client, err := registration.NewSPIFFEClient(
-		"spiffe-client",
-		[]string{"openid"},
-		[]string{"https://api.example.com"},
-		nil,
-	)
-	require.NoError(t, err)
-	return map[string]fosite.Client{client.GetID(): client}
+	client := spiffetest.Client(t)
+	return map[string]oauth2.Client{client.GetID(): client}
 }
 
 // testIdentityClient wraps a *registration.SPIFFEClient the same way the
@@ -40,12 +35,9 @@ type testIdentityClient struct {
 
 func (c testIdentityClient) IdentityFingerprint() string { return c.identityFingerprint }
 
-func testSPIFFEClientWithIdentity(t *testing.T, identityFingerprint string) fosite.Client {
+func testSPIFFEClientWithIdentity(t *testing.T, identityFingerprint string) oauth2.Client {
 	t.Helper()
-	client, err := registration.NewSPIFFEClient(
-		"spiffe-client", []string{"openid"}, []string{"https://api.example.com"}, nil,
-	)
-	require.NoError(t, err)
+	client := spiffetest.Client(t)
 	return testIdentityClient{SPIFFEClient: client, identityFingerprint: identityFingerprint}
 }
 
@@ -60,7 +52,7 @@ func TestSPIFFEStorageDecoratorStaticClients(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "spiffe-client", client.GetID())
 	assert.Empty(t, client.GetResponseTypes())
-	require.ErrorIs(t, decorated.RegisterClient(context.Background(), &fosite.DefaultClient{ID: "spiffe-client"}), ErrAlreadyExists)
+	require.ErrorIs(t, decorated.RegisterClient(context.Background(), &oauth2.DefaultClient{ID: "spiffe-client"}), ErrAlreadyExists)
 }
 
 // TestSPIFFEStorageDecoratorReconcileConfiguredClientRejectsReservedID mirrors
@@ -75,7 +67,7 @@ func TestSPIFFEStorageDecoratorReconcileConfiguredClientRejectsReservedID(t *tes
 	decorated, err := NewSPIFFEStorageDecorator(context.Background(), base, testSPIFFEClients(t))
 	require.NoError(t, err)
 
-	err = decorated.ReconcileConfiguredClient(context.Background(), &fosite.DefaultClient{ID: "spiffe-client"})
+	err = decorated.ReconcileConfiguredClient(context.Background(), &oauth2.DefaultClient{ID: "spiffe-client"})
 	require.ErrorIs(t, err, ErrAlreadyExists)
 }
 
@@ -123,13 +115,13 @@ func TestSPIFFEStorageDecoratorDurablyClaimsPlaceholder(t *testing.T) {
 	require.NoError(t, err, "construction must durably claim the client ID in the base backend")
 	assert.Empty(t, claimed.GetGrantTypes(), "the durable placeholder must carry no grant types")
 	assert.Empty(t, claimed.GetResponseTypes(), "the durable placeholder must carry no response types")
-	assert.Nil(t, claimed.GetHashedSecret(), "the durable placeholder must carry no secret")
+	assert.Nil(t, registration.ClientSecretHash(claimed.GetClientSecret()), "the durable placeholder must carry no secret")
 	assert.False(t, registration.DCRIssued(claimed))
 }
 
 // TestSPIFFEStorageDecoratorRestartIsIdempotent pins the restart case:
 // reconstructing the decorator with the SAME association config reclaims the
-// identical placeholder and succeeds, rather than colliding with itself.
+// identical placeholder and succeeds silently.
 func TestSPIFFEStorageDecoratorRestartIsIdempotent(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -148,18 +140,18 @@ func TestSPIFFEStorageDecoratorRejectsInvalidClients(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		clients map[string]fosite.Client
+		clients map[string]oauth2.Client
 		wantErr string
 	}{
 		{
 			name:    "nil client",
-			clients: map[string]fosite.Client{"spiffe-client": nil},
+			clients: map[string]oauth2.Client{"spiffe-client": nil},
 			wantErr: `static SPIFFE client "spiffe-client" is required`,
 		},
 		{
 			name: "map key does not match client ID",
-			clients: map[string]fosite.Client{
-				"map-key": &fosite.DefaultClient{ID: "client-id"},
+			clients: map[string]oauth2.Client{
+				"map-key": &oauth2.DefaultClient{ID: "client-id"},
 			},
 			wantErr: `map key "map-key" does not match client ID "client-id"`,
 		},
@@ -188,16 +180,16 @@ func TestSPIFFEStorageDecoratorClonesClientMap(t *testing.T) {
 	decorated, err := NewSPIFFEStorageDecorator(ctx, base, clients)
 	require.NoError(t, err)
 	delete(clients, "spiffe-client")
-	clients["added-client"] = &fosite.DefaultClient{ID: "added-client"}
+	clients["added-client"] = &oauth2.DefaultClient{ID: "added-client"}
 
 	client, err := decorated.GetClient(ctx, "spiffe-client")
 	require.NoError(t, err)
 	assert.Equal(t, "spiffe-client", client.GetID())
-	require.ErrorIs(t, decorated.RegisterClient(ctx, &fosite.DefaultClient{ID: "spiffe-client"}), ErrAlreadyExists)
+	require.ErrorIs(t, decorated.RegisterClient(ctx, &oauth2.DefaultClient{ID: "spiffe-client"}), ErrAlreadyExists)
 
 	_, err = decorated.GetClient(ctx, "added-client")
 	require.ErrorIs(t, err, ErrNotFound)
-	require.NoError(t, decorated.RegisterClient(ctx, &fosite.DefaultClient{ID: "added-client"}))
+	require.NoError(t, decorated.RegisterClient(ctx, &oauth2.DefaultClient{ID: "added-client"}))
 }
 
 func TestSPIFFEStorageDecoratorRejectsDurableCollision(t *testing.T) {
@@ -231,64 +223,11 @@ func TestSPIFFEStorageDecoratorRejectsDifferentConfiguredClientCollision(t *test
 	t.Cleanup(func() { _ = base.Close() })
 
 	// Pre-seed a plain (non-placeholder) configured client at the reserved ID.
-	mismatched := &fosite.DefaultClient{ID: "spiffe-client", Scopes: []string{"a-different-scope"}}
+	mismatched := &oauth2.DefaultClient{ID: "spiffe-client", Scopes: []string{"a-different-scope"}}
 	require.NoError(t, base.ReconcileConfiguredClient(ctx, mismatched))
 
 	_, err := NewSPIFFEStorageDecorator(ctx, base, testSPIFFEClients(t))
 	require.ErrorIs(t, err, ErrAlreadyExists)
-	assert.Contains(t, err.Error(), "different configured client")
-}
-
-// TestSPIFFEStorageDecoratorResourcesOnlyDifferenceIsACollision is the
-// regression test for the review finding on PR #6473: staticClientPlaceholder
-// used to durably fingerprint a SPIFFE association on scopes and audiences
-// only, so two associations at the same client ID differing solely in their
-// RFC 8707 resource allowlist would reconcile as "the same client, restarted"
-// instead of failing loudly as a misconfiguration.
-func TestSPIFFEStorageDecoratorResourcesOnlyDifferenceIsACollision(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	base := NewMemoryStorage()
-	t.Cleanup(func() { _ = base.Close() })
-
-	first, err := registration.NewSPIFFEClient(
-		"spiffe-client", []string{"openid"}, []string{"https://api.example.com"}, []string{"https://mcp-a.example.com"})
-	require.NoError(t, err)
-	_, err = NewSPIFFEStorageDecorator(ctx, base, map[string]fosite.Client{first.GetID(): first})
-	require.NoError(t, err)
-
-	second, err := registration.NewSPIFFEClient(
-		"spiffe-client", []string{"openid"}, []string{"https://api.example.com"}, []string{"https://mcp-b.example.com"})
-	require.NoError(t, err)
-	_, err = NewSPIFFEStorageDecorator(ctx, base, map[string]fosite.Client{second.GetID(): second})
-	require.ErrorIs(t, err, ErrAlreadyExists,
-		"two associations differing only in resources must collide, not reconcile idempotently")
-	assert.Contains(t, err.Error(), "different configured client")
-}
-
-// TestSPIFFEStorageDecoratorResourcesOnlyDifferenceIsACollisionRedis is the
-// Redis-backed equivalent of
-// TestSPIFFEStorageDecoratorResourcesOnlyDifferenceIsACollision. The memory
-// test alone left storedClient.fingerprint's resources wiring (redis.go)
-// completely uncovered: deleting `resources: s.Resources,` from that method
-// left the full storage test suite green.
-func TestSPIFFEStorageDecoratorResourcesOnlyDifferenceIsACollisionRedis(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	base, mr := newTestRedisStorage(t)
-	t.Cleanup(func() { _ = base.Close(); mr.Close() })
-
-	first, err := registration.NewSPIFFEClient(
-		"spiffe-client", []string{"openid"}, []string{"https://api.example.com"}, []string{"https://mcp-a.example.com"})
-	require.NoError(t, err)
-	require.NoError(t, PreflightSPIFFEStaticClientCollisions(ctx, base, map[string]fosite.Client{first.GetID(): first}))
-
-	second, err := registration.NewSPIFFEClient(
-		"spiffe-client", []string{"openid"}, []string{"https://api.example.com"}, []string{"https://mcp-b.example.com"})
-	require.NoError(t, err)
-	err = PreflightSPIFFEStaticClientCollisions(ctx, base, map[string]fosite.Client{second.GetID(): second})
-	require.ErrorIs(t, err, ErrAlreadyExists,
-		"two associations differing only in resources must collide, not reconcile idempotently, on Redis-backed storage")
 	assert.Contains(t, err.Error(), "different configured client")
 }
 
@@ -302,65 +241,15 @@ func TestSPIFFEStorageDecoratorPlaceholderResourcesRoundTripThroughRedis(t *test
 	raw, mr := newTestRedisStorage(t)
 	t.Cleanup(func() { _ = raw.Close(); mr.Close() })
 
-	client, err := registration.NewSPIFFEClient(
-		"spiffe-client", []string{"openid"}, []string{"https://api.example.com"}, []string{"https://mcp.example.com"})
-	require.NoError(t, err)
+	client := spiffetest.Client(t, spiffetest.WithResources("https://mcp.example.com"))
 
-	require.NoError(t, PreflightSPIFFEStaticClientCollisions(ctx, raw, map[string]fosite.Client{client.GetID(): client}))
+	require.NoError(t, PreflightSPIFFEStaticClientCollisions(ctx, raw, map[string]oauth2.Client{client.GetID(): client}))
 
 	readBack, err := raw.GetClient(ctx, "spiffe-client")
 	require.NoError(t, err)
-	rc, ok := readBack.(resourceScopedClient)
+	rc, ok := readBack.(ResourceScopedClient)
 	require.True(t, ok, "placeholder read back from raw Redis storage must still expose Resources()")
 	assert.Equal(t, []string{"https://mcp.example.com"}, rc.Resources())
-}
-
-// TestSPIFFEStorageDecoratorIdentityOnlyDifferenceIsACollision is the
-// identity-fingerprint equivalent of
-// TestSPIFFEStorageDecoratorResourcesOnlyDifferenceIsACollision: two
-// associations at the same client ID, same scopes/audience/resources, but a
-// genuinely different SPIFFE association identity (trust domain, principal,
-// or methods -- summarized here as an opaque identityFingerprint, mirroring
-// how fingerprintSPIFFEAssociation in pkg/authserver produces it) must
-// collide loudly on reconciliation, not be accepted as "the same client,
-// restarted".
-func TestSPIFFEStorageDecoratorIdentityOnlyDifferenceIsACollision(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	base := NewMemoryStorage()
-	t.Cleanup(func() { _ = base.Close() })
-
-	first := testSPIFFEClientWithIdentity(t, "identity-a")
-	_, err := NewSPIFFEStorageDecorator(ctx, base, map[string]fosite.Client{first.GetID(): first})
-	require.NoError(t, err)
-
-	second := testSPIFFEClientWithIdentity(t, "identity-b")
-	_, err = NewSPIFFEStorageDecorator(ctx, base, map[string]fosite.Client{second.GetID(): second})
-	require.ErrorIs(t, err, ErrAlreadyExists,
-		"two associations differing only in identity must collide, not reconcile idempotently")
-	assert.Contains(t, err.Error(), "different configured client")
-}
-
-// TestSPIFFEStorageDecoratorIdentityOnlyDifferenceIsACollisionRedis is the
-// Redis-backed equivalent of
-// TestSPIFFEStorageDecoratorIdentityOnlyDifferenceIsACollision. The memory
-// test alone would leave storedClient.fingerprint's identityFingerprint
-// wiring (redis.go) completely uncovered, mirroring the exact gap the
-// resources fix's Redis test closed.
-func TestSPIFFEStorageDecoratorIdentityOnlyDifferenceIsACollisionRedis(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	base, mr := newTestRedisStorage(t)
-	t.Cleanup(func() { _ = base.Close(); mr.Close() })
-
-	first := testSPIFFEClientWithIdentity(t, "identity-a")
-	require.NoError(t, PreflightSPIFFEStaticClientCollisions(ctx, base, map[string]fosite.Client{first.GetID(): first}))
-
-	second := testSPIFFEClientWithIdentity(t, "identity-b")
-	err := PreflightSPIFFEStaticClientCollisions(ctx, base, map[string]fosite.Client{second.GetID(): second})
-	require.ErrorIs(t, err, ErrAlreadyExists,
-		"two associations differing only in identity must collide, not reconcile idempotently, on Redis-backed storage")
-	assert.Contains(t, err.Error(), "different configured client")
 }
 
 // TestSPIFFEStorageDecoratorPlaceholderIdentityRoundTripThroughRedis proves
@@ -375,30 +264,13 @@ func TestSPIFFEStorageDecoratorPlaceholderIdentityRoundTripThroughRedis(t *testi
 	t.Cleanup(func() { _ = raw.Close(); mr.Close() })
 
 	client := testSPIFFEClientWithIdentity(t, "identity-a")
-	require.NoError(t, PreflightSPIFFEStaticClientCollisions(ctx, raw, map[string]fosite.Client{client.GetID(): client}))
+	require.NoError(t, PreflightSPIFFEStaticClientCollisions(ctx, raw, map[string]oauth2.Client{client.GetID(): client}))
 
 	readBack, err := raw.GetClient(ctx, "spiffe-client")
 	require.NoError(t, err)
-	identity, ok := readBack.(spiffeIdentityClient)
+	identity, ok := readBack.(SPIFFEIdentityClient)
 	require.True(t, ok, "placeholder read back from raw Redis storage must still expose IdentityFingerprint()")
 	assert.Equal(t, "identity-a", identity.IdentityFingerprint())
-}
-
-// TestSPIFFEStorageDecoratorPlaceholderNoResourcesStillIdempotent pins the
-// zero-value case: an association with no RFC 8707 resources configured must
-// still reconcile against itself on restart, not be treated as a collision
-// merely because both sides carry a nil/empty resource allowlist.
-func TestSPIFFEStorageDecoratorPlaceholderNoResourcesStillIdempotent(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	base := NewMemoryStorage()
-	t.Cleanup(func() { _ = base.Close() })
-
-	_, err := NewSPIFFEStorageDecorator(ctx, base, testSPIFFEClients(t))
-	require.NoError(t, err)
-
-	_, err = NewSPIFFEStorageDecorator(ctx, base, testSPIFFEClients(t))
-	require.NoError(t, err, "restarting with an unchanged, resource-less association must be idempotent")
 }
 
 func TestSPIFFEStorageDecoratorLeavesEmptyClientsUnchanged(t *testing.T) {
@@ -415,11 +287,11 @@ func TestSPIFFEStorageDecoratorLeavesEmptyClientsUnchanged(t *testing.T) {
 // written by PreflightSPIFFEStaticClientCollisions must remain unusable even
 // when read back through the RAW, unwrapped Redis storage — simulating an
 // old or mid-rollout replica with no SPIFFE overlay reaching the placeholder
-// through the ordinary fosite.ClientManager.GetClient path.
-// fosite.DefaultClient.GetGrantTypes/GetResponseTypes silently default to a
+// through the ordinary oauth2.ClientManager.GetClient path.
+// oauth2.DefaultClient.GetGrantTypes/GetResponseTypes silently default to a
 // real grant/response type ("authorization_code" / "code") whenever the
 // underlying field is empty, and clientFromStored used to reconstruct a bare
-// *fosite.DefaultClient on every read, reintroducing exactly that defaulting
+// *oauth2.DefaultClient on every read, reintroducing exactly that defaulting
 // for a row that must never satisfy it. Without the storedClient.Reserved fix
 // in clientFromStored, this test fails with non-empty grant/response types.
 func TestSPIFFEStorageDecoratorPlaceholderInertOnRawRedisReadback(t *testing.T) {
@@ -435,7 +307,7 @@ func TestSPIFFEStorageDecoratorPlaceholderInertOnRawRedisReadback(t *testing.T) 
 
 	assert.Empty(t, client.GetGrantTypes(), "placeholder must carry no usable grant type on raw Redis readback")
 	assert.Empty(t, client.GetResponseTypes(), "placeholder must carry no usable response type on raw Redis readback")
-	assert.Nil(t, client.GetHashedSecret(), "placeholder must carry no usable secret on raw Redis readback")
+	assert.Nil(t, registration.ClientSecretHash(client.GetClientSecret()), "placeholder must carry no usable secret on raw Redis readback")
 	assert.False(t, client.IsPublic(), "placeholder must not read back as a public client")
 	assert.True(t, registration.BackChannelOnly(client),
 		"placeholder must carry the explicit back-channel-only marker on raw Redis readback, "+
@@ -465,13 +337,14 @@ func TestSPIFFEStorageDecoratorDurableClaimRedisBacked(t *testing.T) {
 	_, err = NewSPIFFEStorageDecorator(ctx, base, testSPIFFEClients(t))
 	require.NoError(t, err)
 
-	// Reconstructing with a different/conflicting association at the same ID
-	// fails loudly.
-	conflicting, err := registration.NewSPIFFEClient(
-		"spiffe-client", []string{"a-different-scope"}, []string{"https://api.example.com"}, nil)
+	// Reconstructing with a changed association at the same ID replaces the
+	// placeholder.
+	changed := spiffetest.Client(t, spiffetest.WithScopes("a-different-scope"))
+	_, err = NewSPIFFEStorageDecorator(ctx, base, map[string]oauth2.Client{"spiffe-client": changed})
 	require.NoError(t, err)
-	_, err = NewSPIFFEStorageDecorator(ctx, base, map[string]fosite.Client{"spiffe-client": conflicting})
-	require.ErrorIs(t, err, ErrAlreadyExists)
+	replaced, err := base.GetClient(ctx, "spiffe-client")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a-different-scope"}, []string(replaced.GetScopes()))
 }
 
 // TestSPIFFEStorageDecorator_ConsumeAssertionJWTDelegatesToWrapped is the
@@ -496,7 +369,7 @@ func TestSPIFFEStorageDecorator_ConsumeAssertionJWTDelegatesToWrapped(t *testing
 	require.NoError(t, consumer.ConsumeAssertionJWT(ctx, "jwt-bearer", "https://issuer.example", "jti", exp))
 	require.ErrorIs(t,
 		consumer.ConsumeAssertionJWT(ctx, "jwt-bearer", "https://issuer.example", "jti", exp),
-		fosite.ErrJTIKnown)
+		oauth2.ErrJTIKnown)
 }
 
 // TestSPIFFEStorageDecorator_ConsumeAssertionJWTFailsClosedWithoutBackendCapability

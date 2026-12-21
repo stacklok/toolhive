@@ -49,7 +49,7 @@ type Workload struct {
 	Remote bool `json:"remote,omitempty"`
 	// StartedAt is when the container was last started (changes on restart)
 	StartedAt time.Time `json:"started_at"`
-}
+} // @name core.Workload
 
 // SortWorkloadsByName sorts a slice of Workload by the Name field in ascending alphabetical order.
 func SortWorkloadsByName(workloads []Workload) {

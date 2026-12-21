@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
+	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 )
@@ -87,6 +89,7 @@ func (h *Handler) DeviceVerificationSubmitHandler(w http.ResponseWriter, req *ht
 		slog.Debug("device verification: invalid or expired user_code", "error", err)
 		h.renderVerifyForm(w, req, http.StatusBadRequest, userCode,
 			"That code is invalid or has expired. Please check your device and try again.")
+		h.auditInvalidUserCode(req)
 		return
 	}
 
@@ -107,6 +110,15 @@ func (h *Handler) DeviceVerificationSubmitHandler(w http.ResponseWriter, req *ht
 		slog.Error("device verification: device flow requires exactly one configured upstream",
 			"upstream_count", len(h.upstreams))
 		renderError(w, http.StatusInternalServerError, "This server is not configured for device-flow sign-in.")
+		return
+	}
+
+	// Spend a token only now, when every check has passed and a pending
+	// login is about to be stored, so rejected submissions do not drain the
+	// per-process bucket.
+	if h.deviceLoginLimiter != nil && !h.deviceLoginLimiter.Allow() {
+		w.Header().Set("Retry-After", "1")
+		renderError(w, http.StatusTooManyRequests, "Too many sign-in attempts right now. Please wait a moment and try again.")
 		return
 	}
 
@@ -163,6 +175,11 @@ func (h *Handler) DeviceVerificationSubmitHandler(w http.ResponseWriter, req *ht
 // ordinary 400. Returns deviceLoginRejected (response already written) when
 // req does not carry the browser-binding cookie the verification page set
 // for internalState; the login is consumed so the state cannot be retried.
+// It also returns deviceLoginRejected, without consuming the login, when req
+// is not a response from the login's upstream (see
+// callbackFromPendingUpstream). The device flow runs only with exactly one
+// upstream, where that check is skipped; it stays in place in case that ever
+// changes.
 func (h *Handler) tryCompleteDeviceLogin(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, internalState, code string,
 ) deviceLoginOutcome {
@@ -175,14 +192,19 @@ func (h *Handler) tryCompleteDeviceLogin(
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return deviceLoginStorageError
 	}
+	if !h.callbackFromPendingUpstream(w, req, devicePending.UpstreamProviderName, "device") {
+		return deviceLoginRejected
+	}
 	if delErr := h.storage.DeletePendingDeviceLogin(ctx, internalState); delErr != nil {
 		slog.Warn("failed to delete pending device login", "error", delErr)
 	}
 	if bindErr := h.verifyBrowserBinding(req, internalState, devicePending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr, "flow", "device", "upstream_provider", devicePending.UpstreamProviderName)
+		h.auditLoginRefusal(req, h.deviceClientID(ctx, devicePending.UserCode),
+			devicePending.UpstreamProviderName, reasonStateMismatch)
 		return deviceLoginRejected
 	}
-	h.completeDeviceLogin(ctx, w, devicePending, code)
+	h.completeDeviceLogin(ctx, w, req, devicePending, code)
 	return deviceLoginCompleted
 }
 
@@ -199,7 +221,9 @@ func (h *Handler) tryCompleteDeviceLogin(
 // pending device login either, so the caller falls through to its own
 // generic error page. A browser that does not present the login's binding
 // cookie gets a 400 and the login is consumed, but the DeviceRequest is left
-// pending: that browser did not start the login and may not decide it.
+// pending: that browser did not start the login and may not decide it. A
+// response that is not from the login's upstream gets a 400 and leaves both
+// in place (see callbackFromPendingUpstream).
 func (h *Handler) tryDenyDeviceLoginOnUpstreamError(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, internalState string,
 ) bool {
@@ -207,15 +231,23 @@ func (h *Handler) tryDenyDeviceLoginOnUpstreamError(
 	if err != nil {
 		return false
 	}
+	if !h.callbackFromPendingUpstream(w, req, devicePending.UpstreamProviderName, "device") {
+		return true
+	}
 	if delErr := h.storage.DeletePendingDeviceLogin(ctx, internalState); delErr != nil {
 		slog.Warn("failed to delete pending device login", "error", delErr)
 	}
+	clientID := h.deviceClientID(ctx, devicePending.UserCode)
 	if bindErr := h.verifyBrowserBinding(req, internalState, devicePending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr, "flow", "device", "upstream_provider", devicePending.UpstreamProviderName)
+		h.auditLoginRefusal(req, clientID, devicePending.UpstreamProviderName, reasonStateMismatch)
 		return true
 	}
+	h.auditLoginRefusal(req, clientID, devicePending.UpstreamProviderName, reasonUpstreamError)
 	if err := h.deviceStorage.MarkDeviceRequestDenied(ctx, devicePending.DeviceCode); err != nil {
 		slog.Warn("device verification: failed to mark device request denied after upstream error", "error", err)
+	} else {
+		h.auditDeviceDeniedOnUpstreamError(req, devicePending.DeviceCode, clientID)
 	}
 	renderDenied(w, "Sign-in failed",
 		"The identity provider reported an error, so this device's request was denied. You may close this window.")
@@ -233,7 +265,7 @@ func (h *Handler) tryDenyDeviceLoginOnUpstreamError(
 // doc comment for why the resolved identity is never sent to the browser as
 // editable form data.
 func (h *Handler) completeDeviceLogin(
-	ctx context.Context, w http.ResponseWriter, pending *storage.PendingDeviceLogin, code string,
+	ctx context.Context, w http.ResponseWriter, req *http.Request, pending *storage.PendingDeviceLogin, code string,
 ) {
 	upstreamProvider, ok := h.upstreamByName(pending.UpstreamProviderName)
 	if !ok {
@@ -266,24 +298,27 @@ func (h *Handler) completeDeviceLogin(
 	if err != nil {
 		slog.Error("device verification: failed to exchange code or resolve identity", "error", err)
 		renderError(w, http.StatusInternalServerError, "Sign-in failed. Please try again.")
+		h.auditAnonymousLoginFailure(req, device.ClientID, pending.UpstreamProviderName,
+			coreaudit.OutcomeError, reasonExchangeFailed)
 		return
 	}
 
 	userID, userName, userEmail := result.Subject, result.Name, result.Email
 	if !result.Synthetic {
-		user, resolveErr := h.userResolver.ResolveUser(ctx, pending.UpstreamProviderName, result.Subject)
+		user, created, resolveErr := h.userResolver.resolveOrCreateUser(ctx, pending.UpstreamProviderName, result.Subject)
 		if resolveErr != nil {
-			slog.Error("device verification: failed to resolve user", "error", resolveErr)
-			status, msg := http.StatusInternalServerError, "Something went wrong. Please try again."
-			if errors.Is(resolveErr, storage.ErrUserNotProvisioned) {
-				status, msg = http.StatusForbidden, "Your account is not provisioned to use this application."
-			}
+			status, msg := deviceResolveFailure(resolveErr, pending.UpstreamProviderName)
 			renderError(w, status, msg)
+			h.auditUserResolveFailure(req, device.ClientID, pending.UpstreamProviderName, resolveErr)
 			return
 		}
 		userID = user.ID
+		if created {
+			h.auditUserCreate(req, user.ID, device.ClientID, pending.UpstreamProviderName)
+		}
 		h.userResolver.UpdateLastAuthenticated(ctx, pending.UpstreamProviderName, result.Subject)
 	}
+	h.auditUpstreamLogin(req, userID, device.ClientID, pending.UpstreamProviderName, legSignIn)
 
 	token := rand.Text()
 	verified := h.recordedUpstreamIdentity(result)
@@ -366,6 +401,7 @@ func (h *Handler) DeviceVerificationConfirmHandler(w http.ResponseWriter, req *h
 			return
 		}
 		renderDenied(w, "Access denied", "You have denied this device's request. You may close this window.")
+		h.auditDeviceApproval(req, confirmation, false)
 		return
 	}
 
@@ -382,7 +418,7 @@ func (h *Handler) DeviceVerificationConfirmHandler(w http.ResponseWriter, req *h
 
 	sessionID := rand.Text()
 	if err := h.persistDeviceSessionTokens(ctx, confirmation, sessionID); err != nil {
-		slog.Error("device verification: failed to store upstream tokens", "error", err)
+		logStoreFailure("device verification: failed to store upstream tokens", err)
 		renderError(w, http.StatusInternalServerError, "Something went wrong. Please try again.")
 		return
 	}
@@ -403,6 +439,7 @@ func (h *Handler) DeviceVerificationConfirmHandler(w http.ResponseWriter, req *h
 	}
 
 	renderResult(w, "Device authorized", "You may now close this window and return to your device.")
+	h.auditDeviceApproval(req, confirmation, true)
 }
 
 // persistDeviceSessionTokens stores the upstream tokens captured at login
@@ -419,16 +456,18 @@ func (h *Handler) persistDeviceSessionTokens(
 	if confirmation.UpstreamTokens == nil {
 		return errors.New("pending device confirmation has no upstream tokens")
 	}
+	// Storage that keys rows by user reads the canonical user from the
+	// context, as the browser callback does; no bearer exists yet, so only the
+	// storage key is set, not a ToolHive identity.
+	ctx = serveridentity.WithCanonicalUser(ctx, confirmation.ResolvedUserID)
 	storageTokens := *confirmation.UpstreamTokens
 	storageTokens.UserID = confirmation.ResolvedUserID
 	storageTokens.SessionExpiresAt = time.Now().Add(h.config.RefreshTokenLifespan)
 
-	h.maybeCarryForwardRefreshToken(
-		ctx, &storageTokens, confirmation.ResolvedUserID, storageTokens.UpstreamSubject,
-		storageTokens.ProviderID, confirmation.Synthetic,
+	return h.storeWithCarryForward(
+		ctx, sessionID, &storageTokens, confirmation.ResolvedUserID, storageTokens.UpstreamSubject,
+		storageTokens.ProviderID, confirmation.Synthetic, nil,
 	)
-
-	return h.storage.StoreUpstreamTokens(ctx, sessionID, storageTokens.ProviderID, &storageTokens)
 }
 
 // rejectUnresolvableDeviceClient looks up the device request's client in the
@@ -451,4 +490,40 @@ func (h *Handler) rejectUnresolvableDeviceClient(ctx context.Context, w http.Res
 		renderError(w, http.StatusInternalServerError, "Something went wrong. Please try again.")
 	}
 	return true
+}
+
+// deviceResolveFailure logs a failed user resolution on the device flow and maps
+// it to the status and message of the error page. A refused later upstream or a
+// binding mismatch is a deliberate denial, not a server fault.
+func deviceResolveFailure(err error, providerID string) (status int, msg string) {
+	switch {
+	case errors.Is(err, ErrUpstreamCannotCreateUsers):
+		slog.Warn("device verification: refused user creation through a later upstream", "error", err)
+	case errors.Is(err, ErrIdentityBindingMismatch):
+		slog.Warn("device verification: refused sign-in: identity link was created under a different issuer "+
+			"or subject claim", "provider_id", providerID)
+	default:
+		slog.Error("device verification: failed to resolve user", "error", err)
+	}
+	switch {
+	case errors.Is(err, storage.ErrUserNotProvisioned):
+		return http.StatusForbidden, "Your account is not provisioned to use this application."
+	case errors.Is(err, ErrUpstreamCannotCreateUsers):
+		return http.StatusForbidden, "This sign-in provider cannot create accounts for this application."
+	case errors.Is(err, ErrIdentityBindingMismatch):
+		return http.StatusForbidden, "Your account's identity link was created under a different issuer or subject claim."
+	}
+	return http.StatusInternalServerError, "Something went wrong. Please try again."
+}
+
+// deviceClientID returns the client of the device request userCode names, for
+// an audit event about a device login whose pending record does not carry it,
+// or "" when the request cannot be loaded.
+func (h *Handler) deviceClientID(ctx context.Context, userCode string) string {
+	device, err := h.deviceStorage.LoadDeviceRequestByUserCode(ctx, userCode)
+	if err != nil {
+		slog.Debug("device verification: device request not loaded for audit", "error", err)
+		return ""
+	}
+	return device.ClientID
 }

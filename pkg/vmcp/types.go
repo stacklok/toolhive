@@ -105,6 +105,10 @@ type BackendTarget struct {
 	// (list, call, health-check). Nil when no headers are configured.
 	HeaderForward *HeaderForwardConfig
 
+	// ListExclusions names the list kinds vMCP must not request from this
+	// backend. The zero value excludes nothing. See ListExclusions.
+	ListExclusions ListExclusions
+
 	// Metadata stores additional backend-specific information.
 	Metadata map[string]string
 }
@@ -228,16 +232,23 @@ const (
 	ConditionTypeBackendsDiscovered = "BackendsDiscovered"
 	ConditionTypeReady              = "Ready"
 	ConditionTypeAuthConfigured     = "AuthConfigured"
+	// ConditionTypeUpstreamDiscoveryFailed is True while an optional upstream
+	// identity provider of the embedded auth server is unavailable because its
+	// discovery failed at startup. It is reported only when optional upstreams
+	// are configured.
+	ConditionTypeUpstreamDiscoveryFailed = "UpstreamDiscoveryFailed"
 )
 
 // Reason constants for condition reasons.
 const (
-	ReasonBackendDiscoverySucceeded = "BackendDiscoverySucceeded"
-	ReasonBackendDiscoveryFailed    = "BackendDiscoveryFailed"
-	ReasonServerReady               = "ServerReady"
-	ReasonServerStarting            = "ServerStarting"
-	ReasonServerDegraded            = "ServerDegraded"
-	ReasonServerFailed              = "ServerFailed"
+	ReasonBackendDiscoverySucceeded  = "BackendDiscoverySucceeded"
+	ReasonBackendDiscoveryFailed     = "BackendDiscoveryFailed"
+	ReasonServerReady                = "ServerReady"
+	ReasonServerStarting             = "ServerStarting"
+	ReasonServerDegraded             = "ServerDegraded"
+	ReasonServerFailed               = "ServerFailed"
+	ReasonUpstreamDiscoveryFailed    = "UpstreamDiscoveryFailed"
+	ReasonUpstreamDiscoverySucceeded = "UpstreamDiscoverySucceeded"
 )
 
 // DiscoveredBackend represents a backend server discovered by vMCP runtime.
@@ -256,7 +267,9 @@ type DiscoveredBackend struct {
 	// +optional
 	Status string `json:"status,omitempty"`
 
-	// AuthConfigRef is the name of the discovered MCPExternalAuthConfig (if any)
+	// AuthConfigRef is the name of the MCPExternalAuthConfig the backend's
+	// workload references, when that is the auth in use. It is empty when
+	// outgoingAuth config (a backends entry or the default) supplies the auth.
 	// +optional
 	AuthConfigRef string `json:"authConfigRef,omitempty"`
 
@@ -359,7 +372,8 @@ type Backend struct {
 
 	// AuthConfigRef is the name of the MCPExternalAuthConfig resource (if any).
 	// This field is populated during backend discovery and is useful for
-	// debugging and status reporting.
+	// debugging and status reporting. OutgoingAuthConfig.ApplyToBackend clears
+	// it when config-based auth replaces the workload's auth.
 	// +optional
 	AuthConfigRef string
 
@@ -368,14 +382,59 @@ type Backend struct {
 	// spec.headerForward. Nil when the entry has no header forwarding configured.
 	HeaderForward *HeaderForwardConfig
 
+	// ListExclusions names the list kinds vMCP must not request from this
+	// backend. The zero value excludes nothing. See ListExclusions.
+	ListExclusions ListExclusions
+
 	// Metadata stores additional backend information.
 	Metadata map[string]string
+}
+
+// ListExclusions opts individual MCP list kinds out of enumeration for one
+// backend. Each true field stops vMCP from sending the matching list request
+// (tools/list, prompts/list, resources/list, resources/templates/list), so the
+// kind contributes no descriptors and no routes from that backend. The zero
+// value excludes nothing: vMCP lists every kind the backend advertises.
+//
+// The exclusion applies before the outbound request, on every enumeration
+// path: per-request capability listing (Legacy and Modern), persistent Legacy
+// session initialization, and health checks. Protocol negotiation, outbound
+// credentials, and authorization are unaffected.
+//
+// Resources and ResourceTemplates are independent even though both depend on
+// the backend's resources capability.
+//
+// A persistent Legacy session lists capabilities once, when it opens. After an
+// exclusion changes, clients must reconnect already-open sessions to drop list
+// entries discovered before the change. Aggregated capabilities are cached
+// (30 seconds by default), so new requests can see the old view until the
+// cache entry expires or InvalidateCapabilityCache is called. Health probes
+// pick up a change only when the backend list is refreshed through
+// UpdateBackends.
+//
+// A backend that is waiting for the user to connect still shows its sign-in
+// tool when Tools is excluded.
+type ListExclusions struct {
+	// Tools stops vMCP from sending tools/list to the backend.
+	Tools bool
+
+	// Prompts stops vMCP from sending prompts/list to the backend.
+	Prompts bool
+
+	// Resources stops vMCP from sending resources/list to the backend.
+	Resources bool
+
+	// ResourceTemplates stops vMCP from sending resources/templates/list to the backend.
+	ResourceTemplates bool
 }
 
 // Tool represents an MCP tool capability.
 type Tool struct {
 	// Name is the tool name (may conflict with other backends).
 	Name string
+
+	// Title is an optional human-readable display name for the tool (per MCP specification).
+	Title string
 
 	// Description describes what the tool does.
 	Description string
@@ -393,6 +452,36 @@ type Tool struct {
 
 	// BackendID identifies the backend that provides this tool.
 	BackendID string
+
+	// SignIn marks vMCP's own sign-in tool for a backend the caller has not
+	// connected. Set only by vMCP itself, never from backend data. It is
+	// rendered only on list items, under SignInMetaKey. If backend tool _meta
+	// is ever passed through to list items, the com.stacklok.toolhive/ keys
+	// must be stripped from it first.
+	SignIn *SignInMarker
+}
+
+// SignInMetaKey is the list-item _meta key that carries a SignInMarker.
+const SignInMetaKey = mcp.ToolHiveMetaPrefix + "sign_in"
+
+// SignInMarker identifies a sign-in tool and what it signs in to.
+type SignInMarker struct {
+	// Server is the backend ID the tool connects.
+	Server string
+	// Provider is the upstream provider the user must connect.
+	Provider string
+}
+
+// ListMeta returns the _meta a list item for t carries: the SignInMetaKey entry
+// as {"server": ..., "provider": ...}, or nil when t has no SignIn marker.
+func (t Tool) ListMeta() map[string]any {
+	if t.SignIn == nil {
+		return nil
+	}
+	return map[string]any{SignInMetaKey: map[string]any{
+		"server":   t.SignIn.Server,
+		"provider": t.SignIn.Provider,
+	}}
 }
 
 // ToolAnnotations describes behavioral hints for a tool.
@@ -546,14 +635,14 @@ type ToolCallResult struct {
 	// This is the array of content items returned by the backend.
 	Content []Content
 
-	// StructuredContent is structured output (preferred for composite tools and workflows).
-	// If the backend MCP server provides StructuredContent, it is used directly.
-	// Otherwise, this is populated by converting the Content array to a map:
-	//   - First text item: key="text"
-	//   - Additional text items: key="text_1", "text_2", etc.
-	//   - Image items: key="image_0", "image_1", etc.
-	// This allows templates to access fields via {{.steps.stepID.output.text}}.
-	// Note: No JSON parsing is performed - backends must provide structured data explicitly.
+	// StructuredContent is structured output, or nil when there is none. For a
+	// backend tool call it is the object the backend sent; it is nil when the
+	// backend sent none or sent a value that is not an object. vMCP never
+	// synthesizes it from Content, because this result is also returned to clients
+	// on pass-through calls. Composite workflows that need a map for templates
+	// build one from Content themselves (conversion.ContentArrayToMap). Results
+	// vMCP produces itself (composite tool output, coded errors, optimizer
+	// find_tool) set their own.
 	StructuredContent map[string]any
 
 	// IsError indicates if the tool call failed.
@@ -703,6 +792,15 @@ type RoutingTable struct {
 
 	// Prompts maps prompt names to their backend targets.
 	Prompts map[string]*BackendTarget
+
+	// WorkloadIDs holds the ID of every known workload: the core fills it with
+	// every registry backend, including unhealthy ones and ones that
+	// contributed no capabilities, and every configured member the registry
+	// holds as reserved (ReservingRegistry.Reserve). The router uses it to tell a
+	// "{workloadID}.{toolName}" step reference apart from a tool name that
+	// merely contains a dot. May be nil, in which case only the workload IDs
+	// of the targets in Tools are known.
+	WorkloadIDs map[string]struct{}
 }
 
 // ConflictResolutionStrategy defines how to handle capability name conflicts.
@@ -825,8 +923,9 @@ type CapabilityList struct {
 	// SupportsSampling indicates if the backend supports MCP sampling.
 	SupportsSampling bool
 
-	// Instructions is the backend's server-level usage text: the
-	// `instructions` field of its initialize result (Legacy) or of its
-	// server/discover result (Modern). Empty when the backend sends none.
-	Instructions string
+	// UnavailableLists names the list methods (such as "prompts/list") whose
+	// listing failed transiently and was reported as an empty list rather than
+	// failing the backend. An empty list for a method named here means its
+	// items are unknown, not that the backend has none.
+	UnavailableLists []string
 }

@@ -199,6 +199,37 @@ type Monitor interface {
 	StopMonitoring()
 }
 
+// SocketConfig holds optional socket path overrides for container runtimes,
+// read from the container_runtime block of the ToolHive config file. When set,
+// these paths take precedence over auto-detection but not over environment
+// variables (TOOLHIVE_PODMAN_SOCKET, TOOLHIVE_DOCKER_SOCKET, etc.).
+//
+// It lives here rather than in pkg/config because pkg/config transitively
+// imports the Docker SDK client package that consumes it.
+type SocketConfig struct {
+	PodmanSocket string `yaml:"podman_socket,omitempty"`
+	DockerSocket string `yaml:"docker_socket,omitempty"`
+	ColimaSocket string `yaml:"colima_socket,omitempty"`
+}
+
+// SocketFor returns the configured socket path for the given runtime type, or
+// an empty string if none is configured. Each runtime only ever consults its
+// own field, so a stale override for one runtime cannot block discovery of
+// another.
+func (c SocketConfig) SocketFor(rt Type) string {
+	switch rt {
+	case TypePodman:
+		return c.PodmanSocket
+	case TypeDocker:
+		return c.DockerSocket
+	case TypeColima:
+		return c.ColimaSocket
+	case TypeKubernetes:
+		return ""
+	}
+	return ""
+}
+
 // Type represents the type of container runtime
 type Type string
 
@@ -242,7 +273,19 @@ type PermissionConfig struct {
 	SecurityOpt []string
 	// Privileged indicates whether the container should run in privileged mode
 	Privileged bool
+	// ReadOnlyRootfs mounts the container's root filesystem as read-only
+	ReadOnlyRootfs bool
 }
+
+// IngressTokenHeader carries DeployWorkloadOptions.IngressToken from the proxy
+// runner to the ingress proxy of a network-isolated workload.
+const IngressTokenHeader = "X-ToolHive-Ingress-Token" //nolint:gosec // G101: a header name, not a credential
+
+// IngressRefusedHeader marks a response in which the ingress proxy of a
+// network-isolated workload refused the request itself, as it does a request
+// without the ingress token. The ingress strips it from the MCP server's
+// responses, so its presence always means the ingress refused the request.
+const IngressRefusedHeader = "X-ToolHive-Ingress-Refused"
 
 // DeployWorkloadOptions represents configuration options for deploying a workload.
 // These options control how the workload is deployed, including networking,
@@ -281,13 +324,30 @@ type DeployWorkloadOptions struct {
 
 	// AllowDockerGateway permits outbound connections to Docker/Podman host addresses
 	// (all daemon bridge gateways, runtime host-alias IPs, host.docker.internal,
-	// gateway.docker.internal, and host.containers.internal). These are blocked by
-	// default in the egress proxy even when InsecureAllowAll is set.
+	// gateway.docker.internal, and host.containers.internal), and stops refusing
+	// the host's own interface addresses, which the permission profile then
+	// decides about. These are blocked by default in the egress proxy even when
+	// InsecureAllowAll is set.
 	// Only applicable to Docker/Podman deployments with network isolation enabled.
 	// Addresses are snapshotted at deployment; redeploy after runtime network changes.
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.
+	// It also lets a profile that allows any host, and hosts matched by a
+	// wildcard allow_host entry, reach other containers on the runtime's bridge
+	// networks; loopback, link-local and cloud metadata addresses stay refused.
 	AllowDockerGateway bool
+
+	// IngressToken is set by DeployWorkload when it puts an ingress proxy in
+	// front of the workload. The ingress refuses every request that does not
+	// carry it in IngressTokenHeader, so only the caller, the proxy runner, can
+	// use the ingress. Empty means there is no ingress. It is a secret: never
+	// log or persist it.
+	IngressToken string
+
+	// ReadOnlyRootfs mounts the workload's root filesystem as read-only.
+	// Only applicable to Docker/Podman deployments; the Kubernetes runtime
+	// already sets readOnlyRootFilesystem on MCP server containers.
+	ReadOnlyRootfs bool
 
 	// RunConfigMCPServerGeneration is the monotonic version stamp from the source RunConfig
 	// (the MCPServer .metadata.generation). K8s runtime uses it to refuse apply when the

@@ -767,6 +767,17 @@ func TestStripReservedMeta(t *testing.T) {
 			"the registry namespace is not this predicate's to strip")
 	})
 
+	t.Run("removes ToolHive-private keys, keeps the rest", func(t *testing.T) {
+		t.Parallel()
+		in := map[string]any{
+			ToolHiveMetaPrefix + "sign_in": map[string]any{"server": "s", "provider": "p"},
+			ToolHiveMetaPrefix + "x":       1,
+			"example.com/k":                "v",
+		}
+		assert.Equal(t, map[string]any{"example.com/k": "v"}, StripReservedMeta(in))
+		assert.Nil(t, StripReservedMeta(map[string]any{ToolHiveMetaPrefix + "x": 1}))
+	})
+
 	t.Run("passthrough keys survive despite the reserved prefix", func(t *testing.T) {
 		t.Parallel()
 		// related-task is a 2025-11-25 MUST on task-related requests AND responses

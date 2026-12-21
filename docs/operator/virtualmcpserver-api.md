@@ -53,6 +53,25 @@ A `VirtualMCPServer` aggregates three types of backends from the referenced `MCP
 - Use `MCPServerEntry` when VirtualMCPServer can connect directly to the remote server. This is simpler (zero infrastructure) and eliminates the dual auth boundary problem where both the proxy and vMCP need separate auth configs.
 - Use `MCPRemoteProxy` when you need the proxy's own authentication middleware, audit logging, or observability for standalone (non-vMCP) access to the remote server.
 
+**Backend names must be unique across kinds.** A backend's ID is its object
+name, and per-backend settings such as `outgoingAuth.backends.<name>` and
+`config.aggregation.tools` are keyed by it. When objects of different kinds in
+the group share a name, only one becomes a backend: the first in the order
+`MCPServer`, `MCPRemoteProxy`, `MCPServerEntry`. The others are skipped, and the
+VirtualMCPServer reports them on the `BackendNameConflict` condition. Rename a
+skipped object to serve it. A same-named object in another group is not a
+conflict.
+
+Before this rule, which object was served depended on `outgoingAuth.source`:
+
+| Mode | Before | Now |
+|---|---|---|
+| `discovered` | `MCPServer`, then `MCPRemoteProxy`, then `MCPServerEntry`, but chosen across all groups: a same-named object in another group could hide this group's backend | `MCPServer`, then `MCPRemoteProxy`, then `MCPServerEntry`, chosen only among this group's objects |
+| `inline` | The last object with that name: the `MCPServerEntry` if there is one, otherwise the `MCPRemoteProxy` | `MCPServer`, then `MCPRemoteProxy`, then `MCPServerEntry` |
+
+In `inline` mode a group with such a duplicate therefore switches to serving
+the `MCPServer` after the upgrade.
+
 **Example: MCPServerEntry backend**
 
 ```yaml
@@ -112,6 +131,13 @@ Configures authentication for clients connecting to the Virtual MCP server. Reus
     `THVGroup`. Must match the entity type used in the static entity store
     for transitive `in` checks to resolve. Same spec-over-ConfigMap
     precedence as `groupClaimName`.
+  - `multiValuedClaims` ([]string, optional): JWT claim names (bare, e.g.
+    `scope`, `scp`) exposed to Cedar as both `claim_<name>` (space-delimited
+    string) and `claimset_<name>` (Cedar Set). Only list claims whose
+    elements never contain spaces, such as OAuth scopes; never group or role
+    claims, which would be split on spaces. When `type` is `configMap`, a
+    non-empty spec list replaces any `multi_valued_claims` in the ConfigMap
+    payload; an empty or unset list leaves the ConfigMap value in place.
 
 **Important**: The `type` field must always be explicitly specified. When no authentication is required, use `type: anonymous`.
 
@@ -145,23 +171,54 @@ spec:
 
 ### `.spec.outgoingAuth` (optional)
 
-Configures authentication from Virtual MCP to backend MCPServers.
+Configures authentication from Virtual MCP to backend resources.
 
 **Type**: `OutgoingAuthConfig`
 
 **Fields**:
 - `source` (string, optional): How backend authentication configurations are determined
-  - `discovered` (default): Automatically discover from backend's `MCPServer.spec.externalAuthConfigRef`
+  - `discovered` (default): Automatically discover from backend `MCPServer`, `MCPRemoteProxy`, and `MCPServerEntry` `externalAuthConfigRef` fields
   - `inline`: Explicit per-backend configuration in VirtualMCPServer
 - `default` (BackendAuthConfig, optional): Default behavior for backends without explicit auth config
 - `backends` (map[string]BackendAuthConfig, optional): Per-backend authentication overrides
 
 In both modes the operator reads `spec.externalAuthConfigRef` from the backend
 workload (`MCPServer`, `MCPRemoteProxy` or `MCPServerEntry`) and mounts the secrets
-that strategy needs onto the vMCP Deployment. An entry under `backends` overrides
-the workload's configuration for that backend, and only the override's secrets are
-mounted. `source` selects how the running vMCP resolves backend auth, not whether
-the operator reads these workload references.
+that strategy needs onto the vMCP Deployment. An entry under `backends` with
+`type: externalAuthConfigRef` overrides the workload's configuration for that
+backend in both modes, and only the override's secrets are mounted. `source`
+selects how the running vMCP resolves backend auth, not whether the operator reads
+these workload references.
+
+For each backend, the vMCP resolves outgoing auth in this order:
+
+1. An entry under `backends` with `type: externalAuthConfigRef` wins, even when the
+   backend's workload references its own `externalAuthConfigRef`. Use it to give a
+   backend a narrower credential than the workload's.
+2. Otherwise the backend uses the auth its workload references. An entry with
+   `type: discovered` asks for exactly this. If the workload references no auth, a
+   `type: discovered` entry leaves the backend unauthenticated; it does not fall
+   back to `default`.
+3. Otherwise `default` applies, and with no `default` the backend is called
+   without authentication.
+
+When an entry or `default` supplies a backend's auth,
+`status.discoveredBackends[].authConfigRef` is empty for that backend, because
+the workload's `MCPExternalAuthConfig` is not the auth in use.
+
+If the `externalAuthConfigRef` on a backend's own workload cannot be resolved
+(for example, the `MCPExternalAuthConfig` or its Secret is missing), the backend
+is left out, even when a `backends` entry would override it. Fix the workload's
+reference to serve the backend.
+
+**Upgrades:** upgrade and roll back the operator and the vMCP image
+(`operator.vmcpImage` in the operator chart) together. The operator now writes a
+`type: discovered` entry under `backends` as a marker strategy named
+`discovered`, which older vMCP images reject at startup, so the new pods do not
+become ready. An older operator writes such an entry as `unauthenticated`,
+which a newer vMCP treats as an override, so that backend gets no credentials.
+Neither mismatch sends a broader credential than configured, but both break
+backends that use `type: discovered` entries until the versions match.
 
 **Example (discovered mode)**:
 ```yaml
@@ -183,13 +240,9 @@ spec:
         externalAuthConfigRef:
           name: github-token-exchange
       slack:
-        type: service_account
-        serviceAccount:
-          credentialsRef:
-            name: slack-bot-token
-            key: token
-          headerName: Authorization
-          headerFormat: "Bearer {token}"
+        type: externalAuthConfigRef
+        externalAuthConfigRef:
+          name: slack-header-injection
 ```
 
 #### BackendAuthConfig
@@ -199,6 +252,14 @@ spec:
   - `discovered`: Automatically discover from backend
   - `externalAuthConfigRef`: Reference an MCPExternalAuthConfig resource
 - `externalAuthConfigRef` (ExternalAuthConfigRef, optional): Auth config reference (when type=externalAuthConfigRef)
+
+Referenced `MCPExternalAuthConfig` resources support `tokenExchange`,
+`headerInjection`, `unauthenticated`, `awsSts`, `upstreamInject`, `obo`, and
+`xaa`. Unsupported types are reported through an `UnsupportedAuthType`
+condition instead of being silently ignored. When the unsupported type is on
+an entry declared here (`default` or `backends`), no new configuration is
+published and the VirtualMCPServer reports `Phase: Failed` until the entry is
+fixed.
 
 ### `.spec.passthroughHeaders` (optional)
 
@@ -241,9 +302,6 @@ Defines tool aggregation and conflict resolution strategies.
 - `defaultToolVisibility` (string, optional, default: "allow"): Whether a backend with no `tools` entry is advertised
   - `allow`: every tool from an unlisted backend is advertised
   - `deny`: an unlisted backend contributes no tools, so only backends named in `tools` are advertised
-- `instructions` (InstructionsConfig, optional): Forwarding of the backends' `instructions` text (the usage guidance an MCP server sends in its `initialize` or `server/discover` result). Unset forwards nothing.
-  - `forward` (bool, optional, default: false): When true, the virtual server's `initialize` and `server/discover` results carry one block per backend, labelled `[<backend id>]` (the workload name), for every backend the calling identity may use. Backends that send no text contribute no block.
-  - `maxLength` (int, optional, default: 16384): Cap on the merged text in bytes. A block that would exceed it is skipped and logged.
 
 **Example (prefix strategy)**:
 ```yaml
@@ -398,6 +456,24 @@ Defines operational settings like timeouts and health checks.
 **Fields**:
 - `logLevel` (string, optional): Log level for the Virtual MCP server. Set to "debug" to enable debug logging.
 - `timeouts` (TimeoutConfig, optional): Timeout configuration
+  - `default` (duration, default: `30s`): Timeout for backend requests
+  - `perWorkload` (map of duration, optional): Per-backend overrides of `default`
+  - `backendInit` (duration, optional): Caps how long a new client session
+    waits for any single backend to connect and initialize. Unset keeps the
+    built-in 30s allowance, which a longer `default`/`perWorkload` value can
+    extend; an explicit value is never extended.
+  - `sessionInit` (duration, optional): Caps the whole backend fan-out when a
+    session is created or restored. Unset means no overall cap. Backends are
+    initialized at most 10 at a time, so with more stalling backends than that
+    the total can exceed `backendInit`; `sessionInit` bounds it. Backends that
+    have not finished in time are left out of that session (best-effort); on
+    restore, a backend left out is dropped from the stored session and is not
+    reconnected for it (restore already has its own 15s cap, so a longer
+    value has no effect there). It does not bound the capability aggregation that runs
+    after the backends connect, and it is not a hard cap: a backend that
+    accepts the connection but never answers can add up to about 5s of
+    connection cleanup. When both are set, `sessionInit` must not be shorter
+    than `backendInit`.
 - `failureHandling` (FailureHandlingConfig, optional): Failure handling configuration
 
 **Example**:
@@ -410,6 +486,8 @@ spec:
         default: 30s
         perWorkload:
           github: 45s
+        backendInit: 5s
+        sessionInit: 10s
       failureHandling:
         healthCheckInterval: 30s
         unhealthyThreshold: 3
@@ -419,6 +497,24 @@ spec:
           failureThreshold: 5
           timeout: 60s
 ```
+
+#### Health, readiness, and session initialization
+
+Three signals describe different things, so one can be healthy while another
+is not:
+
+- `/health` reports only that the vMCP process is up and serving HTTP. It does
+  not contact backends.
+- The `Ready` condition combines pod readiness with the backend statuses from
+  the most recent periodic health check (when health monitoring is enabled),
+  which probes each backend with a capability listing (`ListCapabilities`)
+  made without any client's credentials.
+- A client's MCP `initialize` opens the new session's own connection to each
+  backend and runs the MCP handshake. A backend that passes the health check
+  can still stall this handshake, for example one that requires per-user
+  authentication, so `initialize` can outlast a gateway or client timeout while
+  `/health` and `Ready` stay green. Bound it with `timeouts.backendInit` (each
+  backend) and `timeouts.sessionInit` (the whole fan-out).
 
 ### `.spec.podTemplateSpec` (optional)
 
@@ -492,6 +588,20 @@ Standard Kubernetes conditions representing the latest observations of the Virtu
 - `AuthConfigured`: Indicates whether authentication is configured
 - `BackendsDiscovered`: Indicates whether backends have been discovered
 - `GroupRefValidated`: Indicates whether the GroupRef is valid
+- `BackendNameConflict`: Advisory. `True` with reason `NameConflict` when
+  objects of different kinds in the group share a name; the message names the
+  skipped objects (see [Backend Types](#backend-types)). Removed once every name
+  is unique.
+- `CABundleRefValidated`: Checks the incoming OIDC CA ConfigMap and selected key
+  referenced through `spec.incomingAuth.oidcConfigRef`. The key defaults to
+  `ca.crt`. Reasons are `CABundleRefValid` (`True`), `CABundleRefNotFound`
+  (`False`, missing ConfigMap), and `CABundleRefInvalid` (`False`, invalid
+  reference or missing key). Missing or invalid references are advisory and allow
+  reconciliation to continue. Removing the CA reference removes the condition;
+  ConfigMap create, update, and delete events refresh it. Transient ConfigMap read
+  errors preserve the previous condition and retry before resource reconciliation
+  and the status flush, deferring pending updates while deployed resources remain
+  in place.
 
 ### `.status.discoveredBackends`
 
@@ -604,11 +714,9 @@ spec:
       type: discovered
     backends:
       slack:  # Override for specific backend
-        type: service_account
-        serviceAccount:
-          credentialsRef:
-            name: slack-bot-token
-            key: token
+        type: externalAuthConfigRef
+        externalAuthConfigRef:
+          name: slack-header-injection
 
   # Composite tools
   compositeTools:
@@ -716,4 +824,4 @@ The VirtualMCPServer CRD includes comprehensive validation:
 - [MCPExternalAuthConfig](./crd-api.md#apiv1beta1mcpexternalauthconfig): External authentication configuration
 - [MCPToolConfig](./crd-api.md#apiv1beta1mcptoolconfig): Tool filtering and renaming configuration
 - [Virtual MCP Server Observability](./virtualmcpserver-observability.md): Telemetry and metrics documentation
-- [Virtual MCP Proposal](https://github.com/stacklok/toolhive-rfcs/blob/main/rfcs/THV-0008-virtual-mcp-server.md): Complete design proposal
+- [Virtual MCP Proposal](https://github.com/stacklok/toolhive-rfcs/blob/main/toolhive/THV-0008-virtual-mcp-server.md): Complete design proposal

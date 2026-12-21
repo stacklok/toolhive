@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -47,7 +47,6 @@ const (
 	reasonIssuableTypes         = "invalid_issuable_token_types"
 	reasonTokenTypeNotPermitted = "token_type_not_permitted"
 	reasonExpiresAt             = "invalid_expires_at"
-	reasonParentExpired         = "parent_expired"
 )
 
 // exchangeGrantEntry is the decoded form of an exchange-grant entry.
@@ -98,14 +97,15 @@ func grantExchangeGrantShape(_ context.Context, req authorizationdetails.Request
 func parseExchangeGrantDetails(
 	registry *authorizationdetails.Registry, form url.Values,
 ) (*authorizationdetails.Pending, error) {
-	values := form[authorizationDetailsParam]
-	if len(values) == 0 || (len(values) == 1 && values[0] == "") {
-		return nil, missingExchangeGrantDetailsError()
-	}
-	if len(values) > 1 {
+	raw, present, err := readDetailsParam(form)
+	// readDetailsParam's only error is errRepeatedDetailsParam.
+	if err != nil {
 		return nil, repeatedAuthorizationDetailsError()
 	}
-	pending, err := registry.Parse(values[0], oauthproto.GrantTypeTokenExchange)
+	if !present {
+		return nil, missingExchangeGrantDetailsError()
+	}
+	pending, err := registry.Parse(raw, oauthproto.GrantTypeTokenExchange)
 	if err != nil {
 		return nil, invalidAuthorizationDetailsError()
 	}
@@ -173,10 +173,11 @@ func decodeExchangeGrantEntry(raw json.RawMessage) (exchangeGrantEntry, error) {
 	return entry, nil
 }
 
-// validateTopLevelEntry applies the client's policy to an entry sent with an
-// access-token subject. It returns the granted entry, with expires_at filled in
-// or capped (RFC 9396 section 7.1), and the grant's ExpiresAt. The input must
-// have passed Registry.Parse or be hook output.
+// validateTopLevelDecoded applies the client's policy to an entry sent with an
+// access-token subject, already decoded with decodeExchangeGrantEntry. It
+// returns the granted entry, with expires_at filled in or capped (RFC 9396
+// section 7.1), and the grant's ExpiresAt. The input must have passed
+// Registry.Parse or be hook output.
 //
 // The response's expires_in is exchangeGrantExpiresIn(expiresAt, now) with the
 // same now. Errors are plain authorizationdetails.Error values that
@@ -189,18 +190,6 @@ func decodeExchangeGrantEntry(raw json.RawMessage) (exchangeGrantEntry, error) {
 // kept. Logout and upstream revocation do not end the grant by themselves; it
 // ends at expiry or through revocation, which a user-wide revocation would
 // also use once there is one.
-func validateTopLevelEntry(
-	raw json.RawMessage, policy ConfiguredClientPolicy, now time.Time,
-) (json.RawMessage, time.Time, error) {
-	entry, err := decodeExchangeGrantEntry(raw)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	return validateTopLevelDecoded(entry, policy, now)
-}
-
-// validateTopLevelDecoded is validateTopLevelEntry for an entry the caller has
-// already decoded with decodeExchangeGrantEntry.
 func validateTopLevelDecoded(
 	entry exchangeGrantEntry, policy ConfiguredClientPolicy, now time.Time,
 ) (json.RawMessage, time.Time, error) {
@@ -213,28 +202,19 @@ func validateTopLevelDecoded(
 	return grantEntry(entry, tokenType, nowSec, nowSec+capSeconds)
 }
 
-// validateChildEntry applies the client's policy to an entry sent with a
-// refresh-token subject. A child never lists refresh_token, since derivation
-// is one level deep, and never outlives its parent. The input must have passed
-// Registry.Parse or be hook output; errors and expires_in are as for
-// validateTopLevelEntry.
+// validateChildDecoded applies the client's policy to an entry sent with a
+// refresh-token subject, already decoded with decodeExchangeGrantEntry, whose
+// grant is the source of the child. A child never lists refresh_token, since
+// derivation is one level deep, and never outlives its source. The input must
+// have passed Registry.Parse or be hook output; errors and expires_in are as
+// for validateTopLevelDecoded.
 //
 // A child with no lifetime left is refused even though storage Live treats
-// now == parent.ExpiresAt as live: a zero-lifetime child is useless.
-func validateChildEntry(
-	raw json.RawMessage, parent *storage.ExchangeGrant, policy ConfiguredClientPolicy, now time.Time,
-) (json.RawMessage, time.Time, error) {
-	entry, err := decodeExchangeGrantEntry(raw)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	return validateChildDecoded(entry, parent, policy, now)
-}
-
-// validateChildDecoded is validateChildEntry for an entry the caller has
-// already decoded with decodeExchangeGrantEntry.
+// now == source.ExpiresAt as live: a zero-lifetime child is useless. The derive
+// handler refuses a source with no whole second left before it gets here, so
+// this check is a fallback for direct callers.
 func validateChildDecoded(
-	entry exchangeGrantEntry, parent *storage.ExchangeGrant, policy ConfiguredClientPolicy, now time.Time,
+	entry exchangeGrantEntry, source *storage.ExchangeGrant, policy ConfiguredClientPolicy, now time.Time,
 ) (json.RawMessage, time.Time, error) {
 	tokenType := entry.IssuableTokenTypes[0]
 	if tokenType == oauthproto.TokenTypeRefreshToken {
@@ -246,13 +226,8 @@ func validateChildDecoded(
 	}
 	nowSec := now.Unix()
 	ceiling := nowSec + capSeconds
-	parentExpires := parent.ExpiresAt.Unix()
-	parentBound := parentExpires < ceiling
-	if parentBound {
-		ceiling = parentExpires
-	}
-	if ceiling <= nowSec && parentBound {
-		return nil, time.Time{}, invalidExchangeGrant(reasonParentExpired)
+	if sourceExpires := source.ExpiresAt.Unix(); sourceExpires < ceiling {
+		ceiling = sourceExpires
 	}
 	return grantEntry(entry, tokenType, nowSec, ceiling)
 }
@@ -312,8 +287,8 @@ func invalidExchangeGrant(reason string) error {
 }
 
 // missingExchangeGrantDetailsError refuses an absent or empty parameter.
-func missingExchangeGrantDetailsError() *fosite.RFC6749Error {
-	return &fosite.RFC6749Error{
+func missingExchangeGrantDetailsError() *oauth2.RFC6749Error {
+	return &oauth2.RFC6749Error{
 		ErrorField:       string(authorizationdetails.CodeInvalidRequest),
 		DescriptionField: "The authorization_details parameter is required.",
 		CodeField:        http.StatusBadRequest,

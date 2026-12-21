@@ -283,6 +283,24 @@ func TestModernCall_LogLevelMeta(t *testing.T) {
 	}
 }
 
+// TestMergeModernMeta verifies that a caller's reserved and ToolHive-namespaced
+// _meta keys are not forwarded to the backend, and its other keys are.
+func TestMergeModernMeta(t *testing.T) {
+	t.Parallel()
+
+	got := mergeModernMeta(map[string]any{
+		"io.modelcontextprotocol/logLevel": "forged",
+		"com.stacklok.toolhive/sign_in":    map[string]any{"server": "s", "provider": "p"},
+		"com.stacklok.toolhive/x":          1,
+		"progressToken":                    "tok",
+	}, "")
+
+	assert.NotContains(t, got, "com.stacklok.toolhive/sign_in")
+	assert.NotContains(t, got, "com.stacklok.toolhive/x")
+	assert.NotContains(t, got, "io.modelcontextprotocol/logLevel")
+	assert.Equal(t, "tok", got["progressToken"])
+}
+
 // TestModernCall_SSENotificationRelay verifies that when an onNotification
 // listener is bound, an interleaved server->client notification is handed to it
 // (method + params) AND the matching response is still returned — the listener

@@ -11,6 +11,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/config"
 	ct "github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/core"
 	"github.com/stacklok/toolhive/pkg/groups"
@@ -177,7 +178,13 @@ func (m *defaultManager) AddServerToClients(
 
 	// Add the server to each target client
 	for _, clientName := range targetClients {
-		if err := m.updateClientWithServer(clientName, serverName, serverURL, transportType); err != nil {
+		err := m.updateClientWithServer(clientName, serverName, serverURL, transportType)
+		if errors.Is(err, ErrIncompatibleServerName) {
+			slog.Warn("skipping workload with name incompatible with client",
+				"server", serverName, "client", clientName, "error", err)
+			continue
+		}
+		if err != nil {
 			slog.Warn("failed to update client", "client", clientName, "error", err)
 		}
 	}
@@ -218,6 +225,11 @@ func (m *defaultManager) addWorkloadsToClient(clientType ClientApp, workloads []
 		err := m.updateClientWithServer(
 			string(clientType), workload.Name, workload.URL, string(workload.TransportType),
 		)
+		if errors.Is(err, ErrIncompatibleServerName) {
+			slog.Warn("skipping workload with name incompatible with client",
+				"server", workload.Name, "client", clientType, "error", err)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("failed to add workload %s to client %s: %w", workload.Name, clientType, err)
 		}
@@ -238,6 +250,12 @@ func (m *defaultManager) removeWorkloadsFromClient(clientType ClientApp, workloa
 	// For each workload, remove it from the client configuration
 	for _, workload := range workloads {
 		err := m.removeServerFromClient(clientType, workload.Name)
+		if errors.Is(err, ErrConfigFileNotFound) {
+			// No config file means nothing to remove (e.g. the client's config
+			// path moved since it was registered). Matches RemoveServerFromClients.
+			slog.Debug("client config file not found, nothing to remove", "client", clientType)
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("failed to remove workload %s from client %s: %w", workload.Name, clientType, err)
 		}
@@ -264,6 +282,10 @@ func (*defaultManager) removeServerFromClient(clientName ClientApp, serverName s
 
 // updateClientWithServer updates a single client with an MCP server configuration, creating config if needed
 func (*defaultManager) updateClientWithServer(clientName, serverName, serverURL, transportType string) error {
+	if err := validateServerNameForClient(ClientApp(clientName), serverName); err != nil {
+		return err
+	}
+
 	clientConfig, err := FindClientConfig(ClientApp(clientName))
 	if err != nil {
 		if errors.Is(err, ErrConfigFileNotFound) {

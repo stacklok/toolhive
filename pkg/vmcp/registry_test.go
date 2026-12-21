@@ -467,12 +467,14 @@ func TestBackendToTarget(t *testing.T) {
 						Scopes:   []string{"repo"},
 					},
 				},
-				Metadata: map[string]string{"env": "production"},
+				ListExclusions: ListExclusions{Prompts: true, ResourceTemplates: true},
+				Metadata:       map[string]string{"env": "production"},
 			},
 			wantNil: false,
 			validate: func(t *testing.T, target *BackendTarget) {
 				t.Helper()
 				assert.Equal(t, "github-mcp", target.WorkloadID)
+				assert.Equal(t, ListExclusions{Prompts: true, ResourceTemplates: true}, target.ListExclusions)
 				assert.Equal(t, "GitHub MCP", target.WorkloadName)
 				assert.Equal(t, "http://localhost:8080", target.BaseURL)
 				assert.Equal(t, "streamable-http", target.TransportType)
@@ -1089,6 +1091,53 @@ func TestDynamicRegistry_Remove(t *testing.T) {
 		assert.Nil(t, registry.Get(ctx, "backend-2"))
 		assert.NotNil(t, registry.Get(ctx, "backend-1"))
 		assert.NotNil(t, registry.Get(ctx, "backend-3"))
+	})
+}
+
+func TestDynamicRegistry_Reserve(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	tests := []struct {
+		name         string
+		after        func(r DynamicRegistry) error
+		wantReserved []string
+		wantListed   bool
+	}{
+		{
+			name:         "reserving removes the registered backend and keeps its ID",
+			wantReserved: []string{"stripe"},
+		},
+		{
+			name:       "upsert clears the reservation",
+			after:      func(r DynamicRegistry) error { return r.Upsert(Backend{ID: "stripe"}) },
+			wantListed: true,
+		},
+		{
+			name:  "remove clears the reservation",
+			after: func(r DynamicRegistry) error { return r.Remove("stripe") },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			registry := NewDynamicRegistry([]Backend{{ID: "stripe"}, {ID: "notes"}})
+			require.NoError(t, registry.Reserve("stripe"))
+			assert.Equal(t, uint64(1), registry.Version())
+			if tt.after != nil {
+				require.NoError(t, tt.after(registry))
+			}
+
+			assert.ElementsMatch(t, tt.wantReserved, registry.ReservedIDs())
+			assert.Equal(t, tt.wantListed, registry.Get(ctx, "stripe") != nil)
+			assert.NotNil(t, registry.Get(ctx, "notes"))
+		})
+	}
+
+	t.Run("empty ID is rejected", func(t *testing.T) {
+		t.Parallel()
+		require.Error(t, NewDynamicRegistry(nil).Reserve(""))
 	})
 }
 

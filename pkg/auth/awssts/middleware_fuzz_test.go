@@ -10,6 +10,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// maxFuzzClaimsBytes bounds the claim-set JSON the fuzzer decodes. Real claim
+// sets come from an already-validated bearer token and are a few KB at most;
+// larger inputs only spend fuzzing time inside encoding/json, which is not the
+// code under test, and trip OSS-Fuzz's per-input timeout.
+const maxFuzzClaimsBytes = 64 << 10
+
 // FuzzExtractSessionName checks that session-name extraction never panics on
 // arbitrary JSON claim sets and only ever returns a non-empty string claim.
 func FuzzExtractSessionName(f *testing.F) {
@@ -25,6 +31,9 @@ func FuzzExtractSessionName(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte, claimName string) {
+		if len(data) > maxFuzzClaimsBytes {
+			return
+		}
 		var claims map[string]any
 		if json.Unmarshal(data, &claims) != nil {
 			return

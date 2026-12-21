@@ -6,6 +6,8 @@ package vmcp
 import (
 	"errors"
 	"strings"
+
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
 // Common domain errors used across vmcp subpackages.
@@ -60,12 +62,6 @@ var (
 	// These errors may be retried, circuit-broken, or handled differently from domain errors.
 	// Wrapping errors should include the backend ID and underlying cause.
 	ErrBackendUnavailable = errors.New("backend unavailable")
-
-	// ErrToolNameConflict indicates a composite tool name conflicts with a backend tool name.
-	// This prevents ambiguity in routing/execution where the same name could refer to
-	// either a backend tool or a composite workflow tool.
-	// Wrapping errors should list the conflicting tool names.
-	ErrToolNameConflict = errors.New("tool name conflict")
 )
 
 // Authorization-denial messages, one per admission kind.
@@ -205,4 +201,20 @@ func IsConnectionError(err error) bool {
 	}
 
 	return false
+}
+
+// DelegatedCredentialFailure returns the bare delegated credential error in
+// err's chain (authtypes.DelegatedCredentialError) when err carries neither an
+// authorization denial (ErrAuthorizationFailed) nor a URL elicitation answer.
+// Those two outrank a delegated credential failure when a call failure is
+// rendered, so it returns nil for them, as it does when err carries no
+// delegated credential error.
+func DelegatedCredentialFailure(err error) error {
+	if errors.Is(err, ErrAuthorizationFailed) {
+		return nil
+	}
+	if _, ok := URLElicitationFromError(err); ok {
+		return nil
+	}
+	return authtypes.DelegatedCredentialError(err)
 }

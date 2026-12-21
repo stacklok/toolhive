@@ -9,8 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -18,6 +17,12 @@ import (
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+// testSessionID maps a readable test name to a canonical UUID, the only form
+// of session ID the Redis store accepts.
+func testSessionID(name string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(name)).String()
+}
 
 // runDataStorageTests runs the DataStorage contract tests against any
 // DataStorage implementation. Both LocalSessionDataStorage and
@@ -31,11 +36,11 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		ctx := context.Background()
 
 		meta := map[string]string{"key": "value", "env": "test"}
-		stored, err := s.Create(ctx, "sess-1", meta)
+		stored, err := s.Create(ctx, testSessionID("sess-1"), meta)
 		require.NoError(t, err)
 		require.True(t, stored)
 
-		loaded, err := s.Load(ctx, "sess-1")
+		loaded, err := s.Load(ctx, testSessionID("sess-1"))
 		require.NoError(t, err)
 		assert.Equal(t, "value", loaded["key"])
 		assert.Equal(t, "test", loaded["env"])
@@ -46,10 +51,10 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		stored, err := s.Create(ctx, "sess-nil-meta", nil)
+		stored, err := s.Create(ctx, testSessionID("sess-nil-meta"), nil)
 		require.NoError(t, err)
 		require.True(t, stored)
-		loaded, err := s.Load(ctx, "sess-nil-meta")
+		loaded, err := s.Load(ctx, testSessionID("sess-nil-meta"))
 		require.NoError(t, err)
 		assert.NotNil(t, loaded)
 	})
@@ -59,13 +64,13 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		_, err := s.Create(ctx, "sess-peek", map[string]string{"key": "value"})
+		_, err := s.Create(ctx, testSessionID("sess-peek"), map[string]string{"key": "value"})
 		require.NoError(t, err)
-		loaded, err := s.LoadMetadata(ctx, "sess-peek")
+		loaded, err := s.LoadMetadata(ctx, testSessionID("sess-peek"))
 		require.NoError(t, err)
 		assert.Equal(t, "value", loaded["key"])
 
-		_, err = s.LoadMetadata(ctx, "absent")
+		_, err = s.LoadMetadata(ctx, testSessionID("absent"))
 		assert.ErrorIs(t, err, ErrSessionNotFound)
 		_, err = s.LoadMetadata(ctx, "")
 		assert.Error(t, err)
@@ -76,7 +81,7 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		_, err := s.Load(ctx, "does-not-exist")
+		_, err := s.Load(ctx, testSessionID("does-not-exist"))
 		assert.ErrorIs(t, err, ErrSessionNotFound)
 	})
 
@@ -94,11 +99,11 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		stored, err := s.Create(ctx, "sess-new", map[string]string{"x": "1"})
+		stored, err := s.Create(ctx, testSessionID("sess-new"), map[string]string{"x": "1"})
 		require.NoError(t, err)
 		assert.True(t, stored, "should return true when entry was created")
 
-		loaded, err := s.Load(ctx, "sess-new")
+		loaded, err := s.Load(ctx, testSessionID("sess-new"))
 		require.NoError(t, err)
 		assert.Equal(t, "1", loaded["x"])
 	})
@@ -108,14 +113,14 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		_, err := s.Create(ctx, "sess-existing", map[string]string{"x": "original"})
+		_, err := s.Create(ctx, testSessionID("sess-existing"), map[string]string{"x": "original"})
 		require.NoError(t, err)
 
-		stored, err := s.Create(ctx, "sess-existing", map[string]string{"x": "overwrite"})
+		stored, err := s.Create(ctx, testSessionID("sess-existing"), map[string]string{"x": "overwrite"})
 		require.NoError(t, err)
 		assert.False(t, stored, "should return false when entry already existed")
 
-		loaded, err := s.Load(ctx, "sess-existing")
+		loaded, err := s.Load(ctx, testSessionID("sess-existing"))
 		require.NoError(t, err)
 		assert.Equal(t, "original", loaded["x"], "original value must be preserved")
 	})
@@ -133,7 +138,7 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		results := make(chan result, goroutines)
 		for i := range goroutines {
 			go func(val string) {
-				stored, err := s.Create(ctx, "concurrent-key", map[string]string{"winner": val})
+				stored, err := s.Create(ctx, testSessionID("concurrent-key"), map[string]string{"winner": val})
 				results <- result{stored: stored, err: err}
 			}(fmt.Sprintf("contender-%d", i))
 		}
@@ -148,7 +153,7 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		}
 		assert.Equal(t, 1, winCount, "exactly one goroutine should have stored the entry")
 
-		loaded, err := s.Load(ctx, "concurrent-key")
+		loaded, err := s.Load(ctx, testSessionID("concurrent-key"))
 		require.NoError(t, err)
 		assert.NotEmpty(t, loaded["winner"], "stored value must be one of the contenders")
 	})
@@ -167,11 +172,11 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		_, err := s.Create(ctx, "sess-del", map[string]string{})
+		_, err := s.Create(ctx, testSessionID("sess-del"), map[string]string{})
 		require.NoError(t, err)
-		require.NoError(t, s.Delete(ctx, "sess-del"))
+		require.NoError(t, s.Delete(ctx, testSessionID("sess-del")))
 
-		_, err = s.Load(ctx, "sess-del")
+		_, err = s.Load(ctx, testSessionID("sess-del"))
 		assert.ErrorIs(t, err, ErrSessionNotFound)
 	})
 
@@ -180,7 +185,7 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		err := s.Delete(ctx, "sess-never-stored")
+		err := s.Delete(ctx, testSessionID("sess-never-stored"))
 		assert.NoError(t, err)
 	})
 
@@ -198,14 +203,14 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		_, err := s.Create(ctx, "sess-update", map[string]string{"v": "original"})
+		_, err := s.Create(ctx, testSessionID("sess-update"), map[string]string{"v": "original"})
 		require.NoError(t, err)
 
-		updated, err := s.Update(ctx, "sess-update", map[string]string{"v": "updated"})
+		updated, err := s.Update(ctx, testSessionID("sess-update"), map[string]string{"v": "updated"})
 		require.NoError(t, err)
 		assert.True(t, updated, "should return true when key exists")
 
-		loaded, err := s.Load(ctx, "sess-update")
+		loaded, err := s.Load(ctx, testSessionID("sess-update"))
 		require.NoError(t, err)
 		assert.Equal(t, "updated", loaded["v"])
 	})
@@ -215,12 +220,12 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		updated, err := s.Update(ctx, "sess-absent", map[string]string{"v": "new"})
+		updated, err := s.Update(ctx, testSessionID("sess-absent"), map[string]string{"v": "new"})
 		require.NoError(t, err)
 		assert.False(t, updated, "should return false when key does not exist")
 
 		// The key must not have been created.
-		_, err = s.Load(ctx, "sess-absent")
+		_, err = s.Load(ctx, testSessionID("sess-absent"))
 		assert.ErrorIs(t, err, ErrSessionNotFound, "Update must not create a missing key")
 	})
 
@@ -229,11 +234,11 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		_, err := s.Create(ctx, "sess-deleted", map[string]string{"v": "1"})
+		_, err := s.Create(ctx, testSessionID("sess-deleted"), map[string]string{"v": "1"})
 		require.NoError(t, err)
-		require.NoError(t, s.Delete(ctx, "sess-deleted"))
+		require.NoError(t, s.Delete(ctx, testSessionID("sess-deleted")))
 
-		updated, err := s.Update(ctx, "sess-deleted", map[string]string{"v": "2"})
+		updated, err := s.Update(ctx, testSessionID("sess-deleted"), map[string]string{"v": "2"})
 		require.NoError(t, err)
 		assert.False(t, updated, "should return false after key was deleted")
 	})
@@ -252,14 +257,14 @@ func runDataStorageTests(t *testing.T, newStorage func(t *testing.T) DataStorage
 		s := newStorage(t)
 		ctx := context.Background()
 
-		_, err := s.Create(ctx, "sess-update-nil", map[string]string{"v": "original"})
+		_, err := s.Create(ctx, testSessionID("sess-update-nil"), map[string]string{"v": "original"})
 		require.NoError(t, err)
 
-		updated, err := s.Update(ctx, "sess-update-nil", nil)
+		updated, err := s.Update(ctx, testSessionID("sess-update-nil"), nil)
 		require.NoError(t, err)
 		assert.True(t, updated)
 
-		loaded, err := s.Load(ctx, "sess-update-nil")
+		loaded, err := s.Load(ctx, testSessionID("sess-update-nil"))
 		require.NoError(t, err)
 		assert.NotNil(t, loaded)
 	})
@@ -354,116 +359,4 @@ func backdateLocalEntry(t *testing.T, s *LocalSessionDataStorage, id string, age
 	s.mu.Unlock()
 	require.True(t, ok, "entry %q not found for backdating", id)
 	entry.lastAccessNano.Store(time.Now().Add(-age).UnixNano())
-}
-
-// ---------------------------------------------------------------------------
-// RedisSessionDataStorage
-// ---------------------------------------------------------------------------
-
-func newTestRedisDataStorage(t *testing.T) (*RedisSessionDataStorage, *miniredis.Miniredis) {
-	t.Helper()
-	mr := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	s := &RedisSessionDataStorage{
-		client:    client,
-		keyPrefix: "test:data:",
-		ttl:       30 * time.Minute,
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s, mr
-}
-
-func TestRedisSessionDataStorage(t *testing.T) {
-	t.Parallel()
-
-	newRedis := func(t *testing.T) DataStorage {
-		t.Helper()
-		s, _ := newTestRedisDataStorage(t)
-		return s
-	}
-
-	runDataStorageTests(t, newRedis)
-
-	t.Run("Load refreshes TTL via GETEX", func(t *testing.T) {
-		t.Parallel()
-		s, mr := newTestRedisDataStorage(t)
-		ctx := context.Background()
-
-		_, err := s.Create(ctx, "ttl-refresh", map[string]string{})
-		require.NoError(t, err)
-		mr.FastForward(29 * time.Minute)
-
-		_, err = s.Load(ctx, "ttl-refresh")
-		require.NoError(t, err, "load should succeed before expiry")
-
-		// Advance past the original TTL; load should have reset the clock.
-		mr.FastForward(2 * time.Minute)
-
-		_, err = s.Load(ctx, "ttl-refresh")
-		assert.NoError(t, err, "session should still be alive after TTL reset by Load")
-	})
-
-	t.Run("Key expires after TTL when not refreshed", func(t *testing.T) {
-		t.Parallel()
-		s, mr := newTestRedisDataStorage(t)
-		ctx := context.Background()
-
-		_, err := s.Create(ctx, "expiring", map[string]string{})
-		require.NoError(t, err)
-		mr.FastForward(31 * time.Minute)
-
-		_, err = s.Load(ctx, "expiring")
-		assert.ErrorIs(t, err, ErrSessionNotFound)
-	})
-
-	t.Run("LoadMetadata does not refresh TTL", func(t *testing.T) {
-		t.Parallel()
-		s, mr := newTestRedisDataStorage(t)
-		ctx := context.Background()
-
-		_, err := s.Create(ctx, "peek", map[string]string{})
-		require.NoError(t, err)
-		mr.FastForward(29 * time.Minute)
-		_, err = s.LoadMetadata(ctx, "peek")
-		require.NoError(t, err, "LoadMetadata should succeed before expiry")
-
-		mr.FastForward(2 * time.Minute)
-		_, err = s.LoadMetadata(ctx, "peek")
-		assert.ErrorIs(t, err, ErrSessionNotFound, "LoadMetadata must not have extended the TTL")
-	})
-
-	t.Run("Create uses SET NX — key format is {prefix}{id}", func(t *testing.T) {
-		t.Parallel()
-		s, mr := newTestRedisDataStorage(t)
-		ctx := context.Background()
-
-		stored, err := s.Create(ctx, "nx-test", map[string]string{"a": "b"})
-		require.NoError(t, err)
-		require.True(t, stored)
-
-		val, err := mr.Get("test:data:nx-test")
-		require.NoError(t, err)
-		assert.NotEmpty(t, val)
-	})
-
-	t.Run("Update refreshes TTL via SET XX", func(t *testing.T) {
-		t.Parallel()
-		s, mr := newTestRedisDataStorage(t)
-		ctx := context.Background()
-
-		_, err := s.Create(ctx, "ttl-update", map[string]string{"v": "1"})
-		require.NoError(t, err)
-		mr.FastForward(29 * time.Minute)
-
-		updated, err := s.Update(ctx, "ttl-update", map[string]string{"v": "2"})
-		require.NoError(t, err)
-		assert.True(t, updated)
-
-		// Advance past the original TTL; Update should have reset the clock.
-		mr.FastForward(2 * time.Minute)
-
-		loaded, err := s.Load(ctx, "ttl-update")
-		require.NoError(t, err, "session should still be alive after TTL reset by Update")
-		assert.Equal(t, "2", loaded["v"])
-	})
 }

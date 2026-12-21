@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	mcpmcp "github.com/stacklok/toolhive-core/mcpcompat/mcp"
 	mcpsdk "github.com/stacklok/toolhive-core/mcpcompat/server"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	transportsession "github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
@@ -170,6 +172,8 @@ type serverOptions struct {
 	// reaches BackendClient.CallTool. Lets a test assert a name was never
 	// forwarded, which a response-level assertion alone cannot prove.
 	onBackendCall func(toolName string)
+	// instructions, when set, configures server.Config.Instructions.
+	instructions *instructions.Config
 }
 
 // capsFromTools builds the AggregatedCapabilities the stub aggregator returns: the tools
@@ -252,6 +256,7 @@ func buildTestServerWithOptions(
 			SessionFactory:   factory,
 			OptimizerFactory: opts.optimizerFactory,
 			Aggregator:       newStubAggregator(capsFromTools(opts.tools, opts.hiddenTools)),
+			Instructions:     opts.instructions,
 		},
 		rt,
 		mockBackendClient,
@@ -743,20 +748,25 @@ func TestIntegration_SessionManagement_CompositeTools(t *testing.T) {
 	assert.Contains(t, toolNames, "composite-tool", "composite tool should be in tools/list")
 }
 
-// TestIntegration_SessionManagement_CompositeToolConflict verifies that when a
-// composite tool name collides with a backend tool name, the composite tool is
-// silently skipped and the backend tool remains registered and callable.
+// TestIntegration_SessionManagement_CompositeToolConflict verifies that a
+// configured composite tool owns its name even while it is withheld (its step
+// is unreachable in this session): the backend tool of the same name is not
+// listed, and a call to the name never reaches the backend tool.
 func TestIntegration_SessionManagement_CompositeToolConflict(t *testing.T) {
 	t.Parallel()
 
 	// Both the backend and the workflow definition use the same name — a collision.
 	const sharedName = "shared-tool"
+	backendTools := []vmcp.Tool{
+		{Name: sharedName, Description: "backend version"},
+		{Name: "visible-tool", Description: "unrelated backend tool"},
+	}
 	ctrl := gomock.NewController(t)
-	factory, _ := newMockFactory(t, ctrl, []vmcp.Tool{{Name: sharedName, Description: "backend version"}})
+	factory, state := newMockFactory(t, ctrl, backendTools)
 
 	workflowDef := &composer.WorkflowDefinition{
 		Name:        sharedName, // conflicts with the backend tool
-		Description: "composite version — should be skipped due to name conflict",
+		Description: "composite version — withheld, its step is unreachable",
 		Steps: []composer.WorkflowStep{
 			{
 				ID:   "step1",
@@ -767,7 +777,7 @@ func TestIntegration_SessionManagement_CompositeToolConflict(t *testing.T) {
 	}
 
 	ts := buildTestServerWithOptions(t, factory, serverOptions{
-		tools: []vmcp.Tool{{Name: sharedName, Description: "backend version"}},
+		tools: backendTools,
 		workflowDefs: map[string]*composer.WorkflowDefinition{
 			sharedName: workflowDef,
 		},
@@ -789,32 +799,15 @@ func TestIntegration_SessionManagement_CompositeToolConflict(t *testing.T) {
 	sessionID := initResp.Header.Get("Mcp-Session-Id")
 	require.NotEmpty(t, sessionID)
 
-	// Wait for the backend tool to appear in tools/list (confirms injection completed).
+	// Wait for the unrelated backend tool to appear (confirms injection completed).
 	require.Eventually(t, func() bool {
-		for _, n := range listToolNames(t, ts.URL, sessionID) {
-			if n == sharedName {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(listToolNames(t, ts.URL, sessionID), "visible-tool")
 	}, 2*time.Second, 20*time.Millisecond,
-		"backend tool should appear in tools/list")
+		"visible-tool should appear in tools/list")
 
-	toolNames := listToolNames(t, ts.URL, sessionID)
-	assert.Contains(t, toolNames, sharedName,
-		"backend tool should still be registered despite the name conflict")
+	assert.NotContains(t, listToolNames(t, ts.URL, sessionID), sharedName,
+		"the withheld composite still owns its name, so the backend tool is not listed")
 
-	// Exactly one tool should have the shared name — the composite was skipped.
-	count := 0
-	for _, n := range toolNames {
-		if n == sharedName {
-			count++
-		}
-	}
-	assert.Equal(t, 1, count,
-		"only the backend tool should be registered; the conflicting composite tool must be skipped")
-
-	// Backend tool must remain callable after conflict detection.
 	toolResp := postMCP(t, ts.URL, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
@@ -827,8 +820,9 @@ func TestIntegration_SessionManagement_CompositeToolConflict(t *testing.T) {
 	defer toolResp.Body.Close()
 	respBody, err := io.ReadAll(toolResp.Body)
 	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, toolResp.StatusCode,
-		"backend tool call should succeed after conflict detection; body: %s", string(respBody))
+	assert.False(t, state.callToolCalled.Load(),
+		"a call to the composite's name must never run the backend tool; body: %s", string(respBody))
+	assert.NotContains(t, string(respBody), "fake result")
 }
 
 // TestIntegration_SessionManagement_CompositeToolsFilteredForSession verifies that

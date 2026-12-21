@@ -15,6 +15,7 @@ import (
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/externalauthsupport"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/configmaps"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/oidc"
 	runconfig "github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig"
@@ -110,6 +111,9 @@ func (r *MCPRemoteProxyReconciler) createRunConfigFromMCPRemoteProxy(
 		options = append(options, runner.WithToolsOverride(toolsOverride))
 	}
 
+	// Add instructions if present
+	options = append(options, runner.WithInstructions(proxy.Spec.Instructions.DeepCopy()))
+
 	// Add telemetry configuration from TelemetryConfigRef
 	if err := r.addTelemetryOptions(ctx, proxy, &options); err != nil {
 		return nil, err
@@ -137,11 +141,17 @@ func (r *MCPRemoteProxyReconciler) createRunConfigFromMCPRemoteProxy(
 		return nil, err
 	}
 
+	if err := ctrlutil.ValidateEmbeddedAuthServerTLSListenerPort(
+		apiCtx, r.Client, proxy.Namespace, proxy.Spec.ExternalAuthConfigRef, proxy.Spec.AuthServerRef, proxy.GetProxyPort(),
+	); err != nil {
+		return nil, err
+	}
+
 	// Add external auth configuration if specified (updated call)
 	// Will fail if embedded auth server is used without OIDC config or resourceUrl
 	if err := ctrlutil.AddExternalAuthConfigOptions(
-		apiCtx, r.Client, proxy.Namespace, proxy.Name, proxy.Spec.ExternalAuthConfigRef,
-		resolvedOIDCConfig, &options,
+		apiCtx, r.Client, proxy.Namespace, proxy.Name, externalauthsupport.ConsumerMCPRemoteProxy,
+		proxy.Spec.ExternalAuthConfigRef, resolvedOIDCConfig, &options,
 	); err != nil {
 		return nil, fmt.Errorf("failed to process ExternalAuthConfig: %w", err)
 	}
@@ -180,7 +190,9 @@ func (r *MCPRemoteProxyReconciler) createRunConfigFromMCPRemoteProxy(
 	// excluded here — it is injected as the THV_SESSION_REDIS_PASSWORD env
 	// var by buildRedisPasswordEnvVar in mcpremoteproxy_deployment.go.
 	// Must run before PopulateMiddlewareConfigs because rate limiting reads SessionRedis.
-	populateScalingConfigForRemoteProxy(runConfig, proxy, r.DefaultRedisConfig)
+	if err := populateScalingConfigForRemoteProxy(runConfig, proxy, r.DefaultRedisConfig); err != nil {
+		return nil, err
+	}
 
 	// Populate middleware configs from the configuration fields
 	// This ensures that middleware_configs is properly set for serialization
@@ -196,36 +208,48 @@ func (r *MCPRemoteProxyReconciler) createRunConfigFromMCPRemoteProxy(
 // BackendReplicas concept). When MCPRemoteProxy.spec.sessionStorage uses
 // the redis provider, this populates runner.ScalingConfig.SessionRedis with
 // the non-sensitive connection parameters. Falls back to
-// the injected global Redis default when spec.sessionStorage is unset.
+// the injected global Redis default when spec.sessionStorage is unset. The
+// session key prefix is always scoped to this proxy (see runner.ScopedSessionKeyPrefix).
 func populateScalingConfigForRemoteProxy(
 	runConfig *runner.RunConfig, proxy *mcpv1beta1.MCPRemoteProxy, defaults *ctrlutil.DefaultRedisConfig,
-) {
+) error {
 	if proxy.Spec.SessionStorage != nil {
 		if proxy.Spec.SessionStorage.Provider == mcpv1beta1.SessionStorageProviderRedis {
+			keyPrefix, err := runner.ScopedSessionKeyPrefix(proxy.Spec.SessionStorage.KeyPrefix,
+				runner.SessionKeyKindMCPRemoteProxy, proxy.Namespace, proxy.Name)
+			if err != nil {
+				return err
+			}
 			if runConfig.ScalingConfig == nil {
 				runConfig.ScalingConfig = &runner.ScalingConfig{}
 			}
 			runConfig.ScalingConfig.SessionRedis = &runner.SessionRedisConfig{
 				Address:   proxy.Spec.SessionStorage.Address,
 				DB:        proxy.Spec.SessionStorage.DB,
-				KeyPrefix: proxy.Spec.SessionStorage.KeyPrefix,
+				KeyPrefix: keyPrefix,
 				TLS:       ctrlutil.SessionRedisTLSConfig(proxy.Spec.SessionStorage),
 			}
 		}
 		// spec.sessionStorage was set explicitly — never fall through to the
 		// global default regardless of provider.
-		return
+		return nil
 	}
 
 	if def := defaults; def != nil {
+		keyPrefix, err := runner.ScopedSessionKeyPrefix("", runner.SessionKeyKindMCPRemoteProxy, proxy.Namespace, proxy.Name)
+		if err != nil {
+			return err
+		}
 		if runConfig.ScalingConfig == nil {
 			runConfig.ScalingConfig = &runner.ScalingConfig{}
 		}
 		runConfig.ScalingConfig.SessionRedis = &runner.SessionRedisConfig{
-			Address: def.Addr,
-			TLS:     ctrlutil.SessionRedisTLSConfig(def.SessionStorage()),
+			Address:   def.Addr,
+			KeyPrefix: keyPrefix,
+			TLS:       ctrlutil.SessionRedisTLSConfig(def.SessionStorage()),
 		}
 	}
+	return nil
 }
 
 // resolveAndAddOIDCConfig resolves OIDC configuration from the shared MCPOIDCConfigRef,
@@ -267,7 +291,7 @@ func (r *MCPRemoteProxyReconciler) resolveAndAddOIDCConfig(
 		resolved.JWKSAllowPrivateIP,
 		resolved.InsecureAllowHTTP,
 		resolved.Scopes,
-	))
+	), runner.WithOIDCRequiredSubject(resolved.RequiredSubject, resolved.RequiredSubjectPrefix))
 	return resolved, nil
 }
 

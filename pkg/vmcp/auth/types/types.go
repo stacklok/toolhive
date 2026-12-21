@@ -15,8 +15,13 @@ package types
 import "errors"
 
 // ErrUpstreamTokenNotFound is returned when a required upstream provider token
-// is not present in the identity's UpstreamTokens map.
+// is absent or empty in the identity's UpstreamTokens or UpstreamIDTokens map.
 var ErrUpstreamTokenNotFound = errors.New("upstream token not found")
+
+// ErrDirectCredentialNotForwardable is returned when an outgoing strategy
+// attempts to forward or present a direct identity's own-provider token in a
+// role other than an exchange subject token (for example upstream_inject or xaa).
+var ErrDirectCredentialNotForwardable = errors.New("direct credential cannot be forwarded")
 
 // Strategy type identifiers used to identify authentication strategies.
 const (
@@ -44,10 +49,8 @@ const (
 	// and signs requests using SigV4.
 	StrategyTypeAwsSts = "aws_sts"
 
-	// StrategyTypeOBO identifies the on-behalf-of (OBO) authentication strategy.
-	// The default upstream implementation returns ErrEnterpriseRequired from
-	// every method; an out-of-tree build registers a real OBO strategy executor
-	// via auth.RegisterOBOStrategy.
+	// StrategyTypeOBO identifies the Microsoft Entra on-behalf-of (OBO)
+	// authentication strategy.
 	StrategyTypeOBO = "obo"
 
 	// StrategyTypeXAA identifies the XAA (Cross-Application Access) strategy.
@@ -57,6 +60,14 @@ const (
 	// (A) exchange an ID token for an ID-JAG at the IdP, then
 	// (B) exchange the ID-JAG for an access token at the target AS.
 	StrategyTypeXAA = "xaa"
+
+	// StrategyTypeDiscovered marks an outgoingAuth.backends entry that defers to
+	// the auth the backend's own workload references (its externalAuthConfigRef).
+	// It is a configuration marker, not a runtime strategy: it is only valid as a
+	// per-backend entry when outgoingAuth.source is "discovered", and
+	// OutgoingAuthConfig.ApplyToBackend replaces it before the backend is used. No
+	// strategy is ever registered under this name.
+	StrategyTypeDiscovered = "discovered"
 )
 
 // BackendAuthStrategy defines how to authenticate to a specific backend.
@@ -86,8 +97,7 @@ type BackendAuthStrategy struct {
 	AwsSts *AwsStsConfig `json:"awsSts,omitempty" yaml:"awsSts,omitempty"`
 
 	// OBO contains configuration for on-behalf-of (OBO) auth strategy.
-	// Used when Type = "obo". The default upstream build returns ErrEnterpriseRequired;
-	// an out-of-tree build registers a real strategy via auth.RegisterOBOStrategy.
+	// Used when Type = "obo".
 	OBO *OBOConfig `json:"obo,omitempty" yaml:"obo,omitempty"`
 
 	// XAA contains configuration for XAA (Cross-Application Access) auth strategy.
@@ -143,9 +153,11 @@ type TokenExchangeConfig struct {
 	// Defaults to "urn:ietf:params:oauth:token-type:access_token" if not specified.
 	SubjectTokenType string `json:"subjectTokenType,omitempty" yaml:"subjectTokenType,omitempty"`
 
-	// SubjectProviderName selects which upstream provider's token to use as the
-	// subject token. When set, the token is looked up from Identity.UpstreamTokens
-	// instead of using Identity.Token.
+	// SubjectProviderName selects the provider for the exchange subject token.
+	// An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+	// The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+	// Other named providers use the delegated credential reader on the delegated
+	// route and Identity.UpstreamTokens on the other supported routes.
 	// When left empty and an embedded authorization server is configured, the system
 	// automatically populates this field with the first configured upstream provider name.
 	// Set it explicitly to override that default or to select a specific provider when
@@ -161,6 +173,9 @@ type TokenExchangeConfig struct {
 type UpstreamInjectConfig struct {
 	// ProviderName is the name of the upstream provider configured in the
 	// embedded authorization server. Must match an entry in AuthServer.Upstreams.
+	// On the direct route, the own-provider token stays in Identity.Token, not
+	// in either upstream token map, and upstream_inject refuses that provider
+	// with ErrDirectCredentialNotForwardable.
 	ProviderName string `json:"providerName" yaml:"providerName"`
 }
 
@@ -173,6 +188,10 @@ type RoleMapping struct {
 	Claim string `json:"claim,omitempty" yaml:"claim,omitempty"`
 
 	// Matcher is a CEL expression for complex matching against JWT claims.
+	// An expression outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep) is rejected when the role mapper is built.
 	Matcher string `json:"matcher,omitempty" yaml:"matcher,omitempty"`
 
 	// RoleArn is the IAM role ARN to assume when this mapping matches.
@@ -188,7 +207,7 @@ type RoleMapping struct {
 // This strategy uses the Entra jwt-bearer / on_behalf_of grant to exchange
 // the incoming user token for a backend-scoped token on behalf of the user.
 //
-// Field names follow the OBO runtime contract (the enterprise obo.MiddlewareParameters),
+// Field names follow the OBO runtime contract (obo.MiddlewareParameters),
 // not the RFC-8693 TokenExchangeConfig, because OBO uses a distinct Entra-specific grant.
 // +kubebuilder:object:generate=true
 // +gendoc
@@ -208,25 +227,35 @@ type OBOConfig struct {
 	// The value will be resolved at runtime from this environment variable.
 	ClientSecretEnv string `json:"clientSecretEnv,omitempty" yaml:"clientSecretEnv,omitempty"`
 
-	// Audience is the target audience (resource URI) for the exchanged token.
+	// Audience is the backend resource (Application ID URI or client ID) for the
+	// exchanged token. Used when Scopes is empty, sent to Entra as
+	// <audience>/.default (see exchange.Target).
 	Audience string `json:"audience,omitempty" yaml:"audience,omitempty"`
 
 	// Scopes are the requested scopes for the exchanged token.
 	// +listType=atomic
 	Scopes []string `json:"scopes,omitempty" yaml:"scopes,omitempty"`
 
-	// SubjectTokenProviderName selects which upstream provider's token to use as the
-	// subject (assertion) token for the OBO exchange. When set, the token is looked
-	// up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the
-	// inbound end-user token (Identity.Token) is used directly.
-	// Matches the operator CRD's SubjectTokenProviderName field; the enterprise OBO
-	// converter maps both to the runtime contract without renaming.
+	// SubjectTokenProviderName selects the provider for the OBO assertion token.
+	// An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+	// The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+	// Other named providers use the delegated credential reader on the delegated
+	// route and Identity.UpstreamTokens on the other supported routes. Behind an embedded
+	// auth server an omitted value defaults to its upstream provider, and is an
+	// error when it has more than one (see DefaultSubjectProviderName).
+	// Matches the operator CRD's SubjectTokenProviderName field; the OBO
+	// converter maps it to the runtime contract without renaming.
 	SubjectTokenProviderName string `json:"subjectTokenProviderName,omitempty" yaml:"subjectTokenProviderName,omitempty"`
 
 	// CacheSkewSeconds is the number of seconds to subtract from a cached token's
-	// expiry when deciding whether to refresh it. Defaults to zero (no skew).
+	// expiry when deciding whether to refresh it. When nil or zero the token
+	// cache's default skew (60 seconds) applies; negative values are rejected.
+	// The int32 type caps it at math.MaxInt32, the bound the operator enforces
+	// on the CRD's CacheSkew.
 	// The operator CRD stores this as CacheSkew *metav1.Duration and converts it
 	// to an integer-seconds value for the vMCP runtime contract.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	CacheSkewSeconds *int32 `json:"cacheSkewSeconds,omitempty" yaml:"cacheSkewSeconds,omitempty"`
 }
 
@@ -252,15 +281,19 @@ type AwsStsConfig struct {
 	RoleClaim string `json:"roleClaim,omitempty" yaml:"roleClaim,omitempty"`
 
 	// SessionDuration is the duration in seconds for the STS session.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	SessionDuration *int32 `json:"sessionDuration,omitempty" yaml:"sessionDuration,omitempty"`
 
 	// SessionNameClaim is the JWT claim to use for the role session name.
 	SessionNameClaim string `json:"sessionNameClaim,omitempty" yaml:"sessionNameClaim,omitempty"`
 
-	// SubjectProviderName selects which upstream provider's token to use as the
-	// web identity token for AssumeRoleWithWebIdentity. When set, the token is
-	// looked up from Identity.UpstreamTokens instead of the request's
-	// Authorization header.
+	// SubjectProviderName selects the provider for the web identity token used by
+	// AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own
+	// provider, uses Identity.Token. The direct token is not stored in
+	// Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers
+	// use the delegated credential reader or Identity.UpstreamTokens, depending
+	// on the route.
 	SubjectProviderName string `json:"subjectProviderName,omitempty" yaml:"subjectProviderName,omitempty"`
 }
 
@@ -318,6 +351,9 @@ type XAAConfig struct {
 	Scopes []string `json:"scopes,omitempty" yaml:"scopes,omitempty"`
 
 	// SubjectProviderName selects which upstream provider's ID token to use.
+	// A direct identity's own-provider access token stays in Identity.Token, not
+	// in either upstream token map. xaa refuses that provider with
+	// ErrDirectCredentialNotForwardable instead of using it as an ID token.
 	// Auto-populated when embedded AS is active.
 	SubjectProviderName string `json:"subjectProviderName,omitempty" yaml:"subjectProviderName,omitempty"`
 

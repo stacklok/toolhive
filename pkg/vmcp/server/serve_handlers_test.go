@@ -46,7 +46,7 @@ func TestCoreToolHandler_UsesGateParsedArguments(t *testing.T) {
 		Arguments: map[string]any{"src": "sdk", "sdkonly": "x"},
 	}}
 
-	res, err := srv.coreToolHandler(sessionID, toolName, "")(ctx, req)
+	res, err := srv.coreToolHandler(sessionID, toolName, "", false)(ctx, req)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	assert.False(t, res.IsError)
@@ -100,7 +100,7 @@ func TestCoreToolHandler_FallsBackToSDKArguments(t *testing.T) {
 				Arguments: map[string]any{"src": "sdk"},
 			}}
 
-			res, err := srv.coreToolHandler(sessionID, toolName, "")(ctx, req)
+			res, err := srv.coreToolHandler(sessionID, toolName, "", false)(ctx, req)
 			require.NoError(t, err)
 			require.NotNil(t, res)
 			assert.False(t, res.IsError)
@@ -133,7 +133,7 @@ func TestCoreToolHandler_NonObjectSDKArgsRejectedDespiteParse(t *testing.T) {
 		Arguments: "not-an-object",
 	}}
 
-	res, err := srv.coreToolHandler(sessionID, toolName, "")(ctx, req)
+	res, err := srv.coreToolHandler(sessionID, toolName, "", false)(ctx, req)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	assert.True(t, res.IsError, "a non-object SDK arguments payload must be rejected")

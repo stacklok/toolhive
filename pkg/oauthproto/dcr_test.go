@@ -6,6 +6,7 @@ package oauthproto_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -767,4 +768,157 @@ func TestRegisterClientDynamically_LargeResponseBodyCapped(t *testing.T) {
 	// Must not block or panic. The truncated body produces a decode error; we do not
 	// assert a specific outcome beyond the call returning promptly.
 	_, _ = oauthproto.RegisterClientDynamically(context.Background(), server.URL, req, server.Client())
+}
+
+func TestRegisterClientDynamically_RegistrationError(t *testing.T) {
+	t.Parallel()
+
+	maxValidCode := strings.Repeat("a", 40)
+	oversizedCode := strings.Repeat("a", 41)
+
+	tests := []struct {
+		name            string
+		statusCode      int
+		contentType     string
+		body            string
+		wantErrorCode   string
+		wantUnsupported bool
+		wantErrContains string
+	}{
+		{
+			name:            "400 invalid_redirect_uri",
+			statusCode:      http.StatusBadRequest,
+			contentType:     "application/json",
+			body:            `{"error":"invalid_redirect_uri","error_description":"sensitive-desc"}`,
+			wantErrorCode:   "invalid_redirect_uri",
+			wantErrContains: "dynamic client registration failed with status 400",
+		},
+		{
+			name:            "400 invalid_client_metadata",
+			statusCode:      http.StatusBadRequest,
+			contentType:     "application/json",
+			body:            `{"error":"invalid_client_metadata"}`,
+			wantErrorCode:   "invalid_client_metadata",
+			wantErrContains: "dynamic client registration failed with status 400",
+		},
+		{
+			name:            "404 sets Unsupported true",
+			statusCode:      http.StatusNotFound,
+			contentType:     "application/json",
+			body:            `{"error":"not_found"}`,
+			wantErrorCode:   "not_found",
+			wantUnsupported: true,
+			wantErrContains: "does not support RFC 7591 Dynamic Client Registration (HTTP 404)",
+		},
+		{
+			name:            "405 sets Unsupported true with HTML body",
+			statusCode:      http.StatusMethodNotAllowed,
+			contentType:     "text/html",
+			body:            `<html>Method Not Allowed</html>`,
+			wantErrorCode:   "",
+			wantUnsupported: true,
+			wantErrContains: "does not support RFC 7591 Dynamic Client Registration (HTTP 405)",
+		},
+		{
+			name:            "501 sets Unsupported true",
+			statusCode:      http.StatusNotImplemented,
+			contentType:     "application/json",
+			body:            `{"error":"not_implemented"}`,
+			wantErrorCode:   "not_implemented",
+			wantUnsupported: true,
+			wantErrContains: "does not support RFC 7591 Dynamic Client Registration (HTTP 501)",
+		},
+		{
+			name:            "HTML 502 has empty ErrorCode",
+			statusCode:      http.StatusBadGateway,
+			contentType:     "text/html",
+			body:            `<html><body>Bad Gateway</body></html>`,
+			wantErrorCode:   "",
+			wantErrContains: "dynamic client registration failed with status 502",
+		},
+		{
+			name:            "empty 500 body has empty ErrorCode",
+			statusCode:      http.StatusInternalServerError,
+			contentType:     "text/plain",
+			body:            "",
+			wantErrorCode:   "",
+			wantErrContains: "dynamic client registration failed with status 500",
+		},
+		{
+			name:            "40-char lowercase code is accepted",
+			statusCode:      http.StatusBadRequest,
+			contentType:     "application/json",
+			body:            fmt.Sprintf(`{"error":%q}`, maxValidCode),
+			wantErrorCode:   maxValidCode,
+			wantErrContains: "dynamic client registration failed with status 400",
+		},
+		{
+			name:            "41-char code is rejected",
+			statusCode:      http.StatusBadRequest,
+			contentType:     "application/json",
+			body:            fmt.Sprintf(`{"error":%q}`, oversizedCode),
+			wantErrorCode:   "",
+			wantErrContains: "dynamic client registration failed with status 400",
+		},
+		{
+			name:            "uppercase code is rejected",
+			statusCode:      http.StatusBadRequest,
+			contentType:     "application/json",
+			body:            `{"error":"INVALID_CLIENT_METADATA"}`,
+			wantErrorCode:   "",
+			wantErrContains: "dynamic client registration failed with status 400",
+		},
+		{
+			name:            "script injection in error is rejected",
+			statusCode:      http.StatusBadRequest,
+			contentType:     "application/json",
+			body:            `{"error":"<script>alert(1)</script>"}`,
+			wantErrorCode:   "",
+			wantErrContains: "dynamic client registration failed with status 400",
+		},
+		{
+			name:            "hyphenated code is rejected",
+			statusCode:      http.StatusBadRequest,
+			contentType:     "application/json",
+			body:            `{"error":"invalid-redirect-uri"}`,
+			wantErrorCode:   "",
+			wantErrContains: "dynamic client registration failed with status 400",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				w.WriteHeader(tt.statusCode)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			t.Cleanup(server.Close)
+
+			req := &oauthproto.DynamicClientRegistrationRequest{
+				RedirectURIs: []string{"http://localhost:8080/callback"},
+			}
+			res, err := oauthproto.RegisterClientDynamically(context.Background(), server.URL, req, server.Client())
+			require.Error(t, err)
+			assert.Nil(t, res)
+
+			var regErr *oauthproto.RegistrationError
+			require.True(t, errors.As(err, &regErr), "expected *oauthproto.RegistrationError")
+			assert.Equal(t, tt.statusCode, regErr.StatusCode)
+			assert.Equal(t, tt.wantErrorCode, regErr.ErrorCode)
+			assert.Equal(t, tt.wantUnsupported, regErr.Unsupported)
+			assert.Contains(t, err.Error(), tt.wantErrContains)
+		})
+	}
+
+	t.Run("manually constructed RegistrationError formats with ErrorCode", func(t *testing.T) {
+		t.Parallel()
+		err := &oauthproto.RegistrationError{
+			StatusCode: http.StatusBadRequest,
+			ErrorCode:  "invalid_redirect_uri",
+		}
+		assert.Equal(t, "dynamic client registration failed with status 400: invalid_redirect_uri", err.Error())
+	})
 }

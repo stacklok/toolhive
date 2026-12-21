@@ -8,12 +8,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -22,21 +21,17 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
-	"github.com/stacklok/toolhive-core/redisconn"
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
-	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
-	"github.com/stacklok/toolhive/pkg/authserver/server/handlers"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
-	"github.com/stacklok/toolhive/pkg/bodylimit"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
-	"github.com/stacklok/toolhive/pkg/redisconfig"
 )
 
 const (
@@ -56,10 +51,6 @@ const (
 	// RedisPasswordEnvVar is the environment variable for the Redis ACL password.
 	// #nosec G101 -- This is an environment variable name, not a hardcoded credential
 	RedisPasswordEnvVar = "TOOLHIVE_AUTH_SERVER_REDIS_PASSWORD"
-
-	// maxAuthServerBodySize caps auth-server request bodies; shared with the DCR
-	// endpoint via handlers.MaxDCRBodySize so the two bounds cannot drift.
-	maxAuthServerBodySize = handlers.MaxDCRBodySize
 )
 
 // EmbeddedAuthServerOption configures an EmbeddedAuthServer.
@@ -71,12 +62,83 @@ type embeddedAuthServerOptions struct {
 	accessTokenType              string
 	listenerHost                 string
 	authorizationDetailsRegistry *authorizationdetails.Registry
+	actorTokenValidators         map[string]tokenexchange.ActorValidatorRegistration
+	userKeyedUpstreamStorage     bool
+	nonFatalSecondaryLegs        bool
+	connectEntryPoint            bool
+	connectReturnURL             string
+	auditor                      authaudit.Auditor
+}
+
+// WithUserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
+// user instead of by session, so one user's logins from several clients share
+// one set of upstream tokens. It applies only to NewEmbeddedAuthServerWithStorage;
+// NewEmbeddedAuthServer builds its own storage and refuses the option. It is not
+// part of RunConfig. The server refuses it when RunConfig sets upstream_filter,
+// because the read side does not apply the filter per user yet. It does not open
+// the connect route: that is separate and off unless WithConnectEntryPoint is set.
+//
+// The bearer validator loads upstream tokens for a user only when it is bound
+// to the embedded issuer (auth.WithEmbeddedAuthServerIssuer equal to its
+// issuer), verifies tokens with the in-process key provider
+// (auth.WithKeyProvider), and has an audience configured. auth.NewTokenValidator
+// refuses to start without all three when its upstream token reader reports
+// user-keyed storage (upstreamtoken.UserKeyedReader): an InProcessService over
+// IDPTokenStorage() does, and a reader that wraps another must forward it.
+// Behind a reader that does not report it, a validator bound to the embedded
+// issuer that lacks the key provider or an audience loads no upstream tokens
+// and serves the request without them, and a validator not bound to the
+// embedded issuer fails the load with a 503.
+//
+// The server refuses storage that already contains the in-tree user-keyed layer.
+// Do not use it over another decorator that keys rows by user: the server cannot
+// detect it, rows would be keyed twice and deletes would find nothing. The server wraps the storage it is given,
+// so an InProcessService built over the raw storage handle, rather than over
+// IDPTokenStorage(), bypasses the wrapper and reads session-keyed rows.
+//
+// Neither the refresher nor the refresh guard deletes a user's row: when the
+// refresher cannot save a rotated refresh token it only clears the dead refresh
+// token from the row. A row for a token that never expires has no storage lifetime and stays
+// until the embedder deletes it. The embedder must offer disconnect and user deletion. To disconnect
+// a provider, call DeleteUpstreamTokensForProvider on IDPTokenStorage() with
+// the user set on the context (WithCanonicalUser in pkg/authserver/identity);
+// the session ID argument is ignored. To remove a user and their rows, call
+// DeleteUser on IDPTokenStorage(), which is the user-keyed layer and implements
+// storage.UserStorage (assert to that interface). Only the layer removes the
+// user's row index on Redis; DeleteUser on the storage handle passed in, which
+// sits below the layer, removes the rows but leaves that index behind.
+//
+// Before enabling it, go through "Adopting user-keyed storage in an embedder"
+// in docs/arch/11-auth-server-storage.md.
+func WithUserKeyedUpstreamStorage() EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.userKeyedUpstreamStorage = true }
 }
 
 // WithAuthorizationDetailsRegistry configures the embedded authorization server
-// to pass the registry to its RFC 8693 token-exchange handler.
+// to pass the registry to its RFC 8693 token-exchange handlers, including the
+// one that mints ID-JAGs and signs the granted entries into them, and to its
+// ID-JAG redemption handler, which processes an ID-JAG's signed
+// authorization_details claim with it.
 func WithAuthorizationDetailsRegistry(registry *authorizationdetails.Registry) EmbeddedAuthServerOption {
 	return func(options *embeddedAuthServerOptions) { options.authorizationDetailsRegistry = registry }
+}
+
+// WithActorTokenValidators registers the actor-token validators an embedder
+// supplies for ID-JAG issuance, keyed by the name a delegate client's
+// actor_profile.validator selects. Each registration pairs a validator with the
+// ActIssuer ToolHive writes as act.iss for the agents it accepts. Each validator
+// must be safe for concurrent use. The map is copied into the server's Config;
+// names that start with "toolhive." are reserved, and an ActIssuer must pass the
+// checks of authserver.Config.ActorTokenValidators. The server reads the map
+// only at startup. The input is copied when the option is created; repeated
+// options replace the map.
+func WithActorTokenValidators(
+	validators map[string]tokenexchange.ActorValidatorRegistration,
+) EmbeddedAuthServerOption {
+	copied := maps.Clone(validators)
+	return func(options *embeddedAuthServerOptions) {
+		options.actorTokenValidators = maps.Clone(copied)
+	}
 }
 
 // WithListenerHost sets the address the TLS listener binds. Callers pass the
@@ -115,7 +177,7 @@ func WithConsentExemptClientIDs(ids []string) EmbeddedAuthServerOption {
 // claims only for sessions whose login happened while the list was non-empty; other
 // users get them from their next login. Adding an audience to a non-empty list
 // applies at the next refresh. The setting never grants an audience. It is
-// deliberately not a RunConfig field yet, so config files and operator CRDs cannot
+// deliberately not a RunConfig field, so config files and operator CRDs cannot
 // set it. The input is copied when the option is created, and repeated options
 // replace the list.
 func WithSubjectIdentifierAudiences(audiences []string) EmbeddedAuthServerOption {
@@ -137,16 +199,79 @@ func WithAccessTokenType(typ string) EmbeddedAuthServerOption {
 	return func(options *embeddedAuthServerOptions) { options.accessTokenType = typ }
 }
 
+// WithConnectEntryPoint serves GET /oauth/connect, which connects one upstream
+// provider for whoever signs in at the identity provider. It requires
+// WithUserKeyedUpstreamStorage; server construction fails without it. The route
+// is unauthenticated and rate limited on its own. It is deliberately not a
+// RunConfig field. See "Connecting one provider" in
+// docs/arch/11-auth-server-storage.md.
+func WithConnectEntryPoint() EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.connectEntryPoint = true }
+}
+
+// WithConnectReturnURL sets where the connect entry point (GET /oauth/connect)
+// sends the browser when a connect ends: a 303 to u with only result=connected
+// or result=not_connected added. Without it the entry point ends on a fixed
+// auth-server page. u must be absolute https (http only on a loopback host),
+// with a host, no userinfo, no fragment and a query that parses, or server
+// construction fails. It also fails without WithConnectEntryPoint. It is
+// deliberately not a RunConfig field.
+func WithConnectReturnURL(u string) EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.connectReturnURL = u }
+}
+
+// WithNonFatalSecondaryLegs makes a failed or cancelled leg after the first in a
+// multi-upstream authorization chain non-fatal: the leg is skipped, the walk goes
+// on to the next missing leg, and the authorization code is issued without that
+// provider. It sets [authserver.Config.NonFatalSecondaryLegs], which lists the
+// failures that can be skipped and those that stay fatal. A server with one
+// upstream, and a SingleLeg authorization, is unaffected. It is deliberately not
+// a RunConfig field, so config files and operator CRDs cannot set it.
+//
+// Enable it only when the embedder can offer a missing provider to the user
+// later, for example by answering a tool call with a connect link. The issued
+// code does not say which provider was skipped: the embedder sees it as a
+// missing credential when it reads that provider's token, and the next full
+// sign-in prompts the leg again. The walk stores no token for the skipped leg.
+// With storage that keeps upstream tokens across authorizations
+// (WithUserKeyedUpstreamStorage, or injected storage that keys rows by user), a
+// token stored earlier is kept; if it cannot be refreshed, the issued token is
+// unusable until the token is replaced, because a validator that loads all
+// upstream credentials answers 401.
+//
+// Older replicas drop the record of skipped legs, so upgrade every replica that
+// shares the storage before enabling it. Before rolling back, turn it off on every
+// replica and let in-flight authorizations complete or expire (a pending
+// authorization lives 10 minutes). See "Non-fatal secondary chain legs" in
+// docs/arch/11-auth-server-storage.md.
+func WithNonFatalSecondaryLegs() EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.nonFatalSecondaryLegs = true }
+}
+
+// WithAuditor makes the embedded server write its audit events through
+// auditor (see authserver.Config.Auditor). Without it the server writes none;
+// pass only a non-nil auditor, since a nil pointer held in the interface is
+// not nil. The server does not close the auditor: the caller owns it, closes
+// it after closing the server, and, for pkg/audit's AuthServerAuditor, keeps
+// one per process across rebuilds of the server so its refusal limiter holds
+// one anonymous budget. It is deliberately not a RunConfig field; the runner
+// and thv vmcp serve build one from their audit config. Repeated options
+// replace the auditor.
+func WithAuditor(auditor authaudit.Auditor) EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.auditor = auditor }
+}
+
 // EmbeddedAuthServer wraps the authorization server for integration with the proxy runner.
 // It handles configuration transformation from authserver.RunConfig to authserver.Config,
 // manages resource lifecycle, and provides HTTP handlers for OAuth/OIDC endpoints.
 //
-// The DCR credential store is owned by the underlying authserver.Server and
+// The DCR credential store is borrowed by the underlying authserver.Server and
 // reached via DCRStore(); see that accessor's doc for SECURITY and lifecycle
 // notes. Storing it twice on this struct would create a drift window with
 // the server's copy, so we delegate through e.server.DCRStore() instead.
 type EmbeddedAuthServer struct {
 	server       authserver.Server
+	ownedStorage storage.Storage
 	keyProvider  keys.KeyProvider
 	tlsListener  *tlsListener
 	listenerHost string
@@ -156,6 +281,7 @@ type EmbeddedAuthServer struct {
 	stopDCRRechecks func()
 	closeOnce       sync.Once
 	closeErr        error
+	issuer          string
 }
 
 func resolveEmbeddedAuthServerOptions(opts []EmbeddedAuthServerOption) embeddedAuthServerOptions {
@@ -173,6 +299,8 @@ func resolveEmbeddedAuthServerOptions(opts []EmbeddedAuthServerOption) embeddedA
 //
 // The cfg parameter contains file paths and environment variable names that are
 // resolved at runtime to build the underlying authserver.Config.
+// This constructor owns its storage: it closes it on construction failure or
+// during Close, after runtime shutdown, even when runtime cleanup fails.
 func NewEmbeddedAuthServer(
 	ctx context.Context,
 	cfg *authserver.RunConfig,
@@ -182,13 +310,15 @@ func NewEmbeddedAuthServer(
 		return nil, fmt.Errorf("config is required")
 	}
 	options := resolveEmbeddedAuthServerOptions(opts)
+	if options.userKeyedUpstreamStorage {
+		return nil, fmt.Errorf(
+			"the runner-built storage does not support user-keyed upstream storage: " +
+				"use NewEmbeddedAuthServerWithStorage with WithUserKeyedUpstreamStorage " +
+				"(the server wraps the storage itself; do not pass storage that is already user-keyed)")
+	}
 	if err := validateConsentPolicyForRunConfig(cfg, options); err != nil {
 		return nil, fmt.Errorf("invalid consent policy: %w", err)
 	}
-
-	// Register gjson modifiers used by IdentityFromToken configs (e.g. @upstreamjwt).
-	// Without this, modifier-bearing paths silently fail to resolve.
-	upstream.RegisterModifiers()
 
 	// Fail loudly on operator-supplied misconfiguration (e.g. a baseline
 	// scope absent from scopes_supported) BEFORE touching storage or any
@@ -207,6 +337,9 @@ func NewEmbeddedAuthServer(
 	if err := validateAuthorizationDetailsRegistryForRunConfig(cfg, options); err != nil {
 		return nil, err
 	}
+	if err := validateActorProfilesForRunConfig(cfg, options); err != nil {
+		return nil, err
+	}
 	// Create the storage backend FIRST so the DCR resolver and the auth
 	// server share the same persistence. Both MemoryStorage and RedisStorage
 	// satisfy storage.DCRCredentialStore (verified by package-level var _
@@ -219,7 +352,19 @@ func NewEmbeddedAuthServer(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create storage: %w", err)
 	}
-	return newEmbeddedAuthServerWithStorage(ctx, cfg, stor, nil, options)
+	return newOwnedEmbeddedAuthServer(ctx, cfg, stor, options)
+}
+
+func newOwnedEmbeddedAuthServer(
+	ctx context.Context, cfg *authserver.RunConfig, stor storage.Storage, options embeddedAuthServerOptions,
+) (_ *EmbeddedAuthServer, retErr error) {
+	defer closeStorageOnError(stor, &retErr)
+	e, err := newEmbeddedAuthServerWithStorage(ctx, cfg, stor, nil, options)
+	if err != nil {
+		return nil, err
+	}
+	e.ownedStorage = stor
+	return e, nil
 }
 
 // NewEmbeddedAuthServerWithStorage is the exported core constructor that
@@ -244,16 +389,10 @@ func NewEmbeddedAuthServer(
 // Go-only settings, such as the token-exchange authorization-details registry,
 // are supplied through EmbeddedAuthServerOption and are not part of RunConfig.
 //
-// NewEmbeddedAuthServer dispatches into this helper after running
-// createStorage; tests dispatch into it directly so they can supply a
-// closeTrackingStorage wrapper to verify the deferred-cleanup contract.
-//
-// Resource ownership: on success, the returned EmbeddedAuthServer takes
-// ownership of stor (its Close releases the backend). On any error path
-// after entry, the deferred cleanup closes stor before returning so a
-// crash-looping caller (typical when DCR's network I/O fails) does not
-// leak the Redis client connection pool / MemoryStorage cleanup goroutine
-// on every restart. The named return retErr is the gate.
+// Resource ownership: stor is borrowed on both success and failure. The caller
+// must close it after all servers and other users have stopped. Close releases
+// this instance's listener, DCR re-check loops, and underlying server resources,
+// but never the supplied storage.
 func NewEmbeddedAuthServerWithStorage(
 	ctx context.Context,
 	cfg *authserver.RunConfig,
@@ -300,21 +439,10 @@ func prepareInboundGrantConfiguration(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("build SPIFFE trust config: %w", err)
 	}
-	// SPIFFE client authentication exclusively uses the token-exchange grant
-	// (validateSPIFFEGrants enforces this), so configuring any SPIFFE
-	// association implies token-exchange capability independent of
-	// legacy/canonical token-exchange enablement.
-	normalized.Capabilities.TokenExchange = normalized.Capabilities.TokenExchange || hasSPIFFEClientAuth(cfg)
 	return normalized, delegateClients, spiffeTrust, nil
 }
 
-// hasSPIFFEClientAuth reports whether cfg declares any SPIFFE client-auth
-// association.
-func hasSPIFFEClientAuth(cfg *authserver.RunConfig) bool {
-	return cfg.InboundGrants != nil && len(cfg.InboundGrants.SPIFFEClientAuth) > 0
-}
-
-// buildUpstreamFilter constructs a handlers.UpstreamFilter from the RunConfig,
+// buildUpstreamFilter constructs an upstreamfilter.UpstreamFilter from the RunConfig,
 // if one is configured. It returns an untyped nil (not a typed-nil interface
 // value) when cfg.UpstreamFilter is unset so authserver.Config.UpstreamFilter
 // remains truly nil and the handler walks all configured upstreams —
@@ -325,7 +453,7 @@ func hasSPIFFEClientAuth(cfg *authserver.RunConfig) bool {
 // references, fewer-than-two upstreams, etc.), so a Validate-passing cfg will
 // not fail here in practice. The second construction is cheap and acts as a
 // belt-and-suspenders guard for consumers that bypassed Validate.
-func buildUpstreamFilter(cfg *authserver.RunConfig) (handlers.UpstreamFilter, error) {
+func buildUpstreamFilter(cfg *authserver.RunConfig) (upstreamfilter.UpstreamFilter, error) {
 	if cfg.UpstreamFilter == nil {
 		return nil, nil
 	}
@@ -358,28 +486,20 @@ func newEmbeddedAuthServerWithStorage(
 	stor storage.Storage,
 	delegateClients []authserver.DelegateClient,
 	options embeddedAuthServerOptions,
-) (retEAS *EmbeddedAuthServer, retErr error) {
-	// Validate required inputs before the deferred cleanup is installed: cfg is
-	// dereferenced during validation and stor is closed by that cleanup.
+) (*EmbeddedAuthServer, error) {
 	if err := validateEmbeddedAuthServerInputs(cfg, stor); err != nil {
 		return nil, err
 	}
 
-	// From here on, any error must close stor before returning.
-	defer closeStorageOnError(stor, &retErr)
-
 	// Validate consent prerequisites before upstream resolution, which may
-	// perform discovery and DCR network I/O. This remains inside the cleanup
-	// gate so caller-supplied storage is closed on constructor failure.
+	// perform discovery and DCR network I/O.
 	if err := validateConsentPolicyForRunConfig(cfg, options); err != nil {
 		return nil, fmt.Errorf("invalid consent policy: %w", err)
 	}
 
 	// Validate cfg here too. NewEmbeddedAuthServer validates before
 	// createStorage, but direct callers of this exported constructor would
-	// otherwise skip the check. Placed inside the deferred-cleanup gate above so
-	// a validation failure still closes the caller-supplied storage per the
-	// resource-ownership contract.
+	// otherwise skip the check.
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid run config: %w", err)
 	}
@@ -390,8 +510,17 @@ func newEmbeddedAuthServerWithStorage(
 	if err != nil {
 		return nil, err
 	}
-	if options.authorizationDetailsRegistry != nil && !normalized.Capabilities.TokenExchange {
-		return nil, fmt.Errorf("authorization details registry requires token exchange to be enabled")
+	if options.authorizationDetailsRegistry != nil &&
+		!authserver.AuthorizationDetailsRegistryReachable(normalized.Capabilities.TokenExchange, normalized.TrustedIssuers) {
+		return nil, authserver.ErrAuthorizationDetailsRegistryUnreachable
+	}
+	// Refuse a required_subject_claims that cannot be satisfied before upstream
+	// resolution, which may register this server at an upstream via DCR.
+	if err := authserver.ValidateIDJAGSubjectClaimAudiences(delegateClients, options.subjectIdentifierAudiences); err != nil {
+		return nil, err
+	}
+	if err := validateActorProfilesForRunConfig(cfg, options); err != nil {
+		return nil, err
 	}
 
 	if err := authserver.PreflightSPIFFEStaticClientCollisions(ctx, stor, spiffeTrust); err != nil {
@@ -474,6 +603,7 @@ func newEmbeddedAuthServerWithStorage(
 		DelegationTokenLifespan:                   delegationLifespan,
 		Upstreams:                                 upstreams,
 		ConsentExemptClientIDs:                    slices.Clone(options.consentExemptClientIDs),
+		ActorTokenValidators:                      maps.Clone(options.actorTokenValidators),
 		ScopesSupported:                           slices.Clone(cfg.ScopesSupported),
 		BaselineClientScopes:                      slices.Clone(cfg.BaselineClientScopes),
 		AllowedAudiences:                          slices.Clone(cfg.AllowedAudiences),
@@ -494,14 +624,18 @@ func newEmbeddedAuthServerWithStorage(
 		// authorization-critical data is protected without a deep copy here.
 		TrustedIssuers:  trustedIssuers,
 		DelegateClients: delegateClients,
-		// SPIFFE client authentication factors into Capabilities.TokenExchange
-		// already (see prepareInboundGrantConfiguration): it exclusively uses
-		// the token-exchange grant, independent of legacy/canonical enablement.
+		// Capabilities.TokenExchange already accounts for SPIFFE associations
+		// that list the token-exchange grant (see NormalizeInboundGrants).
 		DisableTokenExchange:         !normalized.Capabilities.TokenExchange,
 		AuthorizationDetailsRegistry: options.authorizationDetailsRegistry,
 		SPIFFETrust:                  spiffeTrust,
 		DeviceFlowEnabled:            cfg.DeviceFlowEnabled,
 		UpstreamFilter:               upstreamFilter,
+		UserKeyedUpstreamStorage:     options.userKeyedUpstreamStorage,
+		NonFatalSecondaryLegs:        options.nonFatalSecondaryLegs,
+		ConnectEntryPoint:            options.connectEntryPoint,
+		ConnectReturnURL:             options.connectReturnURL,
+		Auditor:                      options.auditor,
 	}
 
 	listenerKeyPair, err := loadTLSListenerKeyPair(cfg)
@@ -523,6 +657,7 @@ func newEmbeddedAuthServerWithStorage(
 		listenerHost:    options.listenerHost,
 		dcrRechecks:     dcrRechecks,
 		stopDCRRechecks: startDCRRechecks(server, dcrRechecks),
+		issuer:          resolvedCfg.Issuer,
 	}
 	e.attachTLSListener(cfg, listenerKeyPair)
 	return e, nil
@@ -583,20 +718,38 @@ func (e *EmbeddedAuthServer) attachTLSListener(cfg *authserver.RunConfig, keyPai
 	)
 }
 
+// ConnectURL returns the fixed link that connects provider for whoever opens it
+// and signs in at the identity provider. It returns authserver.ErrConnectUnavailable
+// when the provider is unknown or is the identity provider (the first upstream),
+// or when WithConnectEntryPoint or user-keyed upstream storage is off. It is not
+// part of authserver.Server.
+//
+// # Stability
+//
+// This API is experimental. It is ready to use, but it may change in a minor
+// release while ToolHive gains its first embedders. ToolHive lists each change in
+// the release notes. Binding the link to the requesting user may add a new
+// function next to this one.
+func (e *EmbeddedAuthServer) ConnectURL(provider string) (string, error) {
+	return authserver.ConnectURL(e.server, provider)
+}
+
+// Issuer returns the issuer URL of the embedded auth server. It is not part of
+// authserver.Server.
+func (e *EmbeddedAuthServer) Issuer() string {
+	return e.issuer
+}
+
 // Handler returns the HTTP handler for OAuth/OIDC endpoints.
 // The handler uses internal chi routing and serves all endpoints:
-//   - /oauth/authorize, /oauth/callback, /oauth/token, /oauth/register
+//   - /oauth/authorize, /oauth/callback[/{upstream}], /oauth/token, /oauth/register
+//   - /oauth/connect (only with WithConnectEntryPoint and user-keyed upstream storage; otherwise 404)
 //   - /.well-known/jwks.json, /.well-known/oauth-authorization-server, /.well-known/openid-configuration
 //
-// All auth-server endpoints are body-size-limited to handlers.MaxDCRBodySize
-// (64KB) and reject oversized requests with HTTP 413 Request Entity Too Large.
+// Panic recovery, the request ID and the request body limit are those of the
+// underlying authserver.Server; see its Handler method.
 func (e *EmbeddedAuthServer) Handler() http.Handler {
-	// Cap request bodies on all auth-server endpoints (e.g. POST /oauth/token,
-	// /oauth/register) so they cannot be used for memory-exhaustion DoS. These
-	// routes are mounted outside the MCP middleware chain (the proxies and vMCP
-	// mount them via Routes()/RegisterHandlers, which derive from this handler),
-	// so the cap is applied here to cover every consumer.
-	return bodylimit.Middleware(maxAuthServerBodySize)(e.server.Handler())
+	return e.server.Handler()
 }
 
 // Start binds Host:TLSListenerPort synchronously and serves in a goroutine.
@@ -613,10 +766,10 @@ func (e *EmbeddedAuthServer) Start() error {
 	return e.tlsListener.start()
 }
 
-// Close releases resources held by the EmbeddedAuthServer.
-// This method is idempotent - subsequent calls after the first will return
-// the same error (if any) without attempting to close resources again.
-// Should be called during runner shutdown.
+// Close releases instance-owned runtime resources, then storage only if it was
+// acquired by NewEmbeddedAuthServer. Caller-supplied storage is never closed.
+// Stop and drain HTTP serving outside this instance's TLS listener first.
+// Concurrent and repeated calls return the same joined shutdown errors.
 func (e *EmbeddedAuthServer) Close() error {
 	e.closeOnce.Do(func() {
 		if e.stopDCRRechecks != nil {
@@ -628,7 +781,12 @@ func (e *EmbeddedAuthServer) Close() error {
 			listenerErr = e.tlsListener.shutdown(ctx)
 			cancel()
 		}
-		e.closeErr = errors.Join(listenerErr, e.server.Close())
+		runtimeErr := errors.Join(listenerErr, e.server.Close())
+		var storageErr error
+		if e.ownedStorage != nil {
+			storageErr = e.ownedStorage.Close()
+		}
+		e.closeErr = errors.Join(runtimeErr, storageErr)
 	})
 	return e.closeErr
 }
@@ -641,16 +799,26 @@ func (e *EmbeddedAuthServer) CloseIdleConnections() {
 	authserver.CloseIdleConnections(e.server)
 }
 
+// OptionalUpstreams returns the state of every optional upstream, in
+// configured order, or nil when none is configured.
+func (e *EmbeddedAuthServer) OptionalUpstreams() []authserver.UpstreamAvailability {
+	return authserver.OptionalUpstreams(e.server)
+}
+
 // IDPTokenStorage returns storage for upstream IDP tokens.
 // Returns nil if no upstream IDP is configured.
 // This is used by the upstream swap middleware to exchange ToolHive JWTs
-// for upstream IDP tokens.
+// for upstream IDP tokens. With WithUserKeyedUpstreamStorage it returns the
+// user-keyed layer, and every call needs the canonical user on the context
+// (identity.WithCanonicalUser).
 func (e *EmbeddedAuthServer) IDPTokenStorage() storage.UpstreamTokenStorage {
 	return e.server.IDPTokenStorage()
 }
 
 // UpstreamTokenRefresher returns a refresher that can refresh expired upstream
-// tokens using the upstream provider's refresh token grant.
+// tokens using the upstream provider's refresh token grant. With
+// WithUserKeyedUpstreamStorage it works over the user-keyed layer, and every
+// call needs the canonical user on the context (identity.WithCanonicalUser).
 func (e *EmbeddedAuthServer) UpstreamTokenRefresher() storage.UpstreamTokenRefresher {
 	return e.server.UpstreamTokenRefresher()
 }
@@ -704,7 +872,7 @@ func (e *EmbeddedAuthServer) RegisterHandlers(mux *http.ServeMux) {
 }
 
 func validateConsentPolicyForRunConfig(cfg *authserver.RunConfig, options embeddedAuthServerOptions) error {
-	return consentpolicy.Validate(
+	return authserver.ValidateConsentPolicy(
 		options.consentExemptClientIDs,
 		cfg.AuthorizationEndpointBaseURL,
 		cfg.Issuer,
@@ -720,22 +888,26 @@ func validateAuthorizationDetailsRegistryForRunConfig(cfg *authserver.RunConfig,
 	if err != nil {
 		return fmt.Errorf("normalize inbound grants: %w", err)
 	}
-	if !normalized.Capabilities.TokenExchange {
-		return fmt.Errorf("authorization details registry requires token exchange to be enabled")
+	if !authserver.AuthorizationDetailsRegistryReachable(normalized.Capabilities.TokenExchange, normalized.TrustedIssuers) {
+		return authserver.ErrAuthorizationDetailsRegistryUnreachable
 	}
 	return nil
+}
+
+// validateActorProfilesForRunConfig runs authserver.ValidateActorProfilesForRunConfig
+// on the registered validators. It fails before upstream work in both constructors,
+// and in NewEmbeddedAuthServer also before storage creation.
+func validateActorProfilesForRunConfig(cfg *authserver.RunConfig, options embeddedAuthServerOptions) error {
+	return authserver.ValidateActorProfilesForRunConfig(cfg, options.actorTokenValidators)
 }
 
 func validateTLSListenerIssuer(cfg *authserver.RunConfig, leaf *x509.Certificate) error {
 	if !cfg.HasSPIFFEX509ClientAuth() {
 		return nil
 	}
-	issuer, err := url.Parse(cfg.Issuer)
+	issuer, err := authserver.ValidateSPIFFEX509Issuer(cfg.Issuer)
 	if err != nil {
-		return fmt.Errorf("parse auth server issuer: %w", err)
-	}
-	if issuer.Scheme != "https" {
-		return fmt.Errorf("SPIFFE X.509 authentication requires an https issuer")
+		return err
 	}
 	port := issuer.Port()
 	if port == "" {
@@ -956,12 +1128,12 @@ func buildOneUpstreamConfig(
 		return nil, nil, fmt.Errorf("upstream %q: %w", rc.Name, err)
 	}
 
-	// Apply the DCR-resolved ClientSecret to the built provider config. The
-	// split between consumeResolution/consumeOIDCResolution (run-config
-	// fields) and applyResolutionTo*Config (inline-only ClientSecret) is
-	// documented in dcr_adapter.go — both calls must be paired to produce a
-	// fully-resolved DCR client.
-	applyDCRResolutionToConfig(cfg, rcCopy.Type, resolution)
+	// Apply the DCR-resolved ClientSecret and TokenEndpointAuthMethod to the
+	// built provider config. The split between consumeResolution /
+	// consumeOIDCResolution (run-config fields) and applyResolutionTo*Config
+	// (inline-only fields) is documented in dcr_adapter.go — both calls must
+	// be paired to produce a fully-resolved DCR client.
+	applyDCRResolutionToConfig(cfg, rcCopy.Type, req, resolution)
 
 	return cfg, recheck, nil
 }
@@ -1019,11 +1191,15 @@ func resolveUpstreamDCR(
 	return req, resolution, nil
 }
 
-// applyDCRResolutionToConfig overlays the DCR-resolved ClientSecret onto the
-// built provider config. No-op when resolution is nil (no DCR was performed).
+// applyDCRResolutionToConfig overlays the DCR-resolved ClientSecret and
+// TokenEndpointAuthMethod onto the built provider config. No-op when
+// resolution is nil (no DCR was performed). req is the request resolution
+// answered; the OAuth2 overlay compares a discovered token endpoint against
+// its operator-configured URLs.
 func applyDCRResolutionToConfig(
 	cfg *authserver.UpstreamConfig,
 	upstreamType authserver.UpstreamProviderType,
+	req *dcr.Request,
 	resolution *dcr.Resolution,
 ) {
 	if resolution == nil {
@@ -1037,7 +1213,7 @@ func applyDCRResolutionToConfig(
 		}
 	case authserver.UpstreamProviderTypeOAuth2:
 		if cfg.OAuth2Config != nil {
-			applied := applyResolutionToOAuth2Config(*cfg.OAuth2Config, resolution)
+			applied := applyResolutionToOAuth2Config(*cfg.OAuth2Config, req, resolution)
 			cfg.OAuth2Config = &applied
 		}
 	}
@@ -1056,6 +1232,7 @@ func buildUpstreamConfig(rc *authserver.UpstreamRunConfig, insecureAllowHTTP boo
 			Name:        rc.Name,
 			DisplayName: rc.DisplayName,
 			Type:        authserver.UpstreamProviderTypeOIDC,
+			Required:    rc.Required,
 			OIDCConfig:  oidcCfg,
 		}, nil
 
@@ -1068,6 +1245,7 @@ func buildUpstreamConfig(rc *authserver.UpstreamRunConfig, insecureAllowHTTP boo
 			Name:         rc.Name,
 			DisplayName:  rc.DisplayName,
 			Type:         authserver.UpstreamProviderTypeOAuth2,
+			Required:     rc.Required,
 			OAuth2Config: oauth2Cfg,
 		}, nil
 
@@ -1173,6 +1351,7 @@ func buildPureOAuth2Config(rc *authserver.UpstreamRunConfig, insecureAllowHTTP b
 		},
 		AuthorizationEndpoint:   oauth2.AuthorizationEndpoint,
 		TokenEndpoint:           oauth2.TokenEndpoint,
+		Issuer:                  oauth2.Issuer,
 		TokenEndpointAuthMethod: authMethod,
 		UserInfo:                convertUserInfoConfig(oauth2.UserInfo),
 		CAFilePath:              oauth2.CAFilePath,
@@ -1246,11 +1425,11 @@ func loadJWKSFile(path string) (*jose.JSONWebKeySet, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read jwks file %q: %w", path, err)
 	}
-	var jwks jose.JSONWebKeySet
-	if err := json.Unmarshal(data, &jwks); err != nil {
+	jwks, err := oauthproto.UnmarshalJWKS(data)
+	if err != nil {
 		return nil, fmt.Errorf("failed to parse jwks file %q: %w", path, err)
 	}
-	return &jwks, nil
+	return jwks, nil
 }
 
 // resolveDelegateClients resolves secret and JWKS file references and copies
@@ -1259,6 +1438,10 @@ func loadJWKSFile(path string) (*jose.JSONWebKeySet, error) {
 func resolveDelegateClients(clients []authserver.DelegateClientRunConfig) ([]authserver.DelegateClient, error) {
 	resolved := make([]authserver.DelegateClient, len(clients))
 	for i, client := range clients {
+		lifespan, err := client.AccessTokenLifespanDuration()
+		if err != nil {
+			return nil, err
+		}
 		resolved[i] = authserver.DelegateClient{
 			ClientID:                    client.ClientID,
 			Scopes:                      slices.Clone(client.Scopes),
@@ -1268,6 +1451,7 @@ func resolveDelegateClients(clients []authserver.DelegateClientRunConfig) ([]aut
 			GrantTypes:                  slices.Clone(client.GrantTypes),
 			RedirectURIs:                slices.Clone(client.RedirectURIs),
 			TokenExchange:               client.TokenExchange.Clone(),
+			AccessTokenLifespan:         lifespan,
 		}
 		if client.TokenEndpointAuthMethod == oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 			jwks, err := loadJWKSFile(client.JWKSFile)
@@ -1324,204 +1508,9 @@ func createStorage(ctx context.Context, cfg *storage.RunConfig) (storage.Storage
 		return storage.NewMemoryStorage(storage.WithMaxDCRClients(maxDCRClients)), nil
 	}
 	if cfg.Type == string(storage.TypeRedis) {
-		redisCfg, err := convertRedisRunConfig(cfg.RedisConfig)
-		if err != nil {
-			return nil, fmt.Errorf("invalid Redis config: %w", err)
-		}
-		return storage.NewRedisStorage(ctx, redisCfg, cfg.RedisConfig.KeyPrefix,
-			storage.WithRedisMaxDCRClients(maxDCRClients))
+		return storage.NewRedisStorageFromRunConfig(ctx, cfg.RedisConfig, maxDCRClients)
 	}
 	return nil, fmt.Errorf("unsupported storage type: %s", cfg.Type)
-}
-
-// convertRedisRunConfig converts a serializable RedisRunConfig to a runtime
-// redisconn.Config. It resolves ACL credentials from environment variables and
-// parses duration strings. Connection-mode topology and defaulting are handled
-// by the shared toolhive-core redisconn package when the client is constructed.
-//
-// An ACL config is not required: a nil rc.ACLUserConfig produces a no-auth
-// connection (for a Redis/Valkey instance running without authentication) and
-// emits one startup WARN naming the store. A populated ACL config whose
-// password resolves to empty is still rejected — see convertRedisACLConfig.
-func convertRedisRunConfig(rc *storage.RedisRunConfig) (redisconn.Config, error) {
-	if rc == nil {
-		return redisconn.Config{}, fmt.Errorf("redis config is required when storage type is redis")
-	}
-
-	// AuthType declares authenticated intent. If it selects ACL-user auth, a
-	// nil ACLUserConfig is a misconfiguration, not a no-auth request: fail
-	// loudly rather than silently downgrading to an unauthenticated connection.
-	// An empty AuthType with a nil ACLUserConfig remains a valid no-auth config.
-	if rc.AuthType == storage.AuthTypeACLUser && rc.ACLUserConfig == nil {
-		return redisconn.Config{}, fmt.Errorf(
-			"auth_type %q requires acl_user_config; omit auth_type for a no-auth connection", rc.AuthType)
-	}
-
-	cfg := redisconn.Config{
-		Addr:        rc.Addr,
-		ClusterMode: rc.ClusterMode,
-	}
-
-	if rc.SentinelConfig != nil {
-		cfg.SentinelConfig = &redisconn.SentinelConfig{
-			MasterName:    rc.SentinelConfig.MasterName,
-			SentinelAddrs: rc.SentinelConfig.SentinelAddrs,
-		}
-		cfg.DB = rc.SentinelConfig.DB
-	}
-
-	acl, err := convertRedisACLConfig(rc.ACLUserConfig)
-	if err != nil {
-		return redisconn.Config{}, fmt.Errorf("failed to convert ACL config: %w", err)
-	}
-	cfg.Username = acl.username
-	cfg.Password = acl.password
-
-	if err := applyRedisTimeouts(rc, &cfg); err != nil {
-		return redisconn.Config{}, fmt.Errorf("failed to apply redis timeouts: %w", err)
-	}
-
-	tlsCfg, err := convertRedisTLSRunConfig(rc.TLS)
-	if err != nil {
-		return redisconn.Config{}, fmt.Errorf("master TLS config: %w", err)
-	}
-	cfg.TLS = tlsCfg
-
-	// SentinelTLS only applies in Sentinel mode
-	if rc.SentinelConfig != nil {
-		sentinelTLSCfg, err := convertRedisTLSRunConfig(rc.SentinelTLS)
-		if err != nil {
-			return redisconn.Config{}, fmt.Errorf("sentinel TLS config: %w", err)
-		}
-		cfg.SentinelTLS = sentinelTLSCfg
-	}
-
-	// A nil ACL config resolves to a no-auth connection. Emit exactly one
-	// startup WARN naming the store so an unintended downgrade (e.g. a caller
-	// that constructed a RedisRunConfig without an ACL config) is visible in
-	// logs rather than silent. Logged only after the fallible timeout/TLS steps
-	// succeed, so the message describes a config that will actually be used to
-	// connect. A populated-but-empty config already returned an error in
-	// convertRedisACLConfig, so reaching here without credentials means no
-	// credential was intended.
-	if rc.ACLUserConfig == nil {
-		slog.Warn("Redis storage connecting without authentication (no acl_user_config configured)",
-			"store", redisStoreName(rc), "key_prefix", rc.KeyPrefix)
-	}
-
-	return cfg, nil
-}
-
-// redisACLCredentials carries resolved Redis ACL credentials between
-// convertRedisACLConfig and its caller. Named fields prevent positional
-// swaps of two same-typed strings at the call site.
-type redisACLCredentials struct {
-	username string
-	password string
-}
-
-// convertRedisACLConfig resolves ACL user credentials from environment variables.
-//
-// A nil rc is a valid no-auth configuration: it returns empty credentials with
-// no error, and go-redis then connects without AUTH. The split between no-auth
-// and misconfiguration is on presence of the config block, not on whether the
-// resolved password happens to be empty — a populated block whose PasswordEnvVar
-// resolves to empty is a misconfiguration (mis-keyed secret, wrong-namespace
-// secret, unsynced external-secrets store) and is rejected, because silently
-// booting unauthenticated against a store holding sensitive rows (OAuth clients,
-// DCR registrations, session data) would be a downgrade, not a choice.
-//
-// When UsernameEnvVar is empty, no username is resolved; go-redis then sends
-// HELLO with "default" as the username (or falls back to legacy AUTH <password>
-// for servers that do not support HELLO). This is required for managed Redis
-// tiers without ACL users (e.g. GCP Memorystore Basic/Standard HA, Azure Cache
-// for Redis).
-func convertRedisACLConfig(rc *storage.ACLUserRunConfig) (redisACLCredentials, error) {
-	if rc == nil {
-		return redisACLCredentials{}, nil
-	}
-	var username string
-	if rc.UsernameEnvVar != "" {
-		var err error
-		username, err = resolveEnvVar(rc.UsernameEnvVar)
-		if err != nil {
-			return redisACLCredentials{}, fmt.Errorf("failed to resolve Redis username: %w", err)
-		}
-	}
-	// A populated ACL config with no password_env_var is a misconfiguration.
-	// Guard it explicitly so the message matches the empty-resolved-password
-	// case below, rather than resolveEnvVar's generic "name is empty" error.
-	if rc.PasswordEnvVar == "" {
-		return redisACLCredentials{}, fmt.Errorf(
-			"populated ACL user config has no password_env_var; " +
-				"omit acl_user_config for a no-auth connection")
-	}
-	password, err := resolveEnvVar(rc.PasswordEnvVar)
-	if err != nil {
-		return redisACLCredentials{}, fmt.Errorf("failed to resolve Redis password: %w", err)
-	}
-	// A populated ACL config that resolves to an empty password is a
-	// misconfiguration, not a request for no-auth. Fail loudly rather than
-	// downgrading silently; omit acl_user_config entirely for a no-auth
-	// connection.
-	if password == "" {
-		return redisACLCredentials{}, fmt.Errorf(
-			"resolved Redis password is empty for a populated ACL user config; " +
-				"omit acl_user_config for a no-auth connection")
-	}
-	return redisACLCredentials{username: username, password: password}, nil
-}
-
-// redisStoreName produces a human-readable identifier for the Redis store a
-// config points at, for use in startup logs. It prefers the Sentinel master
-// name when Sentinel mode is configured (Addr is empty in that mode) and
-// otherwise returns the standalone/cluster address.
-func redisStoreName(rc *storage.RedisRunConfig) string {
-	if rc.SentinelConfig != nil {
-		return "sentinel:" + rc.SentinelConfig.MasterName
-	}
-	return rc.Addr
-}
-
-// applyRedisTimeouts parses and applies optional timeout duration strings to cfg.
-func applyRedisTimeouts(rc *storage.RedisRunConfig, cfg *redisconn.Config) error {
-	if rc.DialTimeout != "" {
-		d, err := time.ParseDuration(rc.DialTimeout)
-		if err != nil {
-			return fmt.Errorf("invalid dial timeout: %w", err)
-		}
-		cfg.DialTimeout = d
-	}
-	if rc.ReadTimeout != "" {
-		d, err := time.ParseDuration(rc.ReadTimeout)
-		if err != nil {
-			return fmt.Errorf("invalid read timeout: %w", err)
-		}
-		cfg.ReadTimeout = d
-	}
-	if rc.WriteTimeout != "" {
-		d, err := time.ParseDuration(rc.WriteTimeout)
-		if err != nil {
-			return fmt.Errorf("invalid write timeout: %w", err)
-		}
-		cfg.WriteTimeout = d
-	}
-	return nil
-}
-
-// convertRedisTLSRunConfig converts a RedisTLSRunConfig to a runtime
-// redisconn.TLSConfig. A configured CA certificate file must be readable and
-// contain valid certificates; errors never fall back to system roots.
-func convertRedisTLSRunConfig(rc *storage.RedisTLSRunConfig) (*redisconn.TLSConfig, error) {
-	if rc == nil {
-		return nil, nil
-	}
-	// Preserve the auth server's existing snake_case serialization while sharing
-	// CA loading and validation with the session storage configuration.
-	return (&redisconfig.TLSConfig{
-		InsecureSkipVerify: rc.InsecureSkipVerify,
-		CACertFile:         rc.CACertFile,
-	}).Load()
 }
 
 // resolveCIMDConfig extracts CIMD settings from a CIMDRunConfig.
@@ -1543,19 +1532,4 @@ func resolveCIMDConfig(cfg *authserver.CIMDRunConfig) (enabled bool, cacheMaxSiz
 		}
 	}
 	return cfg.Enabled, cfg.CacheMaxSize, ttl
-}
-
-// resolveEnvVar reads a value from the named environment variable.
-// An empty value is returned without error — empty credentials are valid for
-// unauthenticated backends (e.g. a no-auth Redis where the operator injects a
-// blank password from a Kubernetes Secret).
-func resolveEnvVar(envVar string) (string, error) {
-	if envVar == "" {
-		return "", fmt.Errorf("environment variable name is empty")
-	}
-	value, ok := os.LookupEnv(envVar)
-	if !ok {
-		return "", fmt.Errorf("environment variable %q is not set", envVar)
-	}
-	return value, nil
 }

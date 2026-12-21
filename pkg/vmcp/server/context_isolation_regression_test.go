@@ -381,7 +381,7 @@ func TestRegression_ConcurrentToolCalls_NoAuditBleed(t *testing.T) {
 			bi := &audit.BackendInfo{}
 			ctx := audit.WithBackendInfo(context.Background(), bi)
 			req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: tool.Name, Arguments: map[string]any{}}}
-			res, err := srv.coreToolHandler(sessionID, tool.Name, tool.Name)(ctx, req)
+			res, err := srv.coreToolHandler(sessionID, tool.Name, tool.Name, false)(ctx, req)
 			labelOutcomes[i] = labelOutcome{want: tool.Name, got: bi.BackendName, hasRes: res != nil, err: err}
 		}()
 	}

@@ -43,6 +43,12 @@ OAuth client secrets can be provided via (in order of precedence):
 2. --remote-auth-client-secret-file flag (secure file-based approach)
 3. TOOLHIVE_REMOTE_OAUTH_CLIENT_SECRET environment variable
 
+A client secret is only sent to a token endpoint the operator chose. With
+auto-detection the authorization server comes from the remote server, so the
+proxy refuses to start the OAuth flow with a client secret unless
+--remote-auth-token-url is set. Use --remote-auth with --remote-auth-issuer
+(or both endpoint URLs) instead.
+
 #### Dynamic client registration
 
 When no client credentials are provided, the proxy automatically registers an OAuth client
@@ -98,7 +104,7 @@ thv proxy [flags] SERVER_NAME
 
 ```
       --allowed-origins stringArray                 Exact-match allowlist for the HTTP Origin header (repeatable). Recommended when binding publicly; loopback binds derive a default allowlist automatically, non-loopback binds log a warning when no value is supplied. Example: https://my-mcp.example.com
-  -h, --help                                        help for proxy
+  -h, --help[=true|false]                           help for proxy
       --host string                                 Host for the HTTP proxy to listen on (IP or hostname) (default "127.0.0.1")
       --max-request-body-size int                   Maximum inbound request body size in bytes; zero uses the default (8 MiB)
       --oidc-audience string                        Expected audience for the token
@@ -109,19 +115,19 @@ thv proxy [flags] SERVER_NAME
       --oidc-jwks-url string                        URL to fetch the JWKS from
       --oidc-scopes strings                         OAuth scopes to advertise in the well-known endpoint (RFC 9728, defaults to 'openid' if not specified)
       --port int                                    Port for the HTTP proxy to listen on (host port)
-      --remote-auth                                 Enable OAuth/OIDC authentication to remote MCP server (default false)
+      --remote-auth[=true|false]                    Enable OAuth/OIDC authentication to remote MCP server (default false)
       --remote-auth-authorize-url string            OAuth authorization endpoint URL (alternative to --remote-auth-issuer for non-OIDC OAuth)
       --remote-auth-bearer-token string             Bearer token for remote server authentication (alternative to OAuth)
       --remote-auth-bearer-token-file string        Path to file containing bearer token (alternative to --remote-auth-bearer-token)
       --remote-auth-callback-port int               Port for OAuth callback server during remote authentication (default 8666)
       --remote-auth-client-id string                OAuth client ID for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591))
-      --remote-auth-client-secret string            OAuth client secret for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE)
-      --remote-auth-client-secret-file string       Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE)
+      --remote-auth-client-secret string            OAuth client secret for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url
+      --remote-auth-client-secret-file string       Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url
       --remote-auth-issuer string                   OAuth/OIDC issuer URL for remote server authentication (e.g., https://accounts.google.com)
       --remote-auth-resource string                 OAuth 2.0 resource indicator (RFC 8707)
       --remote-auth-scope-param-name string         Override the query parameter name for scopes in the authorization URL (e.g., 'user_scope' for Slack OAuth)
       --remote-auth-scopes strings                  OAuth scopes to request for remote server authentication (defaults: OIDC uses 'openid,profile,email')
-      --remote-auth-skip-browser                    Skip opening browser for remote server OAuth flow (default false)
+      --remote-auth-skip-browser[=true|false]       Skip opening browser for remote server OAuth flow (default false)
       --remote-auth-timeout duration                Timeout for OAuth authentication flow (e.g., 30s, 1m, 2m30s) (default 30s)
       --remote-auth-token-url string                OAuth token endpoint URL (alternative to --remote-auth-issuer for non-OIDC OAuth)
       --remote-forward-headers stringArray          Headers to inject into requests to remote server (format: Name=Value, can be repeated)
@@ -141,7 +147,7 @@ thv proxy [flags] SERVER_NAME
 ### Options inherited from parent commands
 
 ```
-      --debug   Enable debug mode
+      --debug[=true|false]   Enable debug mode
 ```
 
 ### SEE ALSO

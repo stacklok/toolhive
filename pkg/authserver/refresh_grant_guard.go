@@ -11,8 +11,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -20,7 +20,7 @@ import (
 )
 
 // rejectionRecheckDelay is how long the guard waits after an upstream
-// invalid_grant before re-reading the row, giving a replica that won a
+// refresh rejection (upstream.ErrGrantRejected) before re-reading the row, giving a replica that won a
 // cross-replica refresh race time to land its write. The refresher's own
 // re-read runs immediately and misses a write still in flight.
 const rejectionRecheckDelay = 500 * time.Millisecond
@@ -68,13 +68,46 @@ const guardRevokeTimeout = 5 * time.Second
 // re-authorization, not its grant.
 //
 // Before refusing on an IdP rejection, the guard re-reads the row once more
-// after rejectionRecheckDelay and treats a row now holding a different refresh
-// token as live. A recheck that cannot complete (the check is cancelled or
-// times out, or the read fails) leaves the outcome uncertain, so the grant
-// goes through. Once the rejection is confirmed, the guard deletes all of the
-// session's upstream rows: the client is sent to a new tsid, so nothing reads
+// after rejectionRecheckDelay and treats a row that has changed as live. A
+// recheck that cannot complete (the check is cancelled or times out, or the
+// read fails) leaves the outcome uncertain, so the grant goes through. Once
+// the rejection is confirmed, the guard deletes all of the session's upstream
+// rows: the client is sent to a new tsid, so nothing reads
 // them again, and a replay of the kept refresh token is then refused as having
 // no rows, without another IdP call or recheck, on every replica.
+//
+// The guard refreshes through the shared refresher but skips its memory of
+// rejected refresh tokens, so it asks the IdP. If it joins a refresh of the
+// same row already in flight, it can still be handed a remembered rejection;
+// it then refreshes once more, and if that answer is remembered too the
+// outcome is uncertain and the grant goes through. The guard deletes the
+// session's rows only after a rejection the IdP just gave (see
+// skipRememberedRejectionsKey).
+// If the IdP used invalid_grant for an account or policy state an
+// administrator has since fixed, the client's next refresh grant picks the fix
+// up: the refresh succeeds and stores a new row, the remembered rejection
+// stops matching, and bearer requests work again. A fresh rejection is still
+// remembered, which spares bearer requests the IdP call.
+//
+// The recheck narrows the remaining race: if another replica refreshes
+// successfully while the guard waits without rotating the refresh token (for
+// example once an administrator clears an IdP-side block), the row keeps its
+// refresh token and gets a new access token or expiry. The recheck sees any
+// change to the row, so that row is treated as live and the grant goes
+// through. Comparing the refresh token alone would delete the winner's fresh
+// row.
+//
+// With Config.UserKeyedUpstreamStorage the guard checks only the identity
+// provider's row (the first upstream), because a user's rows are shared by all
+// of their clients. On a confirmed rejection it revokes the refresh token and
+// clears the rejected refresh token from the shared row with a compare-and-swap
+// (a newer token from a sign-in is left alone); the row is kept and nothing is
+// deleted. With the field off, the row deletion bounds the confirmed-rejection
+// refusal WARN to once per session; with it on, the revocation does (a replay
+// of the revoked token is refused before the guard runs). The user-keyed guard
+// also logs its uncertain-result WARN once per refresh grant, where the
+// field-off guard logs that case at DEBUG. That is deliberate: it is the only
+// signal that the guard could not check a credential.
 //
 // A refusal is logged at WARN only when it revokes or follows a confirmed IdP
 // rejection; the row deletion makes the latter happen once per session. The
@@ -84,12 +117,19 @@ type upstreamRefreshGuard struct {
 	tokens       storage.UpstreamTokenStorage
 	refresher    storage.UpstreamTokenRefresher
 	providers    map[string]struct{}
-	revoker      oauth2.TokenRevocationStorage
+	revoker      hoauth2.TokenRevocationStorage
 	recheckDelay time.Duration
 	checkTimeout time.Duration
+	// userKeyed is set only when storage is the user-keyed layer; the guard
+	// then checks the identity provider's row through the per-user reader
+	// instead of walking the session's rows. See
+	// refresh_grant_guard_user_keyed.go.
+	userKeyed *userKeyedCheck
+	// audit writes the event of each revocation. The zero value writes none.
+	audit upstreamAudit
 }
 
-var _ fosite.TokenEndpointHandler = (*upstreamRefreshGuard)(nil)
+var _ oauth2.TokenEndpointHandler = (*upstreamRefreshGuard)(nil)
 
 // newUpstreamRefreshGuard returns the guard for the given storage, the
 // server's shared refresher and the names of the configured upstreams.
@@ -117,24 +157,36 @@ func newUpstreamRefreshGuard(
 }
 
 // CanSkipClientAuth always returns false. refreshGrantValidators never calls
-// it; it is part of fosite.TokenEndpointHandler.
-func (*upstreamRefreshGuard) CanSkipClientAuth(context.Context, fosite.AccessRequester) bool {
+// it; it is part of oauth2.TokenEndpointHandler.
+func (*upstreamRefreshGuard) CanSkipClientAuth(context.Context, oauth2.AccessRequester) bool {
 	return false
 }
 
 // CanHandleTokenEndpointRequest reports whether the request is a refresh_token
 // grant.
-func (*upstreamRefreshGuard) CanHandleTokenEndpointRequest(_ context.Context, requester fosite.AccessRequester) bool {
+func (*upstreamRefreshGuard) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return isRefreshTokenGrant(requester)
 }
+
+// GrantTypesSupported returns nil because this handler only augments the refresh_token grant.
+func (*upstreamRefreshGuard) GrantTypesSupported(context.Context) []string { return nil }
+
+// CodeChallengeMethodsSupported returns nil because this handler does not enforce PKCE.
+func (*upstreamRefreshGuard) CodeChallengeMethodsSupported(context.Context) []string { return nil }
+
+// IDTokenSigningAlgValuesSupported returns nil because this handler does not issue ID tokens.
+func (*upstreamRefreshGuard) IDTokenSigningAlgValuesSupported(context.Context) []string { return nil }
+
+// RFC8693TokenTypesSupported returns nil because this handler does not issue RFC 8693 tokens.
+func (*upstreamRefreshGuard) RFC8693TokenTypesSupported(context.Context) []string { return nil }
 
 // HandleTokenEndpointRequest refuses the grant with invalid_grant when the
 // session's upstream credential is definitively dead, revoking the refresh
 // token when the refusal is final. A session without a tsid (a session-less
 // grant) is not checked.
-func (g *upstreamRefreshGuard) HandleTokenEndpointRequest(ctx context.Context, requester fosite.AccessRequester) error {
+func (g *upstreamRefreshGuard) HandleTokenEndpointRequest(ctx context.Context, requester oauth2.AccessRequester) error {
 	if !g.CanHandleTokenEndpointRequest(ctx, requester) {
-		return fosite.ErrUnknownRequest
+		return oauth2.ErrUnknownRequest
 	}
 	sess, ok := requester.GetSession().(session.UpstreamSession)
 	if !ok || sess.GetIDPSessionID() == "" {
@@ -142,12 +194,20 @@ func (g *upstreamRefreshGuard) HandleTokenEndpointRequest(ctx context.Context, r
 	}
 	tsid := sess.GetIDPSessionID()
 
-	refused := g.deadUpstream(ctx, tsid)
+	refused := func() *refusal {
+		if g.userKeyed != nil {
+			return g.deadUserKeyedUpstream(ctx, tsid, requester.GetSession().GetSubject())
+		}
+		return g.deadUpstream(ctx, tsid)
+	}()
 	if refused == nil {
 		return nil
 	}
 	clientID := requester.GetClient().GetID()
 	revoked := refused.revoke && g.revoke(ctx, requester.GetID(), clientID)
+	if refused.revoke {
+		g.audit.revoked(ctx, requester, refused, revoked)
+	}
 	level := slog.LevelDebug
 	if refused.revoke || refused.rejected {
 		level = slog.LevelWarn
@@ -160,17 +220,17 @@ func (g *upstreamRefreshGuard) HandleTokenEndpointRequest(ctx context.Context, r
 	)
 	// Log tsid at DEBUG only; it is credential-adjacent.
 	slog.DebugContext(ctx, "refused refresh grant for token session", "tsid", tsid)
-	return fosite.ErrInvalidGrant.WithHint(
+	return oauth2.ErrInvalidGrant.WithHint(
 		"The upstream identity provider session is no longer valid. Re-authorization is required.")
 }
 
 // PopulateTokenEndpointResponse contributes nothing; the guard only refuses.
 // refreshGrantValidators never calls it; it is part of
-// fosite.TokenEndpointHandler.
+// oauth2.TokenEndpointHandler.
 func (*upstreamRefreshGuard) PopulateTokenEndpointResponse(
-	context.Context, fosite.AccessRequester, fosite.AccessResponder,
+	context.Context, oauth2.AccessRequester, oauth2.AccessResponder,
 ) error {
-	return fosite.ErrUnknownRequest
+	return oauth2.ErrUnknownRequest
 }
 
 // refusal is why the guard refuses a grant.
@@ -182,8 +242,7 @@ type refusal struct {
 	// revoke is set when the stored rows prove the credential can never be
 	// used again, so the refused refresh token is revoked too.
 	revoke bool
-	// rejected is set when the IdP's rejection of the refresh was confirmed
-	// and the session's rows were deleted.
+	// rejected is set when the IdP's rejection of the refresh was confirmed.
 	rejected bool
 }
 
@@ -225,7 +284,8 @@ func (g *upstreamRefreshGuard) deadUpstream(ctx context.Context, tsid string) *r
 // expired. It returns a refusal when the row is dead. Otherwise usable reports
 // whether the row holds an access token or its state is uncertain (a transient
 // failure), which the guard does not refuse; a row that is neither is not
-// dead on its own.
+// dead on its own. A rejection that comes from the memory of rejected
+// refreshes is never proof of a dead credential; see rejectionConfirmed.
 func (g *upstreamRefreshGuard) checkRow(
 	ctx context.Context, tsid, name string, row *storage.UpstreamTokens,
 ) (usable bool, refused *refusal) {
@@ -251,6 +311,17 @@ func (g *upstreamRefreshGuard) checkRow(
 	}
 
 	refreshed, err := g.refresh(ctx, tsid, row)
+	if isRememberedRejection(err) {
+		// The guard joined a call led by a request that does not skip the
+		// memory. A second call leads or joins a new call, which now likely
+		// reaches the IdP.
+		refreshed, err = g.refresh(ctx, tsid, row)
+		if isRememberedRejection(err) {
+			slog.DebugContext(ctx, "refresh grant guard only got remembered rejections; granting",
+				"provider_id", name)
+			return true, nil
+		}
+	}
 	if err == nil {
 		return refreshed != nil && refreshed.AccessToken != "", nil
 	}
@@ -264,11 +335,11 @@ func (g *upstreamRefreshGuard) checkRow(
 			"provider_id", name, "error", err)
 		return true, nil
 	}
-	if !g.rejectionConfirmed(ctx, tsid, name, row.RefreshToken) {
+	if !g.rejectionConfirmed(ctx, tsid, name, row) {
 		return true, nil
 	}
 	g.dropSession(ctx, tsid)
-	return false, &refusal{provider: name, reason: "upstream refresh was rejected with invalid_grant", rejected: true}
+	return false, &refusal{provider: name, reason: "upstream refresh token was rejected by the provider", rejected: true}
 }
 
 // refresh runs the refresher, returning ctx's error without calling the IdP
@@ -288,8 +359,10 @@ func (g *upstreamRefreshGuard) refresh(
 	}
 	// Buffered so the goroutine never blocks once the guard stops waiting.
 	done := make(chan result, 1)
+	// The guard always asks the IdP; see withoutRememberedRejections.
+	refreshCtx := withoutRememberedRejections(ctx)
 	go func() {
-		tokens, err := g.refresher.RefreshAndStore(ctx, tsid, row)
+		tokens, err := g.refresher.RefreshAndStore(refreshCtx, tsid, row)
 		done <- result{tokens: tokens, err: err}
 	}()
 	select {
@@ -301,17 +374,35 @@ func (g *upstreamRefreshGuard) refresh(
 }
 
 // rejectionConfirmed waits recheckDelay, re-reads the row and reports whether
-// the upstream rejection of rejectedRT is confirmed: the row still holds
-// rejectedRT, or is gone. A row holding any other refresh token means another
-// replica won a refresh race and its write has landed, so the session may be
-// live even if that row's access token has already expired. rejectedRT is the
-// guard's own snapshot, which the refresher may have replaced with a newer
-// re-read before redeeming; a mismatch then reads as a successor too, which
-// errs toward granting. The outcome is not known when the wait is cancelled or
-// the read fails with anything but ErrNotFound; that reports false too, so a
-// client disconnect or a storage fault never refuses a session that may be
-// live.
-func (g *upstreamRefreshGuard) rejectionConfirmed(ctx context.Context, tsid, provider, rejectedRT string) bool {
+// the upstream rejection of snapshot is confirmed: the stored row is unchanged
+// or gone. "Unchanged" is rowChanged's comparison of refresh token, access
+// token, ID token and access token expiry. Every write to a session's row is a
+// successful IdP refresh, so any change means the IdP accepted the refresh
+// token, and granting is bounded. The rejection that led here is a fresh IdP
+// answer, so the comparison is about writes that land while the guard waits.
+// That covers a row holding a different
+// refresh token (another replica won a refresh race; the session may be live
+// even if that row's access token has already expired) and a row with the same
+// refresh token but a new access token or expiry (a non-rotating refresh).
+// A storage layer that shares rows across sessions could also show a fresh
+// access token from a new sign-in; that is granted as well, without implying
+// the IdP accepted the refresh token.
+//
+// This deliberately differs from rotatedElsewhere in refresher.go, which treats
+// a row with the rejected refresh token as just as dead. That function decides
+// what the refresher returns; this one decides whether to delete the session's
+// rows, and a row that changed under the same refresh token is evidence the
+// IdP accepted it.
+//
+// snapshot is the guard's own read, which the refresher may have replaced with
+// a newer re-read before redeeming; a difference then reads as a successor
+// too, which errs toward granting. The outcome is not known when the wait is
+// cancelled or the read fails with anything but ErrNotFound; that reports
+// false too, so a client disconnect or a storage fault never refuses a
+// session that may be live.
+func (g *upstreamRefreshGuard) rejectionConfirmed(
+	ctx context.Context, tsid, provider string, snapshot *storage.UpstreamTokens,
+) bool {
 	if g.recheckDelay > 0 {
 		timer := time.NewTimer(g.recheckDelay)
 		defer timer.Stop()
@@ -335,7 +426,7 @@ func (g *upstreamRefreshGuard) rejectionConfirmed(ctx context.Context, tsid, pro
 	case stored == nil:
 		return true
 	}
-	return stored.RefreshToken == rejectedRT
+	return !rowChanged(snapshot, stored)
 }
 
 // dropSession deletes all of the session's upstream rows after a confirmed

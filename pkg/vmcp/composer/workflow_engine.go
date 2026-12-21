@@ -19,6 +19,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/audit"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/conversion"
 	"github.com/stacklok/toolhive/pkg/vmcp/router"
@@ -118,8 +119,10 @@ func (e *workflowEngine) ExecuteWorkflow(
 ) (*WorkflowResult, error) {
 	slog.Info("starting workflow execution", "workflow", def.Name)
 
-	// Apply parameter defaults from JSON Schema before execution
-	paramsWithDefaults := applyParameterDefaults(def.Parameters, params)
+	// Apply parameter defaults from JSON Schema before execution. A caller that
+	// authorizes the call first (core.CallTool) passes arguments it already
+	// filled the same way, so this adds nothing for it.
+	paramsWithDefaults := ApplyParameterDefaults(def.Parameters, params)
 
 	// Create workflow context
 	workflowCtx := e.contextManager.CreateContext(paramsWithDefaults)
@@ -145,21 +148,7 @@ func (e *workflowEngine) ExecuteWorkflow(
 	// Audit workflow start
 	e.auditWorkflowStart(ctx, workflowCtx.WorkflowID, def.Name, paramsWithDefaults, timeout)
 
-	// Save initial workflow state
-	if e.stateStore != nil {
-		initialState := &WorkflowStatus{
-			WorkflowID:          workflowCtx.WorkflowID,
-			Status:              WorkflowStatusRunning,
-			CurrentStep:         "",
-			CompletedSteps:      []string{},
-			PendingElicitations: []*PendingElicitation{},
-			StartTime:           result.StartTime,
-			LastUpdateTime:      result.StartTime,
-		}
-		if err := e.stateStore.SaveState(execCtx, workflowCtx.WorkflowID, initialState); err != nil {
-			slog.Warn("failed to save initial workflow state", "error", err)
-		}
-	}
+	e.saveInitialState(execCtx, workflowCtx.WorkflowID, result.StartTime)
 
 	// Execute workflow steps using DAG-based parallel execution
 	// The DAG executor will:
@@ -500,6 +489,9 @@ func (e *workflowEngine) callToolWithRetry(
 		if err != nil {
 			slog.Warn("tool call failed for step",
 				"step", step.ID, "attempt", attemptCount, "max_attempts", maxRetries+1, "error", err)
+			if authtypes.DelegatedCredentialError(err) != nil {
+				return nil, backoff.Permanent(err)
+			}
 			return nil, err
 		}
 
@@ -720,6 +712,9 @@ type iterationResult struct {
 	Status string
 	Output map[string]any
 	Error  string
+	// cause is the failed iteration's error, kept so the step's error chain
+	// survives (errors.Is/As) when the step fails on it. Error is its text.
+	cause error
 }
 
 // executeForEachStep executes a forEach step, iterating over a collection
@@ -777,8 +772,8 @@ func (e *workflowEngine) executeForEachStep(
 
 			r := e.executeForEachIteration(gCtx, step, workflowCtx, i, item, itemVar)
 			results[i] = r
-			if r.Error != "" && !continueOnIterError {
-				return fmt.Errorf("forEach step %s iteration %d: %s", step.ID, i, r.Error)
+			if r.cause != nil && !continueOnIterError {
+				return fmt.Errorf("forEach step %s iteration %d: %w", step.ID, i, r.cause)
 			}
 			return nil
 		})
@@ -858,10 +853,7 @@ func (e *workflowEngine) executeForEachIteration(
 		ctx, step.InnerStep.Arguments, workflowCtx, forEachCtx,
 	)
 	if expandErr != nil {
-		return iterationResult{
-			Index: index, Item: item, Status: "failed",
-			Error: fmt.Sprintf("template expansion failed: %v", expandErr),
-		}
+		return failedIteration(index, item, fmt.Errorf("template expansion failed: %v", expandErr))
 	}
 
 	// Coerce expanded arguments based on tool schema
@@ -873,18 +865,12 @@ func (e *workflowEngine) executeForEachIteration(
 
 	target, routeErr := e.router.RouteTool(ctx, step.InnerStep.Tool)
 	if routeErr != nil {
-		return iterationResult{
-			Index: index, Item: item, Status: "failed",
-			Error: fmt.Sprintf("failed to route tool: %v", routeErr),
-		}
+		return failedIteration(index, item, fmt.Errorf("failed to route tool: %v", routeErr))
 	}
 
 	result, _, callErr := e.callToolWithRetry(ctx, target, step.InnerStep, expandedArgs, workflowCtx)
 	if callErr != nil {
-		return iterationResult{
-			Index: index, Item: item, Status: "failed",
-			Error: callErr.Error(),
-		}
+		return failedIteration(index, item, callErr)
 	}
 
 	output := result.StructuredContent
@@ -895,6 +881,11 @@ func (e *workflowEngine) executeForEachIteration(
 	return iterationResult{
 		Index: index, Item: item, Status: "completed", Output: output,
 	}
+}
+
+// failedIteration records a failed forEach iteration, keeping err as its cause.
+func failedIteration(index int, item any, err error) iterationResult {
+	return iterationResult{Index: index, Item: item, Status: "failed", Error: err.Error(), cause: err}
 }
 
 // buildForEachOutput constructs the aggregated output map for a forEach step.
@@ -1407,57 +1398,24 @@ func (*workflowEngine) updateWorkflowMetadata(
 	workflowCtx.Workflow.DurationMs = time.Since(startTime).Milliseconds()
 }
 
-// applyParameterDefaults applies default values from JSON Schema to workflow parameters.
-// This ensures that parameters with defaults are set even if not provided by the client.
-//
-// JSON Schema format:
-//
-//	{
-//	  "type": "object",
-//	  "properties": {
-//	    "param_name": {"type": "string", "default": "default_value"}
-//	  }
-//	}
-//
-// If a parameter is missing from params but has a default in the schema, the default is applied.
-// Parameters explicitly provided by the client are never overwritten.
-func applyParameterDefaults(inputSchema map[string]any, params map[string]any) map[string]any {
-	if params == nil {
-		params = make(map[string]any)
+// saveInitialState records a just-started workflow in the state store, if one
+// is configured. A failure is logged and does not stop the workflow.
+func (e *workflowEngine) saveInitialState(ctx context.Context, workflowID string, startTime time.Time) {
+	if e.stateStore == nil {
+		return
 	}
-	if inputSchema == nil {
-		return params
+	initialState := &WorkflowStatus{
+		WorkflowID:          workflowID,
+		Status:              WorkflowStatusRunning,
+		CurrentStep:         "",
+		CompletedSteps:      []string{},
+		PendingElicitations: []*PendingElicitation{},
+		StartTime:           startTime,
+		LastUpdateTime:      startTime,
 	}
-
-	// Extract properties from JSON Schema
-	properties, ok := inputSchema["properties"].(map[string]any)
-	if !ok || properties == nil {
-		return params
+	if err := e.stateStore.SaveState(ctx, workflowID, initialState); err != nil {
+		slog.Warn("failed to save initial workflow state", "error", err)
 	}
-
-	// Create result map with provided params
-	result := make(map[string]any, len(params))
-	for k, v := range params {
-		result[k] = v
-	}
-
-	// Apply defaults for missing parameters
-	for paramName, propSchema := range properties {
-		// Skip if parameter was explicitly provided
-		if _, exists := result[paramName]; exists {
-			continue
-		}
-
-		// Extract default value from property schema
-		if propMap, ok := propSchema.(map[string]any); ok {
-			if defaultValue, hasDefault := propMap["default"]; hasDefault {
-				result[paramName] = defaultValue
-				slog.Debug("applied default value for parameter", "parameter", paramName, "value", defaultValue)
-			}
-		}
-	}
-
-	return result
 }
 
 // auditWorkflowStart logs workflow start if auditor is configured.

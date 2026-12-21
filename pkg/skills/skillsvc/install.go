@@ -9,13 +9,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"path"
 	"strings"
 	"time"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
-
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/groups"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
@@ -60,16 +61,16 @@ func (s *service) Install(ctx context.Context, opts skills.InstallOptions) (*ski
 	}
 
 	// When the caller supplies `version` separately and the name is a tag-less
-	// OCI-like reference (contains '/' but no ':' or '@'), splice the version
-	// in as the tag. Without this, parseOCIReference + qualifiedOCIRef would
-	// default the pull to ":latest" and silently drop opts.Version. An
-	// explicit tag in the name still wins (we only splice when none is set).
-	// Git references are unaffected: the git:// prefix contains "://".
+	// OCI-like reference (contains '/'), splice the version in as the tag.
+	// Without this, oci.ParseRef would default the reference to ":latest" and
+	// silently drop opts.Version. An explicit tag or digest in the name still
+	// wins (we only splice when none is set). Git references are unaffected.
 	if opts.Version != "" &&
 		!gitresolver.IsGitReference(opts.Name) &&
-		strings.ContainsRune(opts.Name, '/') &&
-		!strings.ContainsAny(opts.Name, ":@") {
-		opts.Name = opts.Name + ":" + opts.Version
+		strings.ContainsRune(opts.Name, '/') {
+		if parsed, parseErr := oci.ParseRef(opts.Name); parseErr == nil && !parsed.HasExplicitTag && !parsed.IsDigest() {
+			opts.Name = opts.Name + ":" + opts.Version
+		}
 	}
 
 	if scope == skills.ScopeProject {
@@ -107,9 +108,14 @@ func (s *service) installLocked(
 	alreadyLocked := scope == skills.ScopeProject
 	return dispatchSource(ctx, s, opts.Name, sourceOps[*skills.InstallResult]{
 		git: func(ctx context.Context, _ string) (*skills.InstallResult, error) {
-			return s.installFromGit(ctx, &opts, scope, originalName, deps, alreadyLocked, constraints)
+			return s.installFromGit(ctx, &opts, scope, originalName, "", deps, alreadyLocked, constraints)
 		},
-		oci: func(ctx context.Context, ref nameref.Reference) (*skills.InstallResult, error) {
+		local: func(ctx context.Context, ref oci.Reference) (*skills.InstallResult, error) {
+			return s.installFromLocalRef(
+				ctx, &opts, scope, originalName, deps, alreadyLocked, ref, constraints,
+			)
+		},
+		oci: func(ctx context.Context, ref oci.Reference) (*skills.InstallResult, error) {
 			result, err := s.installFromOCI(
 				ctx, &opts, scope, originalName, deps, alreadyLocked, ref, constraints,
 			)
@@ -193,6 +199,7 @@ func (s *service) installByName(
 		}
 		applyDecisionToOpts(&opts, decision)
 	}
+	opts.RequiresMode = skills.RequiresModeFromLayer(opts.LayerData)
 
 	result, err := s.installWithExtraction(ctx, opts, scope)
 	if err != nil {
@@ -255,12 +262,12 @@ func (s *service) installFromResolvedRegistry(
 		slog.Info("resolved skill from registry (OCI)", "name", opts.Name, "oci_reference", resolved.OCIRef.String())
 		opts.Name = resolved.OCIRef.String()
 		return s.installFromOCI(
-			ctx, &opts, scope, originalName, deps, alreadyLocked, resolved.OCIRef, constraints,
+			ctx, &opts, scope, originalName, deps, alreadyLocked, *resolved.OCIRef, constraints,
 		)
 	case resolved.GitURL != "":
 		slog.Info("resolved skill from registry (git)", "name", opts.Name, "git_url", resolved.GitURL)
 		opts.Name = resolved.GitURL
-		return s.installFromGit(ctx, &opts, scope, originalName, deps, alreadyLocked, constraints)
+		return s.installFromGit(ctx, &opts, scope, originalName, resolved.Name, deps, alreadyLocked, constraints)
 	}
 	return nil, httperr.WithCode(
 		fmt.Errorf("skill %q resolved from registry but has no installable package", opts.Name),
@@ -303,6 +310,139 @@ func validateExpectedCanonicalName(opts skills.InstallOptions) error {
 	)
 }
 
+// checkReplaceSource rejects installing over an installed skill from a
+// different source unless the caller set Force. A digest change counts as
+// an upgrade only when it comes from the source the skill was installed
+// from; otherwise any install that resolves to the same skill name — another
+// git repository, another OCI repository, a dependency — would overwrite
+// that skill's files in every client directory. The check applies when the
+// digest is unchanged too: forks share commits and registries share
+// manifests, and accepting the same content from another source would
+// re-point the recorded source, so a later install from it would count as
+// an upgrade. Lock-driven
+// installs (sync, upgrade) are exempt: the lock entry, not the store record,
+// decides where their content comes from, and upgrade applies its own
+// repository-change check. Returns a 409 httperr on a source change.
+func (s *service) checkReplaceSource(
+	ctx context.Context, existing skills.InstalledSkill, opts skills.InstallOptions,
+) error {
+	if opts.Force || lockDrivenInstall(opts) || s.sameInstallSource(ctx, existing.Reference, opts.Reference) {
+		return nil
+	}
+	if opts.RequiredByParent != "" {
+		// Force on the parent install does not carry over to its
+		// dependencies, so point at installing the dependency on its own.
+		return httperr.WithCode(
+			fmt.Errorf("dependency %q of %q is already installed from %q; to replace it, "+
+				"install %q on its own with force, then retry",
+				opts.Name, opts.RequiredByParent, existing.Reference, opts.Reference),
+			http.StatusConflict,
+		)
+	}
+	return httperr.WithCode(
+		fmt.Errorf("skill %q is already installed from %q; use force to replace it with %q",
+			opts.Name, existing.Reference, opts.Reference),
+		http.StatusConflict,
+	)
+}
+
+// forcedSourceChange reports whether force accepted content from a source
+// other than the one the existing skill was installed from. Such an install
+// must rewrite the skill even when the digest is unchanged, or the old
+// source would stay recorded.
+func (s *service) forcedSourceChange(
+	ctx context.Context, existing skills.InstalledSkill, opts skills.InstallOptions,
+) bool {
+	return opts.Force && !s.sameInstallSource(ctx, existing.Reference, opts.Reference)
+}
+
+// sameInstallSource reports whether two install references name the same
+// source: the same repository and path for git references, and the same
+// registry and repository for registry-qualified OCI references (tags and
+// digests differ between versions). A new reference that names the local OCI
+// store — registry-less, or a tag the store marks as a local build, which may
+// be registry-qualified so it can be pushed — counts as the same source as
+// any installed OCI skill, since its content is the user's own build. The
+// installed record is classified by its reference alone, because the store's
+// local-build markers change after install (a build is deleted, or a tag is
+// pulled or rebuilt over): a registry-less installed reference is a local
+// build, and only a local build replaces it. An empty reference — a record
+// written before references were stored, or content supplied directly by the
+// caller — matches anything, as there is no source to compare.
+func (s *service) sameInstallSource(ctx context.Context, existingRef, newRef string) bool {
+	return sameInstallSourceWith(existingRef, newRef, func(ref string) bool { return s.isLocalOCIRef(ctx, ref) })
+}
+
+// sameInstallSourceWith is sameInstallSource with the local-store test for the
+// new OCI reference supplied by the caller.
+func sameInstallSourceWith(existingRef, newRef string, isLocalNew func(string) bool) bool {
+	if existingRef == "" || newRef == "" || existingRef == newRef {
+		return true
+	}
+	existingGit, newGit := gitresolver.IsGitReference(existingRef), gitresolver.IsGitReference(newRef)
+	if existingGit || newGit {
+		return existingGit && newGit && sameGitSource(existingRef, newRef)
+	}
+	if isLocalNew(newRef) {
+		return true
+	}
+	if !oci.IsRegistryReference(existingRef) {
+		return false
+	}
+	return !repositoryMoved(existingRef, newRef)
+}
+
+// sameGitSource reports whether two git references point at the same
+// repository and path, ignoring the branch, tag, or commit.
+func sameGitSource(a, b string) bool {
+	refA, errA := gitresolver.ParseGitReference(a)
+	refB, errB := gitresolver.ParseGitReference(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return normalizeGitURL(refA.URL) == normalizeGitURL(refB.URL) &&
+		path.Clean(refA.Path) == path.Clean(refB.Path)
+}
+
+// normalizeGitURL reduces a clone URL to the form used to compare
+// repositories: no userinfo, a lowercase host that keeps a non-default port,
+// no trailing slash or ".git" suffix, and, on hosts known to treat owner and
+// repository names case-insensitively, a lowercase path. Other hosts keep the
+// path's case.
+func normalizeGitURL(raw string) string {
+	trimmed := strings.TrimSuffix(strings.TrimRight(raw, "/"), ".git")
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return trimmed
+	}
+	hostname := strings.ToLower(u.Hostname())
+	host := hostname
+	if port := u.Port(); port != "" && (u.Scheme != "https" || port != "443") && (u.Scheme != "http" || port != "80") {
+		host += ":" + port
+	}
+	repoPath := strings.TrimRight(u.Path, "/")
+	switch hostname {
+	case "github.com", "gitlab.com", "bitbucket.org":
+		repoPath = strings.ToLower(repoPath)
+	}
+	return u.Scheme + "://" + host + repoPath
+}
+
+// isLocalOCIRef reports whether an OCI reference names the local store: a
+// registry-less reference, or a tag the store marks as a local build. A local
+// build may carry a registry-qualified tag so it can be pushed, so the
+// spelling alone does not tell a local build from a pulled remote artifact.
+func (s *service) isLocalOCIRef(ctx context.Context, ref string) bool {
+	if !oci.IsRegistryReference(ref) {
+		return true
+	}
+	if s.ociStore == nil {
+		return false
+	}
+	local, err := oci.IsLocalBuild(ctx, s.ociStore, ref)
+	return err == nil && local
+}
+
 // mergeRequiredByOnly updates the lock entry so RequiredBy includes the
 // current parent without re-extracting an already-materialized dependency
 // (diamond / shared-dep within one traversal).
@@ -314,6 +454,12 @@ func (s *service) mergeRequiredByOnly(
 ) (*skills.InstallResult, error) {
 	existing, err := s.store.Get(ctx, skillName, scope, opts.ProjectRoot)
 	if err != nil {
+		return nil, err
+	}
+	// Another parent in this traversal may require the same name from a
+	// different source; only the first source is installed, so refuse rather
+	// than record the second requirement as satisfied.
+	if err := s.checkReplaceSource(ctx, existing, opts); err != nil {
 		return nil, err
 	}
 	if opts.RequiredByParent == "" || scope != skills.ScopeProject {
@@ -342,6 +488,7 @@ func (s *service) mergeRequiredByOnly(
 		Unsigned:          e.Unsigned,
 		RequiredByParent:  opts.RequiredByParent,
 		PreserveExplicit:  true,
+		Embedded:          e.Embedded,
 	}); err != nil {
 		return nil, fmt.Errorf("merging RequiredBy for shared dependency %q: %w", skillName, err)
 	}
@@ -413,6 +560,12 @@ func (s *service) installAndRegister(
 		return nil, errors.Join(fmt.Errorf("registering skill in group: %w", err), rollback(false))
 	}
 	addedToGroup = added
+
+	if !lockScoped && opts.RequiresMode == skills.RequiresModeEmbedded {
+		if err := s.embedForUser(ctx, opts, result.Skill); err != nil {
+			return nil, errors.Join(fmt.Errorf("embedding dependencies: %w", err), rollback(false))
+		}
+	}
 
 	if lockScoped {
 		var expected *lockfile.Entry

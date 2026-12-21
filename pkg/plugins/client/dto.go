@@ -29,8 +29,9 @@ type validateRequest struct {
 }
 
 type buildRequest struct {
-	Path string `json:"path"`
-	Tag  string `json:"tag,omitempty"`
+	Path  string `json:"path"`
+	Tag   string `json:"tag,omitempty"`
+	Force bool   `json:"force,omitempty"`
 }
 
 type pushRequest struct {

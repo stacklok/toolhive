@@ -19,6 +19,7 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	ociplugins "github.com/stacklok/toolhive-core/oci/plugins"
 	ocimocks "github.com/stacklok/toolhive-core/oci/plugins/mocks"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
 )
@@ -222,7 +223,7 @@ func TestUpgrade_PlainNameResolvesLocalStoreWithoutRegistry(t *testing.T) {
 	lookup.n = 0
 
 	d2 := buildTestPlugin(t, ociStore, "my-plugin", "2.0.0")
-	require.NoError(t, ociStore.Tag(t.Context(), d2, "my-plugin"))
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "my-plugin"))
 
 	result, err := inner.Upgrade(t.Context(), plugins.UpgradeOptions{ProjectRoot: projectRoot, Preview: true})
 	require.NoError(t, err)
@@ -262,7 +263,7 @@ func TestUpgrade_AppliesSameNameLocalTagWithoutRegistry(t *testing.T) {
 	require.NoError(t, lockfile.UpsertPluginEntry(mustOpenRoot(t, projectRoot), existing))
 
 	d2 := buildTestPlugin(t, ociStore, "my-plugin", "2.0.0")
-	require.NoError(t, ociStore.Tag(t.Context(), d2, "my-plugin"))
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "my-plugin"))
 
 	result, err := inner.Upgrade(t.Context(), plugins.UpgradeOptions{ProjectRoot: projectRoot})
 	require.NoError(t, err)
@@ -313,7 +314,7 @@ func TestUpgrade_AppliesDifferentlyNamedLocalTagWithoutRegistry(t *testing.T) {
 	lookup.n = 0
 
 	d2 := buildTestPlugin(t, ociStore, "my-plugin", "2.0.0")
-	require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d2, "my-plugin-dev"))
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "my-plugin-dev"))
 
 	result, err := inner.Upgrade(t.Context(), plugins.UpgradeOptions{ProjectRoot: projectRoot})
 	require.NoError(t, err)

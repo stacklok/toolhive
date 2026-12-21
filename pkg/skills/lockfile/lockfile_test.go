@@ -709,3 +709,57 @@ func TestPluginsGraduateFromExtraMap(t *testing.T) {
 	_, ok = reloaded.GetPlugin("my-plugin")
 	require.True(t, ok, "a skills: upsert must not strip plugins:")
 }
+
+func TestLoad_MissingVersionWithEmbeddedReadsAsEmbeddedVersion(t *testing.T) {
+	t.Parallel()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, ".git"), 0o755))
+	content := "skills:\n" +
+		"  - name: my-skill\n    source: my-skill\n    digest: " + validSHA256Digest + "\n" +
+		"    embedded:\n" +
+		"      - name: base\n        path: base\n        source: ghcr.io/org/base:1.0.0\n" +
+		"        resolvedReference: ghcr.io/org/base:1.0.0\n" +
+		"        digest: " + validSHA256Digest + "\n" +
+		"        unsigned: true\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, FileName), []byte(content), 0o600))
+	root, err := OpenRoot(dir)
+	require.NoError(t, err)
+
+	lf, err := Load(root)
+	require.NoError(t, err)
+	assert.Equal(t, EmbeddedVersion, lf.Version)
+}
+
+func TestSave_RejectsUnsupportedVersion(t *testing.T) {
+	t.Parallel()
+	lf := &Lockfile{Version: 99}
+	err := lf.Save(testRoot(t))
+	require.ErrorIs(t, err, ErrUnsupportedVersion)
+}
+
+func TestSave_SortsEmbeddedByName(t *testing.T) {
+	t.Parallel()
+	root := testRoot(t)
+	embedded := func(name string) EmbeddedEntry {
+		ref := "ghcr.io/org/" + name + ":1.0.0"
+		return EmbeddedEntry{Name: name, Path: name, Source: ref, ResolvedReference: ref,
+			Digest: validSHA256Digest, Unsigned: true}
+	}
+	lf := &Lockfile{Skills: []Entry{{
+		Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest,
+		Embedded: []EmbeddedEntry{embedded("zeta"), embedded("alpha"), embedded("mid")},
+	}}}
+	require.NoError(t, lf.Save(root))
+
+	loaded, err := Load(root)
+	require.NoError(t, err)
+	entry, ok := loaded.Get("my-skill")
+	require.True(t, ok)
+	names := make([]string, 0, len(entry.Embedded))
+	for _, emb := range entry.Embedded {
+		names = append(names, emb.Name)
+	}
+	assert.Equal(t, []string{"alpha", "mid", "zeta"}, names,
+		"reordering toolhive.requires must not change the lock file")
+}

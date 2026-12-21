@@ -1048,3 +1048,129 @@ func TestUninstall_ManagedMissingMaterializerAborts(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, info.InstalledPlugin)
 }
+
+// readTree returns every regular file under dir keyed by relative path.
+func readTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	tree := map[string]string{}
+	require.NoError(t, filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(path) //nolint:gosec // test-controlled path
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		tree[rel] = string(data)
+		return nil
+	}))
+	return tree
+}
+
+// Installing the reserved "toolhive" name for Antigravity at project scope
+// resolves to the Codex marketplace directory. It must be rejected as a caller
+// error before the install snapshots, rolls back, or rewrites that directory.
+//
+//nolint:paralleltest // serial: real sqlite + on-disk client materialization
+func TestInstall_ReservedAntigravityNameLeavesCodexMarketplace(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	db, err := sqlite.Open(t.Context(), dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	projectRoot := makeProjectRoot(t)
+	cm := client.NewTestClientManagerWithHome(t.TempDir())
+	svc := New(
+		WithStore(sqlite.NewPluginStore(db)),
+		WithMaterializers(map[string]plugins.MaterializationAdapter{
+			"antigravity": adapters.NewAntigravityAdapter(cm),
+		}),
+		WithClientManager(cm),
+	)
+
+	// The Codex marketplace directory, holding an installed Codex plugin.
+	codexDir := filepath.Join(projectRoot, ".agents", "plugins", "toolhive")
+	for rel, content := range map[string]string{
+		"other/.claude-plugin/plugin.json": `{"name":"other"}`,
+		"other/skills/useful/SKILL.md":     "# useful",
+		"other/commands/hello.md":          "# hello",
+	} {
+		path := filepath.Join(codexDir, filepath.FromSlash(rel))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	}
+	// restoreDir rewrites regular files only, so a symlink surviving shows the
+	// directory was never deleted and rewritten, not merely rewritten intact.
+	link := filepath.Join(codexDir, "other", "README.md")
+	require.NoError(t, os.Symlink("skills/useful/SKILL.md", link))
+	before := readTree(t, codexDir)
+
+	_, err = svc.Install(t.Context(), plugins.InstallOptions{
+		Name:          "toolhive",
+		LayerData:     makePluginLayerData(t, "toolhive"),
+		AllowUnsigned: true,
+		Digest:        validLockDigest(),
+		Scope:         plugins.ScopeProject,
+		ProjectRoot:   projectRoot,
+		Clients:       []string{"antigravity"},
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, client.ErrReservedPluginName)
+	assert.Equal(t, http.StatusBadRequest, httperr.Code(err))
+	assert.Equal(t, before, readTree(t, codexDir), "the Codex marketplace directory must be untouched")
+	info, err := os.Lstat(link)
+	require.NoError(t, err, "the symlink inside the Codex marketplace directory must survive")
+	assert.Equal(t, os.ModeSymlink, info.Mode().Type())
+}
+
+// A name Antigravity reserves still installs for the other detected clients
+// when the client list is expanded from "all"; naming Antigravity explicitly
+// still fails.
+func TestClientExpansion_SkipsClientsReservingTheName(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	for _, dir := range []string{filepath.Join(".gemini", "config"), ".codex"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(home, dir), 0o750))
+	}
+	cm := client.NewTestClientManagerWithHome(home)
+	svc := &service{
+		clientManager: cm,
+		materializers: map[string]plugins.MaterializationAdapter{
+			"antigravity": adapters.NewAntigravityAdapter(cm),
+			"codex":       adapters.NewCodexAdapter(cm),
+		},
+	}
+
+	for _, clients := range [][]string{nil, {"all"}} {
+		got, err := svc.resolveAndValidateClients(plugins.InstallOptions{Name: "toolhive", Clients: clients}, plugins.ScopeUser)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"codex"}, got, "install with clients %v", clients)
+
+		got, err = svc.resolveSyncTargetClients(clients, "toolhive")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"codex"}, got, "sync with clients %v", clients)
+	}
+
+	got, err := svc.resolveAndValidateClients(plugins.InstallOptions{Name: "other"}, plugins.ScopeUser)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"antigravity", "codex"}, got, "an unreserved name targets every detected client")
+
+	got, err = svc.resolveAndValidateClients(
+		plugins.InstallOptions{Name: "toolhive", Clients: []string{"antigravity"}}, plugins.ScopeUser)
+	require.NoError(t, err, "an explicit client is not filtered; path resolution rejects it")
+	assert.Equal(t, []string{"antigravity"}, got)
+
+	onlyReserving := &service{
+		clientManager: cm,
+		materializers: map[string]plugins.MaterializationAdapter{"antigravity": adapters.NewAntigravityAdapter(cm)},
+	}
+	_, err = onlyReserving.resolveAndValidateClients(plugins.InstallOptions{Name: "toolhive"}, plugins.ScopeUser)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reserved by every detected client")
+	assert.Equal(t, http.StatusBadRequest, httperr.Code(err))
+}

@@ -4,6 +4,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -12,18 +13,22 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1/v1beta1test"
 	"github.com/stacklok/toolhive/cmd/thv-operator/internal/testutil"
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 )
 
 const testNamespaceDefault = "default"
@@ -538,6 +543,80 @@ func TestHandleDeletion(t *testing.T) {
 		},
 	}
 
+	// #4624: when the final status update inside finalizeEmbeddingServer fails,
+	// handleDeletion must complete deletion and remove the finalizer (the status
+	// write failure is surfaced via a Warning event, not by blocking deletion).
+	// final status.
+	// #4624 review (ChrisJBurns): a status write that keeps failing must not
+	// pin the finalizer — deletion would hang and stall namespace teardown.
+	// The failure is surfaced as a Warning event instead.
+	t.Run("status update failure does not block deletion", func(t *testing.T) {
+		t.Parallel()
+
+		embedding := v1beta1test.NewEmbeddingServer("test-status-fail", testNamespaceDefault,
+			v1beta1test.WithEmbeddingImage("test:latest"),
+			v1beta1test.WithEmbeddingModel("test-model"),
+			v1beta1test.WithEmbeddingDeletionTimestamp(metav1.Time{Time: time.Now()}, embeddingFinalizerName),
+		)
+
+		scheme := testutil.NewScheme(t)
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithRuntimeObjects(embedding).
+			WithStatusSubresource(embedding).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(
+					ctx context.Context,
+					c client.Client,
+					subResourceName string,
+					obj client.Object,
+					opts ...client.SubResourceUpdateOption,
+				) error {
+					if subResourceName == "status" {
+						return errors.New("simulated permanent status rejection")
+					}
+					return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+				},
+			}).
+			Build()
+
+		recorder := events.NewFakeRecorder(10)
+		reconciler := &EmbeddingServerReconciler{
+			Client:   fakeClient,
+			Scheme:   scheme,
+			Recorder: recorder,
+		}
+
+		result, done, err := reconciler.handleDeletion(context.TODO(), embedding)
+
+		// The deletion must complete: no error, nothing to requeue.
+		assert.NoError(t, err)
+		assert.True(t, done)
+		assert.Equal(t, ctrl.Result{}, result)
+
+		// The finalizer must be gone, so the object can actually be deleted.
+		updatedEmbedding := &mcpv1beta1.EmbeddingServer{}
+		getErr := fakeClient.Get(context.TODO(), types.NamespacedName{
+			Name:      embedding.Name,
+			Namespace: embedding.Namespace,
+		}, updatedEmbedding)
+		if getErr == nil {
+			assert.NotContains(t, updatedEmbedding.Finalizers, embeddingFinalizerName)
+		} else {
+			// Object already gone: deletion completed, which is the point.
+			assert.True(t, apierrors.IsNotFound(getErr))
+		}
+
+		// The failure must still be observable: a Warning event is recorded.
+		select {
+		case ev := <-recorder.Events:
+			assert.Contains(t, ev, corev1.EventTypeWarning)
+			assert.Contains(t, ev, "StatusUpdateFailed")
+		default:
+			t.Fatal("expected a Warning event reporting the failed status update")
+		}
+	})
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -598,6 +677,7 @@ func TestEnsureStatefulSet(t *testing.T) {
 		name         string
 		embedding    *mcpv1beta1.EmbeddingServer
 		existingSts  *appsv1.StatefulSet
+		unowned      bool
 		expectCreate bool
 		expectUpdate bool
 		expectDone   bool
@@ -648,6 +728,16 @@ func TestEnsureStatefulSet(t *testing.T) {
 			expectUpdate: true,
 			expectDone:   true,
 		},
+		{
+			name: "statefulset not controlled by the embedding server is refused",
+			embedding: v1beta1test.NewEmbeddingServer("test", testNamespaceDefault,
+				v1beta1test.WithEmbeddingReplicas(3)),
+			existingSts: &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: testNamespaceDefault},
+				Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1))},
+			},
+			unowned: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -655,8 +745,12 @@ func TestEnsureStatefulSet(t *testing.T) {
 			t.Parallel()
 
 			scheme := testutil.NewScheme(t)
+			tt.embedding.UID = "test-embedding-uid"
 			objects := []runtime.Object{tt.embedding}
 			if tt.existingSts != nil {
+				if !tt.unowned {
+					tt.existingSts.OwnerReferences = controlledBy(tt.embedding, "EmbeddingServer")
+				}
 				objects = append(objects, tt.existingSts)
 			}
 
@@ -672,6 +766,13 @@ func TestEnsureStatefulSet(t *testing.T) {
 			}
 
 			result, err := reconciler.ensureStatefulSet(context.TODO(), tt.embedding)
+			if tt.unowned {
+				require.True(t, ownership.IsNotControlled(err), "want NotControlledError, got %v", err)
+				sts := &appsv1.StatefulSet{}
+				require.NoError(t, fakeClient.Get(context.TODO(), client.ObjectKeyFromObject(tt.existingSts), sts))
+				assert.Equal(t, int32(1), *sts.Spec.Replicas, "an un-owned StatefulSet must not be updated")
+				return
+			}
 			require.NoError(t, err)
 			// expectDone is now represented by whether we need to requeue
 			if tt.expectDone {
@@ -1199,13 +1300,15 @@ func TestEmbeddingServerEnsureService_PreservesExternalAnnotations(t *testing.T)
 
 	embedding := v1beta1test.NewEmbeddingServer("embed-ext", testNamespaceDefault,
 		v1beta1test.WithEmbeddingPort(9000))
+	embedding.UID = "embed-ext-uid"
 
 	// Existing Service co-owned by GKE (external annotation) with a drifted operator-owned
 	// field (wrong port) so serviceNeedsUpdate fires.
 	existing := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      embedding.Name,
-			Namespace: embedding.Namespace,
+			Name:            embedding.Name,
+			Namespace:       embedding.Namespace,
+			OwnerReferences: controlledBy(embedding, "EmbeddingServer"),
 			Annotations: map[string]string{
 				"cloud.google.com/neg-status": `{"network_endpoint_groups":{"9000":"k8s1-abc"}}`,
 			},

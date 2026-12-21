@@ -930,6 +930,120 @@ func TestHandleCallback_TrustedTokenEndpointRefusesCrossHostRedirect(t *testing.
 	assert.Zero(t, elsewhereHits.Load(), "redirect target must not be reached")
 }
 
+// TestHandleCallback_ValidatesResponseIssuer pins the RFC 9207 mix-up defense:
+// a response that carries this flow's state but names another authorization
+// server in iss must not have its code sent to this flow's token endpoint.
+func TestHandleCallback_ValidatesResponseIssuer(t *testing.T) {
+	t.Parallel()
+
+	const (
+		issuer  = "https://as.example.com"
+		foreign = "https://login.other.example"
+	)
+	tests := []struct {
+		name       string
+		issuer     string
+		requireIss bool
+		// query carries the response parameters besides state; code is added
+		// unless the case is an error response.
+		query       url.Values
+		wantErr     string
+		wantRefused bool // refused by the issuer check, before anything else
+	}{
+		{name: "iss matches", issuer: issuer, query: url.Values{"iss": {issuer}}},
+		{name: "iss matches, required", issuer: issuer, requireIss: true, query: url.Values{"iss": {issuer}}},
+		{name: "iss names another authorization server", issuer: issuer, query: url.Values{"iss": {foreign}},
+			wantErr: `names another issuer than "https://as.example.com"`, wantRefused: true},
+		{name: "iss on another port of the same host", issuer: issuer, query: url.Values{"iss": {issuer + ":8443"}},
+			wantErr: "names another issuer", wantRefused: true},
+		{name: "empty iss", issuer: issuer, query: url.Values{"iss": {""}}, wantErr: "names another issuer", wantRefused: true},
+		{name: "two iss parameters", issuer: issuer, query: url.Values{"iss": {issuer, foreign}},
+			wantErr: "2 iss parameters", wantRefused: true},
+		{name: "iss missing, server advertises it", issuer: issuer, requireIss: true,
+			wantErr: "missing the iss parameter", wantRefused: true},
+		{name: "iss missing, not advertised", issuer: issuer},
+		// Metadata issuer differing from the URL it was discovered at (the
+		// Stripe case) is compared as the issuer, not as the discovery URL.
+		{name: "metadata issuer on another host than its metadata", issuer: "https://marketplace.stripe.com",
+			query: url.Values{"iss": {"https://marketplace.stripe.com"}}},
+		{name: "origin-only issuer with trailing slash", issuer: issuer + "/", query: url.Values{"iss": {issuer}}},
+		{name: "path issuer must match exactly", issuer: issuer + "/tenant", query: url.Values{"iss": {issuer + "/tenant/"}},
+			wantErr: "names another issuer", wantRefused: true},
+		{name: "no expected issuer, operator-pinned endpoints", query: url.Values{"iss": {foreign}}},
+		{name: "error response from another authorization server", issuer: issuer,
+			query:   url.Values{"iss": {foreign}, "error": {"invalid_client"}},
+			wantErr: "names another issuer", wantRefused: true},
+		{name: "error response from this authorization server", issuer: issuer,
+			query:   url.Values{"iss": {issuer}, "error": {"access_denied"}},
+			wantErr: "OAuth error: access_denied"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"token","token_type":"Bearer"}`))
+			}))
+			t.Cleanup(tokenServer.Close)
+
+			flow, err := NewFlow(&Config{
+				ClientID:             "test-client",
+				AuthURL:              "https://as.example.com/authorize",
+				TokenURL:             tokenServer.URL,
+				TokenEndpointTrusted: true,
+				UsePKCE:              true,
+				Issuer:               tt.issuer,
+				RequireIssParameter:  tt.requireIss,
+			})
+			require.NoError(t, err)
+
+			values := url.Values{"state": {flow.state}}
+			for key, vals := range tt.query {
+				values[key] = vals
+			}
+			if !values.Has("error") {
+				values.Set("code", "test-code")
+			}
+			tokenChan := make(chan *oauth2.Token, 1)
+			errorChan := make(chan error, 1)
+			recorder := httptest.NewRecorder()
+			flow.handleCallback(tokenChan, errorChan).ServeHTTP(
+				recorder, httptest.NewRequest(http.MethodGet, "/callback?"+values.Encode(), nil))
+
+			select {
+			case callbackErr := <-errorChan:
+				require.NotEmpty(t, tt.wantErr, "unexpected error: %v", callbackErr)
+				assert.Zero(t, hits.Load(), "the code must not reach the token endpoint")
+				assert.Equal(t, http.StatusBadRequest, recorder.Code)
+				if !tt.wantRefused {
+					assert.Contains(t, callbackErr.Error(), tt.wantErr)
+					return
+				}
+				// The flow fails with the generic error and the cause goes to
+				// the WARN log, so it is reported once.
+				require.ErrorIs(t, callbackErr, errUnexpectedAuthorizationServer)
+				issErr := flow.validateResponseIssuer(values)
+				require.Error(t, issErr)
+				assert.Contains(t, issErr.Error(), tt.wantErr)
+				// The received iss is attacker-controlled and stays out of the log.
+				assert.NotContains(t, issErr.Error(), foreign)
+				// Values from the response stay out of the browser page.
+				assert.Contains(t, recorder.Body.String(), "different authorization server")
+				assert.NotContains(t, recorder.Body.String(), foreign)
+			case <-tokenChan:
+				require.Empty(t, tt.wantErr, "response should have been refused")
+				assert.Equal(t, int32(1), hits.Load())
+			case <-time.After(5 * time.Second):
+				t.Fatal("callback handler produced neither a token nor an error")
+			}
+		})
+	}
+}
+
 func TestHandleCallback_SuccessfulFlow(t *testing.T) {
 	t.Parallel()
 	// Create a mock token server

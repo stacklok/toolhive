@@ -5,28 +5,32 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
 	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/auth"
 	asrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	transportsession "github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	"github.com/stacklok/toolhive/pkg/vmcp/callbinding"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/core"
 	"github.com/stacklok/toolhive/pkg/vmcp/server/sessionmanager"
-	vmcpstatus "github.com/stacklok/toolhive/pkg/vmcp/status"
 )
 
 // ServerConfig holds the transport-only runtime configuration for Serve.
 //
 // It carries the subset of the legacy server.Config that configures the HTTP/SDK
-// runtime, plus the cross-cutting TelemetryProvider/AuditConfig that are consumed
+// runtime, plus the cross-cutting TelemetryProvider/AuditConfig/AuditSubjectEnricher/AuditLogger that are consumed
 // by both the core (core.New) and the transport (Serve) — not a clean partition.
 // The fields the core exclusively owns (Aggregator, Router, BackendClient, Authz,
 // composite-tool WorkflowDefs) live on core.Config instead and are absent here.
@@ -41,6 +45,11 @@ import (
 //
 //nolint:revive // exported-stutter is intentional; see the doc comment above.
 type ServerConfig struct {
+	// ScopeAuthorization supplies discovery requirements. Direct Serve embedders must
+	// also pass this policy to core.New; New wires both sides automatically.
+	ScopeAuthorization *vmcp.ScopeAuthorizationConfig
+	ScopeChallenge     *ScopeChallengeConfig
+
 	// Name and Version are exposed in the MCP protocol via the mcp-go server.
 	Name    string
 	Version string
@@ -78,6 +87,10 @@ type ServerConfig struct {
 	// Empty disables capture.
 	PassthroughHeaders []string
 
+	// Instructions sets the instructions of the initialize and server/discover
+	// results. If nil, they are returned as produced.
+	Instructions *instructions.Config
+
 	// AuthServer is the optional embedded authorization server. When non-nil, its
 	// routes are registered on the mux alongside the protected resource metadata.
 	AuthServer *asrunner.EmbeddedAuthServer
@@ -88,7 +101,7 @@ type ServerConfig struct {
 
 	// StatusReporter enables the vMCP runtime to report operational status.
 	// If nil, status reporting is disabled.
-	StatusReporter vmcpstatus.Reporter
+	StatusReporter vmcp.StatusReporter
 
 	// Watcher is the optional Kubernetes backend watcher for dynamic mode, used by
 	// the /readyz endpoint to gate readiness on cache sync.
@@ -105,10 +118,6 @@ type ServerConfig struct {
 	// SessionStorage configures the session storage backend. When nil or provider is
 	// "memory", local in-process storage is used.
 	SessionStorage *vmcpconfig.SessionStorageConfig
-
-	// Instructions controls whether the backends' `instructions` text is
-	// forwarded to clients (see Config.Instructions). nil forwards nothing.
-	Instructions *vmcpconfig.InstructionsConfig
 
 	// SessionManagerConfig is the pre-built construction config for the vMCP session
 	// manager (sessionmanager.New). FactoryConfig.Base is the required underlying
@@ -141,9 +150,53 @@ type ServerConfig struct {
 	// core.New). If nil, no telemetry is recorded.
 	TelemetryProvider *telemetry.Provider
 
+	// UsageMetricsMiddleware is the optional anonymous usage metrics middleware,
+	// applied inside the MCP parsing middleware. If nil, no usage is reported.
+	// ToolHive's own entry points set it (pkg/vmcp/cli); embedders should leave
+	// it nil (see docs/arch/vmcp-library.md).
+	UsageMetricsMiddleware func(http.Handler) http.Handler
+
 	// AuditConfig is the cross-cutting audit configuration (also consumed by
 	// core.New). If nil, no audit logging is performed.
 	AuditConfig *audit.Config
+
+	// AuditSubjectEnricher optionally adds embedder-supplied subjects to the
+	// per-request MCP audit events. Set the same enricher on
+	// core.Config.AuditSubjectEnricher so composite-tool workflow events carry
+	// them too. It has no effect when AuditConfig is nil.
+	AuditSubjectEnricher audit.SubjectEnricher
+
+	// AuditLogger optionally receives the per-request MCP audit events instead
+	// of the auditor's own stdout or log file logger. Set the same logger on
+	// core.Config.AuditLogger so composite-tool workflow events go to it too.
+	// It has no effect when AuditConfig is nil, and is rejected together with
+	// AuditConfig.LogFile. See audit.WithLogger.
+	AuditLogger *slog.Logger
+
+	// AuditActorResolver optionally puts the per-request MCP auditor in
+	// builder mode. Set the same resolver on core.Config.AuditActorResolver so
+	// composite-tool workflow events are built for the same actor. It has no
+	// effect when AuditConfig is nil. See audit.WithActorResolver.
+	AuditActorResolver coreaudit.ActorResolver
+
+	// AuditRefusalLimiter optionally bounds the refusals the per-request MCP
+	// auditor writes in builder mode. It needs AuditActorResolver and has no
+	// effect when AuditConfig is nil. See audit.WithRefusalLimiter.
+	AuditRefusalLimiter *coreaudit.RefusalLimiter
+
+	// CallBinding is the enforcement of access tokens bound to one MCP call.
+	// The vMCP always enforces a token that carries an authorization_details
+	// entry of type https://toolhive.dev/mcp_tool_call: with a tool-call entry
+	// it may start only the one tools/call the entry names, once; with a
+	// list-call entry, only the one list call the entry names, answered with
+	// only that backend's items. The Binding, built by callbinding.New from a
+	// callbinding.Config, adds the clients whose tokens must carry one, the
+	// maximum call duration, the single-use record, and the parameters of the
+	// 401 challenge. Give the same Binding to the incoming auth factory
+	// (factory.WithCallBinding), so the token validator accepts the messages
+	// of a call that outlives its token. Nil is the zero Config's Binding: no
+	// client listed, the record in memory, on this replica only.
+	CallBinding *callbinding.Binding
 }
 
 // Serve is the transport-side entry point of the New/Serve split: it wraps an
@@ -173,8 +226,9 @@ type ServerConfig struct {
 // by the core (built/started in core.New, stopped in core.Close); Serve neither constructs
 // nor starts it, and the status reporter reads it back through the core (#5443 reversal).
 //
-// Serve returns a vmcp.ErrInvalidConfig-wrapped error for a nil cfg, a nil core, or a
-// nil required collaborator (SessionManagerConfig or BackendRegistry). The session
+// Serve returns a vmcp.ErrInvalidConfig-wrapped error for a nil cfg, a nil core, a
+// nil required collaborator (SessionManagerConfig or BackendRegistry), or a
+// CallBinding that callbinding.New did not build. The session
 // hooks close over the constructed *Server, so they are registered after it is
 // assembled.
 //
@@ -202,6 +256,9 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 		return nil, fmt.Errorf("%w: BackendRegistry is required", vmcp.ErrInvalidConfig)
 	}
 
+	if err := validateScopeServing(cfg); err != nil {
+		return nil, err
+	}
 	serveCfg := buildServeConfig(cfg)
 
 	// Build the SDK hooks up front so they can be passed to NewMCPServer, but
@@ -217,6 +274,23 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 	// mirrors the hooks' close-over-srv pattern. Setting the handler makes the shim
 	// auto-advertise the completions capability at initialize.
 	var srv *Server
+
+	if cfg.CallBinding != nil && cfg.CallBinding.Record() == nil {
+		return nil, fmt.Errorf("%w: CallBinding must be built by callbinding.New", vmcp.ErrInvalidConfig)
+	}
+	// Call binding's route and list lookups close over the late-assigned srv
+	// like the completion handler below, and run only at request time.
+	callBinding := newCallBinding(cfg.CallBinding, func(
+		ctx context.Context, identity *auth.Identity, name string,
+	) (string, error) {
+		return srv.callBindingRoute(ctx, identity, name)
+	}, func(
+		ctx context.Context, identity *auth.Identity, method, server string,
+	) ([]json.RawMessage, error) {
+		return srv.callBindingListItems(ctx, identity, method, server)
+	})
+	warnCallBindingRecordPerReplica(cfg, callBinding.binding)
+
 	completionHandler := func(ctx context.Context, req mcp.CompleteRequest) (*mcp.CompleteResult, error) {
 		return srv.coreCompletionHandler(ctx, req)
 	}
@@ -254,7 +328,7 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 	// initialize, violating MCP 2025-11-25's "Servers that support prompts MUST
 	// declare the prompts capability during initialization".
 	//
-	// R1 (verified against toolhive-core v0.0.34 / go-sdk v1.7.0-pre.3): go-sdk's own
+	// R1 (verified against toolhive-core / go-sdk): go-sdk's own
 	// AddTool/RemoveTools (and the resource/prompt equivalents) call a shared
 	// changeAndNotify that debounces (10ms) and then broadcasts the
 	// notification to EVERY session currently connected to this *gosdk.Server
@@ -279,7 +353,9 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 	// returns (each session's advertised set still comes solely from its own
 	// overlay). See docs/arch/10-virtual-mcp-architecture.md for the
 	// propagation writeup.
-	serverOpts := []server.ServerOption{
+	mcpServer := server.NewMCPServer(
+		serveCfg.Name,
+		serveCfg.Version,
 		server.WithToolCapabilities(true),
 		server.WithResourceCapabilities(true, true),
 		server.WithPromptCapabilities(true),
@@ -287,18 +363,7 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 		server.WithHooks(hooks),
 		server.WithCompletionHandler(completionHandler),
 		server.WithSubscribeHandlers(subscribeHandler, unsubscribeHandler),
-	}
-	// Backend instructions are opt-in (aggregation.instructions.forward). The
-	// func closes over the late-assigned srv like the handlers above; the shim
-	// invokes it per initialize/server/discover request, after the SDK built
-	// the result, with the request context that carries the caller's identity
-	// (see instructionsFor).
-	if serveCfg.Instructions.ForwardEnabled() {
-		serverOpts = append(serverOpts, server.WithInstructionsFunc(func(ctx context.Context) string {
-			return srv.instructionsFor(ctx)
-		}))
-	}
-	mcpServer := server.NewMCPServer(serveCfg.Name, serveCfg.Version, serverOpts...)
+	)
 
 	// Two-phase session-creation wiring (relocated from server.New). The pluggable
 	// data storage holds serialisable session metadata (memory or Redis, reading
@@ -319,32 +384,47 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 		}
 	}()
 
-	vmcpSessMgr, optimizerCleanup, err := sessionmanager.New(sessionDataStorage, cfg.SessionManagerConfig, cfg.BackendRegistry)
-	if err != nil {
-		return nil, err
-	}
-
-	// Built last — after the fallible calls above — because NewManager starts a cleanup
-	// goroutine on construction (released only by Stop), so an early error return cannot
-	// leak it (mirroring the closeStorageOnErr guard on the sibling sessionDataStorage).
-	sessionManager := transportsession.NewManager(serveCfg.SessionTTL, transportsession.NewStreamableSession)
-
+	// Assemble the server before the vMCP session manager so the manager's
+	// background cache sweep can be handed srv.healthResync.remove: a session the
+	// sweep reclaims (expired or terminated) is gone for good, so its health-resync
+	// registration is dropped right away instead of waiting for the next health or
+	// list_changed trigger to prune it (#5786). The method value binds
+	// &srv.healthResync before the sweep goroutine starts, and the registry has its
+	// own lock, so filling in the remaining fields below does not race with it.
 	srv = &Server{
 		config:             serveCfg,
 		core:               v,
 		mcpServer:          mcpServer,
 		backendRegistry:    cfg.BackendRegistry,
-		sessionManager:     sessionManager,
 		sessionDataStorage: sessionDataStorage,
-		vmcpSessionMgr:     vmcpSessMgr,
-		// Surface the resolved (telemetry-wrapped) optimizer factory so Serve-path
-		// session registration builds a per-session optimizer over the core's tools.
-		// Nil when the optimizer is disabled; the store/cleanup stay owned by the
-		// session manager (optimizerCleanup, appended to shutdownFuncs below).
-		optimizerFactory: vmcpSessMgr.OptimizerFactory(),
-		ready:            make(chan struct{}),
-		statusReporter:   cfg.StatusReporter,
+		ready:              make(chan struct{}),
+		statusReporter:     cfg.StatusReporter,
+		callBinding:        callBinding,
 	}
+
+	sessMgrCfg, err := withSharedEmbeddings(serveCfg.SessionStorage, cfg.SessionManagerConfig)
+	if err != nil {
+		return nil, err
+	}
+	sessionCfg := serveCfg.ScopeChallenge.sessionManagerConfig(sessMgrCfg)
+	vmcpSessMgr, optimizerCleanup, err := sessionmanager.New(
+		sessionDataStorage, sessionCfg, cfg.BackendRegistry,
+		sessionmanager.WithSweptSessionHook(srv.healthResync.remove),
+	)
+	if err != nil {
+		return nil, err
+	}
+	srv.vmcpSessionMgr = vmcpSessMgr
+	// Surface the resolved (telemetry-wrapped) optimizer factory so Serve-path
+	// session registration builds a per-session optimizer over the core's tools.
+	// Nil when the optimizer is disabled; the store/cleanup stay owned by the
+	// session manager (optimizerCleanup, appended to shutdownFuncs below).
+	srv.optimizerFactory = vmcpSessMgr.OptimizerFactory()
+
+	// Built last — after the fallible calls above — because NewManager starts a cleanup
+	// goroutine on construction (released only by Stop), so an early error return cannot
+	// leak it (mirroring the closeStorageOnErr guard on the sibling sessionDataStorage).
+	srv.sessionManager = transportsession.NewManager(serveCfg.SessionTTL, transportsession.NewStreamableSession)
 
 	// Server-lifetime parent context for asynchronous tools/resources/prompts
 	// list_changed resync work (#5748, #5969). Cancelling it on Stop aborts any
@@ -428,12 +508,16 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 //   - StatusReporter: Serve assigns ServerConfig.StatusReporter to the Server field
 //     directly; nothing reads Config.StatusReporter on the Serve path, so mapping it here
 //     would be dead.
+//   - Aggregator, Authz, ConnectAnswerer: core collaborators and options, fed to core.New
+//     through deriveCoreConfig, not the transport.
 //   - SessionFactory, OptimizerFactory, OptimizerConfig: the vMCP session manager is
 //     built directly in Serve from ServerConfig.SessionManagerConfig (a pre-built
 //     *sessionmanager.FactoryConfig that carries the session factory and optimizer
 //     wiring), not via Config→New, so these Config fields are unused on the Serve path.
 func buildServeConfig(cfg *ServerConfig) *Config {
 	return &Config{
+		ScopeAuthorization:      cfg.ScopeAuthorization.DeepCopy(),
+		ScopeChallenge:          cfg.ScopeChallenge.clone(),
 		Name:                    cfg.Name,
 		Version:                 cfg.Version,
 		GroupRef:                cfg.GroupRef,
@@ -445,12 +529,29 @@ func buildServeConfig(cfg *ServerConfig) *Config {
 		AuthMiddleware:          cfg.AuthMiddleware,
 		AuthInfoHandler:         cfg.AuthInfoHandler,
 		PassthroughHeaders:      cfg.PassthroughHeaders,
+		Instructions:            cfg.Instructions,
 		AuthServer:              cfg.AuthServer,
 		TelemetryProvider:       cfg.TelemetryProvider,
+		UsageMetricsMiddleware:  cfg.UsageMetricsMiddleware,
 		AuditConfig:             cfg.AuditConfig,
+		AuditSubjectEnricher:    cfg.AuditSubjectEnricher,
+		AuditLogger:             cfg.AuditLogger,
+		AuditActorResolver:      cfg.AuditActorResolver,
+		AuditRefusalLimiter:     cfg.AuditRefusalLimiter,
 		StatusReportingInterval: cfg.StatusReportingInterval,
 		Watcher:                 cfg.Watcher,
 		SessionStorage:          cfg.SessionStorage,
-		Instructions:            cfg.Instructions,
 	}
+}
+
+// warnCallBindingRecordPerReplica warns once at startup when sessions are
+// shared between replicas but call binding keeps its single-use record in
+// memory: a call-bound token can then start one call on each replica.
+func warnCallBindingRecordPerReplica(cfg *ServerConfig, binding *callbinding.Binding) {
+	if binding.RecordShared() || cfg.SessionStorage == nil || cfg.SessionStorage.Provider != "redis" {
+		return
+	}
+	slog.Warn("call binding: sessions are stored in Redis, but the single-use record of call-bound " +
+		"access tokens is in memory, so a call-bound token can start one call on each replica; " +
+		"set CallBinding.Record to a shared record to refuse the replay across replicas")
 }

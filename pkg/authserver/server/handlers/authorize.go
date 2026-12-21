@@ -14,9 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
+	"github.com/stacklok/toolhive/pkg/authserver/internal/oauth2jose"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
@@ -48,16 +49,28 @@ func newUpstreamAuthSecrets() *upstreamAuthSecrets {
 	}
 }
 
+// MaxAuthorizeQueryLength is the longest raw query string /oauth/authorize
+// accepts, in bytes. It bounds every attacker-supplied value the endpoint
+// stores in a pending authorization, such as state and code_challenge. It
+// matches the 8 KiB request-line limit common in reverse proxies (the nginx
+// default), so a legitimate client cannot depend on a longer one.
+const MaxAuthorizeQueryLength = 8 * 1024
+
+// errAuthorizeRateLimited marks the error of a request the authorize limiter
+// refused, so its audit event is a rate_limited refusal rather than the
+// server error its 503 temporarily_unavailable answer would suggest.
+var errAuthorizeRateLimited = errors.New("authorize rate limit exceeded")
+
 // AuthorizeHandler handles GET /oauth/authorize requests.
 // It validates the client's request, then displays ToolHive consent when required
 // or redirects to an upstream provider for exempt or remembered requests.
 func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
 
-	// The request-object check does not look up the client, so it runs first:
-	// running it after a client-dependent rejection would answer differently
-	// for configured and unknown clients.
-	if h.rejectUnsafeRequestObject(ctx, w, req) {
+	// These checks do not look up the client, so they run first: running them
+	// after a client-dependent rejection would answer differently for
+	// configured and unknown clients.
+	if h.rejectBeforeClientLookup(ctx, w, req) {
 		return
 	}
 	// Back-channel-only clients must be indistinguishable from unknown clients
@@ -90,6 +103,7 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	errAr := wrapLoopbackErrorRequester(ar, rewrittenFrom)
 	if err != nil {
 		h.writeAuthorizeRequestError(ctx, w, errAr, err)
+		h.auditAuthorizeRefusal(req, err)
 		return
 	}
 
@@ -106,20 +120,14 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	state := ar.GetState()
 	codeChallenge := ar.GetRequestForm().Get("code_challenge")
 	codeChallengeMethod := ar.GetRequestForm().Get("code_challenge_method")
-	scopes := []string(ar.GetRequestedScopes())
+	// Scope is a set (RFC 6749 section 3.3). Deduplicate so a repeated scope
+	// cannot multiply the size of the stored pending authorization.
+	scopes := registration.UnionScopes(ar.GetRequestedScopes(), nil)
 
-	// Token-only servers have no interactive authorization flow. Validation above
-	// deliberately still runs first, so client and redirect errors retain their
-	// normal OAuth semantics.
-	if h.tokenOnly {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, fosite.ErrUnsupportedResponseType)
-		return
-	}
-
-	// Bind the resource while the client request is still being authorized.
-	// Multi-audience deployments require an explicit choice before upstream login.
-	resource, ok := h.validateAuthorizationResource(ctx, w, errAr, ar)
-	if !ok {
+	resource, err := h.admitAuthorization(ctx, ar)
+	if err != nil {
+		h.provider.WriteAuthorizeError(ctx, w, errAr, err)
+		h.auditAuthorizeRefusal(req, err)
 		return
 	}
 
@@ -152,7 +160,9 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	if !promptConsent {
 		if exempt {
 			pending.ConsentStage = storage.ConsentStageApproved
-			h.beginUpstream(ctx, w, req, errAr, pending)
+			if h.beginUpstream(ctx, w, req, errAr, pending) {
+				h.auditAuthorizationStarted(req, pending)
+			}
 			return
 		}
 		if h.beginIfRemembered(ctx, w, req, errAr, pending, redirectURI, scopes, resource) {
@@ -161,22 +171,50 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	}
 	if err := h.storage.StorePendingAuthorization(ctx, handle, pending); err != nil {
 		slog.Error("failed to store pending authorization", "error", err)
-		h.provider.WriteAuthorizeError(ctx, w, errAr, fosite.ErrServerError.WithHint("failed to store authorization request"))
+		storeErr := oauth2.ErrServerError.WithHint("failed to store authorization request")
+		h.provider.WriteAuthorizeError(ctx, w, errAr, storeErr)
+		h.auditAuthorizeRefusal(req, storeErr)
 		return
 	}
 	h.setBrowserBindingCookie(w, handle, binding.value)
 	h.renderConsent(w, handle, pending, ar.GetClient())
+	h.auditAuthorizationStarted(req, pending)
+}
+
+// admitAuthorization runs the last checks before a validated request stores a
+// pending authorization, and returns the bound resource, or the error to
+// answer the request with when one fails.
+func (h *Handler) admitAuthorization(ctx context.Context, ar oauth2.AuthorizeRequester) (string, error) {
+	// Token-only servers have no interactive authorization flow. Validation
+	// before this deliberately still runs first, so client and redirect errors
+	// retain their normal OAuth semantics.
+	if h.tokenOnly {
+		return "", oauth2.ErrUnsupportedResponseType
+	}
+	// Bind the resource while the client request is still being authorized.
+	// Multi-audience deployments require an explicit choice before upstream login.
+	resource, err := h.validateAuthorizationResource(ctx, ar)
+	if err != nil {
+		return "", err
+	}
+	// Spend a token only now, when every path below stores a pending
+	// authorization: a request that failed validation stores nothing and must
+	// not drain the bucket for legitimate users. The client and redirect_uri
+	// are validated, so this is the RFC 6749 section 4.1.2.1 error redirect.
+	if h.authorizeLimiter != nil && !h.authorizeLimiter.Allow() {
+		return "", oauth2.ErrTemporarilyUnavailable.WithHint("Too many authorization requests, retry later.").
+			WithWrap(errAuthorizeRateLimited)
+	}
+	return resource, nil
 }
 
 // validateAuthorizationResource resolves and validates the requested resource
-// before authorization continues to consent or upstream authentication.
-func (h *Handler) validateAuthorizationResource(
-	ctx context.Context, w http.ResponseWriter, errAr fosite.AuthorizeRequester, ar fosite.AuthorizeRequester,
-) (string, bool) {
+// before authorization continues to consent or upstream authentication. It
+// returns the error to answer the request with when the resource is refused.
+func (h *Handler) validateAuthorizationResource(ctx context.Context, ar oauth2.AuthorizeRequester) (string, error) {
 	resources := ar.GetRequestForm()["resource"]
 	if len(resources) > 1 || (len(resources) == 1 && resources[0] == "") {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, server.ErrInvalidTarget.WithHint("Exactly one non-empty resource is required"))
-		return "", false
+		return "", server.ErrInvalidTarget.WithHint("Exactly one non-empty resource is required")
 	}
 	resource := ""
 	if len(resources) == 1 {
@@ -184,39 +222,35 @@ func (h *Handler) validateAuthorizationResource(
 	} else if len(h.config.AllowedAudiences) == 1 {
 		resource = h.config.AllowedAudiences[0]
 	} else {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, server.ErrInvalidTarget.WithHint("Specify one resource for this authorization"))
-		return "", false
+		return "", server.ErrInvalidTarget.WithHint("Specify one resource for this authorization")
 	}
 	if resource == "" {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, server.ErrInvalidTarget.WithHint("No resource audience is configured"))
-		return "", false
+		return "", server.ErrInvalidTarget.WithHint("No resource audience is configured")
 	}
 	if err := server.ValidateAudienceURI(resource); err != nil {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, err)
-		return "", false
+		return "", err
 	}
 	if err := server.ValidateAudienceAllowed(resource, h.config.AllowedAudiences); err != nil {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, err)
-		return "", false
+		return "", err
 	}
 	if err := server.ValidateClientAudience(resource, ar.GetClient(), h.config.GetAudienceStrategy(ctx)); err != nil {
-		h.provider.WriteAuthorizeError(ctx, w, errAr, err)
-		return "", false
+		return "", err
 	}
-	return resource, true
+	return resource, nil
 }
 
 // beginIfRemembered skips the consent page when a covering server-side approval
 // exists and reports whether it answered the request. Callers must apply
 // promptRequiresConsent before reaching this remembered-consent lookup.
 func (h *Handler) beginIfRemembered(ctx context.Context, w http.ResponseWriter, req *http.Request,
-	errAr fosite.AuthorizeRequester, pending *storage.PendingAuthorization,
+	errAr oauth2.AuthorizeRequester, pending *storage.PendingAuthorization,
 	redirectURI string, scopes []string, resource string) bool {
 	// Only a covering server-side approval can bypass the consent page.
 	remembered, digest, err := h.coveringConsent(ctx, req, errAr.GetClient(), redirectURI, scopes, resource)
 	if err != nil {
 		slog.Error("failed to load remembered consent", "error", err)
-		h.provider.WriteAuthorizeError(ctx, w, errAr, fosite.ErrServerError)
+		h.provider.WriteAuthorizeError(ctx, w, errAr, oauth2.ErrServerError)
+		h.auditAuthorizeRefusal(req, oauth2.ErrServerError)
 		return true
 	}
 	if remembered == nil {
@@ -226,7 +260,9 @@ func (h *Handler) beginIfRemembered(ctx context.Context, w http.ResponseWriter, 
 	pending.ExpectedUserID = remembered.UserID
 	pending.ExpectedProviderSubject = remembered.ProviderSubject
 	pending.ConsentSessionDigest = digest
-	h.beginUpstream(ctx, w, req, errAr, pending)
+	if h.beginUpstream(ctx, w, req, errAr, pending) {
+		h.auditAuthorizationStarted(req, pending)
+	}
 	return true
 }
 
@@ -249,7 +285,7 @@ func promptRequiresConsent(form url.Values) bool {
 // non-empty redirect explicitly, that redirect is registered and equals Fosite's
 // validated final redirect, and no loopback redirect rewrite occurred.
 func (h *Handler) consentExempt(
-	ar fosite.AuthorizeRequester, originalForm url.Values, rewrittenFrom string,
+	ar oauth2.AuthorizeRequester, originalForm url.Values, rewrittenFrom string,
 ) bool {
 	client := ar.GetClient()
 	if client == nil || !ar.GetResponseTypes().ExactOne(oauthproto.ResponseTypeCode) {
@@ -264,15 +300,41 @@ func (h *Handler) consentExempt(
 		ar.GetRedirectURI().String() == redirectURIs[0]
 }
 
-// beginUpstream starts an approved request using fresh per-leg secrets.
+// beginUpstream starts an approved request using fresh per-leg secrets. It
+// reports whether it redirected the browser upstream; when it did not, it has
+// already answered with the error.
 func (h *Handler) beginUpstream(ctx context.Context, w http.ResponseWriter, req *http.Request,
-	ar fosite.AuthorizeRequester, pending *storage.PendingAuthorization,
-) {
+	ar oauth2.AuthorizeRequester, pending *storage.PendingAuthorization,
+) bool {
 	provider, ok := h.upstreamByName(pending.UpstreamProviderName)
 	if !ok {
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("upstream provider not configured"))
-		return
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("upstream provider not configured"))
+		return false
 	}
+	leg, rfcErr, err := h.startUpstreamLeg(ctx, provider, pending)
+	if err != nil {
+		h.provider.WriteAuthorizeError(ctx, w, ar, rfcErr)
+		return false
+	}
+	h.setBrowserBindingCookie(w, leg.state, leg.bindingValue)
+	http.Redirect(w, req, leg.redirectURL, http.StatusSeeOther)
+	return true
+}
+
+// upstreamLegStart is a stored pending authorization and the browser redirect
+// that continues it.
+type upstreamLegStart struct {
+	state        string
+	bindingValue string
+	redirectURL  string
+}
+
+// startUpstreamLeg stores a copy of pending under fresh per-leg secrets and
+// builds the upstream authorization URL. On failure it returns the error the
+// caller shows, and nothing is left stored.
+func (h *Handler) startUpstreamLeg(
+	ctx context.Context, provider upstream.OAuth2Provider, pending *storage.PendingAuthorization,
+) (*upstreamLegStart, *oauth2.RFC6749Error, error) {
 	secrets := newUpstreamAuthSecrets()
 	binding := newBrowserBinding()
 	next := *pending
@@ -282,8 +344,7 @@ func (h *Handler) beginUpstream(ctx context.Context, w http.ResponseWriter, req 
 	next.BrowserBindingHash = binding.hash
 	if err := h.storage.StorePendingAuthorization(ctx, secrets.State, &next); err != nil {
 		slog.Error("failed to store pending authorization", "error", err)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to store authorization request"))
-		return
+		return nil, oauth2.ErrServerError.WithHint("failed to store authorization request"), err
 	}
 	var authOpts []upstream.AuthorizationOption
 	if secrets.Nonce != "" {
@@ -291,20 +352,47 @@ func (h *Handler) beginUpstream(ctx context.Context, w http.ResponseWriter, req 
 	}
 	upstreamURL, err := provider.AuthorizationURL(secrets.State, secrets.PKCEChallenge, authOpts...)
 	if err != nil {
-		slog.Error("failed to build upstream authorization URL", "error", err)
 		_ = h.storage.DeletePendingAuthorization(ctx, secrets.State)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to build authorization URL"))
-		return
+		return nil, authorizationURLError(pending.UpstreamProviderName, err), err
 	}
-	h.setBrowserBindingCookie(w, secrets.State, binding.value)
-	http.Redirect(w, req, upstreamURL, http.StatusSeeOther)
+	return &upstreamLegStart{state: secrets.State, bindingValue: binding.value, redirectURL: upstreamURL}, nil, nil
+}
+
+// authorizationURLError logs a failed AuthorizationURL for the named upstream
+// and returns the error to send to the client: unavailableUpstreamError for an
+// optional upstream that is still unavailable, server_error for anything else.
+func authorizationURLError(upstreamName string, err error) *oauth2.RFC6749Error {
+	if errors.Is(err, upstream.ErrUpstreamUnavailable) {
+		return unavailableUpstreamError(upstreamName)
+	}
+	slog.Error("failed to build upstream authorization URL", "upstream", upstreamName, "error", err)
+	return oauth2.ErrServerError.WithHint("failed to build authorization URL")
+}
+
+// unavailableUpstreamError returns the error for a request that reached an
+// optional upstream whose provider is still unavailable after a failed
+// startup discovery: temporarily_unavailable naming the upstream, so the
+// client can tell a transient outage from a server fault. Every path that
+// reaches the placeholder (the authorization URL of the first or a later leg,
+// and the code exchange on the callback) answers the same way. It logs at
+// DEBUG only: the outage is already logged at WARN at startup and
+// periodically while it is retried, and a caller can trigger this line at
+// request rate.
+func unavailableUpstreamError(upstreamName string) *oauth2.RFC6749Error {
+	slog.Debug("refused authorization through an unavailable optional upstream",
+		"upstream", upstreamName)
+	// The configured name, not DisplayName: names are validated DNS labels,
+	// while DisplayName is free text that is only sanitized where the
+	// consent page renders it.
+	return oauth2.ErrTemporarilyUnavailable.WithHintf(
+		"The upstream identity provider %q is temporarily unavailable.", upstreamName)
 }
 
 // writeAuthorizeRequestError answers a failed NewAuthorizeRequest: 429 when the
-// CIMD fetch limiter refused the client lookup, fosite's error response
+// CIMD fetch limiter refused the client lookup, the provider's error response
 // otherwise.
 func (h *Handler) writeAuthorizeRequestError(
-	ctx context.Context, w http.ResponseWriter, ar fosite.AuthorizeRequester, err error,
+	ctx context.Context, w http.ResponseWriter, ar oauth2.AuthorizeRequester, err error,
 ) {
 	if errors.Is(err, storage.ErrCIMDRateLimited) {
 		writeCIMDRateLimited(w)
@@ -316,8 +404,8 @@ func (h *Handler) writeAuthorizeRequestError(
 // rejectBackChannelOnlyAuthorizeClient rejects any client that has no
 // interactive /authorize flow (see consentpolicy.IsBackChannelOnlyClient), which
 // includes every client without the authorization_code grant, whether
-// configured, DCR or CIMD, before fosite validates redirect_uri. It returns
-// false for unknown clients so fosite retains responsibility for its normal
+// configured, DCR or CIMD, before the provider validates redirect_uri. It returns
+// false for unknown clients so the provider retains responsibility for its normal
 // client lookup and error handling.
 //
 // RFC 6749 section 4.1.2.1 would answer a known client that may not use this
@@ -336,38 +424,65 @@ func (h *Handler) rejectBackChannelOnlyAuthorizeClient(ctx context.Context, w ht
 	if err != nil || client == nil || !consentpolicy.IsBackChannelOnlyClient(client) {
 		return false
 	}
-	authorizeRequest := fosite.NewAuthorizeRequest()
+	authorizeRequest := oauth2.NewAuthorizeRequest()
 	authorizeRequest.Client = client
-	h.provider.WriteAuthorizeError(
-		ctx,
-		w,
-		authorizeRequest,
-		fosite.ErrInvalidClient.WithHint("The requested OAuth 2.0 Client does not exist."),
-	)
+	refusal := oauth2.ErrInvalidClient.WithHint("The requested OAuth 2.0 Client does not exist.")
+	h.provider.WriteAuthorizeError(ctx, w, authorizeRequest, refusal)
+	h.auditAuthorizeRefusal(req, refusal)
 	return true
 }
 
 // rejectUnsafeRequestObject refuses an OpenID Connect request object that
-// server.IsUnsafeFositeJWS flags, before fosite parses it with go-jose v3.
+// oauth2jose.IsUnsafeJWS flags, before the OAuth2 provider parses it.
 // Every value of a repeated request parameter is checked, and the check does
-// not depend on the openid scope that fosite consults, so a difference in how
+// not depend on the openid scope that the provider consults, so a difference in how
 // the two read the form cannot let an unsafe value through. The error is
 // written without a redirect because neither the client nor its redirect_uri
 // has been validated yet.
 func (h *Handler) rejectUnsafeRequestObject(ctx context.Context, w http.ResponseWriter, req *http.Request) bool {
-	if err := req.ParseForm(); err != nil {
+	// ParseForm's error is ignored on purpose. net/http still fills req.Form
+	// with every pair that parsed (e.g. "request" in "?request=a.b.c&x=%zz")
+	// and returns only the first error. The provider never sees that error: its
+	// ParseMultipartForm call skips ParseForm once req.Form is set, and it
+	// reads those pairs. So the check must read them too.
+	_ = req.ParseForm()
+	if !slices.ContainsFunc(req.Form["request"], oauth2jose.IsUnsafeJWS) {
 		return false
 	}
-	if !slices.ContainsFunc(req.Form["request"], server.IsUnsafeFositeJWS) {
+	slog.Warn("rejected request object that is not a compact JWS with a short JSON header, a JSON payload and no embedded key")
+	refusal := oauth2.ErrInvalidRequestObject.WithHintf(
+		"The request object must be a compact JWS with a JSON header and payload, a protected header of at most %d "+
+			"characters, and no embedded JSON Web Key.", oauthproto.MaxJWSHeaderLength)
+	h.provider.WriteAuthorizeError(ctx, w, oauth2.NewAuthorizeRequest(), refusal)
+	h.auditAuthorizeRefusal(req, refusal)
+	return true
+}
+
+// rejectBeforeClientLookup runs the authorize checks that do not depend on
+// the client and reports whether one of them answered the request. The query
+// length is checked first, so a request object in the query is at most
+// MaxAuthorizeQueryLength long when rejectUnsafeRequestObject decodes it.
+func (h *Handler) rejectBeforeClientLookup(ctx context.Context, w http.ResponseWriter, req *http.Request) bool {
+	return h.rejectOversizedAuthorizeQuery(ctx, w, req) || h.rejectUnsafeRequestObject(ctx, w, req)
+}
+
+// rejectOversizedAuthorizeQuery answers a request whose query exceeds
+// MaxAuthorizeQueryLength with invalid_request and reports whether it did.
+// It runs before the client is looked up, and the error is written directly
+// rather than redirected: the client and redirect_uri are not yet
+// validated, and redirecting would echo the oversized state.
+func (h *Handler) rejectOversizedAuthorizeQuery(ctx context.Context, w http.ResponseWriter, req *http.Request) bool {
+	if len(req.URL.RawQuery) <= MaxAuthorizeQueryLength {
 		return false
 	}
-	slog.Warn("rejected request object with an embedded key or non-compact encoding")
-	h.provider.WriteAuthorizeError(
-		ctx,
-		w,
-		fosite.NewAuthorizeRequest(),
-		fosite.ErrInvalidRequestObject.WithHint("The request object must be a compact JWS without an embedded JSON Web Key."),
-	)
+	// WARN on purpose although a caller can trigger it: this is a
+	// request-shape rejection and the operator-visible signal, like the
+	// multipart and request-object rejections. No request value is logged.
+	slog.Warn("rejected authorization request with oversized query",
+		"query_length", len(req.URL.RawQuery), "max", MaxAuthorizeQueryLength)
+	refusal := oauth2.ErrInvalidRequest.WithHintf("The query string must not exceed %d bytes.", MaxAuthorizeQueryLength)
+	h.provider.WriteAuthorizeError(ctx, w, oauth2.NewAuthorizeRequest(), refusal)
+	h.auditAuthorizeRefusal(req, refusal)
 	return true
 }
 
@@ -401,7 +516,7 @@ func (h *Handler) rejectUnsafeRequestObject(ctx context.Context, w http.Response
 // harmless here because no MessageCatalog is configured on the provider, but
 // it's a real behavioural difference from an unwrapped requester.
 type loopbackAuthorizeRequester struct {
-	fosite.AuthorizeRequester
+	oauth2.AuthorizeRequester
 	// redirectURI is the client's real, requested dynamic-port URI.
 	redirectURI *url.URL
 }
@@ -411,7 +526,7 @@ type loopbackAuthorizeRequester struct {
 // later validation failure redirects the error to the client's real listener
 // instead of the registered portless placeholder. Returns ar unwrapped when
 // no rewrite happened, or when rewrittenFrom fails to parse.
-func wrapLoopbackErrorRequester(ar fosite.AuthorizeRequester, rewrittenFrom string) fosite.AuthorizeRequester {
+func wrapLoopbackErrorRequester(ar oauth2.AuthorizeRequester, rewrittenFrom string) oauth2.AuthorizeRequester {
 	if rewrittenFrom == "" {
 		return ar
 	}
@@ -472,7 +587,7 @@ func (r *loopbackAuthorizeRequester) GetRedirectURI() *url.URL {
 // bogus or unreachable CIMD URL as client_id.
 func logClientLookupFailure(ctx context.Context, clientID string, err error) {
 	level := slog.LevelWarn
-	if errors.Is(err, storage.ErrNotFound) || errors.Is(err, fosite.ErrNotFound) {
+	if errors.Is(err, storage.ErrNotFound) || errors.Is(err, oauth2.ErrNotFound) {
 		level = slog.LevelDebug
 	}
 	slog.Log(ctx, level, "failed to look up client for loopback redirect_uri rewrite",

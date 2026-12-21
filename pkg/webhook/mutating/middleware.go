@@ -215,7 +215,8 @@ func executeSingleMutation(
 			return nil, err
 		}
 
-		if exec.config.FailurePolicy == webhook.FailurePolicyIgnore {
+		// A local error means the webhook was never consulted, so it is never ignored.
+		if exec.config.FailurePolicy == webhook.FailurePolicyIgnore && !webhook.IsLocalError(err) {
 			slog.Warn("Mutating webhook error ignored due to fail-open policy", "webhook", whName, "error", err)
 			return currentBody, nil
 		}
@@ -316,6 +317,16 @@ func applyMutationPatch(
 		}
 		sendErrorResponse(w, http.StatusInternalServerError, "Internal error extracting patched request", msgID)
 		return nil, err
+	}
+
+	// Like an explicit denial, a patch that changes the call is the webhook's
+	// decision rather than an operational error, so the failure policy does not
+	// apply: dropping it would run the call the webhook asked not to run.
+	if member := changedRequestIdentity(currentBody, mutatedMCPBody); member != "" {
+		slog.Error("Mutating webhook patch changed an immutable MCP request member — rejected",
+			"webhook", whName, "member", member)
+		sendErrorResponse(w, http.StatusInternalServerError, "Patch must not change the request method or params.name", msgID)
+		return nil, fmt.Errorf("patch changed immutable member %s", member)
 	}
 
 	slog.Debug("Mutating webhook applied patch successfully", "webhook", whName)

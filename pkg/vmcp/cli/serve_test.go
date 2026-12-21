@@ -4,17 +4,29 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	authserverconfig "github.com/stacklok/toolhive/pkg/authserver"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/groups"
@@ -22,9 +34,15 @@ import (
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	aggregatormocks "github.com/stacklok/toolhive/pkg/vmcp/aggregator/mocks"
+	vmcpauth "github.com/stacklok/toolhive/pkg/vmcp/auth"
+	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	clientmocks "github.com/stacklok/toolhive/pkg/vmcp/client/mocks"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
+	"github.com/stacklok/toolhive/pkg/vmcp/discovery"
+	discoverymocks "github.com/stacklok/toolhive/pkg/vmcp/discovery/mocks"
 	vmcpmocks "github.com/stacklok/toolhive/pkg/vmcp/mocks"
+	vmcpsession "github.com/stacklok/toolhive/pkg/vmcp/session"
 )
 
 // revisionReportingClient is a BackendClient that also satisfies
@@ -54,7 +72,9 @@ func TestSessionFactoryOptions(t *testing.T) {
 		backendClient vmcp.BackendClient
 		// The option set is opaque (a slice of funcs), so assert on its size:
 		// the request-timeout resolver is always present, and each of the other
-		// two branches adds exactly one more when taken.
+		// branches adds exactly one more when taken.
+		// TestSessionFactoryOptions_SessionInitBoundsSessionCreation checks the
+		// sessionInit branch by its effect rather than by count.
 		wantOptions int
 	}{
 		{
@@ -82,6 +102,22 @@ func TestSessionFactoryOptions(t *testing.T) {
 			wantOptions:   3,
 		},
 		{
+			name: "sessionInit adds a deadline",
+			cfg: &config.Config{Operational: &config.OperationalConfig{
+				Timeouts: &config.TimeoutConfig{SessionInit: config.Duration(10 * time.Second)},
+			}},
+			backendClient: nil,
+			wantOptions:   2,
+		},
+		{
+			name: "negative sessionInit adds nothing",
+			cfg: &config.Config{Operational: &config.OperationalConfig{
+				Timeouts: &config.TimeoutConfig{SessionInit: config.Duration(-time.Second)},
+			}},
+			backendClient: nil,
+			wantOptions:   1,
+		},
+		{
 			name: "list_changed exclusion adds a filter",
 			cfg: &config.Config{Operational: &config.OperationalConfig{
 				ListChanged: &config.ListChangedConfig{DisabledWorkloads: []string{"grafana"}},
@@ -92,11 +128,14 @@ func TestSessionFactoryOptions(t *testing.T) {
 		{
 			name: "every branch taken",
 			cfg: &config.Config{Operational: &config.OperationalConfig{
-				Timeouts:    &config.TimeoutConfig{BackendInit: config.Duration(5 * time.Second)},
+				Timeouts: &config.TimeoutConfig{
+					BackendInit: config.Duration(5 * time.Second),
+					SessionInit: config.Duration(10 * time.Second),
+				},
 				ListChanged: &config.ListChangedConfig{DisabledWorkloads: []string{"grafana"}},
 			}},
 			backendClient: &revisionReportingClient{},
-			wantOptions:   4,
+			wantOptions:   5,
 		},
 	}
 
@@ -151,6 +190,178 @@ func TestBackendInitTimeout(t *testing.T) {
 			assert.Equal(t, tt.want, backendInitTimeout(tt.cfg))
 		})
 	}
+}
+
+func TestSessionInitTimeout(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		cfg  *config.Config
+		want time.Duration
+	}{
+		{
+			name: "nil config means no session deadline",
+			cfg:  nil,
+			want: 0,
+		},
+		{
+			name: "missing operational config means no session deadline",
+			cfg:  &config.Config{},
+			want: 0,
+		},
+		{
+			name: "missing timeouts config means no session deadline",
+			cfg:  &config.Config{Operational: &config.OperationalConfig{}},
+			want: 0,
+		},
+		{
+			name: "unset sessionInit means no session deadline",
+			cfg: &config.Config{Operational: &config.OperationalConfig{
+				Timeouts: &config.TimeoutConfig{
+					Default:     config.Duration(90 * time.Second),
+					BackendInit: config.Duration(5 * time.Second),
+				},
+			}},
+			want: 0,
+		},
+		{
+			name: "configured sessionInit is returned",
+			cfg: &config.Config{Operational: &config.OperationalConfig{
+				Timeouts: &config.TimeoutConfig{
+					Default:     config.Duration(90 * time.Second),
+					SessionInit: config.Duration(20 * time.Second),
+				},
+			}},
+			want: 20 * time.Second,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, sessionInitTimeout(tt.cfg))
+		})
+	}
+}
+
+// TestSessionFactoryOptions_SessionInitBoundsSessionCreation checks the
+// sessionInit branch of sessionFactoryOptions by its effect on a real session
+// factory, which an option count cannot show: against a backend that stalls
+// the handshake, a configured sessionInit ends session creation well before
+// the per-backend backendInit allowance, while an unset or negative one leaves
+// backendInit as the only bound.
+func TestSessionFactoryOptions_SessionInitBoundsSessionCreation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		shortSessionInit = 200 * time.Millisecond
+		longBackendInit  = 10 * time.Second
+		shortBackendInit = 300 * time.Millisecond
+	)
+
+	tests := []struct {
+		name        string
+		backendInit time.Duration
+		sessionInit time.Duration
+		// Exactly one bound is checked: an upper bound where sessionInit must
+		// cut init short, a lower bound where backendInit alone must run out.
+		wantBelow   time.Duration
+		wantAtLeast time.Duration
+	}{
+		{
+			name:        "configured sessionInit ends init before backendInit",
+			backendInit: longBackendInit,
+			sessionInit: shortSessionInit,
+			wantBelow:   longBackendInit / 2,
+		},
+		{
+			name:        "unset sessionInit leaves backendInit as the only bound",
+			backendInit: shortBackendInit,
+			wantAtLeast: shortBackendInit,
+		},
+		{
+			name:        "negative sessionInit leaves backendInit as the only bound",
+			backendInit: shortBackendInit,
+			sessionInit: -time.Second,
+			wantAtLeast: shortBackendInit,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &config.Config{Operational: &config.OperationalConfig{
+				Timeouts: &config.TimeoutConfig{
+					Default:     config.Duration(30 * time.Second),
+					BackendInit: config.Duration(tt.backendInit),
+					SessionInit: config.Duration(tt.sessionInit),
+				},
+			}}
+			factory := vmcpsession.NewSessionFactory(newUnauthenticatedRegistry(t), sessionFactoryOptions(cfg, nil)...)
+			backend := &vmcp.Backend{
+				ID:            "stalled",
+				Name:          "stalled",
+				BaseURL:       startStallingBackend(t),
+				TransportType: "streamable-http",
+			}
+
+			start := time.Now()
+			sess, err := factory.MakeSessionWithID(t.Context(), uuid.New().String(), nil, []*vmcp.Backend{backend}, nil)
+			elapsed := time.Since(start)
+			require.NoError(t, err, "a stalled backend is a partial result, not an error")
+			require.NotNil(t, sess)
+			t.Cleanup(func() { _ = sess.Close() })
+
+			assert.Empty(t, sess.BackendSessions(), "the stalled backend must not be held by the session")
+			if tt.wantBelow > 0 {
+				assert.Less(t, elapsed, tt.wantBelow)
+			}
+			if tt.wantAtLeast > 0 {
+				assert.GreaterOrEqual(t, elapsed, tt.wantAtLeast)
+			}
+		})
+	}
+}
+
+// startStallingBackend starts an HTTP server that never answers a JSON-RPC
+// request, holding it until the client gives up or the test ends, and returns
+// its MCP URL. Notifications (messages without an id) are accepted at once:
+// when a call's ctx ends, go-sdk's Client.Connect sends notifications/cancelled
+// and then closes the session, and that close waits up to 5s for the
+// notification to be delivered. A backend that also stalls notifications
+// would add those 5s to every case here and mask the bound under test.
+func startStallingBackend(t *testing.T) string {
+	t.Helper()
+	stop := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&msg); err == nil && len(msg.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-stop:
+		}
+	}))
+	// Cleanups run last-in first-out: release held handlers before Close
+	// waits for them.
+	t.Cleanup(ts.Close)
+	t.Cleanup(func() { close(stop) })
+	return ts.URL + "/mcp"
+}
+
+// newUnauthenticatedRegistry returns an outgoing auth registry with only the
+// no-op strategy, which backends without an auth config resolve to.
+func newUnauthenticatedRegistry(t *testing.T) vmcpauth.OutgoingAuthRegistry {
+	t.Helper()
+	reg := vmcpauth.NewDefaultOutgoingAuthRegistry()
+	require.NoError(t, reg.RegisterStrategy(authtypes.StrategyTypeUnauthenticated, strategies.NewUnauthenticatedStrategy()))
+	return reg
 }
 
 func TestListChangedFilter(t *testing.T) {
@@ -321,7 +532,7 @@ aggregation:
 				require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
 			}
 
-			cfg, err := loadAndValidateConfig(path)
+			cfg, err := loadAndValidateConfig(ServeConfig{ConfigPath: path})
 			if tc.wantErr {
 				require.Error(t, err)
 				require.ErrorContains(t, err, tc.errContains)
@@ -391,16 +602,241 @@ backends:
     transport: sse
 `), 0o600))
 
-	cfg, err := loadAndValidateConfig(path)
+	cfg, err := loadAndValidateConfig(ServeConfig{ConfigPath: path})
 	require.NoError(t, err)
 	require.Len(t, cfg.Backends, 1)
 
-	backends, client, registry, err := discoverBackends(t.Context(), cfg)
+	backends, unregistered, client, registry, closer, err := discoverBackends(t.Context(), cfg)
 	require.NoError(t, err)
+	assert.Nil(t, closer, "no audit block, no audit log to release")
 	assert.NotNil(t, client)
 	assert.NotNil(t, registry)
-	// Static mode: one backend discovered.
+	// Static mode: one backend discovered, and every configured backend is registered.
 	assert.Len(t, backends, 1)
+	assert.Empty(t, unregistered)
+}
+
+// redirectStdout replaces os.Stdout with a pipe until the returned function is
+// called, or the test ends. The function restores os.Stdout, closes both ends of
+// the pipe and returns what was written to it. Code that holds the original
+// os.Stdout keeps writing to the real one, and code that read os.Stdout while it
+// was redirected keeps writing to the pipe until the function is called.
+func redirectStdout(t *testing.T) func() string {
+	t.Helper()
+
+	original := os.Stdout
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = writer
+
+	var once sync.Once
+	var captured string
+	finish := func() string {
+		once.Do(func() {
+			os.Stdout = original
+			assert.NoError(t, writer.Close())
+			data, readErr := io.ReadAll(reader)
+			assert.NoError(t, readErr)
+			assert.NoError(t, reader.Close())
+			captured = string(data)
+		})
+		return captured
+	}
+	t.Cleanup(func() { _ = finish() })
+	return finish
+}
+
+// TestDiscoverBackends_OBOAuditFollowsTheAuditBlock verifies the outgoing
+// authentication discoverBackends builds writes the OBO audit event as the vMCP
+// audit configuration says: not without an audit block, and otherwise to the
+// audit log file it names, or to stdout, unless its event filter excludes the
+// event. The event goes to stdout when no file is named, which the test
+// redirects, so it does not run in parallel.
+//
+//nolint:paralleltest // Redirects os.Stdout.
+func TestDiscoverBackends_OBOAuditFollowsTheAuditBlock(t *testing.T) {
+	const (
+		objectID = "00000000-0000-0000-0000-0000000000e5"
+		tenantID = "0a1b2c3d-0000-4000-8000-0123456789ab"
+	)
+
+	tests := []struct {
+		name       string
+		audit      func(logFile string) *audit.Config
+		wantStdout bool
+		wantFile   bool
+	}{
+		{name: "no audit block", audit: func(string) *audit.Config { return nil }},
+		{name: "audit block without a log file", audit: func(string) *audit.Config { return &audit.Config{} }, wantStdout: true},
+		{
+			name:     "audit block with a log file",
+			audit:    func(f string) *audit.Config { return &audit.Config{LogFile: f} },
+			wantFile: true,
+		},
+		{
+			name: "event type excluded",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, ExcludeEventTypes: []string{obo.AuditEventType}}
+			},
+		},
+	}
+
+	//nolint:paralleltest // The subtests redirect os.Stdout.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"interaction_required"}`))
+			}))
+			t.Cleanup(entra.Close)
+
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			cfg := &config.Config{
+				Name:     "test-vmcp",
+				Audit:    tt.audit(logFile),
+				Backends: []config.StaticBackendConfig{{Name: "backend-one", URL: "http://127.0.0.1:9001/sse", Transport: "sse"}},
+			}
+
+			// The OBO strategy builds its audit logger over os.Stdout when the
+			// registry is created, so redirect it around discoverBackends.
+			stdout := redirectStdout(t)
+			_, _, _, registry, closer, err := discoverBackends(t.Context(), cfg)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantFile, closer != nil, "the caller gets a closer for the audit log file it must release")
+			if closer != nil {
+				t.Cleanup(func() { require.NoError(t, closer.Close()) })
+			}
+
+			strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
+			require.NoError(t, err)
+			identity := &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": objectID, "tid": tenantID}},
+				Token:         "user-token",
+			}
+			req, err := http.NewRequestWithContext(auth.WithIdentity(t.Context(), identity),
+				http.MethodGet, "http://backend.example/mcp", nil)
+			require.NoError(t, err)
+
+			authErr := strategy.Authenticate(req.Context(), req, &authtypes.BackendAuthStrategy{
+				Type: authtypes.StrategyTypeOBO,
+				OBO: &authtypes.OBOConfig{
+					TokenURL:     entra.URL + "/tenant/oauth2/v2.0/token",
+					ClientID:     "client-id",
+					ClientSecret: "client-secret",
+					Scopes:       []string{"api://backend/.default"},
+				},
+			})
+			require.Error(t, authErr)
+
+			out := stdout()
+			if tt.wantStdout {
+				assert.Contains(t, out, obo.AuditEventType)
+				assert.Contains(t, out, objectID)
+				assert.Contains(t, out, `"issuer":"`+entra.URL+"/"+tenantID+`/v2.0"`)
+			} else {
+				assert.Empty(t, out)
+			}
+
+			data, readErr := os.ReadFile(logFile)
+			if tt.wantFile {
+				require.NoError(t, readErr)
+				assert.Contains(t, string(data), obo.AuditEventType)
+				assert.Contains(t, string(data), objectID)
+				assert.Contains(t, string(data), `"issuer":"`+entra.URL+"/"+tenantID+`/v2.0"`)
+			} else {
+				assert.ErrorIs(t, readErr, os.ErrNotExist, "no event reaches a log file it is not written to")
+			}
+		})
+	}
+}
+
+// TestDiscoverBackendsUsing_ReleasesTheOBOAuditLogOnFailure verifies that a
+// failing discovery releases the audit log file the OBO audit event is written
+// to, and that a successful one hands it to the caller.
+func TestDiscoverBackendsUsing_ReleasesTheOBOAuditLogOnFailure(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		discoverOK bool
+	}{
+		{name: "discovery fails"},
+		{name: "discovery succeeds", discoverOK: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			cfg := &config.Config{Audit: &audit.Config{LogFile: logFile}}
+			var sawEnabled bool
+			discover := func(
+				_ context.Context, _ *config.Config, logger *slog.Logger, enabled bool,
+			) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
+				sawEnabled = enabled && logger != nil
+				require.NoError(t, audit.ReopenLogFile(logFile), "the log file is open while discovery runs")
+				if !tt.discoverOK {
+					return nil, nil, nil, nil, errors.New("discovery failed")
+				}
+				return nil, nil, nil, nil, nil
+			}
+
+			_, _, _, _, closer, err := discoverBackendsUsing(t.Context(), cfg, discover)
+
+			assert.True(t, sawEnabled, "discovery gets the audit logger and its setting")
+			if tt.discoverOK {
+				require.NoError(t, err)
+				require.NotNil(t, closer)
+				require.NoError(t, audit.ReopenLogFile(logFile), "the caller holds the log file")
+				require.NoError(t, closer.Close())
+			} else {
+				require.Error(t, err)
+				assert.Nil(t, closer)
+			}
+			assert.ErrorIs(t, audit.ReopenLogFile(logFile), audit.ErrLogFileNotOpen, "the log file is released")
+		})
+	}
+}
+
+// TestDiscoverBackends_InvalidAuditConfigOpensNoFile verifies an invalid audit
+// configuration fails before the audit log file is created.
+func TestDiscoverBackends_InvalidAuditConfigOpensNoFile(t *testing.T) {
+	t.Parallel()
+
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	cfg := &config.Config{Audit: &audit.Config{LogFile: logFile, EventTypes: []string{"not_an_event_type"}}}
+
+	_, _, _, _, closer, err := discoverBackends(t.Context(), cfg)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not_an_event_type")
+	assert.Nil(t, closer)
+	_, statErr := os.Stat(logFile)
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "no audit log file is created")
+}
+
+// TestUnregisteredMembers covers the group members dynamic discovery left out
+// (no URL, conversion failed), which Serve reserves in the registry so a
+// composite step naming one is never resolved to another backend's tool.
+func TestUnregisteredMembers(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	members := discoverymocks.NewMockDiscoverer(ctrl)
+	members.EXPECT().ListWorkloadsInGroup(gomock.Any(), "g").Return([]discovery.TypedWorkload{
+		{Name: "notes"}, {Name: "stripe"},
+	}, nil)
+
+	got, err := unregisteredMembers(t.Context(), members, "g", []vmcp.Backend{{ID: "notes"}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"stripe"}, got)
+
+	failing := discoverymocks.NewMockDiscoverer(ctrl)
+	failing.EXPECT().ListWorkloadsInGroup(gomock.Any(), "g").Return(nil, errors.New("boom"))
+	_, err = unregisteredMembers(t.Context(), failing, "g", nil)
+	require.ErrorContains(t, err, "boom")
 }
 
 // TestRunDiscovery_KubernetesGroupNotFound exercises the Kubernetes-specific branch

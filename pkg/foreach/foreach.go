@@ -8,9 +8,17 @@ package foreach
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 )
+
+// ErrTaskPanicked is matched (with errors.Is) by the error of a task whose fn
+// panicked. The panic value and stack are logged, not returned, so a caller
+// that shows the error to a client does not leak them.
+var ErrTaskPanicked = errors.New("task panicked")
 
 // Concurrent executes fn for each index in [0, n) using at most maxWorkers
 // concurrent goroutines. If maxWorkers is <= 0, it defaults to n (all tasks
@@ -51,7 +59,7 @@ func Concurrent[T any](ctx context.Context, n int, maxWorkers int, fn func(ctx c
 		go func() {
 			defer wg.Done()
 			for idx := range tasks {
-				results[idx], errs[idx] = fn(ctx, idx)
+				results[idx], errs[idx] = runTask(ctx, idx, fn)
 			}
 		}()
 	}
@@ -64,4 +72,15 @@ func Concurrent[T any](ctx context.Context, n int, maxWorkers int, fn func(ctx c
 	}
 
 	return results, nil
+}
+
+// runTask runs fn for task i and turns a panic into the task's error.
+func runTask[T any](ctx context.Context, i int, fn func(ctx context.Context, i int) (T, error)) (result T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.ErrorContext(ctx, "foreach: task panicked", "task", i, "panic", r, "stack", string(debug.Stack()))
+			err = ErrTaskPanicked
+		}
+	}()
+	return fn(ctx, i)
 }

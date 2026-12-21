@@ -14,6 +14,19 @@
 //     pkg/authserver/server/registration.
 //   - Shared constants: UserAgent, well-known paths, grant types, PKCE methods
 //
+// Reading guide:
+//   - oauthproto: constants for grant types and token types, and shared
+//     helpers. (JOSE typ constants and predicates live in
+//     github.com/stacklok/toolhive-core/jose.)
+//   - oauthproto/tokenexchange: the RFC 8693 client. It does not depend on the
+//     token types it exchanges.
+//   - oauthproto/oautherr: token-endpoint error classification, independent of
+//     pkg/auth and pkg/authserver.
+//   - oauthproto/jwtbearer: the RFC 7523 JWT-bearer client.
+//   - oauthproto/idjag: Cross App Access (ID-JAG). Start at its doc.go.
+//     FromExchange is the client's check of an IdP response. ResourceClaim
+//     reads the resource claim.
+//
 // Leaf-package invariant: this package has no dependency on
 // github.com/stacklok/toolhive/pkg/networking. All callers that need both
 // networking helpers and oauthproto types must import both packages independently.

@@ -4,7 +4,6 @@
 package compositetools
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -1038,102 +1037,6 @@ func TestConvertWorkflowDefsToToolsAnnotations(t *testing.T) {
 
 func ptr[T any](v T) *T { return &v }
 
-func TestCompositeToolNames(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		defs map[string]*composer.WorkflowDefinition
-		want []string
-	}{
-		{
-			name: "nil map",
-			defs: nil,
-			want: nil,
-		},
-		{
-			name: "empty map",
-			defs: map[string]*composer.WorkflowDefinition{},
-			want: nil,
-		},
-		{
-			name: "returns all definition names",
-			defs: map[string]*composer.WorkflowDefinition{
-				"wf_a": {Name: "wf_a"},
-				"wf_b": {Name: "wf_b"},
-				"wf_c": {Name: "wf_c"},
-			},
-			want: []string{"wf_a", "wf_b", "wf_c"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got := CompositeToolNames(tt.defs)
-			require.ElementsMatch(t, tt.want, got)
-		})
-	}
-}
-
-func TestValidateNoToolConflicts(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name           string
-		backendTools   []vmcp.Tool
-		compositeNames []string
-		wantConflict   bool
-	}{
-		{
-			name:           "no conflict",
-			backendTools:   []vmcp.Tool{{Name: "be1.echo"}, {Name: "be1.list"}},
-			compositeNames: []string{"wf", "deploy"},
-			wantConflict:   false,
-		},
-		{
-			name:           "single name conflict",
-			backendTools:   []vmcp.Tool{{Name: "be1.echo"}, {Name: "shared"}},
-			compositeNames: []string{"wf", "shared"},
-			wantConflict:   true,
-		},
-		{
-			name:           "empty composites",
-			backendTools:   []vmcp.Tool{{Name: "be1.echo"}},
-			compositeNames: nil,
-			wantConflict:   false,
-		},
-		{
-			name:           "empty backends",
-			backendTools:   nil,
-			compositeNames: []string{"wf"},
-			wantConflict:   false,
-		},
-		{
-			// Name-only check: even an optimistic/contradicting composite name is
-			// still visible to conflict detection (bug-2 regression surface).
-			name:           "conflict with optimistic annotation name still detected",
-			backendTools:   []vmcp.Tool{{Name: "be1.echo"}},
-			compositeNames: []string{"be1.echo"},
-			wantConflict:   true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			err := ValidateNoToolConflicts(tt.backendTools, tt.compositeNames)
-			if tt.wantConflict {
-				require.Error(t, err)
-				assert.True(t, errors.Is(err, vmcp.ErrToolNameConflict),
-					"expected ErrToolNameConflict, got %v", err)
-				return
-			}
-			require.NoError(t, err)
-		})
-	}
-}
-
 func TestFilterWorkflowDefsByAnnotations(t *testing.T) {
 	t.Parallel()
 
@@ -1315,4 +1218,17 @@ func TestBuildOutputPropertySchema(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestConvertWorkflowDefsToToolsHaveNoBackend pins that a composite tool has
+// no BackendID: the vMCP refuses a call-bound token for a tool without a
+// single backend (pkg/vmcp/server call binding), and a composite dispatches
+// further calls.
+func TestConvertWorkflowDefsToToolsHaveNoBackend(t *testing.T) {
+	t.Parallel()
+	tools := ConvertWorkflowDefsToTools(map[string]*composer.WorkflowDefinition{
+		"flow": {Name: "flow", Description: "a composite"},
+	}, nil)
+	require.Len(t, tools, 1)
+	assert.Empty(t, tools[0].BackendID)
 }

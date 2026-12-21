@@ -4,8 +4,14 @@
 package skills
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -191,6 +197,50 @@ func writeFiles(files []ociskills.FileEntry, targetDir string, mask os.FileMode)
 		}
 	}
 	return nil
+}
+
+// ParseLayerSkillMD parses the SKILL.md at the root of a skill layer. It
+// streams the layer and stops at SKILL.md, so it never holds more than that
+// one file in memory, with the same size limits as Extract.
+func ParseLayerSkillMD(layerData []byte) (*ParseResult, error) {
+	gz, err := gzip.NewReader(bytes.NewReader(layerData))
+	if err != nil {
+		return nil, fmt.Errorf("decompressing layer: %w", err)
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(io.LimitReader(gz, MaxTotalExtractSize))
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("layer has no SKILL.md at its root")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading layer: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg || path.Clean(hdr.Name) != "SKILL.md" {
+			continue
+		}
+		if hdr.Size > MaxFileExtractSize {
+			return nil, fmt.Errorf("SKILL.md is %d bytes, exceeding limit of %d", hdr.Size, MaxFileExtractSize)
+		}
+		content, err := io.ReadAll(io.LimitReader(tr, MaxFileExtractSize))
+		if err != nil {
+			return nil, fmt.Errorf("reading SKILL.md: %w", err)
+		}
+		return ParseSkillMD(content)
+	}
+}
+
+// RequiresModeFromLayer reads the toolhive.requires-mode declared by the
+// SKILL.md at the root of a skill layer. A layer it cannot read or parse
+// reports the default mode: deciding whether to embed is never the step that
+// rejects an artifact; Extract and the paths that parse SKILL.md do.
+func RequiresModeFromLayer(layerData []byte) RequiresMode {
+	parsed, err := ParseLayerSkillMD(layerData)
+	if err != nil {
+		return RequiresModeSibling
+	}
+	return parsed.RequiresMode
 }
 
 // Remove safely removes a skill directory. Returns nil if the directory does not exist.

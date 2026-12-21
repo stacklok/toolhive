@@ -12,10 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -177,13 +178,13 @@ func TestApplySubjectIdentifier(t *testing.T) {
 			stored := session.New("user-1", "tsid-1", "client-1", session.UserClaims{})
 			stored.VerifiedUpstream = tt.verified
 			if tt.stale {
-				stored.JWTClaims.Extra["sub_id"] = testSubIDStaleName
-				stored.JWTClaims.Extra[session.UpstreamSubjectClaimKey] = testSubIDStaleName
+				stored.JWTClaims.Extra[claimnames.SubjectIdentifierKey] = testSubIDStaleName
+				stored.JWTClaims.Extra[claimnames.UpstreamSubjectKey] = testSubIDStaleName
 			}
 
-			req := fosite.NewAccessRequest(stored)
-			req.GrantTypes = fosite.Arguments(tt.grantTypes)
-			req.SetRequestedAudience(fosite.Arguments(tt.requested))
+			req := oauth2.NewAccessRequest(stored)
+			req.GrantTypes = oauth2.Arguments(tt.grantTypes)
+			req.SetRequestedAudience(oauth2.Arguments(tt.requested))
 			for _, a := range tt.granted {
 				req.GrantAudience(a)
 			}
@@ -199,24 +200,24 @@ func TestApplySubjectIdentifier(t *testing.T) {
 					"format": "iss_sub",
 					"iss":    tt.verified.Issuer,
 					"sub":    tt.verified.Subject,
-				}, got.JWTClaims.Extra["sub_id"])
+				}, got.JWTClaims.Extra[claimnames.SubjectIdentifierKey])
 				assert.Equal(t, map[string]string{
 					"iss":   tt.verified.Issuer,
 					"claim": tt.verified.StableClaim,
 					"value": tt.verified.StableValue,
-				}, got.JWTClaims.Extra[session.UpstreamSubjectClaimKey])
+				}, got.JWTClaims.Extra[claimnames.UpstreamSubjectKey])
 			} else {
-				assert.NotContains(t, got.JWTClaims.Extra, "sub_id")
-				assert.NotContains(t, got.JWTClaims.Extra, session.UpstreamSubjectClaimKey)
+				assert.NotContains(t, got.JWTClaims.Extra, claimnames.SubjectIdentifierKey)
+				assert.NotContains(t, got.JWTClaims.Extra, claimnames.UpstreamSubjectKey)
 			}
 
 			// The originally stored session must never be mutated.
 			if tt.stale {
-				assert.Equal(t, testSubIDStaleName, stored.JWTClaims.Extra["sub_id"])
-				assert.Equal(t, testSubIDStaleName, stored.JWTClaims.Extra[session.UpstreamSubjectClaimKey])
+				assert.Equal(t, testSubIDStaleName, stored.JWTClaims.Extra[claimnames.SubjectIdentifierKey])
+				assert.Equal(t, testSubIDStaleName, stored.JWTClaims.Extra[claimnames.UpstreamSubjectKey])
 			} else {
-				assert.NotContains(t, stored.JWTClaims.Extra, "sub_id")
-				assert.NotContains(t, stored.JWTClaims.Extra, session.UpstreamSubjectClaimKey)
+				assert.NotContains(t, stored.JWTClaims.Extra, claimnames.SubjectIdentifierKey)
+				assert.NotContains(t, stored.JWTClaims.Extra, claimnames.UpstreamSubjectKey)
 			}
 		})
 	}
@@ -226,8 +227,8 @@ func TestApplySubjectIdentifier_NilSession(t *testing.T) {
 	t.Parallel()
 
 	h := &Handler{config: &server.AuthorizationServerConfig{SubjectIdentifierAudiences: []string{testSubIDAudience}}}
-	req := fosite.NewAccessRequest(nil)
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeAuthorizationCode}
+	req := oauth2.NewAccessRequest(nil)
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode}
 
 	require.NotPanics(t, func() { h.applySubjectIdentifier(req) })
 	assert.Nil(t, req.GetSession())
@@ -237,9 +238,9 @@ func TestApplySubjectIdentifier_NonLoginSessionType(t *testing.T) {
 	t.Parallel()
 
 	h := &Handler{config: &server.AuthorizationServerConfig{SubjectIdentifierAudiences: []string{testSubIDAudience}}}
-	sess := &fosite.DefaultSession{}
-	req := fosite.NewAccessRequest(sess)
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeAuthorizationCode}
+	sess := &oauth2.DefaultSession{}
+	req := oauth2.NewAccessRequest(sess)
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode}
 	req.GrantAudience(testSubIDAudience)
 
 	require.NotPanics(t, func() { h.applySubjectIdentifier(req) })
@@ -357,7 +358,7 @@ func TestCallbackHandler_RecordsVerifiedUpstreamOnlyWhenDisclosureEnabled(t *tes
 
 			pending := &storage.PendingAuthorization{
 				ClientID: testAuthClientID, RedirectURI: testAuthRedirectURI, State: "client-state",
-				PKCEChallenge: "challenge123", PKCEMethod: "S256", Scopes: []string{"openid"},
+				PKCEChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", PKCEMethod: "S256", Scopes: []string{"openid"},
 				InternalState: testInternalState, UpstreamPKCEVerifier: "test-upstream-pkce-verifier-12345678901234567890",
 				SessionID: "session-sub-id", UpstreamProviderName: "test-upstream", CreatedAt: time.Now(),
 			}

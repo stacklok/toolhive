@@ -51,6 +51,21 @@ func TestOIDCTokenValidatorConfig_ClientSecretEnv(t *testing.T) {
 	assert.Equal(t, "test-audience", got.Audience)
 }
 
+func TestOIDCTokenValidatorConfig_RequiredSubject(t *testing.T) {
+	t.Parallel()
+
+	got, err := oidcTokenValidatorConfig(&config.OIDCConfig{
+		Issuer:                "https://kubernetes.default.svc",
+		Audience:              "test-audience",
+		RequiredSubject:       "system:serviceaccount:clients:agent",
+		RequiredSubjectPrefix: "system:serviceaccount:clients:",
+	}, stubEnvReader{})
+
+	require.NoError(t, err)
+	assert.Equal(t, "system:serviceaccount:clients:agent", got.RequiredSubject)
+	assert.Equal(t, "system:serviceaccount:clients:", got.RequiredSubjectPrefix)
+}
+
 func TestOIDCTokenValidatorConfig_MissingClientSecretEnv(t *testing.T) {
 	t.Parallel()
 
@@ -83,7 +98,7 @@ func TestNewOIDCAuthMiddleware_MissingClientSecretEnv(t *testing.T) {
 		ClientSecretEnv: "MISSING_VMCP_OIDC_CLIENT_SECRET",
 	}
 
-	_, _, err := newOIDCAuthMiddleware(t.Context(), cfg, nil, nil, "")
+	_, _, err := newOIDCAuthMiddleware(t.Context(), cfg, nil, nil, "", nil)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "MISSING_VMCP_OIDC_CLIENT_SECRET")
@@ -125,7 +140,7 @@ func TestNewOIDCAuthMiddleware_ClientSecretReachesIntrospection(t *testing.T) {
 		JwksAllowPrivateIP: true,
 	}
 
-	authMw, _, err := newOIDCAuthMiddleware(t.Context(), cfg, nil, nil, "")
+	authMw, _, err := newOIDCAuthMiddleware(t.Context(), cfg, nil, nil, "", nil)
 	require.NoError(t, err)
 	require.NotNil(t, authMw)
 

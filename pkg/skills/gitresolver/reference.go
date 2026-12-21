@@ -145,6 +145,12 @@ func validateHost(host string) error {
 			return fmt.Errorf("host %q is not allowed: localhost is rejected for SSRF prevention", host)
 		}
 
+		// Reject numeric names a system resolver reads as IPv4 addresses
+		// ("2130706433", "0x7f.1", "127.1").
+		if networking.IsNumericHost(hostname) {
+			return fmt.Errorf("host %q is not allowed: numeric host names are rejected for SSRF prevention", host)
+		}
+
 		// Reject private/loopback IPs using the shared networking utility.
 		ip := net.ParseIP(hostname)
 		if ip != nil && networking.IsPrivateIP(ip) {

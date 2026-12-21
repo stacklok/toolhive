@@ -4,6 +4,7 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,8 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	lru "github.com/hashicorp/golang-lru/v2"
-	"github.com/ory/fosite"
 	"golang.org/x/sync/singleflight"
 	"golang.org/x/time/rate"
 
@@ -44,11 +45,16 @@ var ErrCIMDRateLimited = errors.New("CIMD document fetch rate limit exceeded")
 // Every route that resolves a CIMD client_id (authorize, token, device
 // authorization) reaches the outbound fetch and write-through persistence
 // through GetClient, so fetchLimiter bounds both for all of them. When the
-// limiter refuses a fetch, an expired cache entry is served for up to maxStale
-// past its expiry so a known client is not locked out by traffic that drains
-// the shared budget. On the token endpoint
+// limiter refuses a fetch, or the fetch is attempted and fails transiently
+// (cimd.ErrDocumentUnavailable), an expired cache entry is served for up to
+// maxStale past its expiry so a known client is not locked out by traffic
+// that drains the shared budget or by a document host that is briefly
+// unreachable. A re-fetch that fails definitively evicts the entry, so
+// neither path serves a document the host withdrew or this server rejected
+// from the cache again; see fetchFailed for both rules. On the token endpoint
 // (WithPersistedClientFallback), a refused lookup with no servable cache entry
-// is answered from the persisted client row when one exists.
+// is answered from the persisted client row when one exists; that row is not
+// evicted, so it can still answer a refusal after a definitive failure.
 type CIMDStorageDecorator struct {
 	Storage                                 // embed full interface — all methods delegate
 	sf                   singleflight.Group // deduplicates concurrent fetches for the same URL
@@ -58,8 +64,12 @@ type CIMDStorageDecorator struct {
 	baselineClientScopes []string // unioned into every client's scope set, same as DCR
 	allowedAudiences     []string // AS-configured audiences granted to every CIMD client
 	// maxStale is how long past expiry a cached entry may be served when
-	// fetchLimiter refuses a fetch; zero disables stale serving.
+	// fetchLimiter refuses a fetch or the fetch fails transiently; zero
+	// disables stale serving.
 	maxStale time.Duration
+	// allowHTTPLoopback lets plain-http loopback client_id URLs be fetched;
+	// see CIMDDecoratorConfig.AllowHTTPLoopback.
+	allowHTTPLoopback bool
 	// fetchLimiter bounds outbound document fetches (and therefore persisted
 	// rows) triggered by unauthenticated callers. Per-process, so N replicas
 	// allow N times the rate, like the handlers' registerLimiter. A refusal
@@ -69,7 +79,7 @@ type CIMDStorageDecorator struct {
 }
 
 type cimdCacheEntry struct {
-	client  fosite.Client
+	client  oauth2.Client
 	expires time.Time
 }
 
@@ -83,8 +93,9 @@ type CIMDDecoratorConfig struct {
 	// FallbackTTL is the fixed TTL applied to every cache entry.
 	FallbackTTL time.Duration
 	// MaxStale is how long past its expiry a cached entry may still be served
-	// when the fetch rate limiter refuses a re-fetch. Zero disables stale
-	// serving; negative values are rejected.
+	// when the fetch rate limiter refuses a re-fetch or the re-fetch fails
+	// transiently (cimd.ErrDocumentUnavailable). Zero disables stale serving;
+	// negative values are rejected.
 	MaxStale time.Duration
 	// ScopesSupported is the AS scope allowlist; see pkg/authserver/config.go
 	// applyDefaults for production guarantees. Pass nil in tests only.
@@ -99,6 +110,12 @@ type CIMDDecoratorConfig struct {
 	// grant is rejected by fosite's DefaultAudienceMatchingStrategy, which
 	// matches the granted audience against the client's own audience list.
 	AllowedAudiences []string
+	// AllowHTTPLoopback lets plain-http client_id URLs on a loopback host
+	// (http://localhost, http://127.0.0.1, http://[::1]) be fetched. It is
+	// for local development and tests only and must come from the server's
+	// own configuration; when false, such a client_id is rejected before any
+	// connection is made. HTTPS client_id URLs are unaffected.
+	AllowHTTPLoopback bool
 }
 
 // NewCIMDStorageDecorator wraps base with CIMD client lookup.
@@ -129,6 +146,7 @@ func NewCIMDStorageDecorator(base Storage, cfg CIMDDecoratorConfig) (Storage, er
 		scopesSupported:      slices.Clone(cfg.ScopesSupported),
 		baselineClientScopes: slices.Clone(cfg.BaselineClientScopes),
 		allowedAudiences:     slices.Clone(cfg.AllowedAudiences),
+		allowHTTPLoopback:    cfg.AllowHTTPLoopback,
 		// Same rate as the handlers' registerLimiter: both gate the same kind
 		// of unauthenticated persisted-state minting.
 		fetchLimiter: rate.NewLimiter(rate.Limit(1), 5),
@@ -162,7 +180,7 @@ func PersistedClientFallbackAllowed(ctx context.Context) bool {
 
 // GetClient intercepts HTTPS client_id values to resolve them via CIMD.
 // Opaque DCR-issued IDs are delegated to the underlying storage unchanged.
-func (d *CIMDStorageDecorator) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (d *CIMDStorageDecorator) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	if !oauthproto.IsClientIDMetadataDocumentURL(id) {
 		return d.Storage.GetClient(ctx, id)
 	}
@@ -195,16 +213,18 @@ func (d *CIMDStorageDecorator) GetClient(ctx context.Context, id string) (fosite
 // A restart is the usual trigger for the persisted-row fallback and the
 // operator may have changed AllowedAudiences or ScopesSupported before
 // restarting; the row would carry the old values. The audience must equal
-// allowedAudiences (order-insensitive, which is all buildFositeClient puts
+// allowedAudiences (order-insensitive, which is all buildOAuth2Client puts
 // there) and, when scopesSupported is configured, every row scope must be in
 // scopesSupported or baselineClientScopes. It never mutates the row.
-func (d *CIMDStorageDecorator) persistedRowMatchesConfig(id string, client fosite.Client) bool {
+func (d *CIMDStorageDecorator) persistedRowMatchesConfig(id string, client oauth2.Client) bool {
 	if client.GetID() != id || !client.IsPublic() || !registration.DCRIssued(client) {
 		return false
 	}
 	rowGrants := client.GetGrantTypes()
+	// Every row grant must still be allowed. Compare membership, not length:
+	// the filter deduplicates, and a row written before it did may repeat one.
 	allowed, dcrErr := registration.FilterPublicGrantTypes(rowGrants)
-	if dcrErr != nil || len(allowed) != len(rowGrants) {
+	if dcrErr != nil || slices.ContainsFunc(rowGrants, func(g string) bool { return !slices.Contains(allowed, g) }) {
 		return false
 	}
 	rowAud := slices.Sorted(slices.Values(client.GetAudience()))
@@ -229,7 +249,7 @@ func (d *CIMDStorageDecorator) persistedRowMatchesConfig(id string, client fosit
 // row TTL equal to the time since the last successful fetch, which is the age
 // bound for the persisted-row fallback on the token endpoint on both backends.
 // Opaque DCR and static ids are renewed as before.
-func (d *CIMDStorageDecorator) RenewClientTTL(ctx context.Context, client fosite.Client) error {
+func (d *CIMDStorageDecorator) RenewClientTTL(ctx context.Context, client oauth2.Client) error {
 	if client != nil && oauthproto.IsClientIDMetadataDocumentURL(client.GetID()) {
 		return nil
 	}
@@ -258,9 +278,9 @@ type cimdShapeGuardStorage struct {
 // the wrapped storage, so a stale CIMD-origin row can never be resolved while
 // CIMD is disabled. Opaque DCR-issued and pre-provisioned ids are delegated
 // to the underlying storage unchanged.
-func (g cimdShapeGuardStorage) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (g cimdShapeGuardStorage) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	if oauthproto.IsClientIDMetadataDocumentURL(id) {
-		return nil, fosite.ErrNotFound.WithHint("CIMD is disabled on this server")
+		return nil, oauth2.ErrNotFound.WithHint("CIMD is disabled on this server")
 	}
 	return g.Storage.GetClient(ctx, id)
 }
@@ -313,7 +333,7 @@ func (d *CIMDStorageDecorator) Unwrap() Storage {
 	return d.Storage
 }
 
-func (d *CIMDStorageDecorator) fetchOrCached(ctx context.Context, id string) (fosite.Client, error) {
+func (d *CIMDStorageDecorator) fetchOrCached(ctx context.Context, id string) (oauth2.Client, error) {
 	// Check cache first (outside singleflight to avoid holding the group lock for cache hits)
 	if entry, ok := d.cache.Get(id); ok && time.Now().Before(entry.expires) {
 		return entry.client, nil
@@ -338,45 +358,57 @@ func (d *CIMDStorageDecorator) fetchOrCached(ctx context.Context, id string) (fo
 		// call could never be cancelled. Cache hits and callers sharing this
 		// singleflight call cost nothing; a failed fetch costs a token.
 		// The stale check sits after the limiter so that with budget left an
-		// expired entry is still re-fetched and re-validated; only a refusal
-		// falls back to the expired entry, and only within maxStale. A fetch
-		// that is attempted and fails returns its error but does not evict the
-		// entry, so while the limiter stays empty the pre-failure entry can be
-		// served again until expires+maxStale.
+		// expired entry is still re-fetched and re-validated; a refusal falls
+		// back to the expired entry within maxStale, and so does a fetch that
+		// is attempted and fails transiently (fetchFailed, which also evicts
+		// the entry on every other failure, so the pre-failure document cannot
+		// come back from the cache through a later refusal or blip).
 		if !d.fetchLimiter.Allow() {
-			// maxStale > 0 makes the zero value explicit: stale serving disabled.
-			if ok && d.maxStale > 0 && time.Now().Before(entry.expires.Add(d.maxStale)) {
+			if d.servableStale(entry, ok) {
 				// DEBUG: callers can trigger this at request rate.
 				slog.DebugContext(ctx, "CIMD document fetch rate limited; serving stale cache entry",
 					"client_id", id, "age_past_expiry", time.Since(entry.expires))
 				return entry.client, nil
 			}
 			slog.DebugContext(ctx, "CIMD document fetch rate limited", "client_id", id)
-			return nil, fosite.ErrNotFound.WithWrap(ErrCIMDRateLimited)
+			return nil, oauth2.ErrNotFound.WithWrap(ErrCIMDRateLimited)
 		}
-		return d.fetch(fetchCtx, id)
+		client, err := d.fetch(fetchCtx, id)
+		if err != nil {
+			return d.fetchFailed(ctx, id, err)
+		}
+		return client, nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	client, ok := result.(fosite.Client)
+	client, ok := result.(oauth2.Client)
 	if !ok {
 		return nil, fmt.Errorf("CIMD singleflight returned unexpected type %T", result)
 	}
 	return client, nil
 }
 
-func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Client, error) {
-	doc, err := cimd.FetchClientMetadataDocument(ctx, id)
+// servableStale reports whether entry, the cache entry found for an id (ok is
+// false when there is none), may still answer a lookup whose re-fetch the
+// limiter refused or that failed transiently: maxStale > 0 makes the zero
+// value explicit (stale serving disabled), and the entry must be less than
+// maxStale past its expiry. The window is anchored to the entry's original
+// expiry; a stale answer never moves it.
+func (d *CIMDStorageDecorator) servableStale(entry *cimdCacheEntry, ok bool) bool {
+	return ok && d.maxStale > 0 && time.Now().Before(entry.expires.Add(d.maxStale))
+}
+
+func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (oauth2.Client, error) {
+	doc, err := cimd.FetchClientMetadataDocument(ctx, id, d.allowHTTPLoopback)
 	if err != nil {
-		// Log every rejection in fetch() at Warn: the errors returned here
-		// surface to the client as a generic invalid_client/invalid_request
-		// with the hint dropped by fosite's production error rendering, so
-		// without a server-side log line these failures are undiagnosable
-		// (see issue #6186).
-		slog.WarnContext(ctx, "CIMD document fetch failed",
-			"client_id", id, "error", err)
-		return nil, fosite.ErrNotFound.WithHint("CIMD fetch failed").WithWrap(err)
+		// Logged by fetchFailed once the stale decision is made. Every other
+		// rejection below is logged at Warn here: the errors returned from
+		// fetch surface to the client as a generic invalid_client with the
+		// hint dropped by fosite's production error rendering, so without a
+		// server-side log line these failures are undiagnosable (see issue
+		// #6186).
+		return nil, oauth2.ErrNotFound.WithHint("CIMD fetch failed").WithWrap(err)
 	}
 
 	// Negotiate the effective token_endpoint_auth_method rather than rejecting
@@ -388,7 +420,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 	if !ok {
 		slog.WarnContext(ctx, "CIMD client rejected: unsupported token_endpoint_auth_method",
 			"client_id", id, "token_endpoint_auth_method", doc.TokenEndpointAuthMethod)
-		return nil, fosite.ErrInvalidClient.WithHintf("CIMD document at %s claims token_endpoint_auth_method %q "+
+		return nil, oauth2.ErrInvalidClient.WithHintf("CIMD document at %s claims token_endpoint_auth_method %q "+
 			"but this server only supports %q (token_endpoint_auth_methods_supported: %v)",
 			id, doc.TokenEndpointAuthMethod, defaultCIMDTokenEndpointAuthMethod,
 			doc.TokenEndpointAuthMethodsSupported)
@@ -411,7 +443,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 	if dcrErr != nil {
 		slog.WarnContext(ctx, "CIMD client rejected: invalid grant_types",
 			"client_id", id, "error", dcrErr.ErrorDescription)
-		return nil, fosite.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
+		return nil, oauth2.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
 	}
 	if len(grantTypes) < len(doc.GrantTypes) {
 		slog.Debug("CIMD: ignoring grant_types this server does not support",
@@ -421,7 +453,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 	if dcrErr != nil {
 		slog.WarnContext(ctx, "CIMD client rejected: invalid response_types",
 			"client_id", id, "error", dcrErr.ErrorDescription)
-		return nil, fosite.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
+		return nil, oauth2.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
 	}
 	if len(responseTypes) < len(doc.ResponseTypes) {
 		slog.Debug("CIMD: ignoring response_types this server does not support",
@@ -433,7 +465,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 		return nil, err
 	}
 
-	client := registration.MarkDCRIssued(buildFositeClient(fositeClientParams{
+	client := registration.MarkDCRIssued(buildOAuth2Client(oauth2ClientParams{
 		doc:                     doc,
 		resolvedScopes:          resolvedScopes,
 		grantTypes:              grantTypes,
@@ -474,6 +506,58 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 	return client, nil
 }
 
+// fetchFailed answers a re-fetch of id that returned err. It runs inside the
+// singleflight call, so every caller sharing the flight gets one decision and
+// one log line, and no concurrent fetch for id can add a fresh entry between
+// the decision below and the eviction.
+//
+// A transient failure (cimd.ErrDocumentUnavailable: the host delivered no
+// usable response or answered 5xx, 408, or 429) is answered from the expired
+// cache entry while servableStale allows it, the same window the limiter's
+// refusal path uses. The entry is neither renewed nor re-persisted, so the
+// next lookup re-fetches again and the stale answer never outlives maxStale.
+//
+// Every other outcome evicts the entry and returns err: a definitive fetch
+// failure (a 3xx or any other 4xx whatever happened to its body, an
+// unexpected content type, a malformed body, a document that fails
+// validation), a document this server's policy rejects, and a transient
+// failure with no servable entry. The cache must not hand a document the host
+// withdrew or this server rejected back through a later limiter refusal or
+// transient failure, and an entry past the window can never answer again; the
+// next lookup needs a successful fetch. The persisted row is left in place
+// (Storage has no client delete): on a later limiter refusal the token
+// endpoint's fallback in GetClient can still answer from it for up to
+// DefaultDCRClientTTL after the last successful fetch, and handlers'
+// callbackClient reads it only to finish an authorization already in
+// progress, within the bounds docs/arch/11-auth-server-storage.md gives.
+// fosite renders the returned error as invalid_client exactly as before, so a
+// client this server has never resolved still fails closed.
+//
+// fetch logs a rejected document's cause itself (fosite.ErrInvalidClient). A
+// document that could not be fetched is logged here, once, after the
+// decision, so the line carries the cause and the outcome. fetch returns it
+// as fosite.ErrNotFound with the cause wrapped, and fosite renders that
+// wrapper as the bare code "not_found" and drops the hint in its production
+// error rendering, so the line names the wrapped cause (the status or the
+// transport error); without it the failure is undiagnosable (see issue
+// #6186).
+func (d *CIMDStorageDecorator) fetchFailed(ctx context.Context, id string, err error) (oauth2.Client, error) {
+	cause := cmp.Or(errors.Unwrap(err), err)
+	entry, ok := d.cache.Get(id)
+	if errors.Is(err, cimd.ErrDocumentUnavailable) && d.servableStale(entry, ok) {
+		slog.WarnContext(ctx, "CIMD document fetch failed",
+			"client_id", id, "error", cause,
+			"fallback", "expired_cache", "age_past_expiry", time.Since(entry.expires))
+		return entry.client, nil
+	}
+	d.cache.Remove(id)
+	if !errors.Is(err, oauth2.ErrInvalidClient) {
+		slog.WarnContext(ctx, "CIMD document fetch failed",
+			"client_id", id, "error", cause, "fallback", "none")
+	}
+	return nil, err
+}
+
 // resolveScopes computes and validates the client scope list consistent
 // with DCR. When d.scopesSupported is configured:
 //   - Declared scopes are validated via registration.ValidateScopes (same
@@ -484,7 +568,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 //     rejected, in which case the document must declare scope explicitly.
 //
 // When d.scopesSupported is not configured: no AS-level validation; declared
-// scopes are used directly, or nil to let buildFositeClient apply
+// scopes are used directly, or nil to let buildOAuth2Client apply
 // DefaultScopes. In both cases d.baselineClientScopes is unioned in after
 // validation, matching the DCR handler's behaviour.
 func (d *CIMDStorageDecorator) resolveScopes(
@@ -498,7 +582,7 @@ func (d *CIMDStorageDecorator) resolveScopes(
 			if dcrErr != nil {
 				slog.WarnContext(ctx, "CIMD client rejected: invalid scope",
 					"client_id", id, "error", dcrErr.ErrorDescription)
-				return nil, fosite.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
+				return nil, oauth2.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
 			}
 			resolvedScopes = computed
 		} else {
@@ -508,7 +592,7 @@ func (d *CIMDStorageDecorator) resolveScopes(
 			if dcrErr != nil {
 				slog.WarnContext(ctx, "CIMD client rejected: no usable default scopes",
 					"client_id", id, "error", dcrErr.ErrorDescription)
-				return nil, fosite.ErrInvalidClient.WithHint("scope field required")
+				return nil, oauth2.ErrInvalidClient.WithHint("scope field required")
 			}
 			resolvedScopes = computed
 			droppedDefaults = dropped
@@ -537,7 +621,7 @@ func (d *CIMDStorageDecorator) resolveScopes(
 // the only method this server ever selects when negotiating a fallback for a
 // declared-but-unsupported value. Documents whose declared method is neither
 // this value nor negotiable to it via negotiateTokenEndpointAuthMethod are
-// rejected by fetch() before buildFositeClient is called.
+// rejected by fetch() before buildOAuth2Client is called.
 const defaultCIMDTokenEndpointAuthMethod = "none"
 
 // negotiateTokenEndpointAuthMethod resolves the effective token endpoint auth
@@ -568,12 +652,12 @@ func negotiateTokenEndpointAuthMethod(doc *cimd.ClientMetadataDocument) (string,
 	return "", false
 }
 
-// fositeClientParams carries the inputs buildFositeClient turns into a
-// fosite.Client. Every field is computed by fetch() beforehand, so the
+// oauth2ClientParams carries the inputs buildOAuth2Client turns into an
+// oauth2.Client. Every field is computed by fetch() beforehand, so the
 // builder applies no validation, filtering, or negotiation of its own. A
 // struct keeps the four []string values from being swapped silently at the
 // call site, for the same reason CIMDDecoratorConfig is one.
-type fositeClientParams struct {
+type oauth2ClientParams struct {
 	doc *cimd.ClientMetadataDocument
 	// resolvedScopes is the already-validated scope list computed by fetch()
 	// via registration.ValidateScopes; when empty, DefaultScopes is used —
@@ -602,11 +686,11 @@ type fositeClientParams struct {
 	allowedAudiences []string
 }
 
-// buildFositeClient converts a ClientMetadataDocument into a fosite.Client.
+// buildOAuth2Client converts a ClientMetadataDocument into an oauth2.Client.
 // RFC 8252 §7.3 loopback dynamic-port matching for a "http://localhost" redirect
 // URI is provided generically by registration.RegisteredLoopbackRedirectURI
 // (keyed on IsPublic() + GetRedirectURIs()), so no wrapper type is needed here.
-func buildFositeClient(p fositeClientParams) fosite.Client {
+func buildOAuth2Client(p oauth2ClientParams) oauth2.Client {
 	// Scopes were computed and validated by fetch() via registration.ValidateScopes,
 	// consistent with the DCR handler. Fall back to DefaultScopes only when the
 	// decorator has no ScopesSupported restriction (unconstrained AS).
@@ -615,9 +699,9 @@ func buildFositeClient(p fositeClientParams) fosite.Client {
 		scopes = slices.Clone(registration.DefaultScopes)
 	}
 
-	defaultClient := &fosite.DefaultClient{
+	defaultClient := &oauth2.DefaultClient{
 		ID:            p.doc.ClientID,
-		RedirectURIs:  p.doc.RedirectURIs,
+		RedirectURIs:  slices.Clone(p.doc.RedirectURIs),
 		GrantTypes:    p.grantTypes,
 		ResponseTypes: p.responseTypes,
 		Scopes:        scopes,
@@ -629,7 +713,7 @@ func buildFositeClient(p fositeClientParams) fosite.Client {
 		Public:   true,
 	}
 
-	return &fosite.DefaultOpenIDConnectClient{
+	return &oauth2.DefaultJARClient{
 		DefaultClient:           defaultClient,
 		TokenEndpointAuthMethod: p.tokenEndpointAuthMethod,
 	}

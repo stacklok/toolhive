@@ -29,6 +29,11 @@ type SetupResult struct {
 	TargetURI     string
 	TargetPort    int
 	TargetHost    string
+	// IngressToken is the secret the proxy runner must send in
+	// rt.IngressTokenHeader on every request to TargetURI, or "" when the
+	// workload has no ingress proxy (see rt.DeployWorkloadOptions). Never log
+	// or persist it.
+	IngressToken string
 }
 
 // Setup prepares and deploys a workload for use with a transport.
@@ -48,6 +53,7 @@ func Setup(
 	k8sPodTemplatePatch string,
 	isolateNetwork bool,
 	allowDockerGateway bool,
+	readOnlyRootfs bool,
 	ignoreConfig *ignore.Config,
 	host string,
 	targetPort int,
@@ -100,6 +106,7 @@ func Setup(
 	}
 	containerOptions.ScalingConfig = scalingConfig
 	containerOptions.AllowDockerGateway = allowDockerGateway
+	containerOptions.ReadOnlyRootfs = readOnlyRootfs
 	containerOptions.RunConfigMCPServerGeneration = runConfigMCPServerGeneration
 
 	if transportType == types.TransportTypeStdio {
@@ -150,6 +157,7 @@ func Setup(
 		ContainerName: containerName,
 		TargetHost:    targetHost,
 		TargetPort:    targetPort,
+		IngressToken:  containerOptions.IngressToken,
 	}
 
 	// For stdio transport, there's no target URI

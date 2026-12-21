@@ -11,63 +11,35 @@ import (
 	"net/http"
 	"strings"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/stacklok/toolhive-core/httperr"
 	ociskills "github.com/stacklok/toolhive-core/oci/skills"
+	"github.com/stacklok/toolhive/pkg/oci"
 )
 
-// qualifiedOCIRef returns the full OCI reference string including the tag or
-// digest. When the user omits a tag (e.g. "ghcr.io/org/skill"),
-// go-containerregistry's ParseReference defaults to "latest" internally but
-// String() omits it. This function only appends the implicit tag when the
-// original string does not already include one.
-func qualifiedOCIRef(ref nameref.Reference) string {
-	s := ref.String()
-	if _, ok := ref.(nameref.Digest); ok {
-		return s // already has @sha256:...
-	}
-	if strings.Contains(s, ":") {
-		return s // already has an explicit tag
-	}
-	return s + ":" + ref.Identifier()
+// isAmbiguousCatalogCandidate reports whether ref could be a qualified
+// registry catalogue name ("namespace/name", e.g. "io.github.stacklok/skill"
+// or "myorg/skill") rather than an unambiguous OCI reference. References with
+// an explicit tag, digest, or more than one '/' never fall back to a registry
+// catalogue lookup.
+func isAmbiguousCatalogCandidate(ref oci.Reference) bool {
+	return !ref.HasExplicitTag && !ref.IsDigest() && strings.Count(ref.Raw, "/") == 1
 }
 
-func parseOCIReference(name string) (nameref.Reference, bool, error) {
-	// Structural check: skill names never contain '/', ':', or '@'.
-	// OCI references always require at least one of these.
-	if !strings.ContainsAny(name, "/:@") {
-		return nil, false, nil
-	}
-
-	ref, err := nameref.ParseReference(name)
-	if err != nil {
-		return nil, true, err
-	}
-	return ref, true, nil
-}
-
-// isUnambiguousOCIRef reports whether raw was clearly intended by the user as
-// an OCI reference, meaning a failed pull must NOT fall back to a registry
-// catalogue lookup. A ref is unambiguous if any of the following hold:
-//
-//   - the parsed form is a digest reference (e.g. "name@sha256:...")
-//   - the raw string contains ':' (explicit tag such as "name:v1")
-//   - the raw string has more than one '/' (multi-segment path such as
-//     "ghcr.io/org/skill")
-//
-// The parsed Reference alone is insufficient for the tag case:
-// nameref.ParseReference normalizes "foo/bar" to "foo/bar:latest" (a name.Tag),
-// making it indistinguishable from an explicitly tagged reference. We therefore
-// rely on the parsed form for the digest check and fall back to string
-// inspection for the tag and segment-count checks.
-func isUnambiguousOCIRef(raw string, ref nameref.Reference) bool {
-	if _, isDigest := ref.(nameref.Digest); isDigest {
-		return true
-	}
-	return strings.Contains(raw, ":") || strings.Count(raw, "/") > 1
+// localBuildNotFoundError returns a 404 error for a missing registry-less local
+// skill build reference with an explicit hint for callers who intended a remote
+// registry such as Docker Hub.
+func localBuildNotFoundError(ref string) error {
+	return httperr.WithCode(
+		fmt.Errorf(
+			"local skill build %q not found (for remote registries such as Docker Hub,"+
+				" specify the registry host explicitly, e.g. docker.io/%s)",
+			ref, ref,
+		),
+		http.StatusNotFound,
+	)
 }
 
 // isSkillArtifact reports whether the OCI descriptor at digest d carries

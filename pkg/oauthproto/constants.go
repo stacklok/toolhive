@@ -9,9 +9,8 @@ import "time"
 // package (NewDefaultDCRClient, buildDiscoveryHTTPClient). They mirror the
 // bounds pkg/networking.Build applies via networking.SetIdleConnBounds; a zero
 // IdleConnTimeout never expires a pooled connection, pinning a socket and its
-// goroutine pair for the process lifetime. pkg/networking imports this package,
-// so it cannot reference networking's constants without an import cycle — keep
-// these values in sync with networking's Build bounds by hand.
+// goroutine pair for the process lifetime. Keep these values in sync with
+// networking's Build bounds by hand.
 const (
 	idleConnTimeout     = 90 * time.Second
 	maxIdleConns        = 100
@@ -36,6 +35,9 @@ const (
 
 // Grant types as defined by RFC 6749.
 const (
+	// GrantTypeClientCredentials is the client credentials grant (RFC 6749 Section 4.4).
+	GrantTypeClientCredentials = "client_credentials"
+
 	// GrantTypeAuthorizationCode is the authorization code grant type (RFC 6749 Section 4.1).
 	GrantTypeAuthorizationCode = "authorization_code"
 
@@ -49,7 +51,10 @@ const (
 	ResponseTypeCode = "code"
 )
 
-// Token endpoint authentication methods as defined by RFC 7591.
+// Token endpoint authentication methods as defined by RFC 7591 and
+// draft-ietf-oauth-spiffe-client-auth.
+//
+//nolint:gosec // G101: SPIFFE authentication-method identifiers are protocol constants, not credentials.
 const (
 	// TokenEndpointAuthMethodNone indicates no client authentication (public clients).
 	// Typically used with PKCE for native/mobile applications.
@@ -66,6 +71,14 @@ const (
 	// TokenEndpointAuthMethodPrivateKeyJWT authenticates with a signed client
 	// assertion at the token endpoint (RFC 7523).
 	TokenEndpointAuthMethodPrivateKeyJWT = "private_key_jwt" //nolint:gosec // G101: RFC 7591 auth-method identifier
+
+	// TokenEndpointAuthMethodSPIFFEX509 authenticates with an X.509-SVID presented
+	// in the TLS handshake (draft-ietf-oauth-spiffe-client-auth Section 4).
+	TokenEndpointAuthMethodSPIFFEX509 = "spiffe_x509"
+
+	// TokenEndpointAuthMethodSPIFFEJWT authenticates with a JWT-SVID sent as a
+	// client assertion (draft-ietf-oauth-spiffe-client-auth Section 4).
+	TokenEndpointAuthMethodSPIFFEJWT = "spiffe_jwt"
 )
 
 // PKCE (Proof Key for Code Exchange) methods as defined by RFC 7636.
@@ -97,6 +110,16 @@ const (
 	TokenTypeRefreshToken = "urn:ietf:params:oauth:token-type:refresh_token"
 )
 
+// TokenTypeNotApplicable is the RFC 6749 token_type for a response whose
+// access_token member is not an access token (RFC 8693 Section 2.2.1), that is,
+// a token that cannot be used as a bearer access token. The ID-JAG draft
+// requires it on the response that carries an ID-JAG (Section 4.3.4).
+const TokenTypeNotApplicable = "N_A"
+
+// ParamIssuedTokenType is the name of the token exchange response parameter that
+// carries the type of the issued token (RFC 8693 Section 2.2.1).
+const ParamIssuedTokenType = "issued_token_type" //nolint:gosec // G101: RFC 8693 response parameter name, not a credential
+
 // Grant type URNs for token exchange protocols.
 //
 //nolint:gosec // G101: this is an RFC 8693 grant-type URN identifier, not a credential
@@ -110,6 +133,18 @@ const (
 	// GrantTypeDeviceCode is the OAuth 2.0 Device Authorization Grant's token
 	// grant type (RFC 8628 Section 3.4).
 	GrantTypeDeviceCode = "urn:ietf:params:oauth:grant-type:device_code"
+)
+
+// JWT authorization grant profile URNs advertised in authorization_grant_profiles_supported
+// (draft-ietf-oauth-identity-assertion-authz-grant-06, Section 7.2).
+const (
+	// GrantProfileIDJAG is the Identity Assertion JWT Authorization Grant profile URN
+	// (draft-ietf-oauth-identity-assertion-authz-grant-06, Sections 7.2 and 11.2).
+	GrantProfileIDJAG = "urn:ietf:params:oauth:grant-profile:id-jag"
+
+	// GrantProfileWAG is the Workload Authorization Grant profile URN
+	// (draft-carleton-workload-authz-grant-02, Sections 8 and 11.2).
+	GrantProfileWAG = "urn:ietf:params:oauth:grant-profile:wag"
 )
 
 // HTTP client constants.

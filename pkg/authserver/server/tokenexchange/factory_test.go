@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -75,7 +75,7 @@ func TestFactory(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			f, err := Factory(tt.delegationLifespan, nil, tt.configuredDelegateClients, nil)
+			f, err := FactoryWithSharedTrustedIssuerValidator(tt.delegationLifespan, nil, tt.configuredDelegateClients, nil, nil)
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErr)
@@ -89,7 +89,7 @@ func TestFactory(t *testing.T) {
 }
 
 // buildTestAuthServerConfig returns a minimally-valid
-// *server.AuthorizationServerConfig for exercising the closure Factory
+// *server.AuthorizationServerConfig for exercising the closure the factory
 // returns. AllowedAudiences is non-empty so it doubles as a valid
 // ExpectedAudience target for a TrustedIssuer in the tests below.
 func buildTestAuthServerConfig(t *testing.T) *server.AuthorizationServerConfig {
@@ -113,23 +113,30 @@ func buildTestAuthServerConfig(t *testing.T) *server.AuthorizationServerConfig {
 	return cfg
 }
 
-// fakeClientManager is a no-op fosite.ClientManager (the entirety of
-// fosite.Storage) so fakeFactoryStorage satisfies the Factory closure's
-// storage fosite.Storage parameter without needing a real client store —
+// fakeClientManager is a no-op oauth2.ClientManager (the entirety of
+// oauth2.Storage) so fakeFactoryStorage satisfies the factory closure's
+// storage oauth2.Storage parameter without needing a real client store —
 // the closure only type-asserts storage to oauth2.AccessTokenStorage, it
 // never calls a ClientManager method.
 type fakeClientManager struct{}
 
-func (fakeClientManager) GetClient(context.Context, string) (fosite.Client, error) {
-	return nil, fosite.ErrNotFound
+func (fakeClientManager) GetClient(context.Context, string) (oauth2.Client, error) {
+	return nil, oauth2.ErrNotFound
 }
-func (fakeClientManager) ClientAssertionJWTValid(context.Context, string) error { return nil }
-func (fakeClientManager) SetClientAssertionJWT(context.Context, string, time.Time) error {
+func (fakeClientManager) CreateClient(context.Context, oauth2.Client) error {
+	return oauth2.ErrNotFound
+}
+func (fakeClientManager) UpdateClient(context.Context, string, oauth2.Client) error {
+	return oauth2.ErrNotFound
+}
+func (fakeClientManager) DeleteClient(context.Context, string) error                    { return oauth2.ErrNotFound }
+func (fakeClientManager) ClientAssertionJWTValid(context.Context, string, string) error { return nil }
+func (fakeClientManager) SetClientAssertionJWT(context.Context, string, string, time.Time) error {
 	return nil
 }
 
 // fakeFactoryStorage combines the no-op ClientManager with the package's
-// existing mockAccessTokenStorage so it satisfies both fosite.Storage (the
+// existing mockAccessTokenStorage so it satisfies both oauth2.Storage (the
 // closure's declared parameter type) and oauth2.AccessTokenStorage (what the
 // closure actually type-asserts against).
 type fakeFactoryStorage struct {
@@ -138,12 +145,11 @@ type fakeFactoryStorage struct {
 }
 
 // TestFactory_ValidatorSelection asserts how a SubjectTokenValidator reaches
-// the Handler: the bare Factory uses the self-issued validator when there are
-// no trusted issuers, and fails closed when trusted issuers are configured
-// (it cannot own a MultiIssuerTokenValidator's JWKS workers for shutdown);
-// trusted-issuer setups must supply a shared, closeable validator via
-// FactoryWithSharedTrustedIssuerValidator, which is then the exact instance the
-// Handler uses.
+// the Handler: with no shared validator the factory uses the self-issued
+// validator when there are no trusted issuers, and fails closed when trusted
+// issuers are configured (it cannot own a MultiIssuerTokenValidator's JWKS
+// workers for shutdown); trusted-issuer setups must supply a shared, closeable
+// validator, which is then the exact instance the Handler uses.
 func TestFactory_ValidatorSelection(t *testing.T) {
 	t.Parallel()
 
@@ -156,7 +162,7 @@ func TestFactory_ValidatorSelection(t *testing.T) {
 	t.Run("no trusted issuers builds self-issued validator", func(t *testing.T) {
 		t.Parallel()
 
-		f, err := Factory(15*time.Minute, nil, nil, nil)
+		f, err := FactoryWithSharedTrustedIssuerValidator(15*time.Minute, nil, nil, nil, nil)
 		require.NoError(t, err)
 
 		cfg := buildTestAuthServerConfig(t)
@@ -164,17 +170,18 @@ func TestFactory_ValidatorSelection(t *testing.T) {
 		require.NoError(t, err)
 
 		handler, ok := result.(*Handler)
-		require.True(t, ok, "Factory closure must return *Handler, got %T", result)
+		require.True(t, ok, "factory closure must return *Handler, got %T", result)
 		assert.IsType(t, &SelfIssuedTokenValidator{}, handler.validator)
 	})
 
-	t.Run("bare Factory with trusted issuers fails closed", func(t *testing.T) {
+	t.Run("trusted issuers without a shared validator fail closed", func(t *testing.T) {
 		t.Parallel()
 
-		// The bare Factory has no way to release a MultiIssuerTokenValidator's
-		// JWKS workers, so it must reject trusted issuers outright rather than
-		// build a leaked validator inside the compose-time closure.
-		_, err := Factory(15*time.Minute, []TrustedIssuer{validIssuer}, nil, nil)
+		// Without a shared validator the factory has no way to release a
+		// MultiIssuerTokenValidator's JWKS workers, so it must reject trusted
+		// issuers outright rather than build a leaked validator inside the
+		// compose-time closure.
+		_, err := FactoryWithSharedTrustedIssuerValidator(15*time.Minute, []TrustedIssuer{validIssuer}, nil, nil, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "require a shared validator")
 	})
@@ -202,10 +209,10 @@ func TestFactory_ValidatorSelection(t *testing.T) {
 func TestFactory_ClientPolicyMustNameConfiguredClient(t *testing.T) {
 	t.Parallel()
 
-	_, err := Factory(15*time.Minute, nil, []string{"broker"}, map[string]ConfiguredClientPolicy{"ghost": {}})
+	_, err := FactoryWithSharedTrustedIssuerValidator(15*time.Minute, nil, []string{"broker"}, map[string]ConfiguredClientPolicy{"ghost": {}}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not a configured delegate client")
 
-	_, err = Factory(15*time.Minute, nil, []string{"broker"}, map[string]ConfiguredClientPolicy{"broker": {}})
+	_, err = FactoryWithSharedTrustedIssuerValidator(15*time.Minute, nil, []string{"broker"}, map[string]ConfiguredClientPolicy{"broker": {}}, nil)
 	require.NoError(t, err)
 }

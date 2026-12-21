@@ -139,6 +139,8 @@ spec:
               entryCount:
                 description: EntryCount is the number of MCPServerEntries
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               observedGeneration:
                 description: ObservedGeneration reflects the generation most recently
@@ -162,10 +164,14 @@ spec:
               remoteProxyCount:
                 description: RemoteProxyCount is the number of MCPRemoteProxies
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               serverCount:
                 description: ServerCount is the number of MCPServers
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               servers:
                 description: Servers lists MCPServer names in this group
@@ -296,6 +302,8 @@ spec:
               entryCount:
                 description: EntryCount is the number of MCPServerEntries
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               observedGeneration:
                 description: ObservedGeneration reflects the generation most recently
@@ -319,10 +327,14 @@ spec:
               remoteProxyCount:
                 description: RemoteProxyCount is the number of MCPRemoteProxies
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               serverCount:
                 description: ServerCount is the number of MCPServers
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               servers:
                 description: Servers lists MCPServer names in this group

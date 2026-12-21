@@ -84,7 +84,9 @@ func requireNoOpenFDForPath(t *testing.T, path string) {
 	}
 }
 
-func closeErrorPathAuditConfig(t *testing.T) (*audit.Config, string) {
+// fileAuditConfig returns an audit config that writes to a log file in a
+// per-test temp dir, along with that file's path.
+func fileAuditConfig(t *testing.T) (*audit.Config, string) {
 	t.Helper()
 
 	path := filepath.Join(t.TempDir(), "workflow-audit.log")
@@ -152,7 +154,7 @@ func TestNew_CloseReleasesWorkflowAuditLogFile(t *testing.T) {
 		t.Parallel()
 
 		cfg, _ := baseConfig(t)
-		cfg.AuditConfig, _ = closeErrorPathAuditConfig(t)
+		cfg.AuditConfig, _ = fileAuditConfig(t)
 
 		c, err := New(cfg)
 		require.NoError(t, err)
@@ -165,7 +167,7 @@ func TestNew_CloseReleasesWorkflowAuditLogFile(t *testing.T) {
 		t.Parallel()
 
 		cfg, _ := baseConfig(t)
-		cfg.AuditConfig, _ = closeErrorPathAuditConfig(t)
+		cfg.AuditConfig, _ = fileAuditConfig(t)
 
 		c, err := New(cfg)
 		require.NoError(t, err)
@@ -214,7 +216,7 @@ func TestNew_ErrorPathsCloseWorkflowAuditLogFile(t *testing.T) {
 			t.Parallel()
 			cfg, mocks := baseConfig(t)
 			var auditLogPath string
-			cfg.AuditConfig, auditLogPath = closeErrorPathAuditConfig(t)
+			cfg.AuditConfig, auditLogPath = fileAuditConfig(t)
 			tt.mutate(t, cfg, mocks)
 
 			c, err := New(cfg)
@@ -736,6 +738,30 @@ func TestLookupResource_TemplateBackedURI(t *testing.T) {
 	_, err = c.LookupResource(ctx, nil, over)
 	require.ErrorIs(t, err, vmcp.ErrNotFound)
 	assert.Less(t, len(err.Error()), 256, "oversize URI must not be echoed in the error")
+}
+
+// TestLookupResource_CancelledContext verifies LookupResource stops template
+// matching once the request context is done and returns the context's error.
+func TestLookupResource_CancelledContext(t *testing.T) {
+	t.Parallel()
+	cfg, m := baseConfig(t)
+
+	m.reg.EXPECT().List(gomock.Any()).Return(nil).AnyTimes()
+	m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(&aggregator.AggregatedCapabilities{
+		ResourceTemplates: []vmcp.ResourceTemplate{
+			{URITemplate: "file:///logs/{date}.txt", BackendID: "be1"},
+		},
+	}, nil).AnyTimes()
+
+	c, err := New(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = c.LookupResource(ctx, nil, "file:///logs/2025-01-01.txt")
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestClose_Idempotent(t *testing.T) {

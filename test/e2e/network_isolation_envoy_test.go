@@ -6,7 +6,7 @@ package e2e_test
 // NetworkIsolationEnvoy contains e2e tests for the Envoy network proxy backend
 // (TOOLHIVE_NETWORK_PROXY=envoy). The tests cover the same behavioural contract
 // as the Squid suite in network_isolation_test.go — egress allowlist, inbound
-// Host gating, docker-gateway deny/allow — plus Envoy-specific guards such as
+// ingress token, docker-gateway deny/allow — plus Envoy-specific guards such as
 // the route-timeout regression test.
 
 import (
@@ -161,14 +161,9 @@ var _ = Describe("NetworkIsolationEnvoy", Label("proxy", "network", "isolation",
 			Expect(err).ToNot(HaveOccurred())
 			Expect(result.IsError).To(BeTrue(), "blocked URL must return an error result")
 
-			By("Non-allowed Host header must be rejected inbound")
-			req, err := http.NewRequest("GET", serverURL, nil)
-			Expect(err).ToNot(HaveOccurred())
-			req.Host = "example.org"
-			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-			Expect(err).ToNot(HaveOccurred())
-			defer resp.Body.Close()
-			Expect(resp.StatusCode).ToNot(Equal(http.StatusOK))
+			By("The ingress must admit only the proxy runner")
+			// The Envoy container (<name>-egress) also publishes the ingress port.
+			expectIngressAdmitsOnlyTheRunner(serverURL, serverName+"-egress")
 		}
 
 		It("should enforce restrictions when --isolate-network is set", func() {
@@ -189,7 +184,7 @@ var _ = Describe("NetworkIsolationEnvoy", Label("proxy", "network", "isolation",
 			target := fmt.Sprintf("http://%s:%d/", gatewayIP, port)
 
 			By("Gateway IP must be blocked by default")
-			deny := startFetchServer("deny", "")
+			deny := startFetchServer("deny", gatewayNamedProfile(gatewayIP, port))
 			Expect(fetchThrough(deny, target, 30*time.Second).IsError).To(BeTrue(),
 				"egress must deny the default bridge gateway without --allow-docker-gateway")
 			retireServer(deny)
@@ -198,12 +193,32 @@ var _ = Describe("NetworkIsolationEnvoy", Label("proxy", "network", "isolation",
 			allow := startFetchServer("allow", "", "--allow-docker-gateway")
 			Expect(fetchThrough(allow, target, 30*time.Second).IsError).To(BeFalse(),
 				"the explicit gateway opt-in must reach the host-published service")
+
+			By("--allow-docker-gateway must let an allow-all profile reach another container")
+			sibling := startExternalHTTPService(fmt.Sprintf("nie-sibling-allow-%d", GinkgoRandomSeed()))
+			Expect(fetchThrough(allow, sibling, 30*time.Second).IsError).To(BeFalse(),
+				"the gateway opt-in must lift the refusal of the container networks")
+		})
+
+		It("refuses other containers under an allow-all profile and keeps public hosts", func() {
+			server := startFetchServer("containers", "")
+			sibling := startExternalHTTPService(fmt.Sprintf("nie-sibling-deny-%d", GinkgoRandomSeed()))
+			Expect(fetchThrough(server, sibling, 30*time.Second).IsError).To(BeTrue(),
+				"an allow-all profile must not reach another container on toolhive-external")
+
+			// The DNS cache filters loopback, link-local, metadata, the
+			// container networks and the IPv6 forms that embed them.
+			By("A public host must stay reachable")
+			Eventually(func() bool {
+				return !fetchThrough(server, "https://example.com", 30*time.Second).IsError
+			}, 60*time.Second, 2*time.Second).Should(BeTrue(),
+				"the refused ranges must not cover a public host's answers")
 		})
 
 		It("blocks the gateway of every external network attached to the proxy", func() {
 			port := startPublishedHTTPService(fmt.Sprintf("ni-host-envoy-%d", GinkgoRandomSeed()))
-			server := startFetchServer("attached-gateway", "")
-			gatewayIP := dockerNetworkGateway("toolhive-external")
+			gatewayIP := externalNetworkGateway()
+			server := startFetchServer("attached-gateway", gatewayNamedProfile(gatewayIP, 0))
 
 			target := fmt.Sprintf("http://%s:%d/", gatewayIP, port)
 			directOutput, directErr := directHTTPRequestFromNetwork("toolhive-external", target)
@@ -218,7 +233,7 @@ var _ = Describe("NetworkIsolationEnvoy", Label("proxy", "network", "isolation",
 			created, output := createDockerBridgeNetwork(networkName, false)
 			Expect(created).To(BeTrue(), "should create an unattached bridge: %s", output)
 			gatewayIP := dockerNetworkGateway(networkName)
-			server := startFetchServer("unattached-gateway", "")
+			server := startFetchServer("unattached-gateway", gatewayNamedProfile(gatewayIP, port))
 
 			target := fmt.Sprintf("http://%s:%d/", gatewayIP, port)
 			directOutput, directErr := directHTTPRequestFromNetwork("toolhive-external", target)
@@ -230,41 +245,25 @@ var _ = Describe("NetworkIsolationEnvoy", Label("proxy", "network", "isolation",
 				"network isolation must block host access through reachable Docker bridge gateways")
 		})
 
-		It("blocks an attached gateway under a port-only outbound profile", func() {
+		It("blocks an attached gateway that the allowlist names with its port", func() {
 			port := startPublishedHTTPService(fmt.Sprintf("nie-host-port-only-%d", GinkgoRandomSeed()))
-			profile := fmt.Sprintf(`{
-				"name": "port-only",
-				"network": {"outbound": {"insecure_allow_all": false, "allow_port": [%d]}}
-			}`, port)
-			server := startFetchServer("port-only", profile)
-			gatewayIP := dockerNetworkGateway("toolhive-external")
+			gatewayIP := externalNetworkGateway()
+			server := startFetchServer("port-only", gatewayNamedProfile(gatewayIP, port))
 
 			target := fmt.Sprintf("http://%s:%d/", gatewayIP, port)
 			directOutput, directErr := directHTTPRequestFromNetwork("toolhive-external", target)
-			Expect(directErr).ToNot(HaveOccurred(), "port-only target must be reachable without the proxy: %s", directOutput)
+			Expect(directErr).ToNot(HaveOccurred(), "named target must be reachable without the proxy: %s", directOutput)
 			result := fetchThrough(server, target, 30*time.Second)
 			Expect(result.IsError).To(BeTrue(),
-				"an allowed port must not grant access to a host gateway")
+				"naming the gateway and its port must not grant access to a host gateway")
 		})
 
-		It("enforces gateway policy for the workload internal bridge", func() {
+		It("keeps the host off the workload internal bridge", func() {
 			port := startPublishedHTTPService(fmt.Sprintf("nie-host-internal-%d", GinkgoRandomSeed()))
-			denyServer := startFetchServer("internal-deny", internalGatewayDenyProfile)
-			networkName, target, output, err := probeInternalGateway(denyServer, port)
-			if err != nil {
-				Skip(fmt.Sprintf("Docker runtime cannot route from %s to its gateway target %s: %s", networkName, target, output))
-			}
-			Expect(fetchThrough(denyServer, target, 30*time.Second).IsError).To(BeTrue(),
-				"default gateway policy must block the internal gateway")
-			retireServer(denyServer)
-
-			allowServer := startFetchServer("internal-allow", internalGatewayAllowProfile, "--allow-docker-gateway")
-			networkName, target, output, err = probeInternalGateway(allowServer, port)
-			if err != nil {
-				Skip(fmt.Sprintf("Docker runtime cannot route from %s to its gateway target %s: %s", networkName, target, output))
-			}
-			Expect(fetchThrough(allowServer, target, 30*time.Second).IsError).To(BeFalse(),
-				"gateway opt-in must allow the internal gateway")
+			server := startFetchServer("internal-isolated", internalGatewayDenyProfile)
+			output, err := requestHostFromInternalNetwork(server, port)
+			Expect(err).To(HaveOccurred(),
+				"a request that bypasses the proxy must not reach the host from the internal network: %s", output)
 		})
 
 		It("mitigates direct gateway access under an unrelated hostname allowlist", func() {

@@ -4,15 +4,19 @@
 package factory
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/env"
-	"github.com/stacklok/toolhive/pkg/auth/obo"
+	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
@@ -149,31 +153,40 @@ func TestNewOutgoingAuthRegistry(t *testing.T) {
 		assert.NoError(t, err, "unauthenticated strategy should accept empty strategy")
 	})
 
-	t.Run("obo strategy default stub returns ErrEnterpriseRequired", func(t *testing.T) {
+	t.Run("obo strategy is the Entra OBO strategy", func(t *testing.T) {
 		t.Parallel()
 
-		ctx := context.Background()
-		envReader := &env.OSReader{}
-		registry, err := NewOutgoingAuthRegistry(ctx, envReader)
+		registry, err := NewOutgoingAuthRegistry(context.Background(), &env.OSReader{})
 		require.NoError(t, err)
 
 		strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
 		require.NoError(t, err, "obo strategy should be registered")
-		require.NotNil(t, strategy)
+		assert.IsType(t, &strategies.OBOStrategy{}, strategy)
+	})
 
-		assert.Equal(t, authtypes.StrategyTypeOBO, strategy.Name())
+	t.Run("obo strategy resolves secrets through the injected env reader", func(t *testing.T) {
+		t.Parallel()
 
-		cfg := &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeOBO}
+		oboStrategy := &authtypes.BackendAuthStrategy{
+			Type: authtypes.StrategyTypeOBO,
+			OBO: &authtypes.OBOConfig{
+				TokenURL:        "https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/token",
+				ClientID:        "client-id",
+				ClientSecretEnv: "OBO_TEST_CLIENT_SECRET",
+				Scopes:          []string{"api://backend/.default"},
+			},
+		}
+		validate := func(reader env.Reader) error {
+			registry, err := NewOutgoingAuthRegistry(context.Background(), reader)
+			require.NoError(t, err)
+			strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
+			require.NoError(t, err)
+			return strategy.Validate(oboStrategy)
+		}
 
-		err = strategy.Validate(cfg)
-		require.Error(t, err)
-		assert.ErrorIs(t, err, obo.ErrEnterpriseRequired, "Validate: default obo stub must return ErrEnterpriseRequired")
-
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
-		require.NoError(t, reqErr)
-		err = strategy.Authenticate(req.Context(), req, cfg)
-		require.Error(t, err)
-		assert.ErrorIs(t, err, obo.ErrEnterpriseRequired, "Authenticate: default obo stub must return ErrEnterpriseRequired")
+		assert.NoError(t, validate(stubEnvReader{"OBO_TEST_CLIENT_SECRET": "from-the-injected-reader"}),
+			"the secret is only resolvable through the reader passed to NewOutgoingAuthRegistry")
+		assert.ErrorContains(t, validate(stubEnvReader{}), "OBO_TEST_CLIENT_SECRET")
 	})
 
 	t.Run("all strategies have correct names", func(t *testing.T) {
@@ -206,4 +219,84 @@ func TestNewOutgoingAuthRegistry(t *testing.T) {
 				"strategy type %s should have name %s", tc.strategyType, tc.expectedName)
 		}
 	})
+}
+
+// testOBOObjectID is the Entra object id of the user in the OBO audit tests.
+const (
+	testOBOObjectID = "00000000-0000-0000-0000-0000000000d4"
+	testOBOTenantID = "0a1b2c3d-0000-4000-8000-0123456789ab"
+)
+
+// TestNewOutgoingAuthRegistry_OBOAuditFollowsWithAudit proves the registry
+// hands the audit setting to the OBO strategy: its conditional-access event is
+// written to the given logger when audit is enabled, and not otherwise.
+func TestNewOutgoingAuthRegistry_OBOAuditFollowsWithAudit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		opts      func(*slog.Logger) []OutgoingAuthOption
+		wantEvent bool
+	}{
+		{
+			name:      "audit enabled",
+			opts:      func(l *slog.Logger) []OutgoingAuthOption { return []OutgoingAuthOption{WithAudit(l, true)} },
+			wantEvent: true,
+		},
+		{
+			name: "audit disabled",
+			opts: func(l *slog.Logger) []OutgoingAuthOption { return []OutgoingAuthOption{WithAudit(l, false)} },
+		},
+		{
+			name: "no option",
+			opts: func(*slog.Logger) []OutgoingAuthOption { return nil },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			entra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"interaction_required"}`))
+			}))
+			t.Cleanup(entra.Close)
+
+			var auditBuf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			registry, err := NewOutgoingAuthRegistry(t.Context(), &env.OSReader{}, tt.opts(logger)...)
+			require.NoError(t, err)
+			strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
+			require.NoError(t, err)
+
+			identity := &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": testOBOObjectID, "tid": testOBOTenantID, "iss": "https://sts.windows.net/" + testOBOTenantID + "/"}},
+				Token:         "user-token",
+			}
+			req, err := http.NewRequestWithContext(auth.WithIdentity(t.Context(), identity),
+				http.MethodGet, "http://backend.example/mcp", nil)
+			require.NoError(t, err)
+
+			err = strategy.Authenticate(req.Context(), req, &authtypes.BackendAuthStrategy{
+				Type: authtypes.StrategyTypeOBO,
+				OBO: &authtypes.OBOConfig{
+					TokenURL:     entra.URL + "/tenant/oauth2/v2.0/token",
+					ClientID:     "client-id",
+					ClientSecret: "client-secret",
+					Scopes:       []string{"api://backend/.default"},
+				},
+			})
+
+			require.Error(t, err)
+			if tt.wantEvent {
+				assert.Contains(t, auditBuf.String(), "obo_token_exchange")
+				assert.Contains(t, auditBuf.String(), testOBOObjectID)
+				assert.Contains(t, auditBuf.String(), `"issuer":"`+entra.URL+"/"+testOBOTenantID+`/v2.0"`)
+			} else {
+				assert.Empty(t, auditBuf.String())
+			}
+		})
+	}
 }

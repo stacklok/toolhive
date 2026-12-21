@@ -15,20 +15,20 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/compose"
-	fositeoauth2 "github.com/ory/fosite/handler/oauth2"
-	"github.com/ory/fosite/handler/openid"
-	"github.com/ory/fosite/storage"
-	"github.com/ory/fosite/token/jwt"
-	"golang.org/x/crypto/bcrypt"
+	providerjose "authelia.com/provider/jose"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/compose"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
+	"authelia.com/provider/oauth2/handler/openid"
+	"authelia.com/provider/oauth2/storage"
+	"authelia.com/provider/oauth2/token/jwt"
 )
 
-// OIDCMockServer represents a lightweight OIDC server using Ory Fosite
+// OIDCMockServer represents a lightweight OIDC server using authelia/oauth2-provider
 type OIDCMockServer struct {
 	server   *http.Server
 	listener net.Listener
-	provider fosite.OAuth2Provider
+	provider oauth2.Provider
 	store    *storage.MemoryStore
 	port     int
 	rsaKey   *rsa.PrivateKey
@@ -58,8 +58,8 @@ const jwtKeyID = "test-key-1"
 // accepts both, so tests needing both a custom token lifetime and a specific audience
 // no longer require separate constructors.
 type OIDCMockOption struct {
-	fositeOpt func(*fosite.Config)
-	clientOpt func(*fosite.DefaultClient)
+	oauth2Opt func(*oauth2.Config)
+	clientOpt func(*oauth2.DefaultClient)
 
 	extraClientID     string
 	extraClientSecret string
@@ -76,14 +76,14 @@ func WithAdditionalClient(clientID, clientSecret string) OIDCMockOption {
 // WithClientAudience sets the allowed audience(s) on the registered test client.
 // Use this when the vMCP OIDC config requires a specific audience claim in tokens.
 func WithClientAudience(audiences ...string) OIDCMockOption {
-	return OIDCMockOption{clientOpt: func(c *fosite.DefaultClient) {
+	return OIDCMockOption{clientOpt: func(c *oauth2.DefaultClient) {
 		c.Audience = audiences
 	}}
 }
 
-// NewOIDCMockServer creates a new OIDC mock server using Ory Fosite.
+// NewOIDCMockServer creates a new OIDC mock server using authelia/oauth2-provider.
 // Use WithClientAudience to set client-level options and WithAccessTokenLifespan
-// for Fosite-level settings. Both option kinds may be mixed in a single call.
+// for provider-level settings. Both option kinds may be mixed in a single call.
 //
 // The listener is bound before anything else, closing the window between
 // port selection and bind that a separate "pick a port, then bind later"
@@ -96,10 +96,14 @@ func NewOIDCMockServer(port int, clientID, clientSecret string, opts ...OIDCMock
 	}
 	realPort := listener.Addr().(*net.TCPAddr).Port
 
-	config := defaultFositeConfig(realPort)
+	config, err := defaultOAuth2Config(realPort)
+	if err != nil {
+		_ = listener.Close()
+		return nil, err
+	}
 	for _, opt := range opts {
-		if opt.fositeOpt != nil {
-			opt.fositeOpt(config)
+		if opt.oauth2Opt != nil {
+			opt.oauth2Opt(config)
 		}
 	}
 	mockServer, err := newOIDCMockServer(realPort, clientID, clientSecret, config, opts...)
@@ -111,23 +115,28 @@ func NewOIDCMockServer(port int, clientID, clientSecret string, opts ...OIDCMock
 	return mockServer, nil
 }
 
-// defaultFositeConfig returns the standard Fosite config for the mock server.
-func defaultFositeConfig(port int) *fosite.Config {
-	issuer := fmt.Sprintf("http://localhost:%d", port)
-	return &fosite.Config{
-		AccessTokenLifespan:   time.Hour,
-		RefreshTokenLifespan:  time.Hour * 24,
-		AuthorizeCodeLifespan: time.Minute * 10,
-		IDTokenLifespan:       time.Hour,
-		IDTokenIssuer:         issuer,
-		AccessTokenIssuer:     issuer,
-		HashCost:              12,
+// defaultOAuth2Config returns the standard oauth2.Config for the mock server.
+func defaultOAuth2Config(port int) (*oauth2.Config, error) {
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return nil, fmt.Errorf("failed to generate global secret: %w", err)
 	}
+	issuer := fmt.Sprintf("http://localhost:%d", port)
+	return &oauth2.Config{
+		AccessTokenLifespan:           time.Hour,
+		RefreshTokenLifespan:          time.Hour * 24,
+		AuthorizeCodeLifespan:         time.Minute * 10,
+		IDTokenLifespan:               time.Hour,
+		Issuer:                        issuer,
+		GlobalSecret:                  secret,
+		EnforceJWTProfileAccessTokens: true,
+		HashCost:                      12,
+	}, nil
 }
 
 // newOIDCMockServer is the shared implementation for NewOIDCMockServer.
 func newOIDCMockServer(
-	port int, clientID, clientSecret string, config *fosite.Config, opts ...OIDCMockOption,
+	port int, clientID, clientSecret string, config *oauth2.Config, opts ...OIDCMockOption,
 ) (*OIDCMockServer, error) {
 	// Generate RSA key for JWT signing
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -145,16 +154,13 @@ func newOIDCMockServer(
 		}
 	}
 	for id, secret := range clients {
-		// Hash the client secret — Fosite's DefaultClientAuthenticationStrategy uses
-		// BCryptHasher.Compare, so the stored secret must be bcrypt-hashed.
-		// Use the same cost as the Fosite config to keep them consistent.
-		hashedSecret, err := bcrypt.GenerateFromPassword([]byte(secret), config.HashCost)
+		hashedSecret, err := oauth2.NewBCryptClientSecretPlain(secret, config.HashCost)
 		if err != nil {
 			return nil, fmt.Errorf("failed to hash client secret: %w", err)
 		}
-		client := &fosite.DefaultClient{
+		client := &oauth2.DefaultClient{
 			ID:            id,
-			Secret:        hashedSecret,
+			ClientSecret:  hashedSecret,
 			RedirectURIs:  []string{"http://localhost:8080/callback", "http://127.0.0.1:8080/callback"},
 			ResponseTypes: []string{"code"},
 			GrantTypes:    []string{"authorization_code", "refresh_token", "client_credentials"},
@@ -168,20 +174,32 @@ func newOIDCMockServer(
 		store.Clients[id] = client
 	}
 
+	jwtIssuer, err := jwt.NewDefaultIssuer(providerjose.JSONWebKey{
+		Key:       key,
+		KeyID:     jwtKeyID,
+		Algorithm: "RS256",
+		Use:       "sig",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create JWT issuer: %w", err)
+	}
+	jwtTokenStrategy := &jwt.DefaultStrategy{
+		Config: config,
+		Issuer: jwtIssuer,
+	}
+	config.JWTStrategy = jwtTokenStrategy
+
 	// Create JWT strategy
 	jwtStrategy := compose.NewOAuth2JWTStrategy(
-		func(_ context.Context) (interface{}, error) {
-			return key, nil
-		},
+		jwtTokenStrategy,
 		compose.NewOAuth2HMACStrategy(config),
 		config,
 	)
 
 	// Create OpenID Connect strategy
 	oidcStrategy := compose.NewOpenIDConnectStrategy(
-		func(_ context.Context) (interface{}, error) {
-			return key, nil
-		},
+		nil,
+		jwtTokenStrategy,
 		config,
 	)
 
@@ -306,7 +324,7 @@ func (m *OIDCMockServer) handleAuthorize(w http.ResponseWriter, r *http.Request)
 	clientID := ar.GetClient().GetID()
 	if clientID == "invalid-client" {
 		// Return unauthorized error for invalid client
-		err := fosite.ErrInvalidClient.WithHint("Client authentication failed")
+		err := oauth2.ErrInvalidClient.WithHint("Client authentication failed")
 		m.provider.WriteAuthorizeError(ctx, w, ar, err)
 		return
 	}
@@ -315,11 +333,11 @@ func (m *OIDCMockServer) handleAuthorize(w http.ResponseWriter, r *http.Request)
 	// In a real server, this would involve user authentication and consent
 	session := &openid.DefaultSession{
 		Claims: &jwt.IDTokenClaims{
-			Subject:   "test-user",
-			Issuer:    fmt.Sprintf("http://localhost:%d", m.port),
-			Audience:  []string{ar.GetClient().GetID()},
-			ExpiresAt: time.Now().Add(time.Hour),
-			IssuedAt:  time.Now(),
+			Subject:        "test-user",
+			Issuer:         fmt.Sprintf("http://localhost:%d", m.port),
+			Audience:       []string{ar.GetClient().GetID()},
+			ExpirationTime: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			IssuedAt:       jwt.NewNumericDate(time.Now()),
 		},
 		Headers: &jwt.Headers{},
 		Subject: "test-user",
@@ -362,7 +380,7 @@ func (m *OIDCMockServer) handleToken(w http.ResponseWriter, r *http.Request) {
 	// Use JWTSession so DefaultJWTStrategy can populate JWT claims;
 	// openid.DefaultSession does not implement JWTSessionContainer and causes
 	// a 500 for client_credentials flows.
-	accessRequest, err := m.provider.NewAccessRequest(ctx, r, &fositeoauth2.JWTSession{})
+	accessRequest, err := m.provider.NewAccessRequest(ctx, r, &hoauth2.JWTSession{})
 	if err != nil {
 		m.provider.WriteAccessError(ctx, w, accessRequest, err)
 		return
@@ -380,7 +398,7 @@ func (m *OIDCMockServer) handleToken(w http.ResponseWriter, r *http.Request) {
 		for _, aud := range accessRequest.GetRequestedAudience() {
 			accessRequest.GrantAudience(aud)
 		}
-		if jwtSess, ok := accessRequest.GetSession().(*fositeoauth2.JWTSession); ok {
+		if jwtSess, ok := accessRequest.GetSession().(*hoauth2.JWTSession); ok {
 			jwtSess.GetJWTHeader().Add("kid", jwtKeyID)
 			// Set subject to the client ID — OIDC Core § 5.1 requires a non-empty
 			// sub claim and pkg/auth rejects tokens without one.
@@ -405,7 +423,7 @@ func (m *OIDCMockServer) handleUserInfo(w http.ResponseWriter, r *http.Request) 
 	ctx := context.Background()
 
 	// Validate access token
-	_, _, err := m.provider.IntrospectToken(ctx, fosite.AccessTokenFromRequest(r), fosite.AccessToken, &openid.DefaultSession{})
+	_, _, err := m.provider.IntrospectToken(ctx, oauth2.AccessTokenFromRequest(r), oauth2.AccessToken, &openid.DefaultSession{})
 	if err != nil {
 		http.Error(w, "Invalid token", http.StatusUnauthorized)
 		return
@@ -547,7 +565,7 @@ func (*OIDCMockServer) CompleteAuthRequest(authReq *AuthRequest) error {
 
 // WithAccessTokenLifespan sets the lifespan of access tokens for the OIDC mock server.
 func WithAccessTokenLifespan(d time.Duration) OIDCMockOption {
-	return OIDCMockOption{fositeOpt: func(c *fosite.Config) {
+	return OIDCMockOption{oauth2Opt: func(c *oauth2.Config) {
 		c.AccessTokenLifespan = d
 	}}
 }

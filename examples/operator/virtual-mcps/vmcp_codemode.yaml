@@ -107,6 +107,11 @@ spec:
       stepLimit: 100000          # max Starlark execution steps per script
       parallelMaxConcurrency: 10 # max goroutines parallel() may run at once
       toolCallTimeout: 30s       # per-inner-tool-call deadline
+      # Each script runs in a sandbox process limited to 128 MiB (on Linux).
+      # sandbox: false runs scripts inside vMCP with no memory bound; use it
+      # only when every client is fully trusted.
+      sandbox: true
+      maxConcurrentScripts: 2    # sandboxed scripts at once; 0 = no cap
 
   # Incoming authentication (client -> vMCP). Anonymous for easy local testing.
   incomingAuth:

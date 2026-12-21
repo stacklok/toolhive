@@ -4,8 +4,11 @@
 package codemode
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +31,33 @@ type fakeCore struct {
 	callTool   func(ctx context.Context, id *auth.Identity, name string,
 		args, meta map[string]any) (*vmcp.ToolCallResult, error)
 	checkTool func(ctx context.Context, id *auth.Identity, name string, args map[string]any) error
+	// prompts and listErrors are what LookupBackendCapabilities answers for
+	// every backend, besides its listed tools.
+	prompts    []vmcp.Prompt
+	listErrors map[string]error
+}
+
+// LookupBackendCapabilities answers with the listed tools of backendID, the
+// prompts of backendID, and listErrors.
+func (f *fakeCore) LookupBackendCapabilities(
+	ctx context.Context, id *auth.Identity, backendID string,
+) (*core.AdmittedBackendCapabilities, error) {
+	tools, err := f.listTools(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	caps := &core.AdmittedBackendCapabilities{ListErrors: f.listErrors}
+	for _, t := range tools {
+		if t.BackendID == backendID {
+			caps.Tools = append(caps.Tools, t)
+		}
+	}
+	for _, p := range f.prompts {
+		if p.BackendID == backendID {
+			caps.Prompts = append(caps.Prompts, p)
+		}
+	}
+	return caps, nil
 }
 
 func (f *fakeCore) CheckToolCall(ctx context.Context, id *auth.Identity, name string, args map[string]any) error {
@@ -91,6 +121,107 @@ func TestNewDecorator_NilInnerPanics(t *testing.T) {
 		NewDecorator(nil, nil)
 	})
 }
+
+// TestNewDecorator_Sandbox swaps the default logger, so it must not run in
+// parallel with other tests.
+//
+//nolint:paralleltest // mutates the process-wide default slog logger
+func TestNewDecorator_Sandbox(t *testing.T) {
+	const (
+		disabledWarn  = `"level":"WARN","msg":"codemode: script sandbox disabled`
+		uncappedWarn  = `"level":"WARN","msg":"codemode: no cap on concurrent scripts`
+		defaultScript = `return echo(value="x")`
+	)
+	tests := []struct {
+		name        string
+		cfg         *Config
+		wantSandbox bool
+		wantLog     string
+	}{
+		{name: "sandboxed by default", cfg: nil, wantSandbox: true},
+		{name: "disabled runs scripts in process", cfg: &Config{DisableSandbox: true}, wantLog: disabledWarn},
+		{
+			name:        "zero removes the concurrency cap",
+			cfg:         &Config{MaxConcurrentScripts: ptr(0)},
+			wantSandbox: true,
+			wantLog:     uncappedWarn,
+		},
+		{name: "explicit cap", cfg: &Config{MaxConcurrentScripts: ptr(8)}, wantSandbox: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			d := NewDecorator(echoBackend(), tc.cfg)
+			assert.Equal(t, tc.wantSandbox, d.(*decorator).sandbox != nil)
+			res := callScript(context.Background(), t, d, defaultScript)
+			assert.False(t, res.IsError, resultText(t, res))
+
+			for _, warn := range []string{disabledWarn, uncappedWarn} {
+				if warn == tc.wantLog {
+					assert.Contains(t, buf.String(), warn)
+				} else {
+					assert.NotContains(t, buf.String(), warn)
+				}
+			}
+		})
+	}
+
+	t.Run("negative cap panics", func(t *testing.T) {
+		assert.Panics(t, func() { NewDecorator(echoBackend(), &Config{MaxConcurrentScripts: ptr(-1)}) })
+	})
+}
+
+// TestCallTool_UnboundTools covers backend tools a script cannot call as a
+// function of their own. A tool named like a builtin leaves the builtin in
+// place, a colliding name fails with the call_tool calls to use, and the
+// parent logs each identifier at WARN once, then at DEBUG on later runs, with
+// at most maxLoggedTools names. It swaps the default logger, so it must not
+// run in parallel with other tests.
+//
+//nolint:paralleltest // mutates the process-wide default slog logger
+func TestCallTool_UnboundTools(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	names := []string{"type", "a-b", "a.b", "a_b", "a+b", "a~b"}
+	inner := &fakeCore{
+		listTools: func(_ context.Context, _ *auth.Identity) ([]vmcp.Tool, error) {
+			tools := make([]vmcp.Tool, len(names))
+			for i, n := range names {
+				tools[i] = vmcp.Tool{Name: n, BackendID: "b1"}
+			}
+			return tools, nil
+		},
+		callTool: func(_ context.Context, _ *auth.Identity, name string, _, _ map[string]any) (*vmcp.ToolCallResult, error) {
+			return textResult(`"` + name + `"`), nil
+		},
+	}
+	d := NewDecorator(inner, nil)
+
+	res := callScript(context.Background(), t, d, `return [type("k"), call_tool("type")]`)
+	require.False(t, res.IsError, resultText(t, res))
+	assert.JSONEq(t, `["string", "type"]`, resultText(t, res))
+
+	res = callScript(context.Background(), t, d, `return a_b()`)
+	require.True(t, res.IsError)
+	assert.Contains(t, resultText(t, res),
+		`ambiguous: a_b matches 5 tools; use call_tool("a-b") or call_tool("a.b") or call_tool("a_b")`)
+
+	const msg = `"msg":"codemode: tool has no function of its own in scripts; callable only through call_tool"`
+	out := buf.String()
+	assert.Equal(t, 1, strings.Count(out, `"level":"WARN",`+msg+`,"identifier":"type","reason":"builtin"`), out)
+	assert.Equal(t, 1, strings.Count(out, `"level":"WARN",`+msg+`,"identifier":"a_b","reason":"collision",`+
+		`"tool_count":5,"tools":["a-b","a.b","a_b"]`), out)
+	assert.Equal(t, 2, strings.Count(out, `"level":"DEBUG",`+msg), "later runs log at DEBUG")
+}
+
+func ptr[T any](v T) *T { return &v }
 
 func TestListTools_AppendsVirtualTool(t *testing.T) {
 	t.Parallel()
@@ -230,6 +361,52 @@ func TestCallTool_DataArgsInjected(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, res.IsError)
 	assert.Contains(t, resultText(t, res), "alice")
+}
+
+// TestCallTool_NonTextResultReachesScriptAsNone pins that an inner result with neither
+// structuredContent nor a text item (only an image or a blob resource) reaches the script
+// as None. vMCP does not synthesize structuredContent from content, so binary payloads are
+// deliberately not passed into scripts.
+func TestCallTool_NonTextResultReachesScriptAsNone(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		content vmcp.Content
+	}{
+		{name: "image only", content: vmcp.Content{Type: vmcp.ContentTypeImage, Data: "iVBORw0KGgo=", MimeType: "image/png"}},
+		{name: "blob resource only", content: vmcp.Content{
+			Type: vmcp.ContentTypeResource, URI: "file:///f.bin", MimeType: "application/octet-stream", Data: "UEsDBA==",
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			inner := echoBackend()
+			inner.callTool = func(_ context.Context, _ *auth.Identity, name string,
+				_, _ map[string]any) (*vmcp.ToolCallResult, error) {
+				if name != "fetch" {
+					return nil, errors.New("unknown tool")
+				}
+				return &vmcp.ToolCallResult{Content: []vmcp.Content{tc.content}}, nil
+			}
+			inner.listTools = func(_ context.Context, _ *auth.Identity) ([]vmcp.Tool, error) {
+				return []vmcp.Tool{{Name: "fetch", Description: "Fetches a file"}}, nil
+			}
+			d := NewDecorator(inner, nil)
+
+			args := map[string]any{"script": `
+r = fetch()
+return "is-none" if r == None else "has-value"
+`}
+			res, err := d.CallTool(context.Background(), nil, script.ExecuteToolScriptName, args, nil)
+			require.NoError(t, err)
+			require.False(t, res.IsError)
+			text := resultText(t, res)
+			assert.Contains(t, text, "is-none")
+			assert.NotContains(t, text, tc.content.Data, "binary payload must not reach the script result")
+		})
+	}
 }
 
 // TestCallTool_StructuredContentRoundTrips covers the case where a backend tool returns
@@ -399,6 +576,51 @@ func TestLookupTool_ReservedNameCollisionFails(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrReservedToolName)
 	assert.Contains(t, err.Error(), collidingBackendID)
+}
+
+// TestLookupBackendCapabilities_ReservedNameCollisionFails verifies that the
+// tools/list of a backend that shadows the reserved name is refused, as
+// ListTools refuses it, while its other lists, and the lists inner could not
+// answer, come back from the same lookup unchanged, and inner's answer is not
+// modified. Another backend's capabilities are returned as they are: they hold
+// no shadowed tool.
+func TestLookupBackendCapabilities_ReservedNameCollisionFails(t *testing.T) {
+	t.Parallel()
+	inner := collidingBackend()
+	prompt := vmcp.Prompt{Name: "greet", BackendID: collidingBackendID}
+	unavailable := errors.New("resources/list failed for now")
+	inner.prompts = []vmcp.Prompt{prompt}
+	inner.listErrors = map[string]error{"resources/list": unavailable}
+	d := NewDecorator(inner, nil).(core.BackendCapabilitiesLookup)
+
+	caps, err := d.LookupBackendCapabilities(t.Context(), nil, collidingBackendID)
+	require.NoError(t, err, "only tools/list is refused")
+	assert.Empty(t, caps.Tools)
+	require.ErrorIs(t, caps.ListErrors["tools/list"], ErrReservedToolName)
+	assert.Contains(t, caps.ListErrors["tools/list"].Error(), collidingBackendID)
+	assert.Equal(t, unavailable, caps.ListErrors["resources/list"], "inner's refusals are kept")
+	assert.Equal(t, []vmcp.Prompt{prompt}, caps.Prompts, "prompts/list is answered from the same lookup")
+	assert.Equal(t, map[string]error{"resources/list": unavailable}, inner.listErrors, "inner's answer is not modified")
+
+	caps, err = d.LookupBackendCapabilities(t.Context(), nil, "b1")
+	require.NoError(t, err)
+	require.Len(t, caps.Tools, 1)
+	assert.Equal(t, "echo", caps.Tools[0].Name, "no virtual tool is added: it has no backend")
+	assert.NotContains(t, caps.ListErrors, "tools/list")
+}
+
+// TestLookupBackendCapabilities_InnerWithoutLookup verifies the decorator
+// answers the lookup only as inner does: over a core that does not implement
+// core.BackendCapabilitiesLookup it reports
+// core.ErrBackendCapabilitiesLookupUnsupported, so a list call falls back to
+// the decorator's own lists.
+func TestLookupBackendCapabilities_InnerWithoutLookup(t *testing.T) {
+	t.Parallel()
+	inner := struct{ core.VMCP }{collidingBackend()}
+	d := NewDecorator(inner, nil).(core.BackendCapabilitiesLookup)
+
+	_, err := d.LookupBackendCapabilities(t.Context(), nil, "b1")
+	require.ErrorIs(t, err, core.ErrBackendCapabilitiesLookupUnsupported)
 }
 
 // TestCallTool_ScriptExecutionFailsOnCollision verifies a script execution fails loud as

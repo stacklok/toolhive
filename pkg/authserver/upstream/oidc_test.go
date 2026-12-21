@@ -47,6 +47,9 @@ type mockOIDCServer struct {
 	keyID        string
 	tokenHandler func(w http.ResponseWriter, r *http.Request)
 	jwksHandler  func(w http.ResponseWriter, r *http.Request)
+	// issParameterSupported is advertised as
+	// authorization_response_iss_parameter_supported.
+	issParameterSupported bool
 }
 
 func newMockOIDCServer(t *testing.T) *mockOIDCServer {
@@ -85,6 +88,9 @@ func (m *mockOIDCServer) handleDiscovery(w http.ResponseWriter, _ *http.Request)
 		"response_types_supported":              []string{"code"},
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
+	}
+	if m.issParameterSupported {
+		doc["authorization_response_iss_parameter_supported"] = true
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(doc); err != nil {
@@ -392,63 +398,6 @@ func TestNewOIDCProvider(t *testing.T) {
 		provider.CloseIdleConnections()
 		assert.True(t, providerRequestReusedConn(t, provider.BaseOAuth2Provider, mock.issuer),
 			"a caller-owned client's pool must survive the provider being retired")
-	})
-
-	t.Run("with force consent screen", func(t *testing.T) {
-		t.Parallel()
-
-		mock := newMockOIDCServer(t)
-		t.Cleanup(mock.Close)
-
-		config := &OIDCConfig{
-			CommonOAuthConfig: CommonOAuthConfig{
-				ClientID:     testClientID,
-				ClientSecret: testClientSecret,
-				RedirectURI:  testRedirectURI,
-			},
-			Issuer: mock.issuer,
-		}
-
-		ctx := context.Background()
-		provider, err := NewOIDCProvider(ctx, config, WithForceConsentScreen(true))
-		require.NoError(t, err)
-		require.NotNil(t, provider)
-	})
-
-	t.Run("force consent screen overrides config-level prompt", func(t *testing.T) {
-		t.Parallel()
-
-		mock := newMockOIDCServer(t)
-		t.Cleanup(mock.Close)
-
-		config := &OIDCConfig{
-			CommonOAuthConfig: CommonOAuthConfig{
-				ClientID:     testClientID,
-				ClientSecret: testClientSecret,
-				RedirectURI:  testRedirectURI,
-				AdditionalAuthorizationParams: map[string]string{
-					"prompt":      "login",
-					"access_type": "offline",
-				},
-			},
-			Issuer: mock.issuer,
-		}
-
-		ctx := context.Background()
-		provider, err := NewOIDCProvider(ctx, config, WithForceConsentScreen(true))
-		require.NoError(t, err)
-
-		authURL, err := provider.AuthorizationURL("test-state", "")
-		require.NoError(t, err)
-
-		parsed, err := url.Parse(authURL)
-		require.NoError(t, err)
-
-		query := parsed.Query()
-		// ForceConsentScreen should override config-level prompt=login
-		assert.Equal(t, "consent", query.Get("prompt"))
-		// Config-level access_type should be preserved
-		assert.Equal(t, "offline", query.Get("access_type"))
 	})
 
 	t.Run("scopes without openid returns error", func(t *testing.T) {
@@ -1626,6 +1575,7 @@ func TestOIDCProvider_RefreshTokens(t *testing.T) {
 		_, err = provider.RefreshTokens(ctx, "old-refresh-token", "user-123")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "ID token validation failed")
+		assert.ErrorIs(t, err, ErrIDTokenInvalid, "callers classify the failure with errors.Is")
 		assert.NotErrorIs(t, err, ErrSubjectMismatch)
 		assert.Equal(t, int32(1), tokenCalls.Load(), "token endpoint must not be retried")
 	})
@@ -1654,6 +1604,23 @@ func mustNewOIDCProvider(ctx context.Context, t *testing.T, issuer string) *OIDC
 	})
 	require.NoError(t, err)
 	return provider
+}
+
+func TestOIDCProvider_AuthorizationResponseIssuer(t *testing.T) {
+	t.Parallel()
+	for _, advertised := range []bool{false, true} {
+		t.Run(fmt.Sprintf("advertised %v", advertised), func(t *testing.T) {
+			t.Parallel()
+			mock := newMockOIDCServer(t)
+			t.Cleanup(mock.Close)
+			mock.issParameterSupported = advertised
+
+			provider := mustNewOIDCProvider(context.Background(), t, mock.issuer)
+			issuer, required := provider.AuthorizationResponseIssuer()
+			assert.Equal(t, mock.issuer, issuer)
+			assert.Equal(t, advertised, required)
+		})
+	}
 }
 
 func TestIsTransientIDTokenValidationError(t *testing.T) {
@@ -1736,4 +1703,76 @@ func TestNewOIDCProvider_DrainsOwnClientOnFailure(t *testing.T) {
 	// The issuer observes the close asynchronously.
 	assert.Eventually(t, func() bool { return openConns.Load() == 0 }, 5*time.Second, 10*time.Millisecond,
 		"a failed construction must drain the client it built")
+}
+
+// TestNewOIDCProvider_TokenEndpointAuthMethod verifies that the negotiated
+// token_endpoint_auth_method controls how an OIDC client presents its
+// credentials on the code exchange and on refresh, and that a client with no
+// method keeps sending them in the body (issue #7420).
+func TestNewOIDCProvider_TokenEndpointAuthMethod(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		authMethod string
+		wantHeader bool
+		wantErr    string
+	}{
+		{name: "client_secret_basic sends credentials in Basic header",
+			authMethod: oauthproto.TokenEndpointAuthMethodClientSecretBasic, wantHeader: true},
+		{name: "client_secret_post sends credentials in body",
+			authMethod: oauthproto.TokenEndpointAuthMethodClientSecretPost},
+		{name: "unset keeps credentials in body"},
+		{name: "unsupported method fails construction",
+			authMethod: "private_key_jwt", wantErr: `unsupported token_endpoint_auth_method "private_key_jwt"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			mock := newMockOIDCServer(t)
+			t.Cleanup(mock.Close)
+			seen := &clientOnTokenRequest{}
+			mock.tokenHandler = seen.handler
+
+			provider, err := NewOIDCProvider(ctx, &OIDCConfig{
+				CommonOAuthConfig: CommonOAuthConfig{
+					ClientID:     testClientID,
+					ClientSecret: testClientSecret,
+					RedirectURI:  testRedirectURI,
+					Scopes:       []string{"openid"},
+				},
+				Issuer:                  mock.issuer,
+				TokenEndpointAuthMethod: tt.authMethod,
+				InsecureAllowHTTP:       true,
+				AllowPrivateIPs:         true,
+			})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			check := func(step string) {
+				t.Helper()
+				seen.mu.Lock()
+				defer seen.mu.Unlock()
+				if tt.wantHeader {
+					assert.Equal(t, testClientID, seen.basicID, step)
+					assert.Equal(t, testClientSecret, seen.basicSecret, step)
+					assert.Empty(t, seen.form, "%s: client_secret must not also appear in the body", step)
+					return
+				}
+				assert.Empty(t, seen.basicID, "%s: no Basic Authorization header expected", step)
+				assert.Equal(t, testClientID, seen.formID, step)
+				assert.Equal(t, testClientSecret, seen.form, step)
+			}
+			_, err = provider.exchangeCodeForTokens(ctx, "code", "")
+			require.NoError(t, err)
+			check("code exchange")
+			_, err = provider.RefreshTokens(ctx, "refresh-token", "")
+			require.NoError(t, err)
+			check("refresh")
+		})
+	}
 }

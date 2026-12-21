@@ -35,9 +35,12 @@ For information on the ToolHive Operator, see the
 - **[Observability](observability.md)** - OpenTelemetry instrumentation and monitoring patterns
 - **[Authorization](authz.md)** - Cedar policy-based authorization system
 - **[Middleware](middleware.md)** - HTTP middleware patterns for auth, authz, and telemetry
+- **[Network Isolation](network-isolation.md)** - What clients see from network-isolated workloads: 403s, refused network modes, upgrading
+- **[Redis Session Storage](session-storage.md)** - Per-workload session key prefixes for proxies and vMCP, and the one-time session reset on upgrade
 - **[Runtime Implementation Guide](runtime-implementation-guide.md)** - Guide for implementing new container runtime support
 - **[Runtime Version Customization](runtime-version-customization.md)** - Customizing base images and packages for protocol-scheme builds
 - **[Remote MCP Authentication](remote-mcp-authentication.md)** - How ToolHive authenticates to remote MCP servers
+- **[Skill and Plugin Validation](skills-validation.md)** - Validation result format, structured findings, and rule IDs
 - **[Server API Documentation](server/README.md)** - How the OpenAPI docs for the `thv serve` REST API are generated and served
 
 ### Operator Documentation

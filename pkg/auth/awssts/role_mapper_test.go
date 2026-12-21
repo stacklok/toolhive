@@ -5,12 +5,14 @@ package awssts_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/auth/awssts"
+	"github.com/stacklok/toolhive/pkg/celmatcher"
 )
 
 func intPtr(v int) *int { return &v }
@@ -128,6 +130,21 @@ func TestNewRoleMapper(t *testing.T) {
 			},
 			wantErr:   true,
 			wantErrIs: awssts.ErrInvalidMatcher,
+		},
+		{
+			name: "CEL matcher ranging over another macro's result",
+			cfg: &awssts.Config{
+				Region: "us-east-1",
+				RoleMappings: []awssts.RoleMapping{
+					{
+						Matcher:  "[1]" + strings.Repeat(".map(a, {a: a})", 10) + ".size() > 0",
+						RoleArn:  "arn:aws:iam::123456789012:role/AdminRole",
+						Priority: intPtr(1),
+					},
+				},
+			},
+			wantErr:   true,
+			wantErrIs: celmatcher.ErrUnsupportedShape,
 		},
 	}
 

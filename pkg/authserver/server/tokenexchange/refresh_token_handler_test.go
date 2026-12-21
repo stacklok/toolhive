@@ -6,17 +6,22 @@ package tokenexchange
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -53,8 +58,8 @@ func TestHandlersClaimDisjointRequests(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			req := fosite.NewAccessRequest(&session.Session{})
-			req.GrantTypes = fosite.Arguments{tt.grantType}
+			req := oauth2.NewAccessRequest(&session.Session{})
+			req.GrantTypes = oauth2.Arguments{tt.grantType}
 			req.Form = tt.form
 
 			assert.Equal(t, tt.wantRefresh, (&RefreshTokenHandler{}).CanHandleTokenEndpointRequest(t.Context(), req))
@@ -81,7 +86,7 @@ func TestCheckLoginToken(t *testing.T) {
 		{name: "validated external issuer", mutate: func(c *ValidatedClaims) { c.ExternalIssuer = "https://idp" },
 			want: "subject_token_external"},
 		{name: "hash in sub", mutate: func(c *ValidatedClaims) { c.Subject = "https://idp#user" }, want: "subject_token_external"},
-		{name: "no upstream session", mutate: func(c *ValidatedClaims) { c.Extra[session.NoUpstreamSessionClaimKey] = true },
+		{name: "no upstream session", mutate: func(c *ValidatedClaims) { c.Extra[claimnames.NoUpstreamSessionKey] = true },
 			want: "subject_token_no_upstream_session"},
 		{name: "no client_id", mutate: func(c *ValidatedClaims) { c.ClientID = "" }, want: "subject_token_missing_client_id"},
 		{name: "no jti", mutate: func(c *ValidatedClaims) { c.JWTID = "" }, want: "subject_token_missing_jti"},
@@ -117,7 +122,7 @@ func TestCheckLoginToken(t *testing.T) {
 			mutate(claims)
 			h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: claims}, &fakeGrantStore{})
 			err := h.HandleTokenEndpointRequest(t.Context(), refreshRequestForTest(brokerClientForTest()))
-			var oauthErr *fosite.RFC6749Error
+			var oauthErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &oauthErr)
 			assert.Equal(t, "invalid_request", oauthErr.ErrorField)
 			assert.Equal(t, reasonSubjectInvalid, oauthErr.GetDescription(), "missing_jti stays the generic refusal, not the policy reason")
@@ -226,7 +231,7 @@ func TestRefreshTokenHandlerOfflineAccess(t *testing.T) {
 			store := &fakeGrantStore{}
 			h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: claims}, store)
 			if tt.refreshScopes != nil {
-				h.refreshScopes = &fosite.Config{RefreshTokenScopes: tt.refreshScopes}
+				h.refreshScopes = &oauth2.Config{RefreshTokenScopes: tt.refreshScopes}
 			}
 			req := refreshRequestForTest(brokerClientForTest())
 			err := h.HandleTokenEndpointRequest(t.Context(), req)
@@ -235,7 +240,7 @@ func TestRefreshTokenHandlerOfflineAccess(t *testing.T) {
 				return
 			}
 			requireOAuthError(t, err, "invalid_request", tt.wantReason)
-			err = h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse())
+			err = h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse())
 			requireOAuthError(t, err, "invalid_request", tt.wantReason)
 			assert.Empty(t, store.created, "a refusal creates no grant")
 		})
@@ -286,9 +291,9 @@ func TestCheckExchangeGrantSubject(t *testing.T) {
 }
 
 // fakeRefreshStrategy returns a fixed token and signature.
-type fakeRefreshStrategy struct{ oauth2.RefreshTokenStrategy }
+type fakeRefreshStrategy struct{ hoauth2.RefreshTokenStrategy }
 
-func (fakeRefreshStrategy) GenerateRefreshToken(context.Context, fosite.Requester) (string, string, error) {
+func (fakeRefreshStrategy) GenerateRefreshToken(context.Context, oauth2.Requester) (string, string, error) {
 	return "token.sig", "sig", nil
 }
 
@@ -317,6 +322,12 @@ type stubSubjectValidator struct {
 	err    error
 }
 
+// signedByThisServer reports that the stub signs nothing, so opaque actor
+// tokens flow on to the client's actor validator.
+func (*stubSubjectValidator) signedByThisServer(string) (*ValidatedClaims, error) {
+	return nil, errors.New("stub validator signs nothing")
+}
+
 func (v *stubSubjectValidator) Validate(context.Context, string) (*ValidatedClaims, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -334,12 +345,18 @@ func newRefreshHandlerForTest(t *testing.T, v *stubSubjectValidator, store *fake
 	t.Helper()
 	registry, err := newExchangeGrantRegistry()
 	require.NoError(t, err)
+	defaults := resolveRefreshTokenOptions(nil)
+	limiter, err := newActorLimiter(defaults.actorCapacity)
+	require.NoError(t, err)
 	return &RefreshTokenHandler{
+		actorLimiter:  limiter,
+		actorTimeout:  defaults.actorTimeout,
+		clock:         defaults.clock,
 		strategy:      fakeRefreshStrategy{},
 		store:         store,
 		selfValidator: v,
 		registry:      registry,
-		refreshScopes: &fosite.Config{RefreshTokenScopes: server.RefreshTokenScopes()},
+		refreshScopes: &oauth2.Config{RefreshTokenScopes: server.RefreshTokenScopes()},
 		clientPolicies: map[string]ConfiguredClientPolicy{testRefreshClient: {
 			SubjectTokenAudiences: []string{testRefreshAPIAud},
 			AllowedSourceClients:  []string{testRefreshSourceClient},
@@ -348,9 +365,9 @@ func newRefreshHandlerForTest(t *testing.T, v *stubSubjectValidator, store *fake
 	}
 }
 
-func refreshRequestForTest(client fosite.Client) *fosite.AccessRequest {
-	req := fosite.NewAccessRequest(&session.Session{})
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeTokenExchange}
+func refreshRequestForTest(client oauth2.Client) *oauth2.AccessRequest {
+	req := oauth2.NewAccessRequest(&session.Session{})
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeTokenExchange}
 	req.Client = client
 	req.Form = url.Values{
 		"grant_type":           {oauthproto.GrantTypeTokenExchange},
@@ -363,9 +380,9 @@ func refreshRequestForTest(client fosite.Client) *fosite.AccessRequest {
 	return req
 }
 
-func brokerClientForTest() *fosite.DefaultClient {
-	return &fosite.DefaultClient{
-		ID: testRefreshClient, GrantTypes: fosite.Arguments{oauthproto.GrantTypeTokenExchange}, Public: false,
+func brokerClientForTest() *oauth2.DefaultClient {
+	return &oauth2.DefaultClient{
+		ID: testRefreshClient, GrantTypes: oauth2.Arguments{oauthproto.GrantTypeTokenExchange}, Public: false,
 	}
 }
 
@@ -379,7 +396,7 @@ func validLoginClaims() *ValidatedClaims {
 
 func requireOAuthError(t *testing.T, err error, code, description string) {
 	t.Helper()
-	var oauthErr *fosite.RFC6749Error
+	var oauthErr *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &oauthErr)
 	assert.Equal(t, code, oauthErr.ErrorField)
 	if description != "" {
@@ -392,13 +409,13 @@ func TestRefreshTokenHandlerClientChecks(t *testing.T) {
 
 	tests := []struct {
 		name string
-		cli  *fosite.DefaultClient
+		cli  *oauth2.DefaultClient
 		code string
 	}{
 		{name: "public client", code: "invalid_grant",
-			cli: &fosite.DefaultClient{ID: testRefreshClient, Public: true, GrantTypes: fosite.Arguments{oauthproto.GrantTypeTokenExchange}}},
+			cli: &oauth2.DefaultClient{ID: testRefreshClient, Public: true, GrantTypes: oauth2.Arguments{oauthproto.GrantTypeTokenExchange}}},
 		{name: "client without the token-exchange grant", code: "unauthorized_client",
-			cli: &fosite.DefaultClient{ID: testRefreshClient, GrantTypes: fosite.Arguments{oauthproto.GrantTypeRefreshToken}}},
+			cli: &oauth2.DefaultClient{ID: testRefreshClient, GrantTypes: oauth2.Arguments{oauthproto.GrantTypeRefreshToken}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -407,7 +424,7 @@ func TestRefreshTokenHandlerClientChecks(t *testing.T) {
 			h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: validLoginClaims()}, store)
 			req := refreshRequestForTest(tt.cli)
 			requireOAuthError(t, h.HandleTokenEndpointRequest(t.Context(), req), tt.code, "")
-			requireOAuthError(t, h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse()), tt.code, "")
+			requireOAuthError(t, h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse()), tt.code, "")
 			assert.Empty(t, store.created)
 		})
 	}
@@ -419,7 +436,7 @@ func TestRefreshTokenHandlerIssuesGrant(t *testing.T) {
 	store := &fakeGrantStore{}
 	h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: validLoginClaims()}, store)
 	req := refreshRequestForTest(brokerClientForTest())
-	resp := fosite.NewAccessResponse()
+	resp := oauth2.NewAccessResponse()
 	require.NoError(t, h.HandleTokenEndpointRequest(t.Context(), req))
 	require.Empty(t, store.created, "handling writes nothing")
 	require.NoError(t, h.PopulateTokenEndpointResponse(t.Context(), req, resp))
@@ -469,7 +486,7 @@ func TestRefreshTokenHandlerInternalFailureIsGeneric(t *testing.T) {
 		{
 			name:     "strategy error",
 			setup:    func(_ *testing.T, h *RefreshTokenHandler, _ *fakeGrantStore) { h.strategy = failingRefreshStrategy{} },
-			wantDesc: fosite.ErrServerError.WithHint("The refresh token could not be issued.").GetDescription(),
+			wantDesc: oauth2.ErrServerError.WithHint("The refresh token could not be issued.").GetDescription(),
 			leaks:    []string{"kid-42"},
 		},
 		{
@@ -489,9 +506,9 @@ func TestRefreshTokenHandlerInternalFailureIsGeneric(t *testing.T) {
 			tt.setup(t, h, store)
 			req := refreshRequestForTest(brokerClientForTest())
 
-			err := h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse())
+			err := h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse())
 			requireOAuthError(t, err, "server_error", tt.wantDesc)
-			var oauthErr *fosite.RFC6749Error
+			var oauthErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &oauthErr)
 			for _, leak := range tt.leaks {
 				assert.NotContains(t, oauthErr.GetDescription(), leak)
@@ -499,6 +516,89 @@ func TestRefreshTokenHandlerInternalFailureIsGeneric(t *testing.T) {
 			assert.Empty(t, store.created, "no grant is written")
 		})
 	}
+}
+
+// TestRefreshTokenHandlerHookSubject covers the Subject and Request the
+// exchange-grant hook receives when a grant is opened.
+func TestRefreshTokenHandlerHookSubject(t *testing.T) {
+	t.Parallel()
+
+	claims := validLoginClaims()
+	claims.IssuedAt = time.Now().Add(-5 * time.Minute)
+	claims.Audience = []string{testRefreshAPIAud, "https://other.example.com"}
+	claims.Claims = map[string]any{
+		"nested": map[string]any{"k": "v"},
+		"list":   []any{"a", "b"},
+	}
+	wantClaims := map[string]any{
+		"nested": map[string]any{"k": "v"},
+		"list":   []any{"a", "b"},
+	}
+	wantAudience := slices.Clone(claims.Audience)
+
+	var recorded []authorizationdetails.Request
+	registry, err := authorizationdetails.New(map[string]authorizationdetails.Type{
+		exchangeGrantType: {
+			GrantTypes: []string{oauthproto.GrantTypeTokenExchange},
+			Grant: func(ctx context.Context, req authorizationdetails.Request) (authorizationdetails.Result, error) {
+				recorded = append(recorded, req)
+				return grantExchangeGrantShape(ctx, req)
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: claims}, &fakeGrantStore{})
+	h.registry = registry
+	require.NoError(t, h.HandleTokenEndpointRequest(t.Context(), refreshRequestForTest(brokerClientForTest())))
+
+	require.Len(t, recorded, 1)
+	got := recorded[0]
+	assert.Equal(t, testRefreshClient, got.ClientID)
+	require.NotNil(t, got.Exchange)
+	assert.Nil(t, got.Redemption)
+	assert.Equal(t, testRefreshClient, got.Exchange.Actor)
+	assert.Equal(t, oauthproto.TokenTypeRefreshToken, got.Exchange.RequestedTokenType)
+
+	subject := got.Subject
+	assert.Equal(t, claims.Issuer, subject.Issuer)
+	assert.Equal(t, claims.Subject, subject.Subject)
+	assert.Equal(t, claims.ClientID, subject.ClientID)
+	assert.Equal(t, claims.JWTID, subject.JWTID)
+	assert.Equal(t, wantAudience, subject.Audience)
+	assert.Equal(t, claims.IssuedAt, subject.IssuedAt)
+	assert.Equal(t, claims.Expiry, subject.Expiry)
+	assert.False(t, subject.External)
+	assert.Equal(t, wantClaims, subject.Claims)
+
+	subject.Claims["nested"].(map[string]any)["k"] = "changed"
+	subject.Claims["list"].([]any)[0] = "changed"
+	subject.Claims["added"] = true
+	subject.Audience[0] = "changed"
+	assert.Equal(t, wantClaims, claims.Claims, "the hook gets a copy of the claims")
+	assert.Equal(t, wantAudience, claims.Audience, "the hook gets a copy of the audience")
+}
+
+// A refused exchange-grant shape is logged once at WARN with its reason.
+//
+//nolint:paralleltest // captures the process-global slog default
+func TestRefreshTokenHandlerShapeRefusalLog(t *testing.T) {
+	logs := captureLogs(t)
+	h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: validLoginClaims()}, &fakeGrantStore{})
+	req := refreshRequestForTest(brokerClientForTest())
+	req.Form["authorization_details"] = []string{"", ""}
+
+	err := h.HandleTokenEndpointRequest(t.Context(), req)
+
+	var oauthErr *oauth2.RFC6749Error
+	require.ErrorAs(t, err, &oauthErr)
+	assert.Equal(t, http.StatusBadRequest, oauthErr.CodeField)
+	assert.Equal(t, "invalid_request", oauthErr.ErrorField)
+	assert.Equal(t, "The authorization_details parameter must not be repeated.", oauthErr.GetDescription())
+	out := logs.String()
+	assert.Equal(t, 1, strings.Count(out, `msg="Exchange grant refused"`))
+	assert.Contains(t, out, "level=WARN")
+	assert.Contains(t, out, "reason="+refuseDetailsInvalid)
 }
 
 // TestRefreshTokenHandlerDecidesAgainBeforeIssuing covers a subject token that
@@ -517,7 +617,7 @@ func TestRefreshTokenHandlerDecidesAgainBeforeIssuing(t *testing.T) {
 		v.mu.Lock()
 		v.err = errors.New("expired")
 		v.mu.Unlock()
-		err := h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse())
+		err := h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse())
 		requireOAuthError(t, err, "invalid_request", reasonSubjectInvalid)
 		assert.Empty(t, store.created, "no grant is created")
 	})
@@ -529,8 +629,8 @@ func TestRefreshTokenHandlerDecidesAgainBeforeIssuing(t *testing.T) {
 		req := refreshRequestForTest(brokerClientForTest())
 		require.NoError(t, h.HandleTokenEndpointRequest(t.Context(), req))
 
-		store.err = fosite.ErrJTIKnown
-		err := h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse())
+		store.err = oauth2.ErrJTIKnown
+		err := h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse())
 		requireOAuthError(t, err, "invalid_request", "token_used")
 		assert.Empty(t, store.created, "no grant is created")
 	})
@@ -542,19 +642,127 @@ func TestRefreshTokenFactoryRequiresStoreForEnabledClients(t *testing.T) {
 	policies := map[string]ConfiguredClientPolicy{testRefreshClient: {
 		ExchangeRefreshTokens: map[string]time.Duration{oauthproto.TokenTypeIDJAG: time.Hour},
 	}}
-	_, err := RefreshTokenFactory(policies)
+	_, err := RefreshTokenFactory(policies, newTestSigner(t))
 	require.ErrorContains(t, err, "no exchange grant store")
 
-	_, err = RefreshTokenFactory(policies, WithExchangeGrantStorage(&fakeGrantStore{}))
+	_, err = RefreshTokenFactory(policies, newTestSigner(t), WithExchangeGrantStorage(&fakeGrantStore{}))
 	require.NoError(t, err)
-	_, err = RefreshTokenFactory(map[string]ConfiguredClientPolicy{testRefreshClient: {}})
+	_, err = RefreshTokenFactory(map[string]ConfiguredClientPolicy{testRefreshClient: {}}, newTestSigner(t))
 	require.NoError(t, err, "no client enables the feature")
 }
 
-// failingRefreshStrategy fails to generate a token. Its message must not reach the client.
-type failingRefreshStrategy struct{ oauth2.RefreshTokenStrategy }
+// newTestSigner returns a Signer over a fresh key.
+func newTestSigner(t *testing.T) *server.Signer {
+	t.Helper()
+	jwk := newTestJWKS(t).jwk
+	return server.NewSigner(&jwk)
+}
 
-func (failingRefreshStrategy) GenerateRefreshToken(context.Context, fosite.Requester) (string, string, error) {
+func validIDJAGTarget() IDJAGTarget {
+	return IDJAGTarget{
+		Issuer:    "https://target.example.com",
+		ClientID:  "client-at-target",
+		Resources: []string{"https://api.target.example.com"},
+		Lifetime:  time.Minute,
+	}
+}
+
+func TestRefreshTokenFactoryReportsLexicallyFirstInvalidClient(t *testing.T) {
+	t.Parallel()
+
+	invalid := map[string]IDJAGTarget{"https://target.example.com": {}}
+	policies := map[string]ConfiguredClientPolicy{
+		"client-b": {IDJAGTargets: invalid},
+		"client-a": {IDJAGTargets: invalid},
+	}
+	for range 20 {
+		_, err := RefreshTokenFactory(policies, newTestSigner(t))
+		require.ErrorContains(t, err, `client "client-a"`)
+	}
+}
+
+func TestRefreshTokenFactoryValidatesTargets(t *testing.T) {
+	t.Parallel()
+
+	const key = "https://target.example.com"
+	tests := []struct {
+		name    string
+		key     string
+		mutate  func(*IDJAGTarget)
+		wantErr string
+	}{
+		{name: "valid target", key: key},
+		{name: "empty issuer", key: key,
+			mutate: func(t *IDJAGTarget) { t.Issuer = "" }, wantErr: "empty issuer"},
+		{name: "key is not the target issuer", key: "https://other.example.com",
+			wantErr: "but its issuer is"},
+		{name: "empty client_id", key: key,
+			mutate: func(t *IDJAGTarget) { t.ClientID = "" }, wantErr: "empty client_id"},
+		{name: "no resources", key: key,
+			mutate: func(t *IDJAGTarget) { t.Resources = nil }, wantErr: "no resources"},
+		{name: "empty resource entry", key: key,
+			mutate:  func(t *IDJAGTarget) { t.Resources = []string{"https://api.target.example.com", ""} },
+			wantErr: "empty resource"},
+		{name: "zero lifetime", key: key,
+			mutate: func(t *IDJAGTarget) { t.Lifetime = 0 }, wantErr: "lifetime must be positive"},
+		{name: "negative lifetime", key: key,
+			mutate: func(t *IDJAGTarget) { t.Lifetime = -time.Second }, wantErr: "lifetime must be positive"},
+		{name: "known subject claim tokens", key: key,
+			mutate: func(t *IDJAGTarget) {
+				t.RequiredSubjectClaims = []string{IDJAGSubjectClaimUpstreamSubject, IDJAGSubjectClaimSubID}
+			}},
+		{name: "unknown subject claim token", key: key,
+			mutate:  func(t *IDJAGTarget) { t.RequiredSubjectClaims = []string{"email"} },
+			wantErr: `unknown required subject claim "email"`},
+		{name: "unknown token after a known one", key: key,
+			mutate: func(t *IDJAGTarget) {
+				t.RequiredSubjectClaims = []string{IDJAGSubjectClaimSubID, "upstream-subject"}
+			},
+			wantErr: `unknown required subject claim "upstream-subject"`},
+		{name: "empty subject claim token", key: key,
+			mutate:  func(t *IDJAGTarget) { t.RequiredSubjectClaims = []string{""} },
+			wantErr: "unknown required subject claim"},
+		{name: "duplicate subject claim token", key: key,
+			mutate: func(t *IDJAGTarget) {
+				t.RequiredSubjectClaims = []string{IDJAGSubjectClaimSubID, IDJAGSubjectClaimSubID}
+			},
+			wantErr: `lists required subject claim "sub_id" twice`},
+		{name: "sub-second lifetime", key: key,
+			mutate: func(t *IDJAGTarget) { t.Lifetime = 500 * time.Millisecond }, wantErr: "lifetime must be a whole number of seconds"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			target := validIDJAGTarget()
+			if tt.mutate != nil {
+				tt.mutate(&target)
+			}
+			policies := map[string]ConfiguredClientPolicy{
+				testRefreshClient: {IDJAGTargets: map[string]IDJAGTarget{tt.key: target}},
+			}
+
+			_, err := RefreshTokenFactory(policies, newTestSigner(t))
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.ErrorContains(t, err, testRefreshClient)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestRefreshTokenFactoryRequiresSigner(t *testing.T) {
+	t.Parallel()
+
+	_, err := RefreshTokenFactory(map[string]ConfiguredClientPolicy{}, nil)
+	require.ErrorContains(t, err, "RefreshTokenFactory requires a signer")
+}
+
+// failingRefreshStrategy fails to generate a token. Its message must not reach the client.
+type failingRefreshStrategy struct{ hoauth2.RefreshTokenStrategy }
+
+func (failingRefreshStrategy) GenerateRefreshToken(context.Context, oauth2.Requester) (string, string, error) {
 	return "", "", errors.New("signing key kid-42 is missing")
 }
 
@@ -568,22 +776,23 @@ func TestRefreshTokenFactoryClosure(t *testing.T) {
 		wantErr   string
 	}{
 		{name: "strategy without refresh support", strategy: "not a strategy",
-			wantErr: "does not implement oauth2.RefreshTokenStrategy"},
+			wantErr: "does not implement hoauth2.RefreshTokenStrategy"},
 		{name: "no signing keys", strategy: fakeRefreshStrategy{},
 			configure: func(c *server.AuthorizationServerConfig) { c.SigningJWKS = nil },
 			wantErr:   "JWKS must not be nil"},
 		{name: "no access token issuer", strategy: fakeRefreshStrategy{},
-			configure: func(c *server.AuthorizationServerConfig) { c.AccessTokenIssuer = "" },
+			configure: func(c *server.AuthorizationServerConfig) { c.Issuer = "" },
 			wantErr:   "issuer must not be empty"},
 		{name: "valid", strategy: fakeRefreshStrategy{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			factory, err := RefreshTokenFactory(map[string]ConfiguredClientPolicy{})
+			signer := newTestSigner(t)
+			factory, err := RefreshTokenFactory(map[string]ConfiguredClientPolicy{}, signer)
 			require.NoError(t, err)
 			cfg := &server.AuthorizationServerConfig{
-				Config:      &fosite.Config{AccessTokenIssuer: "https://issuer.example.com"},
+				Config:      &oauth2.Config{Issuer: "https://issuer.example.com"},
 				SigningJWKS: newTestJWKS(t).jwks,
 			}
 			if tt.configure != nil {
@@ -596,7 +805,144 @@ func TestRefreshTokenFactoryClosure(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.IsType(t, &RefreshTokenHandler{}, got)
+			handler, ok := got.(*RefreshTokenHandler)
+			require.True(t, ok, "got %T", got)
+			assert.Same(t, signer, handler.signer)
+			assert.Equal(t, "https://issuer.example.com", handler.issuer)
 		})
 	}
+}
+
+// buildRefreshTokenHandler builds a handler through RefreshTokenFactory and its
+// closure, with a test signer, hmacStrategy and the given store.
+func buildRefreshTokenHandler(
+	t *testing.T, policies map[string]ConfiguredClientPolicy, store storage.ExchangeGrantStorage,
+	options ...RefreshTokenOption,
+) *RefreshTokenHandler {
+	t.Helper()
+	factory, err := RefreshTokenFactory(policies, newTestSigner(t), append(
+		[]RefreshTokenOption{WithExchangeGrantStorage(store)}, options...)...)
+	require.NoError(t, err)
+	return invokeRefreshTokenFactory(t, factory)
+}
+
+// invokeRefreshTokenFactory builds a handler from factory with the test
+// config and hmacStrategy.
+func invokeRefreshTokenFactory(t *testing.T, factory server.Factory) *RefreshTokenHandler {
+	t.Helper()
+	got, err := factory(&server.AuthorizationServerConfig{
+		Config:      &oauth2.Config{Issuer: testIssuer},
+		SigningJWKS: newTestJWKS(t).jwks,
+	}, nil, hmacStrategy{})
+	require.NoError(t, err)
+	handler, ok := got.(*RefreshTokenHandler)
+	require.True(t, ok, "got %T", got)
+	return handler
+}
+
+func TestRefreshTokenFactoryActorLimiter(t *testing.T) {
+	t.Parallel()
+
+	invalid := []struct {
+		name    string
+		option  RefreshTokenOption
+		wantErr string
+	}{
+		{name: "a capacity below 1", option: withActorValidatorCapacity(0),
+			wantErr: "tokenexchange: actor validator capacity must be at least 1, got 0"},
+		{name: "a zero timeout", option: withActorValidationTimeout(0),
+			wantErr: "tokenexchange: the actor validation timeout must be positive, got 0s"},
+		{name: "a negative timeout", option: withActorValidationTimeout(-time.Second),
+			wantErr: "tokenexchange: the actor validation timeout must be positive, got -1s"},
+		{name: "a nil clock", option: withClock(nil),
+			wantErr: "tokenexchange: the clock must not be nil"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name+" fails the factory", func(t *testing.T) {
+			t.Parallel()
+			_, err := RefreshTokenFactory(map[string]ConfiguredClientPolicy{}, newTestSigner(t), tc.option)
+			require.EqualError(t, err, tc.wantErr)
+		})
+	}
+
+	t.Run("the limiter has the default or the given capacity", func(t *testing.T) {
+		t.Parallel()
+		def := buildRefreshTokenHandler(t, map[string]ConfiguredClientPolicy{}, nil)
+		assert.Equal(t, defaultActorValidatorCapacity, cap(def.actorLimiter.slots))
+		three := buildRefreshTokenHandler(t, map[string]ConfiguredClientPolicy{}, nil, withActorValidatorCapacity(3))
+		assert.Equal(t, 3, cap(three.actorLimiter.slots))
+	})
+
+	t.Run("handlers from one factory share one limiter", func(t *testing.T) {
+		t.Parallel()
+		factory, err := RefreshTokenFactory(map[string]ConfiguredClientPolicy{}, newTestSigner(t))
+		require.NoError(t, err)
+		first := invokeRefreshTokenFactory(t, factory)
+		second := invokeRefreshTokenFactory(t, factory)
+		assert.Same(t, first.actorLimiter, second.actorLimiter)
+	})
+}
+
+func newBufferLogger() (*slog.Logger, *strings.Builder) {
+	var buf strings.Builder
+	return slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})), &buf
+}
+
+// requireServerFailure checks err is the generic server_error with hint, whose
+// debug field (logged by the token endpoint, never sent) holds the cause.
+func requireServerFailure(t *testing.T, err error, hint string, debugContains ...string) {
+	t.Helper()
+	requireOAuthError(t, err, "server_error", oauth2.ErrServerError.WithHint(hint).GetDescription())
+	rfcErr := oauth2.ErrorToRFC6749Error(err)
+	for _, want := range debugContains {
+		assert.NotContains(t, rfcErr.GetDescription(), want, "the cause must not reach the client description")
+		assert.Contains(t, rfcErr.DebugField, want)
+	}
+}
+
+func TestServerFailure(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("redis exploded")
+	err := serverFailure(hintIssueFailed, cause)
+
+	requireServerFailure(t, err, hintIssueFailed, "redis exploded")
+	assert.ErrorIs(t, err, cause)
+}
+
+func TestRefreshTokenHandlerServerFailureCause(t *testing.T) {
+	t.Parallel()
+
+	t.Run("store error on create", func(t *testing.T) {
+		t.Parallel()
+		store := &fakeGrantStore{err: errors.New("redis exploded")}
+		h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: validLoginClaims()}, store)
+		log, buf := newBufferLogger()
+		decision, err := h.decideTopLevel(t.Context(), refreshRequestForTest(brokerClientForTest()),
+			h.clientPolicies[testRefreshClient], log, time.Now())
+		require.NoError(t, err)
+		buf.Reset()
+
+		err = h.issue(t.Context(), refreshRequestForTest(brokerClientForTest()), decision, oauth2.NewAccessResponse())
+		requireServerFailure(t, err, hintIssueFailed, "redis exploded")
+		warns := logLinesAt(buf, "WARN")
+		require.Len(t, warns, 1)
+		assert.Contains(t, warns[0], "reason="+refuseStore)
+		assert.NotContains(t, warns[0], "redis exploded", "the cause belongs on the token endpoint's ERROR line")
+	})
+
+	t.Run("claim that cannot be encoded", func(t *testing.T) {
+		t.Parallel()
+		claims := validLoginClaims()
+		claims.Extra = map[string]any{claimnames.SubjectIdentifierKey: make(chan int)}
+		h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: claims}, &fakeGrantStore{})
+		log, buf := newBufferLogger()
+
+		_, err := h.decideTopLevel(t.Context(), refreshRequestForTest(brokerClientForTest()),
+			h.clientPolicies[testRefreshClient], log, time.Now())
+		requireServerFailure(t, err, hintIssueFailed, claimnames.SubjectIdentifierKey, "unsupported type")
+		warns := logLinesAt(buf, "WARN")
+		require.Len(t, warns, 1)
+		assert.Contains(t, warns[0], "reason="+refuseInternal)
+	})
 }

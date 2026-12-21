@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2025 Stacklok, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+// Package compositetools derives per-session composite tool (workflow)
+// metadata: it filters workflow definitions to the backend tools a session can
+// reach, converts them to vmcp.Tool entries, and computes their annotations.
 package compositetools
 
 import (
-	"fmt"
 	"log/slog"
 
 	"github.com/stacklok/toolhive/pkg/vmcp"
@@ -219,54 +221,6 @@ func resolveStepAnnotations(
 		}
 	}
 	return anns, refs
-}
-
-// CompositeToolNames returns the names of the composite tools in defs.
-// Order is undefined (map iteration). Used for name-conflict detection so
-// annotation policy cannot drop a colliding name from the conflict check.
-func CompositeToolNames(defs map[string]*composer.WorkflowDefinition) []string {
-	if len(defs) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(defs))
-	for name := range defs {
-		names = append(names, name)
-	}
-	return names
-}
-
-// ValidateNoToolConflicts validates that composite tool names don't conflict with backend tool names.
-//
-// Tool name conflicts would cause ambiguity in routing/execution:
-//   - Which tool should be invoked when a client calls the name?
-//   - Should it route to the backend or execute the workflow?
-//
-// This validation ensures clear separation and prevents runtime confusion.
-// Returns an error listing all conflicting tool names if any conflicts are found.
-//
-// Prefer CompositeToolNames(defs) for the compositeNames argument so conflict
-// detection never depends on annotation conversion (which can drop tools).
-func ValidateNoToolConflicts(backendTools []vmcp.Tool, compositeNames []string) error {
-	// Build set of backend tool names for O(1) lookups
-	backendNames := make(map[string]bool, len(backendTools))
-	for _, tool := range backendTools {
-		backendNames[tool.Name] = true
-	}
-
-	// Check for conflicts
-	var conflicts []string
-	for _, name := range compositeNames {
-		if backendNames[name] {
-			conflicts = append(conflicts, name)
-		}
-	}
-
-	if len(conflicts) > 0 {
-		return fmt.Errorf("%w: composite tool names conflict with backend tools: %v",
-			vmcp.ErrToolNameConflict, conflicts)
-	}
-
-	return nil
 }
 
 // buildOutputSchema converts an OutputConfig to MCP-compliant JSON Schema format.

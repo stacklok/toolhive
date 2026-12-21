@@ -32,8 +32,8 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/auth/oauth"
-	"github.com/stacklok/toolhive/pkg/auth/oautherr"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
+	"github.com/stacklok/toolhive/pkg/oauthproto/oautherr"
 	"github.com/stacklok/toolhive/pkg/secrets"
 )
 
@@ -180,8 +180,9 @@ func (t *OAuthTokenSource) Token(ctx context.Context) (string, error) {
 // classifyTerminalError decides which error a non-interactive caller sees when
 // every cache tier has failed.
 //
-// An RFC 6749 invalid_grant means the OAuth server rejected the stored refresh
-// token itself: it expired, was revoked, or was rotated out from under us.
+// An RFC 6749 invalid_grant (or a provider's equivalent code, see
+// oautherr.IsRejectedRefreshGrant) means the OAuth server rejected the stored
+// refresh token itself: it expired, was revoked, or was rotated out from under us.
 // Retrying cannot fix that, and only a fresh interactive login can. Returning
 // the raw OAuth error there is actively misleading, because callers that
 // distinguish "you must log in again" from "the provider is having a bad day"
@@ -392,6 +393,10 @@ func (t *OAuthTokenSource) performBrowserFlow(ctx context.Context) error {
 
 // buildFlowConfig creates an oauth.Config for the interactive browser flow.
 // PKCE (S256) is always enabled per OAuth 2.1 requirements for public clients.
+// CreateOAuthConfigFromOIDC sets the config's Issuer to the issuer its
+// discovery verified, so the callback checks the RFC 9207 iss parameter of the
+// authorization response against the configured issuer, and requires it when
+// the issuer's metadata advertises authorization_response_iss_parameter_supported.
 func (t *OAuthTokenSource) buildFlowConfig(ctx context.Context) (*oauth.Config, error) {
 	config, err := oauth.CreateOAuthConfigFromOIDC(
 		ctx,

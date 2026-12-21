@@ -291,18 +291,24 @@ func (p *HTTPSSEProxy) Start(_ context.Context) error {
 	// The SSE endpoint serves a long-lived GET stream. No http.Server.WriteTimeout
 	// is set on this proxy, so the stream is not bounded on the write side; the
 	// request-read phase is bounded by ReadTimeout.
-	mux.Handle(ssecommon.HTTPSSEEndpoint, applyMiddlewares(
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodGet {
-				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-				return
-			}
-			p.handleSSEConnection(w, r)
-		}),
-		p.middlewares...,
-	))
+	mcpEndpoints := http.NewServeMux()
+	mcpEndpoints.HandleFunc(ssecommon.HTTPSSEEndpoint, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		p.handleSSEConnection(w, r)
+	})
+	mcpEndpoints.HandleFunc(ssecommon.HTTPMessagesEndpoint, p.handlePostRequest)
 
-	mux.Handle(ssecommon.HTTPMessagesEndpoint, applyMiddlewares(http.HandlerFunc(p.handlePostRequest), p.middlewares...))
+	// The middleware chain is built once and serves both endpoints, so a stateful
+	// middleware sees the stream and the messages of a client through the same
+	// instance. The authorization middleware, for one, learns tool annotations
+	// from a tools/list answer on the stream and applies them to tools/call
+	// requests posted to the messages endpoint.
+	mcpHandler := applyMiddlewares(mcpEndpoints, p.middlewares...)
+	mux.Handle(ssecommon.HTTPSSEEndpoint, mcpHandler)
+	mux.Handle(ssecommon.HTTPMessagesEndpoint, mcpHandler)
 
 	// Add health check endpoint with MCP status (no middlewares)
 	mux.Handle("/health", p.healthChecker)

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -22,7 +22,7 @@ import (
 func rememberedAuthorizeRequest(cookie *http.Cookie, scopes, resource, redirect string) *http.Request {
 	params := url.Values{
 		"client_id": {testAuthClientID}, "redirect_uri": {redirect}, "response_type": {"code"},
-		"state": {"browser-state"}, "code_challenge": {"challenge123"}, "code_challenge_method": {"S256"},
+		"state": {"browser-state"}, "code_challenge": {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"}, "code_challenge_method": {"S256"},
 		"scope": {scopes}, "resource": {resource},
 	}
 	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
@@ -53,7 +53,7 @@ func TestForeignScopedConsentCookieIsNotReused(t *testing.T) {
 	t.Parallel()
 	h, _, _, _, cookie := setupRememberedHandler(t)
 	foreign, _, _ := handlerTestSetup(t)
-	foreign.config.AccessTokenIssuer = "https://foreign-issuer.example.com"
+	foreign.config.Issuer = "https://foreign-issuer.example.com"
 	foreign.config.AuthorizationEndpointBaseURL = "https://auth.example.com/foreign"
 	cookie.Name = foreign.consentCookieName()
 	require.NotEqual(t, h.consentCookieName(), cookie.Name)
@@ -91,11 +91,11 @@ func TestRememberedApprovalCoverage(t *testing.T) {
 			t.Parallel()
 			h, state, upstream, s, cookie := setupRememberedHandler(t)
 			if tt.name == "changed redirect" {
-				state.clients[testAuthClientID].(*fosite.DefaultClient).RedirectURIs = append(state.clients[testAuthClientID].GetRedirectURIs(), tt.redirect)
+				state.clients[testAuthClientID].(*oauth2.DefaultClient).RedirectURIs = append(state.clients[testAuthClientID].GetRedirectURIs(), tt.redirect)
 			}
 			if tt.name == "changed resource" {
 				h.config.AllowedAudiences = append(h.config.AllowedAudiences, tt.resource)
-				client := state.clients[testAuthClientID].(*fosite.DefaultClient)
+				client := state.clients[testAuthClientID].(*oauth2.DefaultClient)
 				client.Audience = append(client.Audience, tt.resource)
 			}
 			if tt.adjust != nil {
@@ -174,14 +174,15 @@ func TestMalformedRememberedConsentShowsPage(t *testing.T) {
 func TestRememberedApprovalPromptConsent(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name    string
-		prompts []string
-		page    bool
+		name           string
+		prompts        []string
+		page           bool
+		wantInvalidReq bool
 	}{
 		{name: "no prompt"},
 		{name: "consent", prompts: []string{"consent"}, page: true},
 		{name: "combined prompt", prompts: []string{"login consent"}, page: true},
-		{name: "repeated prompt params", prompts: []string{"login", "consent"}, page: true},
+		{name: "repeated prompt params", prompts: []string{"login", "consent"}, wantInvalidReq: true},
 		{name: "unrelated token", prompts: []string{"consented"}},
 		{name: "login only", prompts: []string{"login"}},
 	} {
@@ -196,7 +197,11 @@ func TestRememberedApprovalPromptConsent(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			h.AuthorizeHandler(w, req)
-			if tt.page {
+			if tt.wantInvalidReq {
+				require.Equal(t, http.StatusSeeOther, w.Code, w.Body.String())
+				require.Contains(t, w.Header().Get("Location"), "error=invalid_request")
+				require.Empty(t, upstream.capturedState)
+			} else if tt.page {
 				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 				require.Contains(t, w.Body.String(), "Allow this app to sign you in?")
 				require.Empty(t, upstream.capturedState)
@@ -223,9 +228,9 @@ func TestConsentExemptionDecisionPrecedence(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			h, state, upstream, remembered, cookie := setupRememberedHandler(t)
-			client := state.clients[testAuthClientID].(*fosite.DefaultClient)
+			client := state.clients[testAuthClientID].(*oauth2.DefaultClient)
 			client.Public = false
-			client.Secret = []byte("test-secret")
+			client.ClientSecret = oauth2.NewPlainTextClientSecret("test-secret")
 			h.consentExemptClientIDSet = map[string]struct{}{testAuthClientID: {}}
 			counted := &countingConsentReads{RememberedConsentStorage: remembered}
 			h.rememberedStorage = counted
@@ -323,10 +328,16 @@ func TestRememberedSecondAuthorizationSkipsConsent(t *testing.T) {
 
 func TestRememberedIdentityMismatchRevokesOriginatingSession(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"subject switch", "account relink", "synthetic"} {
+	for _, scenario := range []string{"subject switch", "account relink", "synthetic", "issuer mismatch", "claim mismatch", "half-stamped"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			h, state, upstream, s, cookie := setupRememberedHandler(t)
+			if scenario == "issuer mismatch" || scenario == "claim mismatch" || scenario == "half-stamped" {
+				h.userResolver = NewUserResolver(h.storage,
+					WithCreateOnlyFor("test-upstream"),
+					WithIdentityBinding("test-upstream", "https://new-idp.example.com", "oid"),
+				)
+			}
 			ctx := context.Background()
 			require.NoError(t, s.StoreConsentSession(ctx, consentDigest("another-session"), &storage.ConsentSession{
 				UserID: "user", ProviderID: "test-upstream", ProviderSubject: "user-123", ExpiresAt: time.Now().Add(time.Hour),
@@ -343,6 +354,25 @@ func TestRememberedIdentityMismatchRevokesOriginatingSession(t *testing.T) {
 				state.providerIdentities["test-upstream:user-123"] = &storage.ProviderIdentity{UserID: "other-user"}
 			case "synthetic":
 				upstream.exchangeResult.Synthetic = true
+			case "issuer mismatch":
+				state.providerIdentities["test-upstream:user-123"] = &storage.ProviderIdentity{
+					UserID: "user", ProviderID: "test-upstream", ProviderSubject: "user-123",
+					Issuer: "https://old-idp.example.com", SubjectClaim: "oid",
+				}
+			case "claim mismatch":
+				state.providerIdentities["test-upstream:user-123"] = &storage.ProviderIdentity{
+					UserID: "user", ProviderID: "test-upstream", ProviderSubject: "user-123",
+					Issuer: "https://new-idp.example.com", SubjectClaim: "sub",
+				}
+			case "half-stamped":
+				state.providerIdentities["test-upstream:user-123"] = &storage.ProviderIdentity{
+					UserID: "user", ProviderID: "test-upstream", ProviderSubject: "user-123",
+					Issuer: "https://new-idp.example.com",
+				}
+			}
+			var rowBefore storage.ProviderIdentity
+			if row := state.providerIdentities["test-upstream:user-123"]; row != nil {
+				rowBefore = *row
 			}
 			callbackCookie := bindingCookieFromSecure(t, w, upstream.capturedState)
 			req := newCallbackRequest("code=upstream-code&state="+upstream.capturedState, callbackCookie,
@@ -350,6 +380,9 @@ func TestRememberedIdentityMismatchRevokesOriginatingSession(t *testing.T) {
 			result := httptest.NewRecorder()
 			h.CallbackHandler(result, req)
 			require.Contains(t, result.Header().Get("Location"), "error=access_denied")
+			if row := state.providerIdentities["test-upstream:user-123"]; row != nil {
+				require.Equal(t, rowBefore, *row, "a refused remembered flow must not replace or restamp the row")
+			}
 			require.Contains(t, result.Header().Get("Location"), "state=browser-state")
 			require.Empty(t, state.users, "ResolveUser must not auto-provision the switched identity")
 			require.Empty(t, state.upstreamTokens, "no upstream token may be stored")
@@ -357,6 +390,53 @@ func TestRememberedIdentityMismatchRevokesOriginatingSession(t *testing.T) {
 			require.ErrorIs(t, err, storage.ErrNotFound)
 			_, err = s.GetConsentSession(ctx, consentDigest("another-session"))
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestRememberedIdentityAllowsMatchingAndUnstampedBinding(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		issuer string
+		claim  string
+	}{
+		{name: "matching binding", issuer: "https://idp.example.com", claim: "oid"},
+		{name: "legacy unstamped row is accepted and stamped", issuer: "", claim: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, state, upstream, mem, cookie := setupRememberedHandler(t)
+			h.userResolver = NewUserResolver(mem,
+				WithCreateOnlyFor("test-upstream"),
+				WithIdentityBinding("test-upstream", "https://idp.example.com", "oid"),
+			)
+			ctx := context.Background()
+			now := time.Now()
+			require.NoError(t, mem.CreateUser(ctx, &storage.User{ID: "user", CreatedAt: now, UpdatedAt: now}))
+			require.NoError(t, mem.CreateProviderIdentity(ctx, &storage.ProviderIdentity{
+				UserID: "user", ProviderID: "test-upstream", ProviderSubject: "user-123",
+				Issuer: tc.issuer, SubjectClaim: tc.claim, LinkedAt: now, LastUsedAt: now,
+			}))
+			w := httptest.NewRecorder()
+			h.AuthorizeHandler(w, rememberedAuthorizeRequest(cookie, "openid", "https://api.example.com", testAuthRedirectURI))
+			require.Equal(t, http.StatusSeeOther, w.Code, w.Body.String())
+
+			completed := httptest.NewRecorder()
+			h.CallbackHandler(completed, newCallbackRequest("code=upstream-code&state="+upstream.capturedState,
+				bindingCookieFromSecure(t, w, upstream.capturedState)))
+			require.Contains(t, completed.Header().Get("Location"), "code=")
+
+			require.Len(t, state.upstreamTokens, 1)
+			for _, tokens := range state.upstreamTokens {
+				require.Equal(t, "user", tokens.UserID, "the remembered user must be the authorised user")
+			}
+			require.Equal(t, 1, mem.Stats().Users, "a remembered flow must not create users")
+			row, err := mem.GetProviderIdentity(ctx, "test-upstream", "user-123")
+			require.NoError(t, err)
+			require.Equal(t, "user", row.UserID)
+			require.Equal(t, "https://idp.example.com", row.Issuer)
+			require.Equal(t, "oid", row.SubjectClaim)
 		})
 	}
 }
@@ -496,7 +576,7 @@ func TestRememberedApprovalLoopbackRegistration(t *testing.T) {
 	t.Parallel()
 	h, state, _, s, _ := setupRememberedHandler(t)
 	c := state.clients[testAuthClientID]
-	c.(*fosite.DefaultClient).RedirectURIs = []string{"http://localhost/callback"}
+	c.(*oauth2.DefaultClient).RedirectURIs = []string{"http://localhost/callback"}
 	require.NoError(t, s.StoreClientApproval(context.Background(), "user", testAuthClientID, &storage.ClientApproval{
 		RedirectURI: "http://localhost:8081/callback", Scopes: []string{"openid"}, Resource: "https://api.example.com", ExpiresAt: time.Now().Add(time.Hour),
 	}))
@@ -508,7 +588,7 @@ func TestRememberedApprovalLoopbackRegistration(t *testing.T) {
 
 func TestApprovalCovers(t *testing.T) {
 	t.Parallel()
-	client := &fosite.DefaultClient{ID: testAuthClientID, Public: true, RedirectURIs: []string{"http://localhost/callback", testAuthRedirectURI}}
+	client := &oauth2.DefaultClient{ID: testAuthClientID, Public: true, RedirectURIs: []string{"http://localhost/callback", testAuthRedirectURI}}
 	approval := &storage.ClientApproval{
 		RedirectURI: "http://localhost:8081/callback", Scopes: []string{"openid", "profile"}, Resource: "https://api.example.com",
 	}

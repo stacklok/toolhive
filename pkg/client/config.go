@@ -75,7 +75,8 @@ const (
 	OpenCode ClientApp = "opencode"
 	// Kiro represents the Kiro AI IDE.
 	Kiro ClientApp = "kiro"
-	// Antigravity represents the Google Antigravity IDE.
+	// Antigravity represents Google Antigravity: the App, the IDE, and the
+	// Antigravity CLI (agy), which share one MCP config and skills layout.
 	Antigravity ClientApp = "antigravity"
 	// Zed represents the Zed editor.
 	Zed ClientApp = "zed"
@@ -97,6 +98,8 @@ const (
 	Qoder ClientApp = "qoder"
 	// Pi represents the Pi coding agent.
 	Pi ClientApp = "pi"
+	// T3Code represents T3 Code.
+	T3Code ClientApp = "t3-code"
 )
 
 const (
@@ -239,10 +242,21 @@ type clientAppConfig struct {
 	TOMLStorageType TOMLStorageType // How servers are stored in TOML (map or array)
 	// ConfigDirEnvVar names an environment variable that, when set, relocates
 	// the client's config directory. It replaces the home-relative directory
-	// holding SettingsFile and LLMSettingsFile, and the global skills directory
-	// becomes <dir>/skills. A leading "~" expands to the home directory and a
-	// relative value resolves against the working directory.
+	// holding SettingsFile and LLMSettingsFile (plus ConfigDirEnvVarSubPath
+	// when set), and the global skills directory becomes
+	// <dir>/<subpath...>/skills. A leading "~" expands to the home directory
+	// and a relative value resolves against the working directory.
 	ConfigDirEnvVar string
+	// ConfigDirEnvVarSubPath holds optional path segments appended beneath the
+	// directory named by ConfigDirEnvVar when the env var points to an app
+	// home rather than the settings subdirectory itself (e.g. T3CODE_HOME ->
+	// <dir>/userdata).
+	ConfigDirEnvVarSubPath []string
+	// ValidateServerName, when non-nil, validates an MCP server key before
+	// writing it to the client's configuration file. Returning an error
+	// wrapping ErrIncompatibleServerName prevents writing keys that the client
+	// would reject (e.g. breaking whole-file settings decoding).
+	ValidateServerName func(string) error
 	// Skill-specific configuration
 	SupportsSkills    bool     // Whether this client supports skills
 	SkillsGlobalPath  []string // Path segments for global skills dir (from home dir)
@@ -260,6 +274,10 @@ type clientAppConfig struct {
 	// home dir and PluginsGlobalPath. Same semantics as SkillsPlatformPrefix.
 	// If nil or missing an entry for the current OS, no prefix is added.
 	PluginsPlatformPrefix map[Platform][]string
+	// ReservedPluginNames lists plugin names GetPluginPath refuses for this
+	// client, at every scope, because their directory would collide with
+	// another client's plugin storage.
+	ReservedPluginNames []string
 	// LLM gateway configuration ─────────────────────────────────────────────
 	// LLMGatewayMode identifies the gateway integration strategy (direct token
 	// helper, proxy, credential helper, or Codex auth), or "" when unsupported.
@@ -347,6 +365,9 @@ var (
 	ErrConfigFileNotFound = fmt.Errorf("client config file not found")
 	// ErrUnsupportedClientType is returned when an unsupported client type is provided
 	ErrUnsupportedClientType = fmt.Errorf("unsupported client type")
+	// ErrIncompatibleServerName is returned when a workload name violates a
+	// client's MCP server naming constraints.
+	ErrIncompatibleServerName = fmt.Errorf("server name is incompatible with client")
 )
 
 var supportedClientIntegrations = []clientAppConfig{
@@ -577,7 +598,9 @@ var supportedClientIntegrations = []clientAppConfig{
 			// Bedrock-compat keys (written only with --bedrock-compat). Bedrock rejects
 			// Claude Code's experimental anthropic-beta headers, so betas are disabled;
 			// the per-tier model IDs pin Bedrock inference-profile IDs. All use
-			// ClearWhenEmpty so a non-Bedrock setup removes any stale keys.
+			// ClearWhenEmpty so a non-Bedrock setup removes the keys a previous
+			// Bedrock setup wrote (ApplyConfig.ClearBedrockKeys); without one they
+			// are left as the user set them.
 			{
 				JSONPointer:    "/env/CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
 				ValueField:     "BedrockDisableExperimentalBetas",
@@ -808,21 +831,40 @@ var supportedClientIntegrations = []clientAppConfig{
 		SkillsProjectPath: []string{".kiro", skillsDirName},
 	},
 	{
-		ClientType:                    Antigravity,
-		Description:                   "Google Antigravity IDE",
+		ClientType:  Antigravity,
+		Description: "Google Antigravity (App, IDE, CLI)",
+		// The Antigravity App, IDE, and CLI (agy) all read global MCP servers
+		// from ~/.gemini/config/mcp_config.json. The older
+		// ~/.gemini/antigravity/mcp_config.json location is no longer read.
 		SettingsFile:                  "mcp_config.json",
 		MCPServersPathPrefix:          "/mcpServers",
-		RelPath:                       []string{".gemini", "antigravity"},
+		RelPath:                       []string{".gemini", "config"},
 		Extension:                     JSON,
 		IsTransportTypeFieldSupported: false,
+		// Antigravity only supports Streamable HTTP for remote servers; an SSE
+		// URL written here loads no tools. Skipping unsupported transports is
+		// tracked in https://github.com/stacklok/toolhive/issues/7408.
 		MCPServersUrlLabelMap: map[types.TransportType]string{
 			types.TransportTypeStdio:          "serverUrl",
 			types.TransportTypeSSE:            "serverUrl",
 			types.TransportTypeStreamableHTTP: "serverUrl",
 		},
-		SupportsSkills:    true,
-		SkillsGlobalPath:  []string{".agents", skillsDirName},
+		SupportsSkills: true,
+		// Global skills live beside mcp_config.json and are read by the App,
+		// IDE, and CLI; workspace skills use <project>/.agents/skills.
+		SkillsGlobalPath:  []string{".gemini", "config", skillsDirName},
 		SkillsProjectPath: []string{".agents", skillsDirName},
+		SupportsPlugins:   true,
+		// Antigravity loads drop-in plugin directories from
+		// ~/.gemini/config/plugins/<name> and <project>/.agents/plugins/<name>.
+		PluginsGlobalPath:  []string{".gemini", "config", "plugins"},
+		PluginsProjectPath: []string{".agents", "plugins"},
+		// The project path shares its parent with Codex's marketplace root:
+		// <project>/.agents/plugins/toolhive is the Codex adapter's
+		// marketplace directory (marketplaceName in pkg/plugins/adapters),
+		// holding every Codex plugin. Reserving the name at both scopes keeps
+		// install snapshot/restore and uninstall from ever resolving to it.
+		ReservedPluginNames: []string{"toolhive"},
 	},
 	{
 		ClientType:           Zed,
@@ -1078,6 +1120,29 @@ var supportedClientIntegrations = []clientAppConfig{
 		LLMSettingsRelPath: []string{".pi", "agent"},
 	},
 	{
+		ClientType:           T3Code,
+		Description:          "T3 Code",
+		SettingsFile:         "settings.json",
+		MCPServersPathPrefix: "/mcpServers",
+		RelPath:              []string{".t3", "userdata"},
+		Extension:            JSON,
+		// T3 Code's settings loader (readMcpServerSnippets) normalizes flat
+		// {"url": "..."} shorthand entries (as documented in docs/user/tools.md)
+		// into its internal {enabled: true, transport: {type: "http", url, headers: []}}
+		// schema. Like Antigravity, T3 Code only supports Streamable HTTP for
+		// remote URL servers; legacy SSE URLs may not load tools depending on
+		// the underlying agent.
+		IsTransportTypeFieldSupported: false,
+		MCPServersUrlLabelMap: map[types.TransportType]string{
+			types.TransportTypeStdio:          defaultURLFieldName,
+			types.TransportTypeSSE:            defaultURLFieldName,
+			types.TransportTypeStreamableHTTP: defaultURLFieldName,
+		},
+		ConfigDirEnvVar:        "T3CODE_HOME",
+		ConfigDirEnvVarSubPath: []string{"userdata"},
+		ValidateServerName:     validateT3CodeServerName,
+	},
+	{
 		// Xcode does not support MCP; it is an LLM-gateway-only entry.
 		// Cast LLMClientApp → ClientApp for internal config storage; the type
 		// distinction matters only for swag enum generation (see LLMClientApp).
@@ -1156,17 +1221,6 @@ func IsValidClient(clientType string) bool {
 		}
 	}
 	return false
-}
-
-// GetClientDescription returns the description for a given client type.
-// Returns an empty string if the client type is not found.
-func GetClientDescription(clientType ClientApp) string {
-	for _, config := range supportedClientIntegrations {
-		if config.ClientType == clientType {
-			return config.Description
-		}
-	}
-	return ""
 }
 
 // GetClientDeprecation returns the deprecation warning message for a client type
@@ -1363,6 +1417,11 @@ func (cm *ClientManager) Upsert(cf ConfigFile, name string, url string, transpor
 	if cfg == nil {
 		return nil
 	}
+	if cfg.ValidateServerName != nil {
+		if err := cfg.ValidateServerName(name); err != nil {
+			return err
+		}
+	}
 	server := buildMCPServer(url, transportType, cfg)
 	return cf.ConfigUpdater.Upsert(name, server)
 }
@@ -1484,20 +1543,38 @@ func (cm *ClientManager) configDirOverride(cfg *clientAppConfig) string {
 		return ""
 	}
 	dir := os.Getenv(cfg.ConfigDirEnvVar)
-	switch {
-	case dir == "":
+	if dir == "" {
 		return ""
-	case dir == "~":
-		dir = cm.homeDir
-	case strings.HasPrefix(dir, "~/"):
-		dir = filepath.Join(cm.homeDir, dir[2:])
 	}
+	dir = expandConfigDirTilde(dir, cm.homeDir, Platform(runtime.GOOS))
 	if !filepath.IsAbs(dir) {
 		if absolute, err := filepath.Abs(dir); err == nil {
 			dir = absolute
 		}
 	}
+	if len(cfg.ConfigDirEnvVarSubPath) > 0 {
+		parts := make([]string, 0, 1+len(cfg.ConfigDirEnvVarSubPath))
+		parts = append(parts, dir)
+		parts = append(parts, cfg.ConfigDirEnvVarSubPath...)
+		dir = filepath.Join(parts...)
+	}
 	return dir
+}
+
+// expandConfigDirTilde expands a leading "~" or "~/" against homeDir.
+// Backslash-separated "~\" is only expanded on Windows so POSIX relative paths
+// starting with "~\" are left untouched.
+func expandConfigDirTilde(dir, homeDir string, goos Platform) string {
+	switch {
+	case dir == "~":
+		return homeDir
+	case strings.HasPrefix(dir, "~/"):
+		return filepath.Join(homeDir, dir[2:])
+	case goos == PlatformWindows && strings.HasPrefix(dir, `~\`):
+		return filepath.Join(homeDir, dir[2:])
+	default:
+		return dir
+	}
 }
 
 func buildConfigFilePath(settingsFile string, relPath []string, platformPrefix map[Platform][]string, path []string) string {
@@ -1551,6 +1628,59 @@ func validateConfigFileFormat(cf *ConfigFile) error {
 		_, err = hujson.Parse(data)
 		if err != nil {
 			return fmt.Errorf("failed to parse JSON for file %s: %w", cf.Path, err)
+		}
+	}
+	return nil
+}
+
+const t3CodeMaxServerNameLen = 48
+
+// validateServerNameForClient validates an MCP server name against the client's
+// configured validator (if any) without requiring the client's config file to
+// exist on disk first.
+func validateServerNameForClient(clientType ClientApp, name string) error {
+	for i := range supportedClientIntegrations {
+		if supportedClientIntegrations[i].ClientType == clientType {
+			if supportedClientIntegrations[i].ValidateServerName != nil {
+				return supportedClientIntegrations[i].ValidateServerName(name)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// validateT3CodeServerName enforces T3 Code's McpServerName schema
+// (^[a-z][a-z0-9_-]*$, max 48 chars, excluding reserved built-in names).
+// Writing an invalid key into settings.json causes T3 Code to fail decoding
+// the entire settings file and fall back to defaults.
+func validateT3CodeServerName(name string) error {
+	if name == "" {
+		return fmt.Errorf("%w: server name must not be empty", ErrIncompatibleServerName)
+	}
+	if len(name) > t3CodeMaxServerNameLen {
+		return fmt.Errorf(
+			"%w: %q exceeds T3 Code's %d-character server name limit",
+			ErrIncompatibleServerName, name, t3CodeMaxServerNameLen,
+		)
+	}
+	if name == "t3-code" || name == "t3-code-direct" {
+		return fmt.Errorf("%w: %q is reserved for T3 Code", ErrIncompatibleServerName, name)
+	}
+	if name[0] < 'a' || name[0] > 'z' {
+		return fmt.Errorf(
+			"%w: %q must start with a lowercase ASCII letter for T3 Code",
+			ErrIncompatibleServerName, name,
+		)
+	}
+	for _, r := range name[1:] {
+		isLower := r >= 'a' && r <= 'z'
+		isDigit := r >= '0' && r <= '9'
+		if !isLower && !isDigit && r != '-' && r != '_' {
+			return fmt.Errorf(
+				"%w: %q contains character %q not allowed by T3 Code (allowed: a-z, 0-9, -, _)",
+				ErrIncompatibleServerName, name, r,
+			)
 		}
 	}
 	return nil

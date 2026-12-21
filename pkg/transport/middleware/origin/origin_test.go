@@ -222,6 +222,67 @@ func TestNewHandler_RejectsDisallowedOrigin(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 }
 
+// TestNewBrowserGuard covers the strict guard used by the management API and
+// the LLM proxy. Unlike NewHandler, an empty allowlist rejects every Origin,
+// and an Origin-less request is rejected when Sec-Fetch-Site says a browser
+// sent it from another site (GHSA-5rmv-vp45-994h, GHSA-9x86-xxq3-6xmj).
+// Non-browser clients send neither header and pass.
+func TestNewBrowserGuard(t *testing.T) {
+	t.Parallel()
+	loopback := []string{"http://127.0.0.1:8080", "http://localhost:8080"}
+	tests := []struct {
+		name          string
+		allowed       []string
+		origins       []string
+		secFetchSite  string
+		wantPermitted bool
+	}{
+		{name: "non-browser client, no headers", allowed: loopback, wantPermitted: true},
+		{name: "non-browser client, empty allowlist", wantPermitted: true},
+		{name: "typed URL navigation", allowed: loopback, secFetchSite: "none", wantPermitted: true},
+		{name: "same-origin GET without Origin", allowed: loopback, secFetchSite: "same-origin", wantPermitted: true},
+		{name: "allowlisted Origin", allowed: loopback, origins: []string{"http://localhost:8080"},
+			secFetchSite: "same-origin", wantPermitted: true},
+		{name: "allowlisted cross-site UI", allowed: []string{"https://ui.example"},
+			origins: []string{"https://ui.example"}, secFetchSite: "cross-site", wantPermitted: true},
+		{name: "cross-site request without Origin", allowed: loopback, secFetchSite: "cross-site"},
+		{name: "same-site request without Origin", allowed: loopback, secFetchSite: "same-site"},
+		{name: "cross-site value is case-insensitive", allowed: loopback, secFetchSite: "Cross-Site"},
+		{name: "cross-site without Origin, empty allowlist", secFetchSite: "cross-site"},
+		{name: "foreign Origin", allowed: loopback, origins: []string{"https://evil.example"}},
+		{name: "any Origin with empty allowlist", origins: []string{"http://127.0.0.1:8080"}},
+		{name: "null Origin", allowed: loopback, origins: []string{"null"}},
+		{name: "multiple Origin headers", allowed: loopback,
+			origins: []string{"http://localhost:8080", "http://localhost:8080"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var nextCalled bool
+			handler := NewBrowserGuard(tc.allowed)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				nextCalled = true
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/api/v1beta/workloads", nil)
+			for _, o := range tc.origins {
+				req.Header.Add("Origin", o)
+			}
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if tc.wantPermitted {
+				assert.True(t, nextCalled, "next handler must be invoked")
+				assert.Equal(t, http.StatusOK, rec.Code)
+				return
+			}
+			assertForbiddenJSONRPC(t, rec, nextCalled)
+		})
+	}
+}
+
 func TestCreateMiddleware_Factory(t *testing.T) {
 	t.Parallel()
 
@@ -383,5 +444,41 @@ func TestResolveAllowedOrigins(t *testing.T) {
 			got := ResolveAllowedOrigins(tc.host, tc.port, tc.explicit)
 			assert.Equal(t, tc.want, got)
 		})
+	}
+}
+
+func TestValidateOrigin(t *testing.T) {
+	t.Parallel()
+
+	valid := []string{
+		"https://toolhive.example.com",
+		"http://localhost:8080",
+		"http://127.0.0.1:8080",
+		"http://[::1]:8080",
+		"HTTPS://Toolhive.Example.com",
+		"https://toolhive.example.com/",
+	}
+	for _, o := range valid {
+		assert.NoError(t, ValidateOrigin(o), o)
+	}
+
+	invalid := map[string]string{
+		"":                                  "empty origin",
+		"null":                              "not supported",
+		"*":                                 "not supported",
+		"toolhive.example.com":              "scheme must be http or https",
+		"ftp://toolhive.example.com":        "scheme must be http or https",
+		"https://":                          "missing host",
+		"https://user@toolhive.example.com": "userinfo",
+		"https://toolhive.example.com/ui":   "path, query or fragment",
+		"https://toolhive.example.com?x=1":  "path, query or fragment",
+		"https://toolhive.example.com#top":  "path, query or fragment",
+		"http://localhost:port":             "not a URL",
+	}
+	for o, want := range invalid {
+		err := ValidateOrigin(o)
+		if assert.Error(t, err, o) {
+			assert.Contains(t, err.Error(), want, o)
+		}
 	}
 }

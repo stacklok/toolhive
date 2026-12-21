@@ -416,6 +416,7 @@ func (s *WorkloadService) BuildFullRunConfig(
 		runner.WithNetworkIsolation(networkIsolationEnabled(req.NetworkIsolation)),
 		runner.WithTrustProxyHeaders(req.TrustProxyHeaders),
 		runner.WithAllowDockerGateway(req.AllowDockerGateway),
+		runner.WithReadOnlyRootfs(req.ReadOnlyRootfs),
 		runner.WithK8sPodPatch(""),
 		runner.WithProxyMode(types.ProxyMode(req.ProxyMode)),
 		runner.WithTransportAndPorts(req.Transport, req.ProxyPort, req.TargetPort),
@@ -470,6 +471,13 @@ func (s *WorkloadService) BuildFullRunConfig(
 	// Resolve the OTel service name from the workload name when not explicitly
 	// set. Mirrors what the CLI does in configureMiddlewareAndAuthOptions.
 	telemetry.ResolveServiceName(telemetryConfig, req.Name)
+
+	// Instructions - not supported via API yet. An edit keeps the ones set
+	// with thv run, as the upgrade applier does. This must come before the
+	// middleware options, which read them.
+	if persisted != nil {
+		options = append(options, runner.WithInstructions(persisted.Instructions))
+	}
 
 	// Configure middleware from flags
 	options = append(options,

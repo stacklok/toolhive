@@ -459,6 +459,63 @@ func TestIntegration_RealBackend_CodeMode_Authz(t *testing.T) {
 	assert.Equal(t, mcpparser.JSONRPCCodeDenied, parseRPCError(t, denyBody).code)
 }
 
+// TestIntegration_RealBackend_CodeMode_NumericArgumentPolicy pins that a Cedar
+// policy comparing a numeric argument with a decimal decides a code-mode call
+// as it decides the same call over HTTP: the script's integer reaches Cedar as
+// the decimal a JSON number becomes, not as a Long that never equals it.
+func TestIntegration_RealBackend_CodeMode_NumericArgumentPolicy(t *testing.T) {
+	t.Parallel()
+
+	backendURL := startRealMCPBackend(t)
+	ts := newCedarAuthzCodeModeServer(t, backendURL,
+		`permit(principal, action == Action::"call_tool", resource == Tool::"echo");`,
+		`forbid(principal, action == Action::"call_tool", resource == Tool::"echo") `+
+			`when { context has arg_amount && context.arg_amount == decimal("100.0") };`)
+
+	client := NewMCPTestClient(t, ts.URL)
+	client.InitializeSession()
+	waitForEchoTool(t, ts.URL, client.SessionID())
+
+	// The forbid matches the HTTP call, so every script below must match it too.
+	directResp := client.CallTool("echo", map[string]any{"input": "hi", "amount": 100})
+	t.Cleanup(func() { _ = directResp.Body.Close() })
+	require.Equal(t, http.StatusForbidden, directResp.StatusCode)
+
+	tests := []struct {
+		name       string
+		script     string
+		wantDenied bool
+	}{
+		{name: "integer argument", script: `return echo(input="hi", amount=100)`, wantDenied: true},
+		{name: "float argument", script: `return echo(input="hi", amount=100.0)`, wantDenied: true},
+		{name: "integer through call_tool", script: `return call_tool("echo", input="hi", amount=100)`, wantDenied: true},
+		{name: "other value", script: `return echo(input="hi", amount=101)`, wantDenied: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Each subtest uses its own session so failures report on its own t.
+			sub := NewMCPTestClient(t, ts.URL)
+			sub.InitializeSession()
+			waitForEchoTool(t, ts.URL, sub.SessionID())
+
+			resp := sub.CallTool("execute_tool_script", map[string]any{"script": tc.script})
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", string(body))
+			if tc.wantDenied {
+				assert.Contains(t, string(body), vmcp.DenyMessageToolCall, "body: %s", string(body))
+				assert.Contains(t, string(body), `"isError":true`, "body: %s", string(body))
+				return
+			}
+			assert.NotContains(t, string(body), vmcp.DenyMessageToolCall, "body: %s", string(body))
+			assert.NotContains(t, string(body), `"isError":true`, "body: %s", string(body))
+		})
+	}
+}
+
 // TestIntegration_CedarAuthzDenialIsAudited proves that on the vMCP Serve path a
 // policy-denied tools/call still produces an audit event with outcome "denied".
 // The pre-dispatch authorization gate runs inside the audit middleware, so the

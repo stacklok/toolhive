@@ -259,13 +259,10 @@ func TestProbeRevision_SSEGate(t *testing.T) {
 func TestProbeRevision_TransientLeavesUnprobed(t *testing.T) {
 	t.Parallel()
 
-	// A server we immediately close: connections are refused.
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	url := srv.URL
-	srv.Close()
-
+	// Port 1 refuses connections. A closed test server's URL would not: a
+	// parallel test's server can be given the freed port before the dial.
 	h := newProbeClient(t)
-	target := &vmcp.BackendTarget{WorkloadID: "dead", BaseURL: url, TransportType: "streamable-http"}
+	target := &vmcp.BackendTarget{WorkloadID: "dead", BaseURL: "http://127.0.0.1:1", TransportType: "streamable-http"}
 
 	_, err := h.probeRevision(context.Background(), target)
 	require.Error(t, err)

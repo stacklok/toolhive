@@ -4,13 +4,15 @@
 package core
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.starlark.net/starlark"
+	"go.starlark.net/syntax"
 )
 
-func TestExecute(t *testing.T) {
+func TestExecuteWithStats(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -141,7 +143,7 @@ return d
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result, err := Execute(tt.script, tt.globals, tt.stepLimit)
+			result, err := ExecuteWithStats(context.Background(), tt.script, tt.globals, tt.stepLimit, nil)
 
 			if tt.wantErr != "" {
 				require.Error(t, err)
@@ -151,6 +153,48 @@ return d
 
 			require.NoError(t, err)
 			tt.check(t, result)
+		})
+	}
+}
+
+func TestWrapScriptLineEndings(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		script string
+		want   int64
+	}{
+		{name: "LF", script: "x = 1\nreturn x", want: 1},
+		{name: "CRLF", script: "x = 1\r\nreturn x", want: 1},
+		{name: "lone CR", script: "x = 1\rreturn x", want: 1},
+		{name: "lone CR before a definition", script: "return 2\rdef f():\r    return 3", want: 2},
+		{name: "mixed line endings", script: "x = 1\r\ny = 2\rz = 3\nreturn x + y + z", want: 6},
+		{name: "consecutive CRs", script: "x = 4\r\r\rreturn x", want: 4},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Every line of the script must stay in the body of __main__():
+			// the wrapped file has exactly the wrapper's two top-level
+			// statements.
+			f, err := FileOptions().Parse("script.star", wrapScript(tt.script), 0)
+			require.NoError(t, err)
+			require.Len(t, f.Stmts, 2)
+			def, ok := f.Stmts[0].(*syntax.DefStmt)
+			require.True(t, ok, "first statement is %T, want *syntax.DefStmt", f.Stmts[0])
+			require.Equal(t, "__main__", def.Name.Name)
+			_, ok = f.Stmts[1].(*syntax.AssignStmt)
+			require.True(t, ok, "second statement is %T, want *syntax.AssignStmt", f.Stmts[1])
+
+			result, err := ExecuteWithStats(context.Background(), tt.script, nil, 100_000, nil)
+			require.NoError(t, err)
+			got, ok := result.Value.(starlark.Int)
+			require.True(t, ok, "expected Int, got %T", result.Value)
+			gotInt, _ := got.Int64()
+			require.Equal(t, tt.want, gotInt)
 		})
 	}
 }

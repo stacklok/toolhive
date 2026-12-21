@@ -47,7 +47,7 @@ func TestBrowserBindingSecure_FollowsAuthorizeBaseScheme(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			handler, _, _ := handlerTestSetup(t)
-			handler.config.AccessTokenIssuer = tt.issuer
+			handler.config.Issuer = tt.issuer
 			handler.config.AuthorizationEndpointBaseURL = tt.authorizeBase
 
 			assert.Equal(t, tt.want, handler.browserBindingSecure())

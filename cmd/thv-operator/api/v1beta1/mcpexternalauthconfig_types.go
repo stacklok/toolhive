@@ -12,7 +12,10 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/oauthparams"
+	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // External auth configuration types
@@ -43,11 +46,9 @@ const (
 	// This injects an upstream IdP access token as the Authorization: Bearer header
 	ExternalAuthTypeUpstreamInject ExternalAuthType = "upstreamInject"
 
-	// ExternalAuthTypeOBO is the type for on-behalf-of (OBO) flows.
-	// This type requires a build with an OBO handler registered via
-	// controllerutil.RegisterOBOHandler; an upstream-only build surfaces
-	// status.conditions[Valid] = False with Reason: EnterpriseRequired
-	// when an obo-typed MCPExternalAuthConfig is applied.
+	// ExternalAuthTypeOBO is the type for Microsoft Entra on-behalf-of (OBO)
+	// flows: the proxy exchanges the authenticated user's token for a
+	// backend-scoped token issued for that same user.
 	ExternalAuthTypeOBO ExternalAuthType = "obo"
 
 	// ExternalAuthTypeXAA is the type for XAA (Cross-Application Access) auth.
@@ -61,8 +62,9 @@ const (
 type ExternalAuthType string
 
 // MCPExternalAuthConfigSpec defines the desired state of MCPExternalAuthConfig.
-// MCPExternalAuthConfig resources are namespace-scoped and can only be referenced by
-// MCPServer resources in the same namespace.
+// MCPExternalAuthConfig resources are namespace-scoped and may be referenced by
+// MCPServer, MCPRemoteProxy, MCPServerEntry, and VirtualMCPServer resources in
+// the same namespace. Each consumer supports only a subset of authentication types.
 //
 // +kubebuilder:validation:XValidation:rule="self.type == 'tokenExchange' ? has(self.tokenExchange) : !has(self.tokenExchange)",message="tokenExchange configuration must be set if and only if type is 'tokenExchange'"
 // +kubebuilder:validation:XValidation:rule="self.type == 'headerInjection' ? has(self.headerInjection) : !has(self.headerInjection)",message="headerInjection configuration must be set if and only if type is 'headerInjection'"
@@ -77,10 +79,23 @@ type ExternalAuthType string
 //nolint:lll // CEL validation rules exceed line length limit
 type MCPExternalAuthConfigSpec struct {
 	// Type is the type of external authentication to configure.
-	// When set to "obo", the cluster must run a build that has registered an
-	// OBO handler via controllerutil.RegisterOBOHandler; upstream-only builds
-	// surface status.conditions[Valid] = False with Reason: EnterpriseRequired
-	// for obo-typed configs.
+	// Consumer support is as follows:
+	//   - tokenExchange and unauthenticated: MCPServer, MCPRemoteProxy,
+	//     MCPServerEntry, and VirtualMCPServer outgoing authentication.
+	//   - headerInjection, upstreamInject, and xaa: MCPServerEntry and
+	//     VirtualMCPServer outgoing authentication. An MCPServer or
+	//     MCPRemoteProxy may reference them too, but does not apply them
+	//     itself: they take effect when a VirtualMCPServer discovers that
+	//     backend.
+	//   - bearerToken: MCPRemoteProxy.
+	//   - embeddedAuthServer: MCPServer and MCPRemoteProxy.
+	//   - awsSts: MCPRemoteProxy, MCPServerEntry, and VirtualMCPServer outgoing
+	//     authentication.
+	//   - obo: all four consumers. An MCPServer or MCPRemoteProxy that
+	//     references an obo config must also set oidcConfigRef.
+	//
+	// Unsupported consumer/type combinations are reported on the consuming
+	// resource with Reason: UnsupportedAuthType.
 	// +kubebuilder:validation:Enum=tokenExchange;headerInjection;bearerToken;unauthenticated;embeddedAuthServer;awsSts;upstreamInject;obo;xaa
 	// +kubebuilder:validation:Required
 	Type ExternalAuthType `json:"type"`
@@ -115,11 +130,8 @@ type MCPExternalAuthConfigSpec struct {
 	// +optional
 	UpstreamInject *UpstreamInjectSpec `json:"upstreamInject,omitempty"`
 
-	// OBO configures On-Behalf-Of (OBO) authentication.
-	// Only used when Type is "obo". Setting this field on an upstream-only build
-	// causes the MCPExternalAuthConfig to transition to
-	// status.conditions[Valid] = False with Reason: EnterpriseRequired, because
-	// no OBO handler is registered. See OBOConfig for the field-to-runtime
+	// OBO configures Microsoft Entra On-Behalf-Of (OBO) authentication.
+	// Only used when Type is "obo". See OBOConfig for the field-to-runtime
 	// contract mapping.
 	// +optional
 	OBO *OBOConfig `json:"obo,omitempty"`
@@ -133,27 +145,25 @@ type MCPExternalAuthConfigSpec struct {
 // OBOConfig holds configuration for the On-Behalf-Of (OBO) external auth type.
 // Only used when Type is "obo".
 //
-// This is the user-facing CRD surface for the Microsoft Entra OBO flow. It is
-// structurally valid in upstream (OSS) builds but inert: an upstream-only build
-// returns obo.ErrEnterpriseRequired at reconcile (Valid=False, Reason:
-// EnterpriseRequired) because no OBO handler is registered via
-// controllerutil.RegisterOBOHandler. A build with the enterprise OBO handler
-// translates these fields into the runtime wire contract obo.MiddlewareParameters,
-// so the field names and semantics here track that contract rather than the
-// upstream TokenExchangeConfig (which uses different names, e.g.
+// This is the user-facing CRD surface for the Microsoft Entra OBO flow. The
+// operator translates these fields into the runtime wire contract
+// obo.MiddlewareParameters (MCPServer, MCPRemoteProxy) or the vMCP OBOConfig
+// (VirtualMCPServer), so the field names and semantics here track that
+// contract rather than TokenExchangeConfig (which uses different names, e.g.
 // subjectProviderName / externalTokenHeaderName). In particular there is no
 // externalTokenHeaderName: the OBO subject is sourced from the authenticated
-// Identity, never from an inbound request header.
+// Identity, never from an inbound request header. An MCPServer or
+// MCPRemoteProxy that references an obo config must also set oidcConfigRef,
+// so it has an authenticated user token to exchange.
 //
-// Field-to-contract mapping performed by the operator's OBO handler:
+// Field-to-contract mapping performed by the operator:
 //   - tenantId (+ optional authority) → tokenUrl
 //     (https://login.microsoftonline.com/<tenantId>/oauth2/v2.0/token, or the
 //     configured authority base joined with the tenant for sovereign clouds)
 //   - clientSecretRef → resolved into a pod env var; only the env var name
 //     travels in the contract, as clientSecretEnvVar
 //   - audience / scopes → collapsed to a single exchange target by
-//     obo.MiddlewareParameters.ExchangeTarget() (space-joined scopes win,
-//     otherwise audience)
+//     exchange.Target (space-joined scopes win, otherwise <audience>/.default)
 //   - cacheSkew → the contract's integer-seconds cacheSkewSeconds
 //
 // Every field is optional at the CRD level, and the schema deliberately carries
@@ -162,11 +172,11 @@ type MCPExternalAuthConfigSpec struct {
 // admission rule that rejects {} would be a backward-incompatible narrowing of
 // an already-stored, round-trippable object. Presence and combination
 // requirements — a tenant, a client-auth credential, and at least one of
-// audience/scopes — are therefore enforced by the registered OBO handler at
-// reconcile, which reports a violation as Valid=False / Reason=InvalidConfig.
+// audience/scopes — are therefore enforced by the operator at reconcile, which
+// reports a violation as Valid=False / Reason=InvalidConfig.
 // The per-field patterns below still apply, but only to a value that is present.
 //
-//nolint:lll // the tenantId GUID/domain pattern exceeds the line length limit
+//nolint:lll // the tenantId GUID/domain pattern and cacheSkew rule exceed the line length limit
 type OBOConfig struct {
 	// TenantID is the Microsoft Entra (Azure AD) directory (tenant) identifier.
 	// Optional at the CRD level (see the type doc); the operator enforces its
@@ -178,7 +188,7 @@ type OBOConfig struct {
 	// interpolates it into the token endpoint
 	// (<authority>/<tenantId>/oauth2/v2.0/token), so the value is constrained to
 	// the GUID/domain shape (no path metacharacters); the pattern and 253-char
-	// cap mirror the enterprise exchanger's validateTenant, so any tenantId
+	// cap mirror the Entra exchanger's tenant validation, so any tenantId
 	// admitted here is one the runtime can consume.
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,})$`
@@ -225,10 +235,14 @@ type OBOConfig struct {
 	// +optional
 	ClientSecretRef *SecretKeyRef `json:"clientSecretRef,omitempty"`
 
-	// Audience is the backend target identifier requested in the exchanged
-	// token. Used as the exchange target when Scopes is empty. At least one of
-	// audience or scopes must be set; the operator enforces that at reconcile
-	// (it is not an admission-time rule — see the type doc).
+	// Audience is the backend resource the exchanged token is for: its
+	// Application ID URI (e.g. api://backend) or application (client) ID. Used
+	// when Scopes is empty, as the scope <audience>/.default (a trailing "/" is
+	// dropped, and a value already ending in /.default is sent as is), because
+	// the Entra v2.0 endpoint accepts only scopes. To request specific delegated
+	// permissions, use Scopes instead. At least one of audience or scopes must be
+	// set; the operator enforces that at reconcile (it is not an admission-time
+	// rule — see the type doc).
 	// +optional
 	Audience string `json:"audience,omitempty"`
 
@@ -246,9 +260,13 @@ type OBOConfig struct {
 
 	// SubjectTokenProviderName selects the source of the OBO subject (assertion)
 	// token from the request's authenticated Identity:
-	//   - Omitted: use the inbound end-user token the client presented
-	//     (Identity.Token) — the deployment with no embedded auth server, where
-	//     the client holds an Entra token directly.
+	//   - Omitted, with no embedded auth server: use the inbound end-user token
+	//     the client presented (Identity.Token), where the client holds an Entra
+	//     token directly.
+	//   - Omitted, behind an embedded auth server: defaults to its upstream
+	//     provider, since the inbound token is then the proxy's own session
+	//     token. A VirtualMCPServer whose embedded auth server has more than one
+	//     upstream must set it explicitly.
 	//   - Set: use the named upstream provider's token
 	//     (Identity.UpstreamTokens[<name>]) — the embedded-auth-server
 	//     deployment, where the inbound token is the proxy's own session token.
@@ -264,12 +282,13 @@ type OBOConfig struct {
 	// CacheSkew overrides the OBO token cache's default expiry skew (the margin
 	// by which a cached token is treated as expired before its real expiry),
 	// e.g. "30s". The operator converts it to the runtime contract's
-	// integer-seconds cacheSkewSeconds. Should not be negative, but the schema
-	// does not enforce that — metav1.Duration carries no numeric minimum — and
-	// upstream builds do not reject it. A negative value is rejected only by an
-	// enterprise build's OBO handler once that handler validates the converted
-	// parameters; it is not enforced at admission or in upstream-only builds.
-	// When omitted, the cache default applies.
+	// integer-seconds cacheSkewSeconds (truncated toward zero). Must be between
+	// zero and 2147483647 seconds (math.MaxInt32); admission enforces both
+	// bounds, and the operator re-checks them at reconcile (Valid=False,
+	// Reason: InvalidConfig). When omitted, the cache default applies.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) <= duration('2147483647s')",message="cacheSkew must be at most 2147483647s"
 	// +optional
 	CacheSkew *metav1.Duration `json:"cacheSkew,omitempty"`
 }
@@ -277,7 +296,7 @@ type OBOConfig struct {
 // TokenExchangeConfig holds configuration for RFC-8693 OAuth 2.0 Token Exchange.
 // This configuration is used to exchange incoming authentication tokens for tokens
 // that can be used with external services.
-// The structure matches the tokenexchange.Config from pkg/oauthproto/tokenexchange/middleware.go
+// The structure matches the tokenexchange.Config from pkg/auth/tokenexchange/middleware.go
 type TokenExchangeConfig struct {
 	// TokenURL is the OAuth 2.0 token endpoint URL for token exchange
 	// +kubebuilder:validation:Required
@@ -359,7 +378,9 @@ type BearerTokenConfig struct {
 //
 //nolint:lll // CEL validation rule exceeds line length limit
 type DelegateClientConfig struct {
-	// ClientID is the OAuth client_id presented at the token endpoint.
+	// ClientID is the OAuth client_id presented at the token endpoint. It must
+	// not start with "spiffe:" (any case): that namespace is reserved for the
+	// SPIFFE IDs of SPIFFE clients.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256
@@ -482,14 +503,19 @@ type TrustedIssuerConfig struct {
 	// inboundGrants.tokenExchange.issuerPolicies.
 	AllowedActors []string `json:"allowedActors,omitempty"`
 
-	// ActorMatcher is an admin-authored CEL expression evaluated against the
-	// subject token's complete signature-verified claims map (bound as
-	// "claims") to authorize a class of external actors, in addition to (not
-	// instead of) allowedActors — either signal is sufficient. Must evaluate
-	// to a boolean; a non-boolean result denies the token at evaluation time,
-	// not at reconcile time. A syntactically invalid expression fails
-	// reconciliation (surfaced via the AuthServerConfigValidated condition),
-	// not admission — there is no validating webhook for this field.
+	// ActorMatcher is a CEL expression evaluated against the subject token's
+	// complete signature-verified claims map (bound as "claims") to authorize
+	// a class of external actors, in addition to (not instead of)
+	// allowedActors — either signal is sufficient. Must evaluate to a
+	// boolean; a non-boolean result denies the token at evaluation time, not
+	// at reconcile time. A syntactically invalid expression, or one outside
+	// the shape rules described in docs/arch/17-token-exchange-delegation.md
+	// (macros range only over claims fields, no empty [] or {} literals,
+	// nesting at most 24 levels deep), fails reconciliation, not admission —
+	// there is no validating webhook for this field. An MCPExternalAuthConfig
+	// reports it as Valid=False (reason ValidationFailed), a VirtualMCPServer
+	// as AuthServerConfigValidated=False, and an MCPServer or MCPRemoteProxy
+	// as Phase=Failed.
 	// +optional
 	// +kubebuilder:validation:MaxLength=4096
 	// This legacy field is deprecated; configure RFC 8693 policy under
@@ -531,21 +557,46 @@ type TrustedIssuerConfig struct {
 	JWTBearerGrant *JWTBearerGrantConfig `json:"jwtBearerGrant,omitempty"`
 }
 
+// JWTBearerAssertionType identifies one assertion form the RFC 7523
+// jwt-bearer grant may accept for a trusted issuer.
+type JWTBearerAssertionType string
+
+const (
+	// JWTBearerAssertionTypeJWTBearer accepts plain RFC 7523 assertions
+	// (typ absent, empty, or "JWT") — e.g. service-account/machine credentials.
+	JWTBearerAssertionTypeJWTBearer JWTBearerAssertionType = "jwt_bearer"
+	// JWTBearerAssertionTypeIDJAG accepts Identity Assertion Authorization
+	// Grant assertions (typ: oauth-id-jag+jwt) — cross-app-access grants
+	// minted by this issuer acting as IdP for a different resource owner.
+	JWTBearerAssertionTypeIDJAG JWTBearerAssertionType = "id_jag"
+	// JWTBearerAssertionTypeWAG accepts Workload Authorization Grants
+	// (typ: oauth-wag+jwt) from an agent platform. Never part of the default.
+	JWTBearerAssertionTypeWAG JWTBearerAssertionType = "wag"
+)
+
 // JWTBearerGrantConfig limits RFC 7523 JWT-bearer assertions for one trusted
-// issuer. Each assertion subject must have an exact binding and request exactly
-// one of that binding's allowed resources.
+// issuer. Each assertion must match a binding, by exact subject or (WAG only) by
+// an asserted claim, and request one of that binding's allowed resources.
 //
 // +kubebuilder:validation:XValidation:rule="duration(self.maxAssertionAge) > duration('0s')",message="maxAssertionAge must be greater than zero"
-// +kubebuilder:validation:XValidation:rule="self.subjectBindings.all(binding, self.subjectBindings.filter(other, other.subject == binding.subject).size() == 1)",message="subjectBindings must not contain duplicate subjects"
+// +kubebuilder:validation:XValidation:rule="self.subjectBindings.all(binding, !has(binding.subject) || self.subjectBindings.filter(other, has(other.subject) && other.subject == binding.subject).size() == 1)",message="subjectBindings must not contain duplicate subjects"
+// +kubebuilder:validation:XValidation:rule="!self.subjectBindings.exists(binding, has(binding.claim)) || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t, t == 'wag'))",message="claim bindings require acceptedAssertionTypes to be exactly [\"wag\"]"
+// +kubebuilder:validation:XValidation:rule="!(has(self.acceptedAssertionTypes) && 'wag' in self.acceptedAssertionTypes) || has(self.tenantClaim) || (has(self.singleTenantIssuer) && self.singleTenantIssuer)",message="acceptedAssertionTypes lists wag, so set tenantClaim (the claim that names this server's tenant at a shared agent platform) or singleTenantIssuer: true (the issuer signs for this server's tenant only)"
+// +kubebuilder:validation:XValidation:rule="!(has(self.tenantClaim) && has(self.singleTenantIssuer) && self.singleTenantIssuer)",message="tenantClaim and singleTenantIssuer are mutually exclusive; set only one"
+// +kubebuilder:validation:XValidation:rule="!has(self.tenantClaim) || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t, t == 'wag'))",message="tenantClaim requires acceptedAssertionTypes to be exactly [\"wag\"]"
+// +kubebuilder:validation:XValidation:rule="!(has(self.singleTenantIssuer) && self.singleTenantIssuer) || (has(self.acceptedAssertionTypes) && 'wag' in self.acceptedAssertionTypes)",message="singleTenantIssuer requires wag in acceptedAssertionTypes"
+// +kubebuilder:validation:XValidation:rule="!(has(self.acceptedAssertionTypes) && 'jwt_bearer' in self.acceptedAssertionTypes && 'wag' in self.acceptedAssertionTypes) || !has(self.acceptedAudiences) || size(self.acceptedAudiences) == 0",message="acceptedAudiences must be omitted or empty when acceptedAssertionTypes lists both jwt_bearer and wag; a configured list would also let plain assertions name the issuer"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type JWTBearerGrantConfig struct {
 	// MaxAssertionAge caps the exp-iat interval independently of exp.
 	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
 	MaxAssertionAge *metav1.Duration `json:"maxAssertionAge"`
 
-	// SubjectBindings maps an exact external subject to allowed RFC 8707
-	// resources.
+	// SubjectBindings maps an exact external subject, or for WAG an asserted
+	// claim value, to allowed RFC 8707 resources. Matching bindings combine.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=50
@@ -553,8 +604,11 @@ type JWTBearerGrantConfig struct {
 	SubjectBindings []JWTBearerSubjectBinding `json:"subjectBindings"`
 
 	// AcceptedAudiences identifies this authorization server's accepted
-	// assertion audiences. When omitted, runtime validation defaults to the
-	// token endpoint.
+	// assertion audiences. When omitted, plain JWT-bearer assertions must name
+	// the token endpoint, and ID-JAG assertions may name the token endpoint or
+	// this server's issuer identifier, unless the issuer is also an allowed
+	// resource audience. WAG assertions use the same defaults as ID-JAG. A
+	// configured list replaces these defaults.
 	// +kubebuilder:validation:MaxItems=50
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=2048
@@ -562,19 +616,92 @@ type JWTBearerGrantConfig struct {
 	// +listType=atomic
 	// +optional
 	AcceptedAudiences []string `json:"acceptedAudiences,omitempty"`
+
+	// AcceptedAssertionTypes selects which assertion form(s) this issuer's
+	// jwt-bearer grant accepts. When omitted, both "jwt_bearer" and "id_jag"
+	// are accepted, which is the behavior before this field existed. Set
+	// ["id_jag"] to restrict an IdP issuer (e.g. Okta acting as a
+	// Cross-App-Access IdP) to ID-JAG grants, so its other signed JWTs cannot
+	// be redeemed on the credential-free plain jwt-bearer path. Set
+	// ["jwt_bearer"] to refuse ID-JAG.
+	//
+	// When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,
+	// it must include this AS's own issuer identifier (the assertion's "aud",
+	// per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),
+	// not just the token endpoint URL. When acceptedAudiences is empty the
+	// issuer is accepted by default, unless it is also listed as an allowed
+	// audience (resource), which fails startup. Subject bindings are shared between the
+	// listed forms, so each binding also authorizes a plain jwt-bearer assertion
+	// from that subject whenever "jwt_bearer" is accepted. When both
+	// "jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or
+	// empty, because a configured list would also let plain assertions name the
+	// issuer.
+	//
+	// "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
+	// never part of the default. Claim bindings require exactly ["wag"]. Each
+	// assertion is single use by jti; with in-memory auth server storage that
+	// holds per pod, so use Redis storage when the server runs more than one
+	// replica.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:items:Enum=jwt_bearer;id_jag;wag
+	// +listType=set
+	// +optional
+	AcceptedAssertionTypes []JWTBearerAssertionType `json:"acceptedAssertionTypes,omitempty"`
+
+	// TenantClaim names the claim that tells this server's tenant apart from
+	// the other customers of a shared agent platform issuer. Every WAG from
+	// this issuer is refused unless the claim, taken from the verified
+	// assertion, is a JSON string exactly equal to value, before any subject
+	// or claim binding is evaluated. The comparison is case-sensitive, with no
+	// trimming or normalization; arrays (even with one element), numbers,
+	// booleans, null, objects and a missing claim never match. Unlike claim
+	// bindings, a tenant claim does not match array members.
+	//
+	// Use it when the issuer is shared by several customers (the usual case for
+	// an agent platform). Prefer the platform's partition claim, such as
+	// "tenant", and an immutable identifier over a display name. Be careful with
+	// claims the customer can set themselves, such as aud_tenant. Use a value
+	// that belongs to one customer only: a value that several customers of the
+	// platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires
+	// acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive
+	// with singleTenantIssuer. No subject binding may select on this claim name;
+	// the auth server refuses that when it validates the policy.
+	// +optional
+	TenantClaim *JWTBearerClaimMatch `json:"tenantClaim,omitempty"`
+
+	// SingleTenantIssuer declares that this issuer signs assertions for this
+	// server's tenant only (for example a dedicated issuer URL per customer), so
+	// no tenant claim is needed. Use it instead of tenantClaim only when the
+	// issuer URL itself identifies the tenant. Requires wag in
+	// acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with
+	// this field) and is mutually exclusive with tenantClaim.
+	// +optional
+	SingleTenantIssuer bool `json:"singleTenantIssuer,omitempty"`
 }
 
-// JWTBearerSubjectBinding configures the exact subject and allowed resources
-// for one RFC 7523 JWT-bearer assertion identity.
+// JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+// resources. It matches either an exact subject or one asserted claim value.
+//
+// +gendoc
+// +kubebuilder:validation:XValidation:rule="has(self.subject) != has(self.claim)",message="exactly one of subject or claim must be set"
+//
+//nolint:lll // CEL validation rules exceed line length limit
 type JWTBearerSubjectBinding struct {
 	// Subject is an exact assertion sub value. Wildcards are not supported.
-	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256
 	// +kubebuilder:validation:Pattern=`^[^*]+$`
-	Subject string `json:"subject"`
+	// +optional
+	Subject string `json:"subject,omitempty"`
 
-	// AllowedResources is the exact set of RFC 8707 resources this subject may
+	// Claim matches a claim the agent platform asserts instead of the subject,
+	// so any agent with that claim value is authorized without being listed.
+	// Only allowed when acceptedAssertionTypes is exactly ["wag"].
+	// +optional
+	Claim *JWTBearerClaimMatch `json:"claim,omitempty"`
+
+	// AllowedResources is the exact set of RFC 8707 resources this binding may
 	// request.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
@@ -584,6 +711,49 @@ type JWTBearerSubjectBinding struct {
 	// +kubebuilder:validation:items:Pattern=`^https?://[^[:space:]]+$`
 	// +listType=atomic
 	AllowedResources []string `json:"allowedResources"`
+
+	// Scopes are the scopes this binding may grant for each of its
+	// allowedResources. Only allowed when acceptedAssertionTypes is exactly
+	// ["wag"]; the auth server refuses it otherwise when it validates the
+	// policy. Every value must be in the server's supported scopes: the
+	// oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+	// config, or openid, profile, email and offline_access when those are empty.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +listType=set
+	// +optional
+	Scopes []string `json:"scopes,omitempty"`
+}
+
+// The reserved names in the rule below mirror reservedBindingClaimNames in
+// pkg/authserver/server/tokenexchange (actorClaimsNotInExtra plus nickname,
+// act, cnf, authorization_details, at_hash, c_hash); keep in sync.
+
+// JWTBearerClaimMatch names one top-level claim of a verified assertion and a
+// value. Names and values compare exactly and are case-sensitive. A subject
+// binding's claim matches a string equal to Value or an array of strings
+// containing it; a tenantClaim matches only a string equal to Value.
+//
+// +gendoc
+// +kubebuilder:validation:XValidation:rule="!(self.name in ['sub', 'iss', 'aud', 'exp', 'iat', 'nbf', 'jti', 'name', 'email', 'scope', 'scp', 'may_act', 'nickname', 'act', 'cnf', 'authorization_details', 'at_hash', 'c_hash'])",message="claim name is reserved; use a claim the agent platform asserts"
+// +kubebuilder:validation:XValidation:rule="self.name == self.name.trim()",message="claim name must not have leading or trailing white space"
+//
+//nolint:lll // CEL validation rules exceed line length limit
+type JWTBearerClaimMatch struct {
+	// Name is the claim name.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Name string `json:"name"`
+
+	// Value is the claim value to match. See the type description for how a
+	// subject binding and a tenantClaim compare it.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Value string `json:"value"`
 }
 
 // SPIFFEAuthenticationMethod identifies the credential type permitted for a
@@ -621,9 +791,9 @@ const (
 )
 
 // SPIFFEBundleSourceConfig is a discriminated bundle-source declaration. Type
-// determines which, and only which, source payload may be set. The file-bundle
-// loader is implemented in isolation, but SPIFFE authentication is not wired
-// to any bundle source; endpoint and Workload API loading are not implemented.
+// determines which, and only which, source payload may be set. Only the file
+// source has a loader in this build; bundle_endpoint and workload_api pass CRD
+// validation but are rejected when the auth-server configuration is validated.
 //
 // +kubebuilder:validation:XValidation:rule="self.type == 'bundle_endpoint' ? has(self.endpoint) : !has(self.endpoint)",message="endpoint configuration must be set if and only if type is 'bundle_endpoint'"
 // +kubebuilder:validation:XValidation:rule="self.type == 'file' ? has(self.file) : !has(self.file)",message="file configuration must be set if and only if type is 'file'"
@@ -696,12 +866,8 @@ type SPIFFEBundleEndpointSourceConfig struct {
 type SPIFFEWorkloadAPIBundleSourceConfig struct{}
 
 // SPIFFETrustDomainConfig declares one SPIFFE trust domain accepted by the
-// embedded authorization server. Configuration is not authentication: no
-// live X.509-SVID or JWT-SVID validation exists yet, so a declared trust
-// domain does not by itself let any workload authenticate — RunConfig.Validate
-// (pkg/authserver/config.go) currently hard-rejects any non-empty
-// spiffeTrustDomains at authserver startup via validateSPIFFENotYetEnforced,
-// a deliberate placeholder until real SVID verification lands.
+// embedded authorization server. A declared domain becomes usable only after
+// the configured source supplies trust material during auth-server startup.
 type SPIFFETrustDomainConfig struct {
 	// Name uniquely identifies this declaration and is referenced by
 	// inboundGrants.spiffeClientAuth[].trustDomainRef.
@@ -730,24 +896,22 @@ type SPIFFETrustDomainConfig struct {
 	Methods []SPIFFEAuthenticationMethod `json:"methods"`
 
 	// BundleSource declares exactly one trust-bundle source and is validated for
-	// shape here. The standalone file loader exists, but is not wired into SPIFFE
-	// authentication.
+	// shape here. Only the file source is loaded in this build; bundle_endpoint
+	// and workload_api are rejected when the auth-server configuration is
+	// validated.
 	// +kubebuilder:validation:Required
 	BundleSource SPIFFEBundleSourceConfig `json:"bundleSource"`
 }
 
 // SPIFFEClientConfig associates one SPIFFE principal pattern from a declared
 // trust domain with an explicit OAuth client identity and permissions.
-// Configuration is not authentication: configured SPIFFE clients remain
-// non-public OAuth clients without a secret until live SPIFFE credential
-// validation is implemented (see SPIFFETrustDomainConfig's doc comment).
-//
-// GrantTypes is deliberately not exposed here: the runtime only accepts
-// exactly the RFC 8693 token-exchange grant for a SPIFFE client
-// (validateSPIFFEGrants in pkg/authserver/spiffe_trust.go), so the converter
-// always supplies it instead of letting it be configured.
+// Declaring a client does not grant access by itself. SPIFFE clients
+// authenticate with a JWT-SVID or an X.509-SVID and have no client secret.
+// Trust material comes from the declared bundle source (see
+// SPIFFETrustDomainConfig's doc comment).
 //
 // +kubebuilder:validation:XValidation:rule="self.principalPattern.split('/').all(segment, segment != '.' && segment != '..')",message="principalPattern path must not contain . or .. segments"
+// +kubebuilder:validation:XValidation:rule="has(self.resources) && size(self.resources) > 0",message="resources is required"
 //
 //nolint:lll // CEL validation rule exceeds line length limit
 type SPIFFEClientConfig struct {
@@ -767,7 +931,8 @@ type SPIFFEClientConfig struct {
 	PrincipalPattern string `json:"principalPattern"`
 
 	// ClientID is the explicit OAuth client_id. It is never derived from a
-	// SPIFFE ID.
+	// SPIFFE ID, and must not start with "spiffe:" (any case): that namespace is
+	// reserved for the SPIFFE IDs of SPIFFE clients.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
@@ -787,25 +952,30 @@ type SPIFFEClientConfig struct {
 	// which is derived at reconcile time and not available on this CRD, so
 	// allowlist membership is validated at reconcile time, not admission.
 	// Shape (a well-formed absolute HTTP(S) URI) is independent of that
-	// derived allowlist and is validated here. Distinct from Audiences: a
-	// resource permission does not imply the same value is also a permitted
-	// token audience, or vice versa.
+	// derived allowlist and is validated here. Required, with at least one
+	// entry, for every association: client_credentials and token exchange each
+	// take exactly one resource per request and grant it as the token
+	// audience.
+	// +optional
 	// +kubebuilder:validation:MaxItems=50
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=2048
 	// +kubebuilder:validation:items:Pattern=`^https?://[^@#[:space:]]+$`
 	// +listType=set
-	// +optional
 	Resources []string `json:"resources,omitempty"`
 
-	// Audiences are RFC 8693 token audiences this association may request.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:MinItems=1
+	// Deprecated: ignored; use resources.
+	//
+	// The field was required in earlier releases and is still accepted so
+	// existing objects keep validating. A non-empty value is reported by the
+	// DeprecatedInboundGrantConfiguration condition and has no effect on token
+	// targeting.
+	// +optional
 	// +kubebuilder:validation:MaxItems=50
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=2048
 	// +listType=set
-	Audiences []string `json:"audiences"`
+	Audiences []string `json:"audiences,omitempty"`
 
 	// Scopes are OAuth scopes granted to this association. Must be a subset
 	// of the server's effective supported scopes.
@@ -816,6 +986,22 @@ type SPIFFEClientConfig struct {
 	// +kubebuilder:validation:items:MaxLength=256
 	// +listType=set
 	Scopes []string `json:"scopes"`
+
+	// GrantTypes contains the OAuth grants permitted for this association.
+	// It defaults to the token-exchange grant when omitted, which is what the
+	// operator configured before this field existed. List client_credentials
+	// to opt in to the SPIFFE-bound client credentials grant. The list alone
+	// decides which grants the association may use: client authentication does
+	// not confer any grant, and there is no separate per-grant enable switch.
+	// Use urn:ietf:params:oauth:grant-type:token-exchange for RFC 8693 token
+	// exchange.
+	// +optional
+	// +kubebuilder:default={"urn:ietf:params:oauth:grant-type:token-exchange"}
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=2
+	// +kubebuilder:validation:items:Enum={"client_credentials","urn:ietf:params:oauth:grant-type:token-exchange"}
+	// +listType=set
+	GrantTypes []string `json:"grantTypes,omitempty"`
 }
 
 // InboundGrantsConfig groups canonical inbound OAuth grant-family configuration.
@@ -883,6 +1069,13 @@ type TokenExchangeIssuerPolicyConfig struct {
 	// +optional
 	AllowedActors []string `json:"allowedActors,omitempty"`
 
+	// ActorMatcher is a CEL expression over the subject token's verified
+	// claims map (bound as "claims") that authorizes a class of external
+	// actors alongside allowedActors. An expression that does not compile,
+	// or falls outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep), fails reconciliation.
 	// +kubebuilder:validation:MaxLength=4096
 	// +optional
 	ActorMatcher string `json:"actorMatcher,omitempty"`
@@ -923,8 +1116,9 @@ type JWTBearerIssuerPolicyConfig struct {
 // This type is shared by MCPExternalAuthConfig.Spec.EmbeddedAuthServer and
 // VirtualMCPServer.Spec.AuthServerConfig, so the XValidation rules below are
 // enforced at admission for both CRDs. CEL only requires the explicit opt-in for
-// delegate clients using an HTTP issuer; the shared Go validator performs the
-// precise loopback-host security check.
+// delegate clients and JWT-SVID SPIFFE client_credentials associations using an
+// HTTP issuer; the shared Go validator performs the precise loopback-host
+// security check.
 //
 // +kubebuilder:validation:XValidation:rule="(has(self.upstreamProviders) && size(self.upstreamProviders) > 0) || (has(self.delegateClients) && size(self.delegateClients) > 0) || (has(self.trustedIssuers) && self.trustedIssuers.exists(issuer, has(issuer.jwtBearerGrant))) || (has(self.inboundGrants) && (has(self.inboundGrants.tokenExchange) || has(self.inboundGrants.jwtBearer) || (has(self.inboundGrants.spiffeClientAuth) && size(self.inboundGrants.spiffeClientAuth) > 0)))",message="at least one upstream provider or inbound grant family is required"
 //
@@ -940,9 +1134,9 @@ type JWTBearerIssuerPolicyConfig struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.inboundGrants) || !has(self.inboundGrants.spiffeClientAuth) || self.inboundGrants.spiffeClientAuth.all(client, !client.clientId.startsWith('synthetic:'))",message="spiffeClientAuth clientId must not use the reserved synthetic: prefix"
 // +kubebuilder:validation:XValidation:rule="!has(self.inboundGrants) || !has(self.inboundGrants.spiffeClientAuth) || self.inboundGrants.spiffeClientAuth.all(client, !client.clientId.matches('^[A-Za-z][A-Za-z0-9+.-]*://.+'))",message="spiffeClientAuth clientId must not be an absolute URL"
 //
-// +kubebuilder:validation:XValidation:rule="!(has(self.insecureAllowHTTP) && self.insecureAllowHTTP && ((has(self.allowConfidentialClientRegistration) && self.allowConfidentialClientRegistration) || (has(self.delegateClients) && size(self.delegateClients) > 0) || (has(self.inboundGrants) && has(self.inboundGrants.tokenExchange) && has(self.inboundGrants.tokenExchange.delegateClients) && size(self.inboundGrants.tokenExchange.delegateClients) > 0)))",message="insecureAllowHTTP cannot be combined with confidential client registration or delegateClients; client secrets would be issued or used in cleartext over an unauthenticated endpoint"
+// +kubebuilder:validation:XValidation:rule="!(has(self.insecureAllowHTTP) && self.insecureAllowHTTP && ((has(self.allowConfidentialClientRegistration) && self.allowConfidentialClientRegistration) || (has(self.delegateClients) && size(self.delegateClients) > 0) || (has(self.inboundGrants) && has(self.inboundGrants.tokenExchange) && has(self.inboundGrants.tokenExchange.delegateClients) && size(self.inboundGrants.tokenExchange.delegateClients) > 0) || (has(self.inboundGrants) && has(self.inboundGrants.spiffeClientAuth) && self.inboundGrants.spiffeClientAuth.exists(a, 'spiffe_jwt' in a.methods && has(a.grantTypes) && 'client_credentials' in a.grantTypes))))",message="insecureAllowHTTP cannot be combined with confidential client registration, delegateClients or JWT-SVID SPIFFE associations that grant client_credentials; client secrets or JWT-SVIDs would be issued or used in cleartext over an unauthenticated endpoint"
 // +kubebuilder:validation:XValidation:rule="(!has(self.forceConfidentialRedirectUris) || size(self.forceConfidentialRedirectUris) == 0) || (has(self.allowConfidentialClientRegistration) && self.allowConfidentialClientRegistration)",message="forceConfidentialRedirectUris requires allowConfidentialClientRegistration to be true"
-// +kubebuilder:validation:XValidation:rule="!self.issuer.startsWith('http://') || (has(self.insecureAllowConfidentialOverLoopbackHTTP) && self.insecureAllowConfidentialOverLoopbackHTTP) || ((!has(self.allowConfidentialClientRegistration) || !self.allowConfidentialClientRegistration) && (!has(self.delegateClients) || size(self.delegateClients) == 0) && (!has(self.inboundGrants) || !has(self.inboundGrants.tokenExchange) || !has(self.inboundGrants.tokenExchange.delegateClients) || size(self.inboundGrants.tokenExchange.delegateClients) == 0))",message="confidential client registration or delegateClients with an HTTP issuer require insecureAllowConfidentialOverLoopbackHTTP to be explicitly enabled; the issuer must still be loopback"
+// +kubebuilder:validation:XValidation:rule="!self.issuer.startsWith('http://') || (has(self.insecureAllowConfidentialOverLoopbackHTTP) && self.insecureAllowConfidentialOverLoopbackHTTP) || ((!has(self.allowConfidentialClientRegistration) || !self.allowConfidentialClientRegistration) && (!has(self.delegateClients) || size(self.delegateClients) == 0) && (!has(self.inboundGrants) || !has(self.inboundGrants.tokenExchange) || !has(self.inboundGrants.tokenExchange.delegateClients) || size(self.inboundGrants.tokenExchange.delegateClients) == 0) && !(has(self.inboundGrants) && has(self.inboundGrants.spiffeClientAuth) && self.inboundGrants.spiffeClientAuth.exists(a, 'spiffe_jwt' in a.methods && has(a.grantTypes) && 'client_credentials' in a.grantTypes)))",message="confidential client registration, delegateClients or JWT-SVID SPIFFE associations that grant client_credentials with an HTTP issuer require insecureAllowConfidentialOverLoopbackHTTP to be explicitly enabled; the issuer must still be loopback"
 // +kubebuilder:validation:XValidation:rule="!has(self.inboundGrants) || !has(self.inboundGrants.tokenExchange) || ((!has(self.delegateClients) || size(self.delegateClients) == 0) && (!has(self.trustedIssuers) || !self.trustedIssuers.exists(issuer, has(issuer.expectedAudience) || has(issuer.actorClaim) || has(issuer.allowedActors) || has(issuer.actorMatcher) || has(issuer.allowedDelegateClients) || (has(issuer.allowMayAct) && issuer.allowMayAct))))",message="canonical tokenExchange conflicts with legacy delegateClients or RFC 8693 trusted issuer policy"
 // +kubebuilder:validation:XValidation:rule="!has(self.inboundGrants) || !has(self.inboundGrants.jwtBearer) || !has(self.trustedIssuers) || !self.trustedIssuers.exists(issuer, has(issuer.jwtBearerGrant))",message="canonical jwtBearer conflicts with legacy jwtBearerGrant"
 // +kubebuilder:validation:XValidation:rule="!has(self.trustedIssuers) || self.trustedIssuers.all(issuer, !has(issuer.name) || self.trustedIssuers.filter(other, has(other.name) && other.name == issuer.name).size() == 1)",message="trustedIssuers must not contain duplicate names"
@@ -1008,9 +1202,8 @@ type EmbeddedAuthServerConfig struct {
 	TokenLifespans *TokenLifespanConfig `json:"tokenLifespans,omitempty"`
 
 	// SPIFFETrustDomains declares SPIFFE trust domains for
-	// inboundGrants.spiffeClientAuth associations. See SPIFFETrustDomainConfig's
-	// doc comment for why declaring a domain does not by itself enable
-	// authentication in this build.
+	// inboundGrants.spiffeClientAuth associations. Each declaration must be
+	// referenced by an inboundGrants.spiffeClientAuth entry.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=50
 	// +listType=atomic
@@ -1021,10 +1214,24 @@ type EmbeddedAuthServerConfig struct {
 	// +optional
 	InboundGrants *InboundGrantsConfig `json:"inboundGrants,omitempty"`
 
+	// TLSListener configures an additional TLS listener on port 8443 that
+	// serves the embedded authorization server's routes. MCP traffic, health
+	// probes and metrics stay on plain HTTP. Both certificateSecretRef and
+	// privateKeySecretRef are required. It is required when
+	// inboundGrants.spiffeClientAuth enables spiffe_x509. That requirement is
+	// checked when the resource is reconciled and reported in status conditions;
+	// the API server does not reject it. The operator exposes the listener as an
+	// https-auth container port and Service port 8443. Updates to the referenced
+	// Secret contents are picked up without a pod restart.
+	// +optional
+	TLSListener *TLSListenerConfig `json:"tlsListener,omitempty"`
+
 	// UpstreamProviders configures connections to upstream Identity Providers.
 	// When configured, the embedded auth server delegates interactive authentication
-	// to these providers. It may be omitted only when delegateClients or a trusted
-	// issuer with jwtBearerGrant enables token-only operation.
+	// to these providers. It may be omitted only when token-only operation is
+	// enabled by delegateClients (also under inboundGrants.tokenExchange),
+	// inboundGrants.spiffeClientAuth, or a trusted issuer with jwtBearerGrant
+	// (also under inboundGrants.jwtBearer).
 	// MCPServer and MCPRemoteProxy support a single upstream; VirtualMCPServer supports multiple.
 	// +listType=map
 	// +listMapKey=name
@@ -1086,8 +1293,10 @@ type EmbeddedAuthServerConfig struct {
 	//
 	// One combination is rejected at admission on all three CRDs regardless of the
 	// above: setting this field alongside confidential client registration or
-	// delegate clients, which would issue or use client secrets in cleartext over
-	// an unauthenticated endpoint (see the XValidation rule on
+	// delegate clients, or a SPIFFE association that has spiffe_jwt in methods and
+	// client_credentials in grantTypes on the same association, which would issue
+	// or use client secrets or JWT-SVIDs in cleartext over an unauthenticated
+	// endpoint (see the XValidation rule on
 	// EmbeddedAuthServerConfig).
 	// +kubebuilder:default=false
 	// +optional
@@ -1150,9 +1359,12 @@ type EmbeddedAuthServerConfig struct {
 	AllowPrivateKeyJWTRegistration bool `json:"allowPrivateKeyJWTRegistration,omitempty"`
 
 	// InsecureAllowConfidentialOverLoopbackHTTP opts in to confidential
-	// Dynamic Client Registration (DCR) and delegate clients when issuer is a
-	// plain-HTTP loopback URL (e.g. "http://localhost:8080"). Without this
-	// flag, that combination is rejected at reconcile time: a loopback http://
+	// Dynamic Client Registration (DCR), delegate clients and SPIFFE
+	// associations that have spiffe_jwt in methods and client_credentials in
+	// grantTypes on the same association, when issuer is a plain-HTTP loopback
+	// URL (e.g. "http://localhost:8080"). Without this
+	// flag, that combination is rejected at admission, and reconcile additionally
+	// requires the issuer host to be loopback. A loopback http://
 	// issuer is normally fine for local development since the traffic never
 	// leaves the machine, but confidential clients send secrets over cleartext.
 	// Forcing TLS onto every loopback deployment instead would just push
@@ -1382,9 +1594,17 @@ func applyEffectiveJWTBearer(
 			return err
 		}
 		seen[policy.IssuerRef] = i
-		result.trustedIssuers[issuerIndex].JWTBearerGrant = buildJWTBearerGrantPolicy(&policy.JWTBearerGrantConfig)
+		result.trustedIssuers[issuerIndex].JWTBearerGrant = BuildJWTBearerGrantPolicy(&policy.JWTBearerGrantConfig)
 	}
 	return nil
+}
+
+// hasConfidentialClients reports whether DCR of confidential clients is
+// enabled, the effective grants include a delegate client, or a SPIFFE
+// association allows the JWT-SVID method and grants client_credentials.
+func (c *EmbeddedAuthServerConfig) hasConfidentialClients(grants effectiveInboundGrants) bool {
+	return c.AllowConfidentialClientRegistration || len(grants.delegateClients) > 0 ||
+		c.hasSPIFFEJWTClientCredentials()
 }
 
 // ValidateInboundGrants validates the effective grant projection shared by
@@ -1395,7 +1615,7 @@ func (c *EmbeddedAuthServerConfig) ValidateInboundGrants() error {
 		return err
 	}
 	if err := authserver.ValidateConfidentialClientTransport(
-		c.AllowConfidentialClientRegistration || len(grants.delegateClients) > 0,
+		c.hasConfidentialClients(grants),
 		c.InsecureAllowHTTP,
 		c.Issuer,
 		c.InsecureAllowConfidentialOverLoopbackHTTP,
@@ -1405,7 +1625,95 @@ func (c *EmbeddedAuthServerConfig) ValidateInboundGrants() error {
 	if err := tokenexchange.ValidateTrustedIssuers(grants.trustedIssuers, c.Issuer, nil); err != nil {
 		return fmt.Errorf("trustedIssuers: %w", err)
 	}
+	if c.hasSPIFFEMethod(SPIFFEAuthenticationMethodX509) {
+		if _, err := authserver.ValidateSPIFFEX509Issuer(c.Issuer); err != nil {
+			return err
+		}
+	}
+	// Reserved "spiffe:" prefix checks run in Go here (and in authserver
+	// runtime validation) rather than as CEL rules, because VirtualMCPServer is
+	// near the apiserver's per-CRD CEL cost budget.
+	var spiffeIDs, delegateIDs []string
+	if c.InboundGrants != nil {
+		for i, association := range c.InboundGrants.SPIFFEClientAuth {
+			if spiffeauth.HasSPIFFEPrefix(association.ClientID) {
+				return fmt.Errorf(
+					"inboundGrants.spiffeClientAuth[%d]: clientId must not start with \"spiffe:\" (reserved for SPIFFE IDs): %q",
+					i, association.ClientID,
+				)
+			}
+			spiffeIDs = append(spiffeIDs, association.ClientID)
+		}
+	}
+	for _, delegate := range grants.delegateClients {
+		if spiffeauth.HasSPIFFEPrefix(delegate.ClientID) {
+			return fmt.Errorf(
+				"delegateClients: clientId %q must not start with \"spiffe:\" (reserved for SPIFFE IDs)",
+				delegate.ClientID,
+			)
+		}
+		delegateIDs = append(delegateIDs, delegate.ClientID)
+	}
+	if err := authserver.ValidateSPIFFEClientIDsNotDelegates(spiffeIDs, delegateIDs); err != nil {
+		return err
+	}
+	return validateSPIFFEResourcesPresent(c.InboundGrants)
+}
+
+// ValidateTLSListener rejects a tlsListener whose certificate or private key
+// Secret reference is missing or has an empty name or key, and a SPIFFE X.509
+// client association configured without a tlsListener. Only
+// inboundGrants.spiffeClientAuth[].methods counts for the second rule;
+// spiffeTrustDomains alone does not require a listener. It runs at reconcile
+// time, not in the API server.
+//
+// The X.509 rule is enforced in Go because a nested exists() over
+// spiffeClientAuth[].methods pushed the schema's estimated CEL cost over the
+// apiserver budget. There is no CEL mirror.
+func (c *EmbeddedAuthServerConfig) ValidateTLSListener() error {
+	if c.TLSListener != nil {
+		if c.TLSListener.CertificateSecretRef == nil || c.TLSListener.PrivateKeySecretRef == nil {
+			return fmt.Errorf("tlsListener.certificateSecretRef and tlsListener.privateKeySecretRef are required")
+		}
+		for _, f := range []struct {
+			field string
+			ref   *SecretKeyRef
+		}{
+			{"certificateSecretRef", c.TLSListener.CertificateSecretRef},
+			{"privateKeySecretRef", c.TLSListener.PrivateKeySecretRef},
+		} {
+			if f.ref.Name == "" || f.ref.Key == "" {
+				return fmt.Errorf("tlsListener.%[1]s.name and tlsListener.%[1]s.key are required", f.field)
+			}
+		}
+		return nil
+	}
+	if c.hasSPIFFEMethod(SPIFFEAuthenticationMethodX509) {
+		return fmt.Errorf("tlsListener is required when SPIFFE X.509 client authentication is configured")
+	}
 	return nil
+}
+
+// hasSPIFFEMethod reports whether any SPIFFE client association allows method.
+func (c *EmbeddedAuthServerConfig) hasSPIFFEMethod(method SPIFFEAuthenticationMethod) bool {
+	if c.InboundGrants == nil {
+		return false
+	}
+	return slices.ContainsFunc(c.InboundGrants.SPIFFEClientAuth, func(a SPIFFEClientConfig) bool {
+		return slices.Contains(a.Methods, method)
+	})
+}
+
+// hasSPIFFEJWTClientCredentials reports whether any single SPIFFE association
+// allows the JWT-SVID method and lists the client_credentials grant.
+func (c *EmbeddedAuthServerConfig) hasSPIFFEJWTClientCredentials() bool {
+	if c.InboundGrants == nil {
+		return false
+	}
+	return slices.ContainsFunc(c.InboundGrants.SPIFFEClientAuth, func(a SPIFFEClientConfig) bool {
+		return slices.Contains(a.Methods, SPIFFEAuthenticationMethodJWT) &&
+			slices.Contains(a.GrantTypes, oauthproto.GrantTypeClientCredentials)
+	})
 }
 
 func hasLegacyTokenExchangePolicy(issuer TrustedIssuerConfig) bool {
@@ -1446,6 +1754,7 @@ type TokenLifespanConfig struct {
 	// Format: Go duration string (e.g., "1h", "30m", "24h").
 	// If empty, defaults to 1 hour.
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +optional
 	AccessTokenLifespan string `json:"accessTokenLifespan,omitempty"`
 
@@ -1453,6 +1762,7 @@ type TokenLifespanConfig struct {
 	// Format: Go duration string (e.g., "168h", "7d" as "168h").
 	// If empty, defaults to 7 days (168h).
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +optional
 	RefreshTokenLifespan string `json:"refreshTokenLifespan,omitempty"`
 
@@ -1460,6 +1770,7 @@ type TokenLifespanConfig struct {
 	// Format: Go duration string (e.g., "10m", "5m").
 	// If empty, defaults to 10 minutes.
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +optional
 	AuthCodeLifespan string `json:"authCodeLifespan,omitempty"`
 }
@@ -1485,6 +1796,7 @@ type EmbeddedAuthServerCIMDConfig struct {
 	// Format: Go duration string (e.g. "5m", "10m", "1h").
 	// Defaults to 5 minutes when Enabled is true and this field is omitted.
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +optional
 	CacheFallbackTTL string `json:"cacheFallbackTtl,omitempty"`
 }
@@ -1560,8 +1872,10 @@ type OIDCUpstreamConfig struct {
 	ClientID string `json:"clientId,omitempty"`
 
 	// DCRConfig enables RFC 7591 Dynamic Client Registration. When set, ClientID
-	// and ClientSecretRef must be omitted. If neither discoveryUrl nor
-	// registrationEndpoint is set, discovery is derived from issuerUrl.
+	// and ClientSecretRef must be omitted. If discoveryUrl is not set, discovery
+	// is derived from issuerUrl, also when registrationEndpoint is set; the
+	// client then registers at registrationEndpoint instead of the endpoint the
+	// discovery document names.
 	// +optional
 	DCRConfig *DCRUpstreamConfig `json:"dcrConfig,omitempty"`
 
@@ -1573,7 +1887,16 @@ type OIDCUpstreamConfig struct {
 	// RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
 	// When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
 	// URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-	// Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+	// A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+	// With more than one provider, the route a response arrives on and its RFC 9207 iss are
+	// how the auth server tells which provider answered. Give each provider whose IdP does
+	// not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+	// `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+	// cannot be told apart, and the auth server logs a warning at startup naming each such
+	// provider and the URI to register. A later release will refuse those layouts and default
+	// every provider after the first to its own route. With two or more providers, a
+	// per-provider route followed by a slash fails validation.
+	// Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
 	// `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
 	// started the login by a host-only cookie, so a different host rejects every browser login.
 	// +optional
@@ -1716,6 +2039,23 @@ type OAuth2UpstreamConfig struct {
 	// +kubebuilder:validation:Pattern=`^https?://.*$`
 	TokenEndpoint string `json:"tokenEndpoint"`
 
+	// Issuer is the issuer identifier the upstream puts in the iss parameter of its
+	// authorization responses (RFC 9207). It must be exactly the value the IdP sends in
+	// iss, so no trailing slash unless the IdP sends one, and must not have a query or
+	// fragment. There are two cases:
+	// - Set it only for an upstream that sends iss in every authorization response
+	//   (GitHub, for one, does not): with more than one provider, a response without iss
+	//   is then refused. With it, the provider can share a callback route with other
+	//   providers, because iss tells its responses apart (see redirectUri).
+	// - A provider that is a second client at the authorization server of an OIDC
+	//   provider (Google sign-in plus an OAuth 2.0 provider for Google Drive) does not need
+	//   it when both use the same token endpoint: its responses, which carry the OIDC
+	//   provider's issuer, are accepted. With a different token endpoint, set it, or those
+	//   responses are refused as the other provider's.
+	// +kubebuilder:validation:Pattern=`^https?://.*$`
+	// +optional
+	Issuer string `json:"issuer,omitempty"`
+
 	// UserInfo contains configuration for fetching user information from the upstream provider.
 	// When omitted and IdentityFromToken is also unset, the embedded auth server runs in
 	// synthesis mode for this upstream: a non-PII subject derived from the access token, no
@@ -1755,7 +2095,16 @@ type OAuth2UpstreamConfig struct {
 	// RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
 	// When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
 	// URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-	// Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+	// A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+	// With more than one provider, the route a response arrives on and its RFC 9207 iss are
+	// how the auth server tells which provider answered. Give each provider whose IdP does
+	// not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+	// `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+	// cannot be told apart, and the auth server logs a warning at startup naming each such
+	// provider and the URI to register. A later release will refuse those layouts and default
+	// every provider after the first to its own route. With two or more providers, a
+	// per-provider route followed by a slash fails validation.
+	// Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
 	// `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
 	// started the login by a host-only cookie, so a different host rejects every browser login.
 	// +optional
@@ -1822,10 +2171,11 @@ type OAuth2UpstreamConfig struct {
 	// +optional
 	CABundleRef *CABundleSource `json:"caBundleRef,omitempty"`
 
-	// InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-	// for this upstream. Only for in-cluster development environments (e.g. an
-	// OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-	// available. Never set this in production.
+	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+	// endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+	// in-cluster development environments (e.g. an OAuth2 provider served over
+	// HTTP in a kind cluster) where TLS is not available. Never set this in
+	// production.
 	// +optional
 	InsecureAllowHTTP bool `json:"insecureAllowHTTP,omitempty"`
 
@@ -1846,13 +2196,15 @@ type OAuth2UpstreamConfig struct {
 }
 
 // DCRUpstreamConfig configures RFC 7591 Dynamic Client Registration for an
-// OAuth2 or OIDC upstream. OAuth2 requires one of DiscoveryURL or
-// RegistrationEndpoint; OIDC may omit both and derive discovery from IssuerURL.
+// OAuth2 or OIDC upstream. At most one of DiscoveryURL or RegistrationEndpoint
+// may be set. OAuth2 requires one of them; OIDC may omit both.
 //
-// Exactly one of DiscoveryURL or RegistrationEndpoint must be set. DiscoveryURL
-// points at an RFC 8414 / OIDC Discovery document from which the registration
-// endpoint is resolved; RegistrationEndpoint is used directly when the upstream
-// does not publish discovery metadata.
+// DiscoveryURL points at an RFC 8414 / OIDC Discovery document from which the
+// registration endpoint is resolved. On an OAuth2 upstream,
+// RegistrationEndpoint is used directly when the upstream does not publish
+// discovery metadata. On an OIDC upstream, discovery is derived from IssuerURL
+// whenever DiscoveryURL is omitted, and RegistrationEndpoint, when set,
+// replaces the registration endpoint the discovery document names.
 //
 // The XOR rule uses has() alone (not has() + size() > 0) to keep the rule's
 // estimated CEL cost under the apiserver's per-rule static budget. With
@@ -1864,6 +2216,20 @@ type OAuth2UpstreamConfig struct {
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type DCRUpstreamConfig struct {
+	// ClientName is the optional RFC 7591 "client_name" registration metadata
+	// sent when ToolHive registers with the upstream. When empty, ToolHive
+	// registers as "ToolHive MCP Client". It is display-only metadata: the
+	// upstream shows it on its authorization screen, and it is never used as
+	// a key. Changing it does not rename an already-registered client; the
+	// new value applies only the next time ToolHive registers a fresh client,
+	// for example after rotating via RotationKey, or when the upstream
+	// rejects the cached registration. Names with leading or trailing
+	// whitespace, or containing control or format characters, are rejected.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^[^\p{Cc}\p{Cf}\p{Z}]([^\p{Cc}\p{Cf}]*[^\p{Cc}\p{Cf}\p{Z}])?$`
+	ClientName string `json:"clientName,omitempty"`
+
 	// DiscoveryURL is the RFC 8414 / OIDC Discovery document URL. The resolver
 	// issues a single GET against this URL (no well-known-path fallback) and
 	// reads registration_endpoint, authorization_endpoint, token_endpoint,
@@ -1880,10 +2246,14 @@ type DCRUpstreamConfig struct {
 	// +kubebuilder:validation:MaxLength=2048
 	DiscoveryURL string `json:"discoveryUrl,omitempty"`
 
-	// RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-	// directly, bypassing discovery. When using this field, the caller is
-	// expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-	// explicit Scopes list on the parent OAuth2UpstreamConfig.
+	// RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+	// For an OAuth2 upstream it is used directly, bypassing discovery, and the
+	// caller is expected to also supply AuthorizationEndpoint, TokenEndpoint,
+	// and an explicit Scopes list on the parent OAuth2UpstreamConfig. For an
+	// OIDC upstream the client registers here, while the authorization and
+	// token endpoints come from the issuer's discovery document
+	// ({issuerUrl}/.well-known/openid-configuration); this endpoint replaces
+	// any registration_endpoint that document names.
 	// Mutually exclusive with DiscoveryURL.
 	// HTTPS is required because the registration endpoint carries the initial
 	// access token and the issued client_secret (RFC 7591 §3, RFC 8414 §3).
@@ -2039,22 +2409,31 @@ type IdentityFromTokenConfig struct {
 type TokenResponseMapping struct {
 	// AccessTokenPath is the dot-notation path to the access token in the response.
 	// Example: "authed_user.access_token"
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it is read from its top-level access_token and
+	// refresh_token.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	AccessTokenPath string `json:"accessTokenPath"`
 
 	// ScopePath is the dot-notation path to the scope string in the response.
-	// If not specified, defaults to "scope".
+	// If not specified, defaults to "scope" next to the access token (for
+	// accessTokenPath "authed_user.access_token", "authed_user.scope").
+	// When nothing is at the path, the top-level scope is used.
 	// +optional
 	ScopePath string `json:"scopePath,omitempty"`
 
 	// RefreshTokenPath is the dot-notation path to the refresh token in the response.
-	// If not specified, defaults to "refresh_token".
+	// If not specified, defaults to "refresh_token" next to the access token (for
+	// accessTokenPath "authed_user.access_token", "authed_user.refresh_token").
+	// When the access token is found at its path, a refresh token missing at this
+	// path is left unset rather than taken from the top level of the response.
 	// +optional
 	RefreshTokenPath string `json:"refreshTokenPath,omitempty"`
 
 	// ExpiresInPath is the dot-notation path to the expires_in value (in seconds).
-	// If not specified, defaults to "expires_in".
+	// If not specified, defaults to "expires_in" next to the access token.
+	// When nothing is at the path, the top-level expires_in is used.
 	// +optional
 	ExpiresInPath string `json:"expiresInPath,omitempty"`
 }
@@ -2165,6 +2544,7 @@ type AuthServerStorageConfig struct {
 	// a large finite value, such as two to three times the observed live
 	// client count, keeps some protection.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	MaxDCRClients *int32 `json:"maxDCRClients,omitempty"`
 }
@@ -2204,6 +2584,7 @@ type RedisStorageConfig struct {
 	// DialTimeout is the timeout for establishing connections.
 	// Format: Go duration string (e.g., "5s", "1m").
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +kubebuilder:default="5s"
 	// +optional
 	DialTimeout string `json:"dialTimeout,omitempty"`
@@ -2211,6 +2592,7 @@ type RedisStorageConfig struct {
 	// ReadTimeout is the timeout for socket reads.
 	// Format: Go duration string (e.g., "3s", "1m").
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +kubebuilder:default="3s"
 	// +optional
 	ReadTimeout string `json:"readTimeout,omitempty"`
@@ -2218,6 +2600,7 @@ type RedisStorageConfig struct {
 	// WriteTimeout is the timeout for socket writes.
 	// Format: Go duration string (e.g., "3s", "1m").
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +kubebuilder:default="3s"
 	// +optional
 	WriteTimeout string `json:"writeTimeout,omitempty"`
@@ -2252,6 +2635,8 @@ type RedisSentinelConfig struct {
 
 	// DB is the Redis database number.
 	// +kubebuilder:default=0
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	DB int32 `json:"db,omitempty"`
 }
@@ -2268,6 +2653,8 @@ type SentinelServiceRef struct {
 
 	// Port of the Sentinel service.
 	// +kubebuilder:default=26379
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Port int32 `json:"port,omitempty"`
 }
@@ -2304,6 +2691,18 @@ type RedisACLUserConfig struct {
 	// PasswordSecretRef references a Secret containing the Redis ACL password.
 	// +kubebuilder:validation:Required
 	PasswordSecretRef *SecretKeyRef `json:"passwordSecretRef"`
+}
+
+// TLSListenerConfig configures the certificate served by the embedded auth
+// server's TLS listener. Both secret references are required.
+type TLSListenerConfig struct {
+	// CertificateSecretRef references the PEM-encoded TLS certificate.
+	// +kubebuilder:validation:Required
+	CertificateSecretRef *SecretKeyRef `json:"certificateSecretRef"`
+
+	// PrivateKeySecretRef references the PEM-encoded TLS private key.
+	// +kubebuilder:validation:Required
+	PrivateKeySecretRef *SecretKeyRef `json:"privateKeySecretRef"`
 }
 
 // SecretKeyRef is a reference to a key within a Secret
@@ -2402,6 +2801,10 @@ type RoleMapping struct {
 	// Examples:
 	//   - "admins" in claims["groups"]
 	//   - claims["sub"] == "user123" && !("act" in claims)
+	// An expression outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep) is rejected when the workload starts.
 	// Mutually exclusive with Claim
 	// +kubebuilder:validation:MinLength=1
 	// +optional
@@ -2417,6 +2820,7 @@ type RoleMapping struct {
 	// When omitted, this mapping has the lowest possible priority and
 	// configuration order acts as tie-breaker via stable sort
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Priority *int32 `json:"priority,omitempty"`
 }
@@ -2472,16 +2876,11 @@ const (
 // literals are part of the user-facing contract — external consumers and
 // downstream tooling pattern-match on them.
 const (
-	// ConditionReasonEnterpriseRequired: an obo-typed MCPExternalAuthConfig
-	// requires an enterprise build that has registered an OBO handler via
-	// controllerutil.RegisterOBOHandler. Upstream-only builds surface this
-	// reason for every obo-typed config.
-	ConditionReasonEnterpriseRequired = "EnterpriseRequired"
-
 	// ConditionReasonInvalidConfig: an obo-typed MCPExternalAuthConfig is
-	// well-formed at the CRD level but fails the registered OBO handler's
-	// Validate() with an error other than the enterprise-required sentinel.
-	// Used by out-of-tree handlers; unreachable in upstream-only builds.
+	// well-formed at the CRD level but fails the operator's OBO validation
+	// (for example a missing tenant, client ID, client secret reference, or
+	// both audience and scopes). Also used on a consuming MCPServer or
+	// MCPRemoteProxy that references an obo config without oidcConfigRef.
 	ConditionReasonInvalidConfig = "InvalidConfig"
 
 	// ConditionReasonInvalidCABundle: a referenced CA bundle ConfigMap is
@@ -2599,9 +2998,10 @@ type MCPExternalAuthConfigStatus struct {
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // MCPExternalAuthConfig is the Schema for the mcpexternalauthconfigs API.
-// MCPExternalAuthConfig resources are namespace-scoped and can only be referenced by
-// MCPServer resources within the same namespace. Cross-namespace references
-// are not supported for security and isolation reasons.
+// MCPExternalAuthConfig resources are namespace-scoped and may be referenced by
+// MCPServer, MCPRemoteProxy, MCPServerEntry, and VirtualMCPServer resources in
+// the same namespace. Cross-namespace references are not supported for security
+// and isolation reasons. Each consumer supports only a subset of authentication types.
 type MCPExternalAuthConfig struct {
 	metav1.TypeMeta   `json:",inline"` // nolint:revive
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -2667,15 +3067,11 @@ func (r *MCPExternalAuthConfig) Validate() error {
 		// subjectTokenProviderName, scopes/cacheSkew bounds) at admission, and
 		// only for values that are present. All presence and combination
 		// requirements (a tenant, a client-auth credential, at least one of
-		// audience/scopes) and protocol-level checks are owned by the registered
-		// handler, not the upstream type. That handler runs at reconcile
-		// time via the controllerutil.OBOValidate function-pointer hook:
-		// upstream-only builds return obo.ErrEnterpriseRequired, which the
-		// reconciler maps to status.conditions[Valid] = False / Reason:
-		// EnterpriseRequired. Out-of-tree builds that register a handler via
-		// controllerutil.RegisterOBOHandler short-circuit the sentinel and
-		// run their own protocol-level checks. Splitting the tiers this way
-		// keeps the upstream CRD schema stable across builds.
+		// audience/scopes) and protocol-level checks are owned by the operator's
+		// reconcile-time OBO validation (controllerutil.ValidateOBO), which maps
+		// a violation to status.conditions[Valid] = False / Reason:
+		// InvalidConfig. Splitting the tiers this way keeps the CRD schema
+		// backward compatible with the earlier empty placeholder.
 		return nil
 	default:
 		// Unknown type - should be caught by enum validation, but handle defensively
@@ -2695,11 +3091,12 @@ type typeConfigEntry struct {
 //
 // Each ExternalAuthType with a config sub-field is one row in the typeConfigEntry
 // table, checked by a uniform biconditional in the loop below ("config set iff
-// type matches"). OBO is checked separately because its handler is registered
-// out-of-tree; the unauthenticated guard then asserts no config is set for the
+// type matches"). OBO gets the same biconditional, checked before the table
+// loop; the unauthenticated guard then asserts no config is set for the
 // unauthenticated type. Each row still maps one-to-one onto the corresponding
-// CEL XValidation rule on MCPExternalAuthConfigSpec, so a reviewer can audit the
-// structural-validation contract by comparing the table against the markers.
+// CEL XValidation rule on MCPExternalAuthConfigSpec, so a reviewer can audit
+// the structural-validation contract by comparing the table against the
+// markers.
 // See issue #5329 for the broader discussion.
 func (r *MCPExternalAuthConfig) validateTypeConfigConsistency() error {
 	entries := []typeConfigEntry{
@@ -2757,6 +3154,10 @@ func (r *MCPExternalAuthConfig) validateEmbeddedAuthServer() error {
 	// (MCPServer, MCPRemoteProxy) enforce single-upstream restrictions;
 	// VirtualMCPServer allows multiple upstreams.
 
+	// Reject an incomplete tlsListener, or an X.509 association without one.
+	if err := cfg.ValidateTLSListener(); err != nil {
+		return err
+	}
 	// Defense-in-depth with the shared runtime policy. This folds legacy and
 	// canonical grant declarations before checking confidential transport and
 	// trusted issuer policy.
@@ -2771,15 +3172,20 @@ func (r *MCPExternalAuthConfig) validateEmbeddedAuthServer() error {
 	// needs the loopback-hostname helper, so it lives only in Go.
 	//
 	// The permission-shaped half of SPIFFE trust/client-auth config (grant
-	// types, scopes, resources, audiences) has no equivalent Go-level
-	// pre-check here, matching the DelegateClients precedent below — a
-	// meaningful check needs AllowedAudiences/ScopesSupported, which are only
-	// known once derived at reconcile time. controllerutil.
-	// validateDelegateClientsAndTrustedIssuers revalidates the full SPIFFE
-	// trust config (via RunConfig.Validate) once those derived values exist.
+	// types, scopes, resources) has no equivalent Go-level pre-check here,
+	// matching the DelegateClients precedent below — a meaningful check needs
+	// AllowedAudiences/ScopesSupported, which are only known once derived at
+	// reconcile time. controllerutil.validateDelegateClientsAndTrustedIssuers
+	// revalidates the full SPIFFE trust config (via RunConfig.Validate) once
+	// those derived values exist. Only the resources-present check runs
+	// earlier, inside ValidateInboundGrants.
 	//
-	// The two checks below are admission-time-safe: they depend only on this
+	// The checks below are admission-time-safe: they depend only on this
 	// object's own spec, so they run here instead of waiting for reconcile.
+	if err := cfg.ValidateSPIFFEBundleSourceTypes(); err != nil {
+		return err
+	}
+	// Only matters once a bundle_endpoint loader exists: every non-file source is rejected above.
 	if err := validateSPIFFEBundleEndpoints(cfg.SPIFFETrustDomains); err != nil {
 		return err
 	}
@@ -2792,8 +3198,15 @@ func (r *MCPExternalAuthConfig) validateEmbeddedAuthServer() error {
 		return err
 	}
 
-	seen := make(map[string]bool, len(cfg.UpstreamProviders))
-	for i, provider := range cfg.UpstreamProviders {
+	if err := r.validateUpstreamProviders(cfg.UpstreamProviders); err != nil {
+		return err
+	}
+	return validateTrustedIssuerCABundles(cfg.TrustedIssuers)
+}
+
+func (r *MCPExternalAuthConfig) validateUpstreamProviders(providers []UpstreamProviderConfig) error {
+	seen := make(map[string]bool, len(providers))
+	for i, provider := range providers {
 		if seen[provider.Name] {
 			return fmt.Errorf("upstreamProviders[%d]: duplicate name %q", i, provider.Name)
 		}
@@ -2803,10 +3216,13 @@ func (r *MCPExternalAuthConfig) validateEmbeddedAuthServer() error {
 			return err
 		}
 	}
+	return nil
+}
 
-	for i := range cfg.TrustedIssuers {
-		if err := validateUpstreamCABundleRef(cfg.TrustedIssuers[i].CABundleRef); err != nil {
-			return fmt.Errorf("trustedIssuers[%d] (%q) caBundleRef: %w", i, cfg.TrustedIssuers[i].IssuerURL, err)
+func validateTrustedIssuerCABundles(issuers []TrustedIssuerConfig) error {
+	for i := range issuers {
+		if err := validateUpstreamCABundleRef(issuers[i].CABundleRef); err != nil {
+			return fmt.Errorf("trustedIssuers[%d] (%q) caBundleRef: %w", i, issuers[i].IssuerURL, err)
 		}
 	}
 	return nil
@@ -2827,6 +3243,22 @@ func validateSPIFFEBundleEndpoints(domains []SPIFFETrustDomainConfig) error {
 			Profile: authserver.SPIFFEBundleEndpointProfile(endpoint.Profile),
 		}); err != nil {
 			return fmt.Errorf("spiffeTrustDomains[%d].bundleSource: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// ValidateSPIFFEBundleSourceTypes rejects trust domains whose bundle source
+// type this build cannot load, using the same rule as RunConfig.Validate so a
+// config is not reported valid while every workload that uses it fails. It
+// runs at reconcile time, not in the API server.
+func (c *EmbeddedAuthServerConfig) ValidateSPIFFEBundleSourceTypes() error {
+	for i, domain := range c.SPIFFETrustDomains {
+		if err := authserver.ValidateRuntimeSPIFFEBundleSourceType(
+			fmt.Sprintf("spiffeTrustDomains[%d].bundleSource", i),
+			authserver.SPIFFEBundleSourceType(domain.BundleSource.Type),
+		); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2880,6 +3312,25 @@ func validateSPIFFEPrincipalPatternOverlap(inboundGrants *InboundGrantsConfig) e
 	return nil
 }
 
+// validateSPIFFEResourcesPresent requires resources on every SPIFFE
+// association. The CRD rule already does at admission; this reports an object
+// stored by an earlier release, which may have no resources, as invalid. It
+// runs from ValidateInboundGrants, so MCPExternalAuthConfig and inline
+// VirtualMCPServer configuration both report it on their own validation
+// condition instead of failing later in the converter. Shape and allowlist
+// checks are left to the schema and to RunConfig.Validate.
+func validateSPIFFEResourcesPresent(inboundGrants *InboundGrantsConfig) error {
+	if inboundGrants == nil {
+		return nil
+	}
+	for i, association := range inboundGrants.SPIFFEClientAuth {
+		if len(association.Resources) == 0 {
+			return fmt.Errorf("inboundGrants.spiffeClientAuth[%d].resources is required", i)
+		}
+	}
+	return nil
+}
+
 func hasJWTBearerTrustedIssuer(issuers []TrustedIssuerConfig) bool {
 	return slices.ContainsFunc(issuers, func(issuer TrustedIssuerConfig) bool {
 		return issuer.JWTBearerGrant != nil
@@ -2903,30 +3354,57 @@ func buildTrustedIssuerConfigs(issuers []TrustedIssuerConfig) []tokenexchange.Tr
 			ActorMatcher:           issuer.ActorMatcher,
 			AllowedDelegateClients: slices.Clone(issuer.AllowedDelegateClients),
 			AllowMayAct:            issuer.AllowMayAct,
-			JWTBearerGrant:         buildJWTBearerGrantPolicy(issuer.JWTBearerGrant),
+			JWTBearerGrant:         BuildJWTBearerGrantPolicy(issuer.JWTBearerGrant),
 		}
 	}
 	return configs
 }
 
-// buildJWTBearerGrantPolicy converts the CRD's JWT-bearer grant config to the
-// runtime policy type without sharing caller-owned slices.
-func buildJWTBearerGrantPolicy(grant *JWTBearerGrantConfig) *tokenexchange.JWTBearerGrantPolicy {
+// BuildJWTBearerSubjectBindings converts CRD subject bindings to the runtime
+// type without sharing caller-owned slices or pointers. It is the only CRD
+// binding converter: the legacy and canonical paths both call it.
+func BuildJWTBearerSubjectBindings(bindings []JWTBearerSubjectBinding) []tokenexchange.JWTBearerSubjectBinding {
+	converted := make([]tokenexchange.JWTBearerSubjectBinding, len(bindings))
+	for i, binding := range bindings {
+		converted[i] = tokenexchange.JWTBearerSubjectBinding{
+			Subject:          binding.Subject,
+			AllowedResources: slices.Clone(binding.AllowedResources),
+			Scopes:           slices.Clone(binding.Scopes),
+		}
+		if binding.Claim != nil {
+			converted[i].Claim = &tokenexchange.JWTBearerClaimMatch{Name: binding.Claim.Name, Value: binding.Claim.Value}
+		}
+	}
+	return converted
+}
+
+// BuildJWTBearerGrantPolicy converts the CRD's JWT-bearer grant config to the
+// runtime policy type without sharing caller-owned slices. Reconcile-time
+// validation and the legacy trustedIssuers RunConfig path use it. The canonical
+// inboundGrants path builds its RunConfig policy in buildInboundGrantsRunConfig
+// (controllerutil), so a new policy field must be copied in both places.
+func BuildJWTBearerGrantPolicy(grant *JWTBearerGrantConfig) *tokenexchange.JWTBearerGrantPolicy {
 	if grant == nil {
 		return nil
 	}
-	bindings := make([]tokenexchange.JWTBearerSubjectBinding, len(grant.SubjectBindings))
-	for i, binding := range grant.SubjectBindings {
-		bindings[i] = tokenexchange.JWTBearerSubjectBinding{
-			Subject:          binding.Subject,
-			AllowedResources: slices.Clone(binding.AllowedResources),
+	policy := &tokenexchange.JWTBearerGrantPolicy{
+		SubjectBindings:    BuildJWTBearerSubjectBindings(grant.SubjectBindings),
+		AcceptedAudiences:  slices.Clone(grant.AcceptedAudiences),
+		SingleTenantIssuer: grant.SingleTenantIssuer,
+	}
+	if grant.TenantClaim != nil {
+		policy.TenantClaim = &tokenexchange.JWTBearerClaimMatch{Name: grant.TenantClaim.Name, Value: grant.TenantClaim.Value}
+	}
+	if grant.MaxAssertionAge != nil {
+		policy.MaxAssertionAge = grant.MaxAssertionAge.Duration.String()
+	}
+	if grant.AcceptedAssertionTypes != nil {
+		policy.AcceptedAssertionTypes = make([]tokenexchange.JWTBearerAssertionType, len(grant.AcceptedAssertionTypes))
+		for i, assertionType := range grant.AcceptedAssertionTypes {
+			policy.AcceptedAssertionTypes[i] = tokenexchange.JWTBearerAssertionType(assertionType)
 		}
 	}
-	return &tokenexchange.JWTBearerGrantPolicy{
-		MaxAssertionAge:   grant.MaxAssertionAge.Duration.String(),
-		SubjectBindings:   bindings,
-		AcceptedAudiences: slices.Clone(grant.AcceptedAudiences),
-	}
+	return policy
 }
 
 // validateUpstreamProvider validates a single upstream provider configuration.
@@ -3008,6 +3486,10 @@ const (
 	// MaxSoftwareStatementLength matches the MaxLength marker on
 	// DCRUpstreamConfig.SoftwareStatement.
 	MaxSoftwareStatementLength = 16384
+
+	// MaxDCRClientNameLength matches the MaxLength marker on
+	// DCRUpstreamConfig.ClientName.
+	MaxDCRClientNameLength = 256
 )
 
 // validateUpstreamCABundleRef validates the source shape shared by OIDC and
@@ -3054,6 +3536,9 @@ func ValidateOIDCDCRConfig(cfg *OIDCUpstreamConfig) error {
 	}
 	if l := len(cfg.DCRConfig.SoftwareStatement); l > MaxSoftwareStatementLength {
 		return fmt.Errorf("oidcConfig.dcrConfig.softwareStatement: length %d exceeds maximum %d", l, MaxSoftwareStatementLength)
+	}
+	if err := registration.ValidateClientName(cfg.DCRConfig.ClientName); err != nil {
+		return fmt.Errorf("oidcConfig.dcrConfig.clientName: %w", err)
 	}
 	return nil
 }
@@ -3108,6 +3593,9 @@ func ValidateOAuth2DCRConfig(cfg *OAuth2UpstreamConfig) error {
 		return fmt.Errorf(
 			"oauth2Config.dcrConfig.softwareStatement: length %d exceeds maximum %d",
 			l, MaxSoftwareStatementLength)
+	}
+	if err := registration.ValidateClientName(cfg.DCRConfig.ClientName); err != nil {
+		return fmt.Errorf("oauth2Config.dcrConfig.clientName: %w", err)
 	}
 	return nil
 }

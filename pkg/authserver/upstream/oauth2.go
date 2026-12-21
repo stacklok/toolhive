@@ -35,10 +35,10 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 
-	"github.com/stacklok/toolhive/pkg/auth/oautherr"
 	"github.com/stacklok/toolhive/pkg/authserver/oauthparams"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/oauthproto/oautherr"
 )
 
 const (
@@ -175,6 +175,18 @@ type OAuth2Config struct {
 	// TokenEndpoint is the URL for the OAuth token endpoint.
 	TokenEndpoint string `json:"token_endpoint" yaml:"token_endpoint"`
 
+	// Issuer is the issuer identifier the upstream puts in the iss parameter
+	// of its authorization responses (RFC 9207). Optional. Set it only for an
+	// upstream that sends iss in every authorization response: a response
+	// without iss is then refused. It must be exactly the value the upstream
+	// sends in iss, so no trailing slash unless the upstream sends one, and
+	// it must not have a query or fragment. It lets the callback tell this
+	// upstream's responses apart from another upstream's; see
+	// ResponseIssuerReporter. An upstream that redeems codes at the same token
+	// endpoint as an OIDC upstream does not need it to accept responses that
+	// carry that upstream's issuer; see TokenEndpointReporter.
+	Issuer string `json:"issuer,omitempty" yaml:"issuer,omitempty"`
+
 	// TokenEndpointAuthMethod is the RFC 7591 client authentication method used
 	// at the token endpoint; see authStyleFromMethod for the mapping to
 	// oauth2.AuthStyle and the rationale.
@@ -208,8 +220,9 @@ type OAuth2Config struct {
 	// CAFilePath is the path to a PEM CA bundle added to the system roots.
 	CAFilePath string `json:"ca_file_path,omitempty" yaml:"ca_file_path,omitempty"`
 
-	// InsecureAllowHTTP permits http:// authorization_endpoint and token_endpoint
-	// URLs for non-localhost hosts. Set only for trusted in-cluster deployments.
+	// InsecureAllowHTTP permits http:// authorization_endpoint, token_endpoint,
+	// userinfo endpoint_url and issuer URLs for non-localhost hosts. Set only
+	// for trusted in-cluster deployments.
 	InsecureAllowHTTP bool `json:"insecure_allow_http,omitempty" yaml:"insecure_allow_http,omitempty"`
 
 	// AllowPrivateIPs permits the upstream provider's HTTP client to connect to
@@ -218,21 +231,39 @@ type OAuth2Config struct {
 	// restrictions are unchanged — HTTPS is still required for non-localhost hosts.
 	// Defaults to false.
 	AllowPrivateIPs bool `json:"allow_private_ips,omitempty" yaml:"allow_private_ips,omitempty"`
+
+	// TokenEndpointServerSupplied reports that TokenEndpoint was read out of
+	// the upstream's metadata during Dynamic Client Registration and is on an
+	// authority the operator did not configure. The provider then dials it
+	// with networking.NewServerSuppliedHostClientBuilder, where a loopback
+	// host does not by itself permit loopback or private dialing; only
+	// AllowPrivateIPs does. Set at runtime by the embedded auth server, never
+	// read from configuration.
+	TokenEndpointServerSupplied bool `json:"-" yaml:"-"`
 }
 
 // TokenResponseMapping configures extraction of token fields from non-standard
 // OAuth token endpoint responses using gjson dot-notation paths.
 type TokenResponseMapping struct {
 	// AccessTokenPath is the gjson path to the access token (required).
+	// The authorization code exchange fails when nothing exists at this path;
+	// a refresh response without it is read from its top-level access_token
+	// and refresh_token.
 	AccessTokenPath string
 
-	// ScopePath is the gjson path to the scope. Defaults to "scope".
+	// ScopePath is the gjson path to the scope. Defaults to "scope" next to the
+	// access token (see mappedFieldPath). Falls back to the top-level scope.
 	ScopePath string
 
-	// RefreshTokenPath is the gjson path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the gjson path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. When the access token is found
+	// at its path, a refresh token missing at this path is left unset rather
+	// than taken from the top level of the response.
 	RefreshTokenPath string
 
-	// ExpiresInPath is the gjson path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the gjson path to the expires_in value. Defaults to
+	// "expires_in" next to the access token. Falls back to the top-level
+	// expires_in.
 	ExpiresInPath string
 }
 
@@ -257,8 +288,16 @@ func (c *OAuth2Config) ValidateWithInsecure(insecureAllowHTTP bool) error {
 	if err := networking.ValidateEndpointURLWithInsecure(c.TokenEndpoint, insecureAllowHTTP); err != nil {
 		return fmt.Errorf("invalid token_endpoint: %w", err)
 	}
+	if c.Issuer != "" {
+		if err := networking.ValidateEndpointURLWithInsecure(c.Issuer, insecureAllowHTTP); err != nil {
+			return fmt.Errorf("invalid issuer: %w", err)
+		}
+		if strings.ContainsAny(c.Issuer, "?#") {
+			return errors.New("invalid issuer: it must not have a query or fragment")
+		}
+	}
 	if c.UserInfo != nil {
-		if err := c.UserInfo.Validate(); err != nil {
+		if err := c.UserInfo.ValidateWithInsecure(insecureAllowHTTP); err != nil {
 			return fmt.Errorf("invalid userinfo config: %w", err)
 		}
 	}
@@ -292,7 +331,7 @@ func convertOAuth2Token(token *oauth2.Token) (*Tokens, error) {
 	// Validate token_type per RFC 6749 Section 5.1
 	// The comparison is case-insensitive per the spec
 	if !strings.EqualFold(token.TokenType, "bearer") {
-		return nil, fmt.Errorf("unexpected token_type: expected \"Bearer\", got %q", token.TokenType)
+		return nil, errors.New(`unexpected token_type: expected "Bearer"`)
 	}
 
 	// Extract ID token from extras (OIDC providers include it here)
@@ -340,9 +379,11 @@ var ErrCABundleWithInjectedClient = errors.New("caFilePath cannot be combined wi
 
 // ErrGrantRejected is wrapped by a token request error when the upstream
 // authorization server rejected the grant with the OAuth 2.0 invalid_grant
-// error code (RFC 6749 Section 5.2). The classification is
+// error code (RFC 6749 Section 5.2), or with a provider's non-standard code
+// for the same verdict (Slack's invalid_refresh_token, GitHub's
+// bad_refresh_token). The classification is
 // oautherr.IsRejectedRefreshGrant, shared with the client-side token source:
-// invalid_grant on any response except a 5xx or 429, which are treated as
+// one of those codes on any response except a 5xx or 429, which are treated as
 // transient, and a response with no HTTP status is not counted. It applies to
 // both token requests a provider makes: on the authorization code exchange it
 // means the code or PKCE verifier was rejected, and on refresh it means the
@@ -359,6 +400,12 @@ var ErrCABundleWithInjectedClient = errors.New("caFilePath cannot be combined wi
 // server's refresher re-reads storage before surfacing the error, which
 // resolves the race once the winner's write has landed, but not before.
 var ErrGrantRejected = errors.New("invalid_grant")
+
+// ErrUpstreamUnavailable is returned by a provider that cannot serve requests
+// yet: an optional upstream whose OIDC discovery failed at startup and is still
+// being retried in the background. Callers can map it to a transient error with
+// errors.Is instead of treating it as a configuration or protocol failure.
+var ErrUpstreamUnavailable = errors.New("upstream identity provider is unavailable")
 
 // IdleConnectionCloser is an optional capability an OAuth2Provider may implement
 // to release the idle keep-alive connections held by its HTTP client. It is the
@@ -423,7 +470,11 @@ func newBaseOAuth2Provider(
 	}
 
 	if p.httpClient == nil {
-		httpClient, err := newHTTPClientForHost(
+		newClient := newHTTPClientForHost
+		if config.TokenEndpointServerSupplied {
+			newClient = newHTTPClientForServerSuppliedHost
+		}
+		httpClient, err := newClient(
 			hostForClient, config.AllowPrivateIPs, config.InsecureAllowHTTP, config.CAFilePath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create HTTP client: %w", err)
@@ -497,6 +548,53 @@ type ClientCredentialsUpdater interface {
 }
 
 var _ ClientCredentialsUpdater = (*BaseOAuth2Provider)(nil)
+
+// ResponseIssuerReporter is implemented by providers that know the issuer
+// identifier the upstream puts in the iss parameter of its authorization
+// responses (RFC 9207). issuer is "" when it is not known. required reports
+// whether the upstream promises iss in every response (an OIDC upstream that
+// advertises authorization_response_iss_parameter_supported, or an OAuth 2.0
+// upstream with OAuth2Config.Issuer set), in which case a response without
+// iss must be refused. It is optional for
+// the same reason as IdleConnectionCloser; the callback treats a provider that
+// does not implement it as one whose issuer is not known.
+type ResponseIssuerReporter interface {
+	AuthorizationResponseIssuer() (issuer string, required bool)
+}
+
+var _ ResponseIssuerReporter = (*BaseOAuth2Provider)(nil)
+
+// AuthorizationResponseIssuer returns the configured OAuth2Config.Issuer. A
+// configured issuer is required in every response: setting it says the
+// upstream sends iss.
+func (p *BaseOAuth2Provider) AuthorizationResponseIssuer() (string, bool) {
+	return p.config.Issuer, p.config.Issuer != ""
+}
+
+// TokenEndpointReporter is implemented by providers that know the token
+// endpoint they redeem authorization codes at. The callback uses it to accept
+// an iss naming another upstream when both upstreams redeem codes at the same
+// token endpoint (an OIDC upstream and an OAuth 2.0 upstream at one
+// authorization server): the code then goes back to the server that issued
+// it, which binds it to its client. It is optional for the same reason as
+// IdleConnectionCloser; the callback treats a provider that does not
+// implement it, or reports "", as one whose token endpoint is not known.
+type TokenEndpointReporter interface {
+	TokenEndpointURL() string
+}
+
+var _ TokenEndpointReporter = (*BaseOAuth2Provider)(nil)
+
+// TokenEndpointURL returns the token endpoint the provider currently redeems
+// codes at: the configured or discovered one, or the one a later
+// UpdateClientCredentials installed. It returns "" before the client is set.
+func (p *BaseOAuth2Provider) TokenEndpointURL() string {
+	client := p.client.Load()
+	if client == nil {
+		return ""
+	}
+	return client.oauth2.Endpoint.TokenURL
+}
 
 // UpdateClientCredentials replaces the client the provider presents to the
 // upstream. A request that already loaded the previous client finishes with
@@ -622,12 +720,14 @@ func authStyleFromMethod(method string) (oauth2.AuthStyle, error) {
 // NewOAuth2Provider creates a new pure OAuth 2.0 provider.
 // Use this for providers that don't support OIDC discovery.
 // The config must include AuthorizationEndpoint and TokenEndpoint.
+// Identity-extraction modifiers are registered automatically, including for standalone use.
 func NewOAuth2Provider(config *OAuth2Config, opts ...OAuth2ProviderOption) (*BaseOAuth2Provider, error) {
+	RegisterModifiers()
 	if config == nil {
 		return nil, errors.New("config is required")
 	}
 
-	slog.Info("creating OAuth2 provider",
+	slog.Debug("creating OAuth2 provider",
 		"authorization_endpoint", config.AuthorizationEndpoint,
 		"token_endpoint", config.TokenEndpoint,
 	)
@@ -641,7 +741,7 @@ func NewOAuth2Provider(config *OAuth2Config, opts ...OAuth2ProviderOption) (*Bas
 		return nil, err
 	}
 
-	slog.Info("oauth2 provider created successfully",
+	slog.Debug("oauth2 provider created successfully",
 		"authorization_endpoint", config.AuthorizationEndpoint,
 		"token_endpoint", config.TokenEndpoint,
 	)
@@ -905,6 +1005,13 @@ func (p *BaseOAuth2Provider) exchangeCodeForTokensWith(
 	httpClient, rewriter := wrapHTTPClientForTokenExchange(
 		p.httpClient, p.config.TokenResponseMapping, p.config.IdentityFromToken, tokenURL,
 	)
+	if p.config.TokenResponseMapping != nil {
+		// The authorization request passes through the user's browser, so the
+		// user can change what the provider issues. The tokens come only from
+		// their mapped paths here: an access token path that does not resolve
+		// fails the exchange instead of using a top-level token.
+		rewriter.strictMapping = true
+	}
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 
 	// Build exchange options
@@ -982,6 +1089,11 @@ func (p *BaseOAuth2Provider) refreshTokensWith(ctx context.Context, state *clien
 	// in the initial auth-code response and is omitted on refresh. Identity is
 	// cached at auth-code time and read from session storage on subsequent requests.
 	// The rewriter is discarded because refresh does not produce identity.
+	// A missing access token path is tolerated here: the refresh token already
+	// fixes whose token comes back, and providers may answer a refresh with the
+	// standard top-level shape. When the access token path does resolve, the
+	// refresh token comes only from its mapped path, and the presented one is
+	// kept below when none comes back.
 	httpClient, _ := wrapHTTPClientForTokenExchange(p.httpClient, p.config.TokenResponseMapping, nil, client.Endpoint.TokenURL)
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 
@@ -1134,8 +1246,19 @@ func formatOAuth2Error(err error) error {
 	if errors.As(err, &retrieveErr) {
 		// RetrieveError contains the OAuth error response
 		if oautherr.IsRejectedRefreshGrant(retrieveErr) {
+			// A provider's own code for the same verdict (Slack's
+			// invalid_refresh_token, GitHub's bad_refresh_token) stays in the
+			// message so logs tell it from an RFC 6749 invalid_grant. The
+			// predicate matched it exactly, so it is one of a few fixed values.
+			providerCode := func() string {
+				if retrieveErr.ErrorCode == "invalid_grant" {
+					return ""
+				}
+				return " (" + retrieveErr.ErrorCode + ")"
+			}()
 			return newTokenRequestError(
-				fmt.Errorf("%s: %w - %s", prefix, ErrGrantRejected, retrieveErr.ErrorDescription), retrieveErr)
+				fmt.Errorf("%s: %w%s - %s", prefix, ErrGrantRejected, providerCode, retrieveErr.ErrorDescription),
+				retrieveErr)
 		}
 		if retrieveErr.ErrorCode != "" {
 			return newTokenRequestError(
@@ -1155,7 +1278,7 @@ func formatOAuth2Error(err error) error {
 // tokenRequestError is a token endpoint failure whose message is the sanitized
 // text built by formatOAuth2Error, while errors.As can still reach the
 // *oauth2.RetrieveError so callers can classify the failure with the
-// pkg/auth/oautherr predicates.
+// pkg/oauthproto/oautherr predicates.
 //
 // The RetrieveError in the chain is a scrubbed copy, unlike tokenexchange and
 // jwtbearer, which clear Body on the caller's error in place. Body is cleared
@@ -1216,8 +1339,33 @@ func (e *tokenRequestError) Unwrap() []error { return []error{e.msg, e.cause} }
 // grants.go): corporate IdP chains can take more than 10s to send the first
 // byte. That holds for every call made with this client, because discovery,
 // JWKS, userinfo and the token endpoint are all served by the same IdP.
+//
+// The host is operator-configured, so the client honors HTTP(S)_PROXY and
+// NO_PROXY (see networking.HttpClientBuilder.WithProxyFromEnvironment).
+// newHTTPClientForServerSuppliedHost does not. The OIDC provider also uses this
+// one client for the token, userinfo and JWKS endpoints its discovery document
+// names, so on another host they reach the proxy too, and the proxy's egress
+// policy decides whether they may go.
 func newHTTPClientForHost(host string, allowPrivateIPs, insecureAllowHTTP bool, caFilePath string) (*http.Client, error) {
 	builder := networking.NewHostScopedClientBuilder(host, allowPrivateIPs, insecureAllowHTTP).
+		WithResponseHeaderTimeout(0).
+		WithProxyFromEnvironment(true)
+	if caFilePath != "" {
+		builder.WithSystemRootsPlusCABundle(caFilePath)
+	}
+	return builder.Build()
+}
+
+// newHTTPClientForServerSuppliedHost is newHTTPClientForHost for a token
+// endpoint the upstream's metadata named on an authority the operator did not
+// configure (see OAuth2Config.TokenEndpointServerSupplied). Only
+// allowPrivateIPs permits private, loopback or link-local dialing, and the
+// check runs on every dial, so a redirect cannot carry the request to such an
+// address either.
+func newHTTPClientForServerSuppliedHost(
+	host string, allowPrivateIPs, insecureAllowHTTP bool, caFilePath string,
+) (*http.Client, error) {
+	builder := networking.NewServerSuppliedHostClientBuilder(host, allowPrivateIPs, insecureAllowHTTP).
 		WithResponseHeaderTimeout(0)
 	if caFilePath != "" {
 		builder.WithSystemRootsPlusCABundle(caFilePath)

@@ -5,12 +5,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
 
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
 	"github.com/stacklok/toolhive/pkg/auth"
+	transportsession "github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/vmcp/headerforward"
 	vmcpsession "github.com/stacklok/toolhive/pkg/vmcp/session"
 )
@@ -58,6 +60,11 @@ type listChangedResyncWorker struct {
 	// baseCtx bounds every run to the server lifetime (cancelled on Stop) so a
 	// late notification cannot start work that outlives the server.
 	baseCtx context.Context
+	// identity is the principal the session was registered for: the same value
+	// run re-derives under, nil for an anonymous session. ResyncTools matches on
+	// it to select sessions. It is shared with those runs and must be treated as
+	// read-only.
+	identity *auth.Identity
 
 	mu      sync.Mutex
 	running bool
@@ -72,7 +79,9 @@ type listChangedResyncWorker struct {
 // purge requests a capability-cache invalidation before the re-derivation. The
 // backend-notification path passes true: a backend's content can change under
 // an unchanged backend set, so the cached aggregation is stale under the SAME
-// cache key and must be evicted. The health-driven fan-out passes false: a
+// cache key and must be evicted. ResyncTools purges once for the whole fan-out
+// and uses triggerAfterPurge, which differs only for a worker already running.
+// The health-driven fan-out passes false: a
 // health flip changes the health-filtered backend-ID set inside the cache key,
 // and resyncSessionsOnBackendHealthChange already purges once per delivery
 // before triggering — a per-run purge there would only evict the entry a
@@ -84,6 +93,26 @@ func (w *listChangedResyncWorker) trigger(purge bool) {
 	defer w.mu.Unlock()
 	w.purge = w.purge || purge
 	if w.running {
+		w.dirty = true
+		return
+	}
+	w.running = true
+	go w.loop()
+}
+
+// triggerAfterPurge is trigger for a caller that has already purged the shared
+// capability cache once for a whole fan-out (ResyncTools). An idle worker starts
+// with purge=false, so siblings share the one repopulated entry. A worker that is
+// already running is different: its in-flight run began before the caller's purge
+// and can finish after it, writing a pre-change aggregation back under the SAME
+// cache key (a per-identity change does not alter the key, unlike a health flip).
+// The queued follow-up must therefore purge again, so it re-derives from the
+// backends instead of reading that stale entry.
+func (w *listChangedResyncWorker) triggerAfterPurge() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.running {
+		w.purge = true
 		w.dirty = true
 		return
 	}
@@ -159,7 +188,8 @@ func (s *Server) buildListChangedSink(
 ) (vmcpsession.ListChangedSink, *listChangedResyncWorker) {
 	newWorker := func(kind vmcpsession.ChangeKind) *listChangedResyncWorker {
 		return &listChangedResyncWorker{
-			baseCtx: s.resyncBaseCtx,
+			baseCtx:  s.resyncBaseCtx,
+			identity: identity,
 			run: func(ctx context.Context, purge bool) {
 				s.runListChangedResync(ctx, sessionID, session, identity, forwardedHeaders, kind, purge)
 			},
@@ -191,6 +221,7 @@ func (s *Server) buildListChangedSink(
 // loop). Order matters:
 //  1. Liveness guard — skip (and do no work) if the session was terminated, so
 //     a storm of notifications for a dead session cannot drive re-aggregation.
+//     The check must neither refresh the session TTL nor restore the session.
 //  2. Reconstruct the registration-time request context (identity + forwarded
 //     headers) atop the server-lifetime base context, so the cache key and
 //     backend auth match a real request from this principal.
@@ -213,12 +244,28 @@ func (s *Server) runListChangedResync(
 ) {
 	// Liveness guard: if the session is gone (terminated/expired) there is
 	// nothing to resync, and doing the work would waste a full backend sweep.
-	// Also prune the session's health-driven fan-out registration (#5786):
-	// TTL expiry and SDK-initiated termination end sessions without server
-	// involvement, so this lazy prune is what keeps the registry bounded.
-	if _, ok := s.vmcpSessionMgr.GetMultiSession(baseCtx, sessionID); !ok {
-		s.healthResync.remove(sessionID)
-		slog.Debug("skipping list_changed resync for terminated session", "session_id", sessionID, "kind", kind)
+	// Also prune the session's health-driven fan-out registration (#5786).
+	// The session manager's sweep normally does that first; this lazy prune
+	// covers sessions the sweep never sees (see healthResyncRegistry).
+	//
+	// LookupOwner reads metadata only. GetMultiSession would refresh the
+	// session TTL (cache hit) or restore the session (cache miss), so backend
+	// health flaps and list_changed notifications would keep abandoned
+	// sessions alive forever. Those sessions must be left to expire. A
+	// placeholder yields an empty owner and no error; it is treated as live.
+	if _, err := s.vmcpSessionMgr.LookupOwner(baseCtx, sessionID); err != nil {
+		switch {
+		case errors.Is(err, transportsession.ErrSessionNotFound):
+			s.healthResync.remove(sessionID)
+			slog.Debug("skipping list_changed resync for terminated session", "session_id", sessionID, "kind", kind)
+		case baseCtx.Err() != nil:
+			slog.Debug("skipping list_changed resync: server stopping", "session_id", sessionID, "kind", kind)
+		default:
+			// A storage failure says nothing about liveness, so keep the
+			// registration; the next trigger retries.
+			slog.Warn("skipping list_changed resync: session liveness check failed",
+				"session_id", sessionID, "kind", kind, "error", err)
+		}
 		return
 	}
 
@@ -256,17 +303,19 @@ func (s *Server) runListChangedResync(
 }
 
 // resyncSessionTools re-derives sessionID's advertised tool set (via
-// serveSessionTools — the core, cache now cold, plus optimizer meta-tools when
-// enabled) and REPLACES the SDK session's tool store with it, so a tool the
-// backend removed (and the core therefore no longer advertises) disappears
-// rather than lingering (unlike setSessionToolsDirect's registration-time
-// MERGE, which only adds). The go-sdk server then auto-emits
+// serveSessionTools — the core plus optimizer meta-tools when enabled) and
+// REPLACES the SDK session's tool store with it, so a tool the backend removed
+// (and the core therefore no longer advertises) disappears rather than
+// lingering (unlike setSessionToolsDirect's registration-time MERGE, which
+// only adds). The go-sdk server then auto-emits
 // notifications/tools/list_changed to the downstream client, since serve.go
 // enables WithToolCapabilities(true).
 //
-// ctx must already carry the resyncing principal's identity and forwarded
-// headers (runListChangedResync builds it) so serveSessionTools ->
-// core.ListTools enumerates backends with the correct credentials and cache key.
+// identity is passed explicitly: core.ListTools derives the identity that
+// backend authentication and the cache key read from it, not from ctx. ctx must
+// still carry the request's forwarded headers, which the aggregator and backend
+// client read from ctx. The caller says why it resyncs in its own log line; this
+// function logs only the result.
 func (s *Server) resyncSessionTools(
 	ctx context.Context, session server.ClientSession, sessionID string, identity *auth.Identity,
 ) error {
@@ -286,8 +335,7 @@ func (s *Server) resyncSessionTools(
 	}
 	sessionWithTools.SetSessionTools(toolMap)
 
-	slog.Debug("resynced session tools after backend list_changed",
-		"session_id", sessionID, "tool_count", len(tools))
+	slog.Debug("resynced session tools", "session_id", sessionID, "tool_count", len(tools))
 	return nil
 }
 

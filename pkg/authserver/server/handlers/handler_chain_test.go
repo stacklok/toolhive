@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/compose"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/compose"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -241,7 +241,7 @@ func TestNextMissingUpstream_RespectsChainSubset(t *testing.T) {
 		ExpiresAt:   time.Now().Add(time.Hour),
 	}
 
-	got, err := handler.nextMissingUpstream(context.Background(), "test-session", []string{"provider-1"})
+	got, err := handler.nextMissingUpstream(context.Background(), "test-session", []string{"provider-1"}, nil)
 	require.NoError(t, err)
 	assert.Empty(t, got, "provider-2 is not in the chain, so it must not be prompted")
 }
@@ -296,7 +296,7 @@ func TestNextMissingUpstream(t *testing.T) {
 			handler, storState, _, _ := multiUpstreamTestSetup(t)
 			tt.setupTokens(storState)
 
-			got, err := handler.nextMissingUpstream(context.Background(), "test-session", twoUpstreamChain)
+			got, err := handler.nextMissingUpstream(context.Background(), "test-session", twoUpstreamChain, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
@@ -389,7 +389,7 @@ func TestNextMissingUpstream_RefreshExpired(t *testing.T) {
 			handler, storState, _, _ := multiUpstreamTestSetup(t, opts...)
 			tt.setupTokens(storState)
 
-			got, err := handler.nextMissingUpstream(context.Background(), "test-session", twoUpstreamChain)
+			got, err := handler.nextMissingUpstream(context.Background(), "test-session", twoUpstreamChain, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
@@ -431,13 +431,8 @@ func TestNextMissingUpstream_StorageError(t *testing.T) {
 	storageErr := errors.New("connection refused")
 	stor.EXPECT().GetAllUpstreamTokens(gomock.Any(), gomock.Any()).Return(nil, storageErr).Times(1)
 
-	jwtStrategy := compose.NewOAuth2JWTStrategy(
-		func(_ context.Context) (any, error) {
-			return rsaKey, nil
-		},
-		compose.NewOAuth2HMACStrategy(oauth2Config.Config),
-		oauth2Config.Config,
-	)
+	jwtStrategy, err := server.NewSigner(oauth2Config.SigningKey).AccessTokenStrategy(oauth2Config.Config, false)
+	require.NoError(t, err)
 
 	provider := compose.Compose(
 		oauth2Config.Config,
@@ -459,7 +454,7 @@ func TestNextMissingUpstream_StorageError(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	got, err := handler.nextMissingUpstream(context.Background(), "test-session", twoUpstreamChain)
+	got, err := handler.nextMissingUpstream(context.Background(), "test-session", twoUpstreamChain, nil)
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "failed to check upstream token state")
 	assert.ErrorIs(t, err, storageErr)
@@ -475,16 +470,16 @@ func TestHandler_issuer(t *testing.T) {
 		expected string
 	}{
 		{
-			name: "returns configured AccessTokenIssuer",
+			name: "returns configured Issuer",
 			config: &server.AuthorizationServerConfig{
-				Config: &fosite.Config{AccessTokenIssuer: "https://as.example.com"},
+				Config: &oauth2.Config{Issuer: "https://as.example.com"},
 			},
 			expected: "https://as.example.com",
 		},
 		{
-			name: "returns empty string when AccessTokenIssuer is unset",
+			name: "returns empty string when Issuer is unset",
 			config: &server.AuthorizationServerConfig{
-				Config: &fosite.Config{},
+				Config: &oauth2.Config{},
 			},
 			expected: "",
 		},

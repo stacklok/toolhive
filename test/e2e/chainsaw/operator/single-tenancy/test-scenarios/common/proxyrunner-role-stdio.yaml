@@ -1,8 +1,8 @@
 # Proxy-runner Role for the stdio transport.
 # The proxy attaches to the MCP pod's stdio, so it is granted pods/attach on
-# top of the shared rules. Keep in step with defaultRBACRules and
-# stdioRBACRules in cmd/thv-operator/controllers/mcpserver_controller.go;
-# chainsaw matches the rules positionally, so order matters.
+# that pod on top of the shared rules. Keep in step with proxyRunnerRBACRules
+# in cmd/thv-operator/controllers/mcpserver_controller.go; chainsaw matches the
+# rules positionally, so order matters.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -13,24 +13,21 @@ rules:
   - apps
   resources:
   - statefulsets
+  resourceNames:
+  - ($testPrefix)
   verbs:
   - get
-  - list
   - watch
-  - create
-  - update
   - patch
-  - delete
 - apiGroups:
   - ""
   resources:
   - services
+  resourceNames:
+  - (join('-', ['mcp', $testPrefix]))
+  - (join('-', ['mcp', $testPrefix, 'headless']))
   verbs:
   - get
-  - list
-  - watch
-  - create
-  - update
   - patch
   - delete
 - apiGroups:
@@ -44,21 +41,9 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - pods/log
-  verbs:
-  - get
-- apiGroups:
-  - ""
-  resources:
-  - configmaps
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - ""
-  resources:
   - pods/attach
+  resourceNames:
+  - (join('-', [$testPrefix, '0']))
   verbs:
   - create
   - get

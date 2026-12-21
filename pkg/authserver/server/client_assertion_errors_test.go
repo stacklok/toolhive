@@ -16,10 +16,11 @@ import (
 	"testing"
 	"time"
 
-	josev3 "github.com/go-jose/go-jose/v3"
+	providerjose "authelia.com/provider/jose"
+	"authelia.com/provider/oauth2"
+	oauth2jwt "authelia.com/provider/oauth2/token/jwt"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -31,22 +32,51 @@ const (
 	assertionTestKeyID    = "client-key-1"
 )
 
-// assertionStore is the slice of fosite.Storage that client authentication
+// assertionStore is the slice of oauth2.Storage that client authentication
 // with a private_key_jwt assertion touches.
 type assertionStore struct {
-	fosite.Storage // unused methods panic if reached
-	client         fosite.Client
+	oauth2.Storage // unused methods panic if reached
+	client         oauth2.Client
+	clients        map[string]oauth2.Client // when set, GetClient looks ids up here
+	// The first GetClient call is fosite's own lookup; later calls come from the clock skew fallback.
+	laterClient    oauth2.Client // returned by GetClient after its first call
+	getClientErr   error         // returned by GetClient after its first call
+	onValid        func()        // runs in ClientAssertionJWTValid, like a slow lookup and jti check
+	getClientCalls int
 	seen           map[string]struct{}
+	setExp         map[string]time.Time
 	setErr         error
+	recordSetErr   bool  // report setErr as a storage failure, like RedisStorage
 	validErr       error // returned by ClientAssertionJWTValid
 	recordValidErr bool  // report validErr as a storage failure, like RedisStorage
+	validCalls     int
 }
 
-func (s *assertionStore) GetClient(context.Context, string) (fosite.Client, error) {
+func (s *assertionStore) GetClient(_ context.Context, id string) (oauth2.Client, error) {
+	s.getClientCalls++
+	if s.getClientCalls > 1 {
+		if s.getClientErr != nil {
+			return nil, s.getClientErr
+		}
+		if s.laterClient != nil {
+			return s.laterClient, nil
+		}
+	}
+	if s.clients != nil {
+		c, ok := s.clients[id]
+		if !ok {
+			return nil, oauth2.ErrNotFound
+		}
+		return c, nil
+	}
 	return s.client, nil
 }
 
-func (s *assertionStore) ClientAssertionJWTValid(ctx context.Context, jti string) error {
+func (s *assertionStore) ClientAssertionJWTValid(ctx context.Context, _, jti string) error {
+	s.validCalls++
+	if s.onValid != nil {
+		s.onValid()
+	}
 	if s.validErr != nil {
 		if s.recordValidErr {
 			RecordClientAssertionStoreFailure(ctx, s.validErr)
@@ -54,16 +84,22 @@ func (s *assertionStore) ClientAssertionJWTValid(ctx context.Context, jti string
 		return s.validErr
 	}
 	if _, ok := s.seen[jti]; ok {
-		return fosite.ErrJTIKnown
+		return oauth2.ErrJTIKnown
 	}
 	return nil
 }
 
-func (s *assertionStore) SetClientAssertionJWT(_ context.Context, jti string, _ time.Time) error {
+func (s *assertionStore) SetClientAssertionJWT(ctx context.Context, _, jti string, exp time.Time) error {
 	if s.setErr != nil {
+		if s.recordSetErr {
+			RecordClientAssertionStoreFailure(ctx, s.setErr)
+		}
 		return s.setErr
 	}
 	s.seen[jti] = struct{}{}
+	if s.setExp != nil {
+		s.setExp[jti] = exp
+	}
 	return nil
 }
 
@@ -80,17 +116,18 @@ func TestClientAssertionErrorStrategy(t *testing.T) {
 	storageDown := errors.New("redis: connection refused")
 
 	tests := []struct {
-		name       string
-		mutate     func(*jwt.Claims)
-		kid        string
-		signingKey *ecdsa.PrivateKey
-		reuse      bool
-		setErr     error
-		validErr   error
-		recordErr  bool
-		noAssert   bool   // client_assertion_type set, client_assertion empty
-		wantErr    string // empty means authentication succeeds
-		wantStatus int
+		name         string
+		mutate       func(*jwt.Claims)
+		kid          string
+		signingKey   *ecdsa.PrivateKey
+		reuse        bool
+		setErr       error
+		validErr     error
+		recordErr    bool
+		recordSetErr bool
+		noAssert     bool   // client_assertion_type set, client_assertion empty
+		wantErr      string // empty means authentication succeeds
+		wantStatus   int
 	}{
 		{name: "valid assertion authenticates", mutate: valid},
 		{
@@ -138,9 +175,15 @@ func TestClientAssertionErrorStrategy(t *testing.T) {
 			wantErr: "server_error", wantStatus: http.StatusInternalServerError,
 		},
 		{
+			name:   "jti record backend failure is a server error",
+			mutate: valid,
+			setErr: storageDown, recordSetErr: true,
+			wantErr: "server_error", wantStatus: http.StatusInternalServerError,
+		},
+		{
 			name:     "jti known without a recorded failure stays invalid_client",
 			mutate:   valid,
-			validErr: fosite.ErrJTIKnown,
+			validErr: oauth2.ErrJTIKnown,
 			wantErr:  "invalid_client", wantStatus: http.StatusUnauthorized,
 		},
 		{
@@ -163,24 +206,33 @@ func TestClientAssertionErrorStrategy(t *testing.T) {
 
 			store := &assertionStore{
 				seen:   map[string]struct{}{},
-				setErr: tt.setErr, validErr: tt.validErr, recordValidErr: tt.recordErr,
-				client: &fosite.DefaultOpenIDConnectClient{
-					DefaultClient: &fosite.DefaultClient{ID: assertionTestClientID},
-					JSONWebKeys: &josev3.JSONWebKeySet{Keys: []josev3.JSONWebKey{{
+				setErr: tt.setErr, recordSetErr: tt.recordSetErr, validErr: tt.validErr, recordValidErr: tt.recordErr,
+				client: &oauth2.DefaultJARClient{
+					DefaultClient: &oauth2.DefaultClient{ID: assertionTestClientID},
+					JSONWebKeys: &providerjose.JSONWebKeySet{Keys: []providerjose.JSONWebKey{{
 						Key: &key.PublicKey, KeyID: assertionTestKeyID, Use: "sig", Algorithm: "ES256",
 					}}},
-					TokenEndpointAuthMethod:           "private_key_jwt",
-					TokenEndpointAuthSigningAlgorithm: "ES256",
+					TokenEndpointAuthMethod:     "private_key_jwt",
+					TokenEndpointAuthSigningAlg: "ES256",
 				},
 			}
-			cfg := &fosite.Config{AccessTokenIssuer: assertionTestIssuer, TokenURL: assertionTestTokenURL}
-			provider := fosite.NewOAuth2Provider(store, newClientAssertionAudienceConfig(cfg))
-			strategy := newClientAssertionErrorStrategy(provider.DefaultClientAuthenticationStrategy)
+			cfg := &oauth2.Config{
+				Issuer:                               assertionTestIssuer,
+				EndpointURLs:                         oauth2.EndpointURLs{Token: assertionTestTokenURL},
+				DisableClientAssertionIssuerAudience: true,
+				JWTClockSkew:                         -1,
+			}
+			cfg.JWTStrategy = &oauth2jwt.DefaultStrategy{Config: cfg}
+			defaultStrategy := &oauth2.DefaultClientAuthenticationStrategy{Store: store, Config: cfg}
+			strategy := newClientAssertionErrorStrategy(newClientAssertionAudienceStrategy(
+				newClientAssertionClockSkewStrategy(defaultStrategy, store,
+					func() time.Time { return now }, true),
+				cfg.Issuer))
 
 			claims := jwt.Claims{
 				Issuer:   assertionTestClientID,
 				Subject:  assertionTestClientID,
-				Audience: jwt.Audience{assertionTestTokenURL},
+				Audience: jwt.Audience{assertionTestIssuer},
 				ID:       "jti-" + tt.name,
 				IssuedAt: jwt.NewNumericDate(now),
 				Expiry:   jwt.NewNumericDate(now.Add(time.Minute)),
@@ -208,16 +260,21 @@ func TestClientAssertionErrorStrategy(t *testing.T) {
 			}
 			req := httptest.NewRequest(http.MethodPost, assertionTestTokenURL, strings.NewReader(form.Encode()))
 
-			client, err := strategy(context.Background(), req, form)
+			ctx := context.Background()
+			client, _, err := strategy.AuthenticateClient(ctx, req, form, cfg.GetTokenEndpointClientAuthStrategy(ctx))
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				assert.Equal(t, assertionTestClientID, client.GetID())
 				return
 			}
 			require.Error(t, err)
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			if tt.wantStatus == 0 {
-				assert.False(t, errors.As(err, &rfcErr), "storage errors must not be rewritten: %v", err)
+				if errors.As(err, &rfcErr) {
+					assert.Equal(t, oauth2.ErrServerError.ErrorField, rfcErr.ErrorField,
+						"storage errors must not be rewritten into an authentication verdict: %v", err)
+					assert.Equal(t, http.StatusInternalServerError, rfcErr.CodeField)
+				}
 				assert.ErrorIs(t, err, tt.setErr)
 				return
 			}
@@ -231,12 +288,16 @@ func TestClientAssertionErrorStrategy(t *testing.T) {
 func TestClientAssertionErrorStrategy_IgnoresOtherAuthentication(t *testing.T) {
 	t.Parallel()
 
-	want := fosite.ErrInvalidRequest.WithHint("untouched")
-	strategy := newClientAssertionErrorStrategy(
-		func(context.Context, *http.Request, url.Values) (fosite.Client, error) { return nil, want })
+	want := oauth2.ErrInvalidRequest.WithHint("untouched")
+	strategy := newClientAssertionErrorStrategy(&stubClientAuthStrategy{
+		authFunc: func(context.Context, *http.Request, url.Values, oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
+			return nil, "", want
+		},
+	})
 
 	form := url.Values{"client_id": {"c"}}
-	_, err := strategy(context.Background(), httptest.NewRequest(http.MethodPost, "/", nil), form)
+	ctx := context.Background()
+	_, _, err := strategy.AuthenticateClient(ctx, httptest.NewRequest(http.MethodPost, "/", nil), form, (&oauth2.Config{}).GetTokenEndpointClientAuthStrategy(ctx))
 	assert.Same(t, want, err)
 }
 

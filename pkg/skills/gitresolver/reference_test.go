@@ -130,6 +130,16 @@ func TestParseGitReference(t *testing.T) {
 			expectError: "SSRF prevention",
 		},
 		{
+			name:        "decimal-encoded loopback rejected",
+			input:       "git://2130706433/org/repo",
+			expectError: "SSRF prevention",
+		},
+		{
+			name:        "short-form loopback rejected",
+			input:       "git://127.1/org/repo",
+			expectError: "SSRF prevention",
+		},
+		{
 			name:        "192.168 rejected",
 			input:       "git://192.168.1.1/org/repo",
 			expectError: "SSRF prevention",

@@ -49,7 +49,10 @@ graph LR
 - **Authentication**: Service account token (`OP_SERVICE_ACCOUNT_TOKEN`)
 - **Capabilities**: Read-only, list
 
-**Implementation**: `pkg/secrets/1password.go`
+**Implementation**: `pkg/secrets/1password.go`, with the SDK client in
+`pkg/secrets/clients`. `pkg/secrets` does not import the SDK: the ToolHive
+binaries blank-import `pkg/secrets/clients`, which registers it. Library
+embedders that need the 1Password provider must add the same import.
 
 ### 3. Environment
 

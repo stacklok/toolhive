@@ -3,15 +3,7 @@
 
 package oauthproto
 
-import (
-	"net/http"
-	"time"
-)
-
-// httpClientTimeout matches the timeout already used by NonCachingRefresher's
-// http.Client and is appropriate for OAuth token endpoints, which respond
-// quickly under healthy conditions.
-const httpClientTimeout = 30 * time.Second
+import "net/http"
 
 // UserAgentTransport is an http.RoundTripper that adds the ToolHive User-Agent
 // header to outbound requests when no User-Agent is already set.
@@ -25,9 +17,6 @@ type UserAgentTransport struct {
 	Base http.RoundTripper
 }
 
-// Compile-time assertion that CloseIdleConnections stays present. Asserted
-// against the local shape rather than networking.IdleConnectionCloser because
-// pkg/networking imports this package (see CloseIdleConnections below).
 var _ interface{ CloseIdleConnections() } = (*UserAgentTransport)(nil)
 
 // RoundTrip implements http.RoundTripper. It clones the request before
@@ -51,9 +40,7 @@ func (t *UserAgentTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 // CloseIdleConnections forwards to the wrapped RoundTripper so that
 // http.Client.CloseIdleConnections reaches the underlying connection pool
-// instead of stopping at this wrapper. pkg/oauthproto is imported by
-// pkg/networking, so it cannot use networking.ForwardCloseIdle here without an
-// import cycle; the anonymous assertion below is the equivalent forward.
+// instead of stopping at this wrapper.
 func (t *UserAgentTransport) CloseIdleConnections() {
 	base := t.Base
 	if base == nil {
@@ -61,16 +48,5 @@ func (t *UserAgentTransport) CloseIdleConnections() {
 	}
 	if c, ok := base.(interface{ CloseIdleConnections() }); ok {
 		c.CloseIdleConnections()
-	}
-}
-
-// NewHTTPClient returns an *http.Client whose transport sets the ToolHive
-// User-Agent on every outbound request and that has a sensible timeout for
-// OAuth token endpoint calls. Use it for HTTP clients passed to
-// golang.org/x/oauth2 via the oauth2.HTTPClient context value.
-func NewHTTPClient() *http.Client {
-	return &http.Client{
-		Transport: &UserAgentTransport{},
-		Timeout:   httpClientTimeout,
 	}
 }

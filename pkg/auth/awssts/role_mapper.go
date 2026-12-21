@@ -15,20 +15,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 
 	"github.com/stacklok/toolhive-core/cel"
+	"github.com/stacklok/toolhive/pkg/celmatcher"
 )
 
 // claimBindingExpression is the generic CEL expression used for claim-based role mappings.
 // Instead of interpolating user-supplied claim values into CEL expression strings,
 // we bind them as variables at evaluation time — making CEL injection impossible by design.
 const claimBindingExpression = `claim_value in claims[role_claim_key]`
-
-// newMatcherEngine creates a CEL engine for admin-authored matcher expressions.
-// The only available variable is "claims" as a map[string]any.
-func newMatcherEngine() *cel.Engine {
-	return cel.NewEngine(
-		celgo.Variable("claims", celgo.MapType(celgo.StringType, celgo.DynType)),
-	)
-}
 
 // newClaimBindingEngine creates a CEL engine for claim-based mappings that uses
 // variable binding instead of string interpolation. Three variables are available:
@@ -164,7 +157,6 @@ func NewRoleMapper(cfg *Config) (*RoleMapper, error) {
 	}
 
 	claimEngine := newClaimBindingEngine()
-	matcherEngine := newMatcherEngine()
 
 	claimExpr, err := claimEngine.Compile(claimBindingExpression)
 	if err != nil {
@@ -187,7 +179,9 @@ func NewRoleMapper(cfg *Config) (*RoleMapper, error) {
 			continue
 		}
 
-		expr, err := matcherEngine.Compile(mapping.Matcher)
+		// Matchers come from namespaced configuration, so celmatcher
+		// restricts their shape before type checking them.
+		expr, err := celmatcher.Compile(mapping.Matcher)
 		if err != nil {
 			return nil, fmt.Errorf("role mapping at index %d: %w: %w", i, ErrInvalidMatcher, err)
 		}
@@ -255,7 +249,7 @@ func (rm *RoleMapper) SelectRole(claims map[string]any) (string, error) {
 				}
 				continue
 			}
-			// Matcher expressions are admin-authored; keep the historical
+			// Matcher expressions come from configuration; keep the historical
 			// skip-and-fall-back behavior but surface the failure at Warn so
 			// operators can see it.
 			//nolint:gosec // G706: role ARN is from server configuration

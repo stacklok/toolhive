@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -61,13 +61,13 @@ func NewClientAdmissionStorage(base Storage, configuredIDs []string) (*ClientAdm
 
 // GetClient returns the stored client only when it is admitted. Backend errors
 // pass through unchanged.
-func (s *ClientAdmissionStorage) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (s *ClientAdmissionStorage) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	client, err := s.Storage.GetClient(ctx, id)
 	if err != nil {
 		return client, err
 	}
 	if client == nil {
-		return nil, notFoundRFC6749Error("Client not found")
+		return nil, NotFoundRFC6749Error("Client not found")
 	}
 	class := classifyClient(client)
 	clientID := client.GetID()
@@ -78,7 +78,7 @@ func (s *ClientAdmissionStorage) GetClient(ctx context.Context, id string) (fosi
 		slog.Warn("stored client is not declared by this server's configuration; treating as unknown",
 			"client_id", clientID, "class", class.String())
 	}
-	return nil, notFoundRFC6749Error("Client not found")
+	return nil, NotFoundRFC6749Error("Client not found")
 }
 
 // ConsumeAssertionJWT forwards to the wrapped backend. Storage does not
@@ -171,9 +171,9 @@ func (c clientClass) String() string {
 // Placeholder, Configured, Registered, then Unmarked. The classes are disjoint:
 // stamped rows come back as the MarkConfigured wrapper, reconcile refuses
 // DCR-marked input, and the legacy shape needs a bare DefaultClient.
-func classifyClient(client fosite.Client) clientClass {
+func classifyClient(client oauth2.Client) clientClass {
 	switch {
-	case isReservedPlaceholder(client):
+	case IsReservedPlaceholder(client):
 		return classPlaceholder
 	case registration.IsConfigured(client), isLegacyDelegateShape(client):
 		return classConfigured
@@ -188,7 +188,7 @@ func classifyClient(client fosite.Client) clientClass {
 // v0.43.0 (#6320) before the configured stamp existed. On Redis a confidential
 // token-exchange-only OIDC client with no auth method reads back as a bare
 // DefaultClient and so matches too; memory serves it.
-func isLegacyDelegateShape(client fosite.Client) bool {
-	c, ok := client.(*fosite.DefaultClient)
+func isLegacyDelegateShape(client oauth2.Client) bool {
+	c, ok := client.(*oauth2.DefaultClient)
 	return ok && !c.Public && slices.Equal(c.GetGrantTypes(), []string{oauthproto.GrantTypeTokenExchange})
 }

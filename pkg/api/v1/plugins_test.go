@@ -4,6 +4,7 @@
 package v1
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/plugins"
+	pluginsclient "github.com/stacklok/toolhive/pkg/plugins/client"
 	plugmocks "github.com/stacklok/toolhive/pkg/plugins/mocks"
 	"github.com/stacklok/toolhive/pkg/server/discovery"
 	"github.com/stacklok/toolhive/pkg/storage"
@@ -453,6 +455,30 @@ func TestPluginsRouter(t *testing.T) {
 			expectedBody:   "invalid request body",
 		},
 		{
+			name:   "build plugin forwards force flag",
+			method: "POST",
+			path:   "/build",
+			body:   `{"path":"/tmp/plugin","tag":"my-plugin:v1.0.0","force":true}`,
+			setupMock: func(svc *plugmocks.MockPluginService, _ string) {
+				svc.EXPECT().Build(gomock.Any(), plugins.BuildOptions{Path: "/tmp/plugin", Tag: "my-plugin:v1.0.0", Force: true}).
+					Return(&plugins.BuildResult{Reference: "my-plugin:v1.0.0"}, nil)
+			},
+			expectedStatus: http.StatusOK,
+			expectedBody:   `"reference":"my-plugin:v1.0.0"`,
+		},
+		{
+			name:   "build plugin conflict returns 409",
+			method: "POST",
+			path:   "/build",
+			body:   `{"path":"/tmp/plugin","tag":"other-plugin:v1.0.0"}`,
+			setupMock: func(svc *plugmocks.MockPluginService, _ string) {
+				svc.EXPECT().Build(gomock.Any(), plugins.BuildOptions{Path: "/tmp/plugin", Tag: "other-plugin:v1.0.0"}).
+					Return(nil, httperr.WithCode(fmt.Errorf("tag already points to another plugin"), http.StatusConflict))
+			},
+			expectedStatus: http.StatusConflict,
+			expectedBody:   "tag already points to another plugin",
+		},
+		{
 			name:           "build plugin empty path",
 			method:         "POST",
 			path:           "/build",
@@ -616,6 +642,33 @@ func TestPluginsRouter(t *testing.T) {
 			path:   "/builds/my-plugin",
 			setupMock: func(svc *plugmocks.MockPluginService, _ string) {
 				svc.EXPECT().DeleteBuild(gomock.Any(), "my-plugin").Return(nil)
+			},
+			expectedStatus: http.StatusNoContent,
+		},
+		{
+			name:   "delete build with scoped name:tag",
+			method: "DELETE",
+			path:   "/builds/my-plugin:v0.1.0",
+			setupMock: func(svc *plugmocks.MockPluginService, _ string) {
+				svc.EXPECT().DeleteBuild(gomock.Any(), "my-plugin:v0.1.0").Return(nil)
+			},
+			expectedStatus: http.StatusNoContent,
+		},
+		{
+			name:   "delete build with slash in tag",
+			method: "DELETE",
+			path:   "/builds/myorg/my-plugin:v0.1.0",
+			setupMock: func(svc *plugmocks.MockPluginService, _ string) {
+				svc.EXPECT().DeleteBuild(gomock.Any(), "myorg/my-plugin:v0.1.0").Return(nil)
+			},
+			expectedStatus: http.StatusNoContent,
+		},
+		{
+			name:   "delete build with percent-encoded slash and colon",
+			method: "DELETE",
+			path:   "/builds/" + url.PathEscape("ghcr.io/org/my-plugin:v1.0.0"),
+			setupMock: func(svc *plugmocks.MockPluginService, _ string) {
+				svc.EXPECT().DeleteBuild(gomock.Any(), "ghcr.io/org/my-plugin:v1.0.0").Return(nil)
 			},
 			expectedStatus: http.StatusNoContent,
 		},
@@ -866,4 +919,57 @@ func TestPluginsInstallCarriesAllowUnsigned(t *testing.T) {
 	router.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusCreated, rec.Code)
+}
+
+func TestPluginsDeleteBuildInvalidEncoding(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockSvc := plugmocks.NewMockPluginService(ctrl)
+	routes := &PluginsRoutes{pluginService: mockSvc}
+
+	req := httptest.NewRequest(http.MethodDelete, "/builds/invalid", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("*", "my-plugin%ZZ")
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+	err := routes.deleteBuild(httptest.NewRecorder(), req)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusBadRequest, httperr.Code(err))
+}
+
+func TestPluginsDeleteBuildClientRoundTripWithSlashes(t *testing.T) {
+	t.Parallel()
+
+	for _, tag := range []string{
+		"my-plugin:v0.1.0",
+		"myorg/my-plugin:v0.1.0",
+		"ghcr.io/org/my-plugin:v1.0.0",
+	} {
+		t.Run(tag, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			mockSvc := plugmocks.NewMockPluginService(ctrl)
+			mockSvc.EXPECT().DeleteBuild(gomock.Any(), tag).Return(nil)
+
+			router := chi.NewRouter()
+			router.Mount("/api/v1beta/plugins", PluginsRouter(mockSvc))
+			srv := httptest.NewServer(router)
+			t.Cleanup(srv.Close)
+
+			c := pluginsclient.NewClient(srv.URL, pluginsclient.WithHTTPClient(srv.Client()))
+			require.NoError(t, c.DeleteBuild(t.Context(), tag))
+
+			// Also verify the RFC 3986 path encoding produced by the generated
+			// Go SDK (%2F for slashes, literal ':').
+			mockSvc.EXPECT().DeleteBuild(gomock.Any(), tag).Return(nil)
+			sdkPath := "/api/v1beta/plugins/builds/" + strings.ReplaceAll(tag, "/", "%2F")
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, srv.URL+sdkPath, nil)
+			require.NoError(t, err)
+			resp, err := srv.Client().Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+		})
+	}
 }

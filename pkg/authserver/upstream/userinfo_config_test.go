@@ -160,8 +160,71 @@ func TestUserInfoConfig_Validate(t *testing.T) {
 	}
 }
 
+// TestUserInfoConfig_ValidateWithInsecure verifies that the owning provider's
+// InsecureAllowHTTP admits an http:// endpoint_url on a non-loopback host and
+// leaves every other check in place.
+func TestUserInfoConfig_ValidateWithInsecure(t *testing.T) {
+	t.Parallel()
+
+	const inClusterHTTP = "http://identity-shim.default.svc.cluster.local/userinfo"
+
+	tests := []struct {
+		name              string
+		config            *UserInfoConfig
+		insecureAllowHTTP bool
+		wantErr           string
+	}{
+		{
+			name:              "http non-loopback allowed with insecureAllowHTTP",
+			config:            &UserInfoConfig{EndpointURL: inClusterHTTP},
+			insecureAllowHTTP: true,
+		},
+		{
+			name:    "http non-loopback rejected without insecureAllowHTTP",
+			config:  &UserInfoConfig{EndpointURL: inClusterHTTP},
+			wantErr: "endpoint_url with http scheme requires loopback address",
+		},
+		{
+			name:              "https allowed with insecureAllowHTTP",
+			config:            &UserInfoConfig{EndpointURL: "https://example.com/userinfo"},
+			insecureAllowHTTP: true,
+		},
+		{
+			name:              "http loopback allowed with insecureAllowHTTP",
+			config:            &UserInfoConfig{EndpointURL: "http://localhost:8080/userinfo"},
+			insecureAllowHTTP: true,
+		},
+		{
+			name:              "unsupported scheme still rejected with insecureAllowHTTP",
+			config:            &UserInfoConfig{EndpointURL: "ftp://example.com/userinfo"},
+			insecureAllowHTTP: true,
+			wantErr:           "endpoint_url must use http or https scheme",
+		},
+		{
+			name:              "invalid http_method still rejected with insecureAllowHTTP",
+			config:            &UserInfoConfig{EndpointURL: inClusterHTTP, HTTPMethod: "DELETE"},
+			insecureAllowHTTP: true,
+			wantErr:           "http_method must be GET or POST",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := tt.config.ValidateWithInsecure(tt.insecureAllowHTTP)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
 // TestUserInfoConfig_Validate_InsecureDisableURLValidation verifies that
-// INSECURE_DISABLE_URL_VALIDATION=true bypasses the HTTP non-localhost check.
+// INSECURE_DISABLE_URL_VALIDATION=true bypasses the HTTP non-localhost check
+// without the provider's insecureAllowHTTP.
 // Not parallel because t.Setenv modifies process-global state.
 func TestUserInfoConfig_Validate_InsecureDisableURLValidation(t *testing.T) {
 	httpNonLocalhost := &UserInfoConfig{EndpointURL: "http://example.com/userinfo"}

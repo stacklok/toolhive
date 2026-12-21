@@ -21,16 +21,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/token/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 func TestNewAuthorizationServerConfig(t *testing.T) {
@@ -54,8 +59,8 @@ func TestNewAuthorizationServerConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, authzServerConfig)
 
-	// Verify fosite config is set correctly
-	assert.Equal(t, params.Issuer, authzServerConfig.AccessTokenIssuer)
+	// Verify oauth2 config is set correctly
+	assert.Equal(t, params.Issuer, authzServerConfig.Issuer)
 	assert.Equal(t, params.AccessTokenLifespan, authzServerConfig.AccessTokenLifespan)
 	assert.Equal(t, params.RefreshTokenLifespan, authzServerConfig.RefreshTokenLifespan)
 	assert.Equal(t, params.AuthCodeLifespan, authzServerConfig.AuthorizeCodeLifespan)
@@ -72,11 +77,11 @@ func TestNewAuthorizationServerConfig(t *testing.T) {
 
 	// Strategies that fosite would otherwise assign lazily on first use (an
 	// unsynchronized write to the shared Config) must be set up front.
-	assert.NotNil(t, authzServerConfig.AudienceMatchingStrategy)
+	assert.NotNil(t, authzServerConfig.AudienceStrategy)
 	require.NotNil(t, authzServerConfig.JWKSFetcherStrategy)
 	clientKeys, err := authzServerConfig.JWKSFetcherStrategy.Resolve(t.Context(), "https://client.example.com/jwks", false)
 	assert.Nil(t, clientKeys)
-	require.ErrorIs(t, err, fosite.ErrInvalidClient, "remote client key sets must be rejected, not fetched")
+	require.ErrorIs(t, err, oauth2.ErrInvalidClient, "remote client key sets must be rejected, not fetched")
 
 	assert.Equal(t, []string{"offline", "offline_access"}, authzServerConfig.RefreshTokenScopes)
 }
@@ -88,7 +93,7 @@ func TestRefreshTokenScopes(t *testing.T) {
 	first[0] = "changed"
 	assert.Equal(t, []string{"offline", "offline_access"}, RefreshTokenScopes(),
 		"mutating one result must not change the next call")
-	assert.Equal(t, (&fosite.Config{}).GetRefreshTokenScopes(t.Context()), RefreshTokenScopes(),
+	assert.Equal(t, (&oauth2.Config{}).GetRefreshTokenScopes(t.Context()), RefreshTokenScopes(),
 		"must equal fosite's default so authorization_code behavior is unchanged")
 }
 
@@ -101,23 +106,25 @@ func TestNewAuthorizationServerConfig_ConfidentialClientCapabilities(t *testing.
 	require.NoError(t, err)
 
 	tests := []struct {
-		name                    string
-		allowConfidential       bool
-		allowPrivateKeyJWT      bool
-		hasStaticDelegateClient bool
-		hasStaticSecret         bool
-		hasStaticPrivateKeyJWT  bool
-		disableTokenExchange    bool
-		jwtBearerGrantEnabled   bool
+		name                   string
+		allowConfidential      bool
+		allowPrivateKeyJWT     bool
+		hasStaticConfidential  bool
+		hasStaticSecret        bool
+		hasStaticPrivateKeyJWT bool
+		disableTokenExchange   bool
+		jwtBearerGrantEnabled  bool
+		nonFatalSecondaryLegs  bool
 	}{
-		{name: "public only", allowConfidential: false, hasStaticDelegateClient: false},
-		{name: "confidential DCR", allowConfidential: true, hasStaticDelegateClient: false},
-		{name: "private-key JWT registration", allowPrivateKeyJWT: true, hasStaticDelegateClient: false},
-		{name: "static secret delegate client", hasStaticDelegateClient: true, hasStaticSecret: true},
-		{name: "static private-key JWT delegate client", hasStaticDelegateClient: true, hasStaticPrivateKeyJWT: true},
-		{name: "mixed static delegate clients", hasStaticDelegateClient: true, hasStaticSecret: true,
+		{name: "public only", allowConfidential: false, hasStaticConfidential: false},
+		{name: "confidential DCR", allowConfidential: true, hasStaticConfidential: false},
+		{name: "private-key JWT registration", allowPrivateKeyJWT: true, hasStaticConfidential: false},
+		{name: "static secret delegate client", hasStaticConfidential: true, hasStaticSecret: true},
+		{name: "static private-key JWT delegate client", hasStaticConfidential: true, hasStaticPrivateKeyJWT: true},
+		{name: "mixed static delegate clients", hasStaticConfidential: true, hasStaticSecret: true,
 			hasStaticPrivateKeyJWT: true},
 		{name: "JWT bearer without token exchange", disableTokenExchange: true, jwtBearerGrantEnabled: true},
+		{name: "non-fatal secondary legs", nonFatalSecondaryLegs: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -133,20 +140,22 @@ func TestNewAuthorizationServerConfig_ConfidentialClientCapabilities(t *testing.
 				SigningKey:                          rsaKey,
 				AllowConfidentialClientRegistration: tt.allowConfidential,
 				AllowPrivateKeyJWTRegistration:      tt.allowPrivateKeyJWT,
-				HasStaticDelegateClients:            tt.hasStaticDelegateClient,
+				HasStaticConfidentialClients:        tt.hasStaticConfidential,
 				HasStaticSecretClients:              tt.hasStaticSecret,
 				HasStaticPrivateKeyJWTClients:       tt.hasStaticPrivateKeyJWT,
 				DisableTokenExchange:                tt.disableTokenExchange,
 				JWTBearerGrantEnabled:               tt.jwtBearerGrantEnabled,
+				NonFatalSecondaryLegs:               tt.nonFatalSecondaryLegs,
 			})
 			require.NoError(t, err)
 			assert.Equal(t, tt.allowConfidential, config.AllowConfidentialClientRegistration)
 			assert.Equal(t, tt.allowPrivateKeyJWT, config.AllowPrivateKeyJWTRegistration)
-			assert.Equal(t, tt.hasStaticDelegateClient, config.HasStaticDelegateClients)
+			assert.Equal(t, tt.hasStaticConfidential, config.HasStaticConfidentialClients)
 			assert.Equal(t, tt.hasStaticSecret, config.HasStaticSecretClients)
 			assert.Equal(t, tt.hasStaticPrivateKeyJWT, config.HasStaticPrivateKeyJWTClients)
 			assert.Equal(t, !tt.disableTokenExchange, config.TokenExchangeEnabled)
 			assert.Equal(t, tt.jwtBearerGrantEnabled, config.JWTBearerGrantEnabled)
+			assert.Equal(t, tt.nonFatalSecondaryLegs, config.NonFatalSecondaryLegs)
 		})
 	}
 }
@@ -173,15 +182,15 @@ func TestNewAuthorizationServerConfig_ConfidentialHTTPTransport(t *testing.T) {
 			p.Issuer = "http://auth.example.com"
 			p.AllowConfidentialClientRegistration = true
 		}, wantErr: "plain-HTTP non-loopback"},
-		{name: "static delegate client rejects non-loopback HTTP", mutate: func(p *AuthorizationServerParams) {
+		{name: "static confidential client rejects non-loopback HTTP", mutate: func(p *AuthorizationServerParams) {
 			p.Issuer = "http://auth.example.com"
-			p.HasStaticDelegateClients = true
+			p.HasStaticConfidentialClients = true
 		}, wantErr: "plain-HTTP non-loopback"},
 		// A private_key_jwt delegate counts as confidential for the transport check
 		// even though it never advertises client_secret_* methods.
-		{name: "key-only static delegate client rejects non-loopback HTTP", mutate: func(p *AuthorizationServerParams) {
+		{name: "key-only static confidential client rejects non-loopback HTTP", mutate: func(p *AuthorizationServerParams) {
 			p.Issuer = "http://auth.example.com"
-			p.HasStaticDelegateClients = true
+			p.HasStaticConfidentialClients = true
 			p.HasStaticPrivateKeyJWTClients = true
 		}, wantErr: "plain-HTTP non-loopback"},
 		{name: "loopback opt-in permits confidential HTTP", mutate: func(p *AuthorizationServerParams) {
@@ -473,14 +482,32 @@ func TestNewAuthorizationServerConfig_InvalidConfig(t *testing.T) {
 			},
 			wantErr: `baseline_client_scopes contains "offline_access"`,
 		},
+		{
+			// Profiles are redeemed through the JWT-bearer grant, so a caller
+			// that advertises one without enabling the grant is rejected.
+			name: "grant profiles without JWT-bearer grant",
+			params: &AuthorizationServerParams{
+				Issuer:                     "https://auth.example.com",
+				AccessTokenLifespan:        time.Hour,
+				RefreshTokenLifespan:       time.Hour * 24,
+				AuthCodeLifespan:           time.Minute * 10,
+				HMACSecrets:                servercrypto.NewHMACSecrets([]byte("test-secret-with-32-bytes-long!!")),
+				SigningKeyID:               "key-1",
+				SigningKeyAlgorithm:        "RS256",
+				SigningKey:                 rsaKey,
+				AuthorizationGrantProfiles: []string{oauthproto.GrantProfileWAG},
+			},
+			wantErr: "require JWTBearerGrantEnabled",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := NewAuthorizationServerConfig(tt.params)
+			config, err := NewAuthorizationServerConfig(tt.params)
 			require.Error(t, err)
+			assert.Nil(t, config)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
@@ -534,7 +561,7 @@ func TestGetAuthorizationEndpointBaseURL_Override(t *testing.T) {
 	// When AuthorizationEndpointBaseURL is set, should return the override
 	assert.Equal(t, "https://login.example.com", authzServerConfig.GetAuthorizationEndpointBaseURL())
 	// Issuer should still be the original
-	assert.Equal(t, "https://auth.example.com", authzServerConfig.GetAccessTokenIssuer())
+	assert.Equal(t, "https://auth.example.com", authzServerConfig.GetIssuer(t.Context()))
 }
 
 func TestNewAuthorizationServerConfig_InvalidAuthorizationEndpointBaseURL(t *testing.T) {
@@ -780,64 +807,86 @@ func TestNewAuthorizationServerConfig_AccessTokenType(t *testing.T) {
 	}
 }
 
-// mockStorage is a minimal fosite.Storage implementation for testing.
+// mockStorage is a minimal oauth2.Storage implementation for testing.
 type mockStorage struct {
-	clients map[string]fosite.Client
+	clients map[string]oauth2.Client
 }
 
-func (s *mockStorage) GetClient(_ context.Context, id string) (fosite.Client, error) {
+func (s *mockStorage) GetClient(_ context.Context, id string) (oauth2.Client, error) {
 	client, ok := s.clients[id]
 	if !ok {
-		return nil, fosite.ErrNotFound
+		return nil, oauth2.ErrNotFound
 	}
 	return client, nil
 }
 
-func (*mockStorage) ClientAssertionJWTValid(_ context.Context, _ string) error {
+func (*mockStorage) CreateClient(_ context.Context, _ oauth2.Client) error {
+	return oauth2.ErrNotFound
+}
+
+func (*mockStorage) UpdateClient(_ context.Context, _ string, _ oauth2.Client) error {
+	return oauth2.ErrNotFound
+}
+
+func (*mockStorage) DeleteClient(_ context.Context, _ string) error {
+	return oauth2.ErrNotFound
+}
+
+func (*mockStorage) ClientAssertionJWTValid(_ context.Context, _, _ string) error {
 	return nil
 }
 
-func (*mockStorage) SetClientAssertionJWT(_ context.Context, _ string, _ time.Time) error {
+func (*mockStorage) SetClientAssertionJWT(_ context.Context, _, _ string, _ time.Time) error {
 	return nil
 }
 
-// mockAuthorizeHandler implements fosite.AuthorizeEndpointHandler for testing.
+// mockAuthorizeHandler implements oauth2.AuthorizeEndpointHandler for testing.
 type mockAuthorizeHandler struct{}
 
-func (*mockAuthorizeHandler) HandleAuthorizeEndpointRequest(_ context.Context, _ fosite.AuthorizeRequester, _ fosite.AuthorizeResponder) error {
+func (*mockAuthorizeHandler) ResponseTypesSupported(context.Context) []string           { return nil }
+func (*mockAuthorizeHandler) GrantTypesSupported(context.Context) []string              { return nil }
+func (*mockAuthorizeHandler) CodeChallengeMethodsSupported(context.Context) []string    { return nil }
+func (*mockAuthorizeHandler) IDTokenSigningAlgValuesSupported(context.Context) []string { return nil }
+
+func (*mockAuthorizeHandler) HandleAuthorizeEndpointRequest(_ context.Context, _ oauth2.AuthorizeRequester, _ oauth2.AuthorizeResponder) error {
 	return nil
 }
 
-// mockTokenHandler implements fosite.TokenEndpointHandler for testing.
+// mockTokenHandler implements oauth2.TokenEndpointHandler for testing.
 type mockTokenHandler struct{}
 
-func (*mockTokenHandler) PopulateTokenEndpointResponse(_ context.Context, _ fosite.AccessRequester, _ fosite.AccessResponder) error {
+func (*mockTokenHandler) GrantTypesSupported(context.Context) []string              { return nil }
+func (*mockTokenHandler) CodeChallengeMethodsSupported(context.Context) []string    { return nil }
+func (*mockTokenHandler) IDTokenSigningAlgValuesSupported(context.Context) []string { return nil }
+func (*mockTokenHandler) RFC8693TokenTypesSupported(context.Context) []string       { return nil }
+
+func (*mockTokenHandler) PopulateTokenEndpointResponse(_ context.Context, _ oauth2.AccessRequester, _ oauth2.AccessResponder) error {
 	return nil
 }
 
-func (*mockTokenHandler) CanSkipClientAuth(_ context.Context, _ fosite.AccessRequester) bool {
+func (*mockTokenHandler) CanSkipClientAuth(_ context.Context, _ oauth2.AccessRequester) bool {
 	return false
 }
 
-func (*mockTokenHandler) CanHandleTokenEndpointRequest(_ context.Context, _ fosite.AccessRequester) bool {
+func (*mockTokenHandler) CanHandleTokenEndpointRequest(_ context.Context, _ oauth2.AccessRequester) bool {
 	return true
 }
 
-func (*mockTokenHandler) HandleTokenEndpointRequest(_ context.Context, _ fosite.AccessRequester) error {
+func (*mockTokenHandler) HandleTokenEndpointRequest(_ context.Context, _ oauth2.AccessRequester) error {
 	return nil
 }
 
-// mockTokenIntrospector implements fosite.TokenIntrospector for testing.
+// mockTokenIntrospector implements oauth2.TokenIntrospector for testing.
 type mockTokenIntrospector struct{}
 
-func (*mockTokenIntrospector) IntrospectToken(_ context.Context, _ string, _ fosite.TokenType, _ fosite.AccessRequester, _ []string) (fosite.TokenType, error) {
-	return fosite.AccessToken, nil
+func (*mockTokenIntrospector) IntrospectToken(_ context.Context, _ string, _ oauth2.TokenType, _ oauth2.AccessRequester, _ []string) (oauth2.TokenType, error) {
+	return oauth2.AccessToken, nil
 }
 
-// mockRevocationHandler implements fosite.RevocationHandler for testing.
+// mockRevocationHandler implements oauth2.RevocationHandler for testing.
 type mockRevocationHandler struct{}
 
-func (*mockRevocationHandler) RevokeToken(_ context.Context, _ string, _ fosite.TokenType, _ fosite.Client) error {
+func (*mockRevocationHandler) RevokeToken(_ context.Context, _ string, _ oauth2.TokenType, _ oauth2.Client) error {
 	return nil
 }
 
@@ -852,23 +901,23 @@ func TestNewAuthorizationServer_ConfidentialHTTPTransport(t *testing.T) {
 		{
 			name: "direct confidential configuration rejects non-loopback HTTP",
 			config: &AuthorizationServerConfig{
-				Config:                              &fosite.Config{AccessTokenIssuer: "http://auth.example.com"},
+				Config:                              &oauth2.Config{Issuer: "http://auth.example.com"},
 				AllowConfidentialClientRegistration: true,
 			},
 			wantErr: "plain-HTTP non-loopback",
 		},
 		{
-			name: "direct static delegate configuration rejects non-loopback HTTP",
+			name: "direct static confidential client configuration rejects non-loopback HTTP",
 			config: &AuthorizationServerConfig{
-				Config:                   &fosite.Config{AccessTokenIssuer: "http://auth.example.com"},
-				HasStaticDelegateClients: true,
+				Config:                       &oauth2.Config{Issuer: "http://auth.example.com"},
+				HasStaticConfidentialClients: true,
 			},
 			wantErr: "plain-HTTP non-loopback",
 		},
 		{
 			name: "direct loopback opt-in permits confidential HTTP",
 			config: &AuthorizationServerConfig{
-				Config:                              &fosite.Config{AccessTokenIssuer: "http://localhost:8080"},
+				Config:                              &oauth2.Config{Issuer: "http://localhost:8080"},
 				AllowConfidentialClientRegistration: true,
 				InsecureAllowConfidentialOverLoopbackHTTP: true,
 			},
@@ -926,7 +975,7 @@ func TestNewAuthorizationServer(t *testing.T) {
 	t.Run("creates provider with authorize handler factory", func(t *testing.T) {
 		t.Parallel()
 
-		factory := func(_ *AuthorizationServerConfig, _ fosite.Storage, _ any) (any, error) {
+		factory := func(_ *AuthorizationServerConfig, _ oauth2.Storage, _ any) (any, error) {
 			return &mockAuthorizeHandler{}, nil
 		}
 
@@ -938,7 +987,7 @@ func TestNewAuthorizationServer(t *testing.T) {
 	t.Run("creates provider with token handler factory", func(t *testing.T) {
 		t.Parallel()
 
-		factory := func(_ *AuthorizationServerConfig, _ fosite.Storage, _ any) (any, error) {
+		factory := func(_ *AuthorizationServerConfig, _ oauth2.Storage, _ any) (any, error) {
 			return &mockTokenHandler{}, nil
 		}
 
@@ -950,16 +999,16 @@ func TestNewAuthorizationServer(t *testing.T) {
 	t.Run("creates provider with multiple factories", func(t *testing.T) {
 		t.Parallel()
 
-		authorizeFactory := func(_ *AuthorizationServerConfig, _ fosite.Storage, _ any) (any, error) {
+		authorizeFactory := func(_ *AuthorizationServerConfig, _ oauth2.Storage, _ any) (any, error) {
 			return &mockAuthorizeHandler{}, nil
 		}
-		tokenFactory := func(_ *AuthorizationServerConfig, _ fosite.Storage, _ any) (any, error) {
+		tokenFactory := func(_ *AuthorizationServerConfig, _ oauth2.Storage, _ any) (any, error) {
 			return &mockTokenHandler{}, nil
 		}
-		introspectorFactory := func(_ *AuthorizationServerConfig, _ fosite.Storage, _ any) (any, error) {
+		introspectorFactory := func(_ *AuthorizationServerConfig, _ oauth2.Storage, _ any) (any, error) {
 			return &mockTokenIntrospector{}, nil
 		}
-		revocationFactory := func(_ *AuthorizationServerConfig, _ fosite.Storage, _ any) (any, error) {
+		revocationFactory := func(_ *AuthorizationServerConfig, _ oauth2.Storage, _ any) (any, error) {
 			return &mockRevocationHandler{}, nil
 		}
 
@@ -972,7 +1021,7 @@ func TestNewAuthorizationServer(t *testing.T) {
 	t.Run("handles factory returning nil", func(t *testing.T) {
 		t.Parallel()
 
-		factory := func(_ *AuthorizationServerConfig, _ fosite.Storage, _ any) (any, error) {
+		factory := func(_ *AuthorizationServerConfig, _ oauth2.Storage, _ any) (any, error) {
 			return nil, nil
 		}
 
@@ -984,7 +1033,7 @@ func TestNewAuthorizationServer(t *testing.T) {
 	t.Run("errors on factory returning non-handler type", func(t *testing.T) {
 		t.Parallel()
 
-		factory := func(_ *AuthorizationServerConfig, _ fosite.Storage, _ any) (any, error) {
+		factory := func(_ *AuthorizationServerConfig, _ oauth2.Storage, _ any) (any, error) {
 			return "not a handler", nil
 		}
 
@@ -1015,18 +1064,20 @@ func TestNewAuthorizationServer_InstallsSPIFFEClientAuthenticationStrategy(t *te
 	// A configured resolver is required for the SPIFFE arms to engage at all;
 	// see TestSPIFFEClientAuthenticationStrategy for the nil-resolver case.
 	config.SPIFFEClientResolver = stubResolver
-	fallbackClient := &fosite.DefaultClient{ID: "fallback-client", Public: true}
+	fallbackClient := &oauth2.DefaultClient{ID: "fallback-client", Public: true}
 	fallbackCalled := false
-	config.ClientAuthenticationStrategy = func(
-		_ context.Context, _ *http.Request, _ url.Values,
-	) (fosite.Client, error) {
-		fallbackCalled = true
-		return fallbackClient, nil
+	config.ClientAuthenticationStrategy = &stubClientAuthStrategy{
+		authFunc: func(
+			_ context.Context, _ *http.Request, _ url.Values, _ oauth2.EndpointClientAuthStrategy,
+		) (oauth2.Client, string, error) {
+			fallbackCalled = true
+			return fallbackClient, "", nil
+		},
 	}
 
 	initialTokenHandlers := len(config.TokenEndpointHandlers)
 	var providerConfig *AuthorizationServerConfig
-	captureConfig := func(config *AuthorizationServerConfig, _ fosite.Storage, _ any) (any, error) {
+	captureConfig := func(config *AuthorizationServerConfig, _ oauth2.Storage, _ any) (any, error) {
 		providerConfig = config
 		return &mockTokenHandler{}, nil
 	}
@@ -1046,18 +1097,18 @@ func TestNewAuthorizationServer_InstallsSPIFFEClientAuthenticationStrategy(t *te
 	// bundle source through to newSPIFFEClientAuthenticationStrategy rather
 	// than leaving the JWT arm unreachable.
 	request := httptest.NewRequest("POST", "/oauth/token", nil)
-	originalClient, err := config.ClientAuthenticationStrategy(request.Context(), request, url.Values{
+	originalClient, _, err := config.ClientAuthenticationStrategy.AuthenticateClient(request.Context(), request, url.Values{
 		"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType},
-	})
+	}, nil)
 	require.NoError(t, err)
 	assert.Same(t, fallbackClient, originalClient)
 	assert.True(t, fallbackCalled)
 
 	fallbackCalled = false
-	_, err = providerConfig.ClientAuthenticationStrategy(request.Context(), request, url.Values{
+	_, _, err = providerConfig.ClientAuthenticationStrategy.AuthenticateClient(request.Context(), request, url.Values{
 		"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType},
-	})
-	require.ErrorIs(t, err, fosite.ErrInvalidRequest)
+	}, nil)
+	require.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 }
 
 func TestNewAuthorizationServer_DoesNotShareAuthenticationStrategy(t *testing.T) {
@@ -1078,14 +1129,14 @@ func TestNewAuthorizationServer_DoesNotShareAuthenticationStrategy(t *testing.T)
 	require.NoError(t, err)
 	config.SPIFFEClientResolver = stubResolver
 
-	clientA := &fosite.DefaultClient{ID: "client-a", Public: true}
-	storageA := &mockStorage{clients: map[string]fosite.Client{"client-a": clientA}}
-	storageB := &mockStorage{clients: map[string]fosite.Client{
-		"client-b": &fosite.DefaultClient{ID: "client-b", Public: true},
+	clientA := &oauth2.DefaultClient{ID: "client-a", Public: true}
+	storageA := &mockStorage{clients: map[string]oauth2.Client{"client-a": clientA}}
+	storageB := &mockStorage{clients: map[string]oauth2.Client{
+		"client-b": &oauth2.DefaultClient{ID: "client-b", Public: true},
 	}}
 
 	var configA *AuthorizationServerConfig
-	captureA := func(config *AuthorizationServerConfig, _ fosite.Storage, _ any) (any, error) {
+	captureA := func(config *AuthorizationServerConfig, _ oauth2.Storage, _ any) (any, error) {
 		configA = config
 		return nil, nil
 	}
@@ -1097,9 +1148,51 @@ func TestNewAuthorizationServer_DoesNotShareAuthenticationStrategy(t *testing.T)
 	require.NoError(t, err)
 
 	request := httptest.NewRequest("POST", "/oauth/token", nil)
-	client, err := configA.ClientAuthenticationStrategy(request.Context(), request, url.Values{
+	client, _, err := configA.ClientAuthenticationStrategy.AuthenticateClient(request.Context(), request, url.Values{
 		"client_id": {"client-a"},
-	})
+	}, configA.GetTokenEndpointClientAuthStrategy(request.Context()))
 	require.NoError(t, err)
 	assert.Same(t, clientA, client)
+}
+
+func TestCloneOAuth2Config_Safety(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unsettable fields are only sync.Once and no exported lock or atomic fields exist", func(t *testing.T) {
+		t.Parallel()
+
+		cfgType := reflect.TypeFor[oauth2.Config]()
+		onceType := reflect.TypeFor[sync.Once]()
+		cfgVal := reflect.New(cfgType).Elem()
+
+		for i := range cfgType.NumField() {
+			field := cfgType.Field(i)
+			fieldVal := cfgVal.Field(i)
+			if !fieldVal.CanSet() {
+				assert.Equal(t, onceType, field.Type,
+					"unexported field %q on oauth2.Config has unexpected type %s; update cloneOAuth2Config",
+					field.Name, field.Type)
+				continue
+			}
+			pkgPath := field.Type.PkgPath()
+			assert.False(t, pkgPath == "sync" || strings.HasPrefix(pkgPath, "sync/"),
+				"exported field %q on oauth2.Config has sync/atomic type %s and must not be shallow-copied",
+				field.Name, field.Type)
+		}
+	})
+
+	t.Run("rebinds DefaultStrategy Config pointer to the clone", func(t *testing.T) {
+		t.Parallel()
+
+		src := &oauth2.Config{Issuer: "https://auth.example.com"}
+		src.JWTStrategy = &jwt.DefaultStrategy{Config: src}
+
+		dst := cloneOAuth2Config(src)
+		require.NotSame(t, src, dst)
+
+		dstStrategy, ok := dst.JWTStrategy.(*jwt.DefaultStrategy)
+		require.True(t, ok)
+		assert.Same(t, dst, dstStrategy.Config, "cloned DefaultStrategy must point at dst, not src")
+		assert.NotSame(t, src.JWTStrategy, dst.JWTStrategy)
+	})
 }

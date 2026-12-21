@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Install Task
@@ -22,10 +22,5 @@ jobs:
         with:
           version: 3.44.1
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Install swag
-        # Pinned to match go.mod and Taskfile.yml — see the comment on the
-        # swagger-install task for why this alone doesn't make the check
-        # fully deterministic.
-        run: go install github.com/swaggo/swag/v2/cmd/swag@v2.0.0-rc5
       - name: Verify generated documentation and SDK artifacts
         run: task docs-verify

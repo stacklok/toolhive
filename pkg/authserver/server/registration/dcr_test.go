@@ -22,6 +22,7 @@ import (
 	"crypto/rsa"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 
@@ -577,6 +578,43 @@ func TestValidateDCRRequest(t *testing.T) {
 	}
 }
 
+func TestValidateClientName(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		client  string
+		wantErr bool
+	}{
+		{name: "empty name is valid (selects the default)", client: ""},
+		{name: "plain name is valid", client: "ToolHive MCP Client (ibkr)"},
+		{name: "internal space is valid", client: "My Application"},
+		{name: "whitespace-only name is rejected", client: "   ", wantErr: true},
+		{name: "leading whitespace is rejected", client: " lead", wantErr: true},
+		{name: "trailing whitespace is rejected", client: "trail ", wantErr: true},
+		{name: "newline is rejected", client: "line\nbreak", wantErr: true},
+		{name: "NUL is rejected", client: "nul\x00byte", wantErr: true},
+		{name: "bidi override is rejected", client: "a\u202eb", wantErr: true},
+		{name: "zero-width space is rejected", client: "a\u200bb", wantErr: true},
+		{name: "256 ASCII runes are accepted", client: strings.Repeat("a", MaxClientNameLength)},
+		{name: "257 ASCII runes are rejected", client: strings.Repeat("a", MaxClientNameLength+1), wantErr: true},
+		{name: "256 multibyte runes are accepted", client: strings.Repeat("あ", MaxClientNameLength)},
+		{name: "257 multibyte runes are rejected", client: strings.Repeat("あ", MaxClientNameLength+1), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateClientName(tt.client)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestValidatePrivateKeyJWTRegistration(t *testing.T) {
 	t.Parallel()
 	validKey := jose.JSONWebKey{Key: testRSAPublicKey(t), KeyID: "key-1", Algorithm: string(jose.RS256), Use: "sig"}
@@ -905,6 +943,9 @@ func TestFilterPublicGrantTypes(t *testing.T) {
 		{"unsupported-only list rejected (authorization_code missing)",
 			[]string{"urn:ietf:params:oauth:grant-type:device_code", "client_credentials"}, nil, true},
 		{"refresh_token only rejected (authorization_code missing)", []string{"refresh_token"}, nil, true},
+		{"duplicates are removed in first-seen order",
+			append(slices.Repeat([]string{"refresh_token"}, 1000), "authorization_code", "refresh_token"),
+			[]string{"refresh_token", "authorization_code"}, false},
 	}
 
 	for _, tt := range tests {
@@ -935,6 +976,7 @@ func TestFilterPublicResponseTypes(t *testing.T) {
 		{"code passes through", []string{"code"}, []string{"code"}, false},
 		{"unsupported entries are dropped, not fatal", []string{"code", "token"}, []string{"code"}, false},
 		{"unsupported-only list rejected (code missing)", []string{"token"}, nil, true},
+		{"duplicates are removed", slices.Repeat([]string{"code"}, 1000), []string{"code"}, false},
 	}
 
 	for _, tt := range tests {
@@ -948,6 +990,50 @@ func TestFilterPublicResponseTypes(t *testing.T) {
 			}
 			require.Nil(t, dcrErr)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestValidateDCRRequest_DeduplicatesTypes pins that repeated grant_types and
+// response_types are stored once each, so a registration's stored lists are
+// bounded by the allowlists rather than by the request body size.
+func TestValidateDCRRequest_DeduplicatesTypes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name              string
+		authMethod        string
+		redirectURIs      []string
+		grantTypes        []string
+		responseTypes     []string
+		wantGrantTypes    []string
+		wantResponseTypes []string
+	}{
+		{
+			name:              "authorization_code client",
+			redirectURIs:      []string{"http://127.0.0.1:8080/callback"},
+			grantTypes:        append(slices.Repeat([]string{oauthproto.GrantTypeAuthorizationCode}, 1000), oauthproto.GrantTypeRefreshToken, oauthproto.GrantTypeRefreshToken),
+			responseTypes:     slices.Repeat([]string{"code"}, 1000),
+			wantGrantTypes:    []string{oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeRefreshToken},
+			wantResponseTypes: []string{"code"},
+		},
+		{
+			name:           "device_code-only client",
+			grantTypes:     append(slices.Repeat([]string{oauthproto.GrantTypeDeviceCode}, 1000), oauthproto.GrantTypeRefreshToken, oauthproto.GrantTypeDeviceCode),
+			wantGrantTypes: []string{oauthproto.GrantTypeDeviceCode, oauthproto.GrantTypeRefreshToken},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			validated, dcrErr := ValidateDCRRequest(&oauthproto.DynamicClientRegistrationRequest{
+				RedirectURIs:  tt.redirectURIs,
+				GrantTypes:    tt.grantTypes,
+				ResponseTypes: tt.responseTypes,
+			}, false, false)
+			require.Nil(t, dcrErr)
+			assert.Equal(t, tt.wantGrantTypes, validated.GrantTypes)
+			assert.Equal(t, tt.wantResponseTypes, validated.ResponseTypes)
 		})
 	}
 }

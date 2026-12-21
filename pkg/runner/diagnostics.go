@@ -54,10 +54,22 @@ func (r *Runner) startDiagnosticsServer() error {
 // make possible. Mirror the builder's host default so a config assembled
 // without WithHost does not bind to every interface.
 func (r *Runner) bindHost() string {
-	if r.Config.Host == "" {
+	return effectiveBindHost(r.Config)
+}
+
+// effectiveBindHost returns the host the proxy transport binds for config:
+// the configured Host, or transport.LocalhostIPv4 when it is empty, the same
+// default the builder's WithHost applies. Configs that skip the builder
+// (`thv run --from-config`, restored state) can carry an empty Host; without
+// this default the stdio transport would listen on every interface, and Docker
+// would publish an sse or streamable-http container's port on every interface,
+// reachable around the proxy. Runner.Run passes it to the transport, to the
+// container's port binding and to the Origin allowlist so all three agree.
+func effectiveBindHost(config *RunConfig) string {
+	if config.Host == "" {
 		return transport.LocalhostIPv4
 	}
-	return r.Config.Host
+	return config.Host
 }
 
 // diagnosticsPort resolves the port the diagnostics listener should request.

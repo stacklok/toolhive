@@ -113,6 +113,49 @@ func TestGetContent(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, httperr.Code(err))
 	})
 
+	t.Run("scoped name:tag resolves from local store", func(t *testing.T) {
+		t.Parallel()
+		ociStore, err := ociskills.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		d := buildTestArtifact(t, ociStore, "my-skill", "0.1.0")
+		require.NoError(t, ociStore.Tag(t.Context(), d, "my-skill:v0.1.0"))
+
+		svc := New(&storage.NoopSkillStore{}, WithOCIStore(ociStore))
+		content, err := svc.GetContent(t.Context(), skills.ContentOptions{Reference: "my-skill:v0.1.0"})
+		require.NoError(t, err)
+		assert.Equal(t, "my-skill", content.Name)
+		assert.Equal(t, "0.1.0", content.Version)
+	})
+
+	t.Run("missing registry-less name:tag returns 404 without remote pull", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociskills.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		// Registry mock expects zero Pull calls for local-only references.
+		reg := ocimocks.NewMockRegistryClient(ctrl)
+		svc := New(&storage.NoopSkillStore{}, WithOCIStore(ociStore), WithRegistryClient(reg))
+		_, err = svc.GetContent(t.Context(), skills.ContentOptions{Reference: "my-skill:v9.9.9"})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusNotFound, httperr.Code(err))
+	})
+
+	t.Run("plain name matches default name:latest in local store", func(t *testing.T) {
+		t.Parallel()
+		ociStore, err := ociskills.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		d := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
+		require.NoError(t, ociStore.Tag(t.Context(), d, "my-skill:latest"))
+
+		svc := New(&storage.NoopSkillStore{}, WithOCIStore(ociStore))
+		content, err := svc.GetContent(t.Context(), skills.ContentOptions{Reference: "my-skill"})
+		require.NoError(t, err)
+		assert.Equal(t, "my-skill", content.Name)
+	})
+
 	t.Run("nil registry with unresolvable remote ref returns 400", func(t *testing.T) {
 		t.Parallel()
 		ociStore, err := ociskills.NewStore(t.TempDir())
@@ -571,5 +614,23 @@ func TestGetContent(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "my-skill", content.Name)
+	})
+
+	t.Run("plain name prefers scoped :latest over legacy bare tag", func(t *testing.T) {
+		t.Parallel()
+		ociStore, err := ociskills.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		oldDigest := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
+		require.NoError(t, ociStore.Tag(t.Context(), oldDigest, "my-skill"))
+
+		newDigest := buildTestArtifact(t, ociStore, "my-skill", "2.0.0")
+		require.NoError(t, ociStore.Tag(t.Context(), newDigest, "my-skill:latest"))
+
+		svc := New(&storage.NoopSkillStore{}, WithOCIStore(ociStore))
+		content, err := svc.GetContent(t.Context(), skills.ContentOptions{Reference: "my-skill"})
+		require.NoError(t, err)
+		assert.Equal(t, "my-skill", content.Name)
+		assert.Equal(t, "2.0.0", content.Version)
 	})
 }

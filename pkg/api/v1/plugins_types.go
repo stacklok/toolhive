@@ -72,8 +72,10 @@ type validatePluginRequest struct {
 type buildPluginRequest struct {
 	// Path to the plugin definition directory
 	Path string `json:"path"`
-	// OCI tag for the built artifact
+	// Tag or OCI reference for the built artifact (bare tags are scoped to <name>:<tag>)
 	Tag string `json:"tag,omitempty"`
+	// Force overwrites an existing local tag even if it points to a different plugin or non-local artifact
+	Force bool `json:"force,omitempty"`
 }
 
 // pushPluginRequest represents the request to push a plugin.

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -41,7 +42,7 @@ func TestNewElicitationForwarder_ForwardsWithCapturedCtx(t *testing.T) {
 			return &vmcp.ElicitationResult{Action: "accept", Content: map[string]any{"ok": true}}, nil
 		})
 
-	handler := newElicitationForwarder(callCtx, req)
+	handler := newElicitationForwarder(callCtx, req, "backend-1")
 	res, err := handler.Elicit(t.Context(), mcp.ElicitationRequest{
 		Params: mcp.ElicitationParams{
 			Message:         "Confirm?",
@@ -65,9 +66,39 @@ func TestNewElicitationForwarder_PropagatesError(t *testing.T) {
 		RequestElicitation(gomock.Any(), gomock.Any()).
 		Return(nil, errors.New("no active session"))
 
-	handler := newElicitationForwarder(t.Context(), req)
+	handler := newElicitationForwarder(t.Context(), req, "backend-1")
 	res, err := handler.Elicit(t.Context(), mcp.ElicitationRequest{})
 	require.Error(t, err)
+	assert.Nil(t, res)
+}
+
+// TestNewElicitationForwarder_RefusesSchemaOutsideSubset checks that a backend's
+// requestedSchema outside the MCP elicitation subset is refused with JSON-RPC
+// InvalidParams before it reaches the downstream requester. Relayed and
+// accepted, a cyclic schema makes the go-sdk's result validation overflow the
+// stack and kills vMCP.
+func TestNewElicitationForwarder_RefusesSchemaOutsideSubset(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	// No EXPECT: the requester must never be called.
+	req := mocks.NewMockElicitationRequester(ctrl)
+
+	handler := newElicitationForwarder(t.Context(), req, "backend-1")
+	res, err := handler.Elicit(t.Context(), mcp.ElicitationRequest{
+		Params: mcp.ElicitationParams{
+			Message: "Confirm?",
+			RequestedSchema: map[string]any{
+				"type":  "object",
+				"allOf": []any{map[string]any{"$ref": "#"}},
+			},
+		},
+	})
+
+	require.ErrorContains(t, err, "allOf")
+	var wireErr *jsonrpc.Error
+	require.ErrorAs(t, err, &wireErr)
+	assert.Equal(t, int64(jsonrpc.CodeInvalidParams), wireErr.Code)
 	assert.Nil(t, res)
 }
 

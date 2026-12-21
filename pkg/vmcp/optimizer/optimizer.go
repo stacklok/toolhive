@@ -15,6 +15,7 @@ package optimizer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -28,9 +29,7 @@ import (
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
 	httpval "github.com/stacklok/toolhive-core/validation/http"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
-	"github.com/stacklok/toolhive/pkg/vmcp/optimizer/internal/similarity"
 	"github.com/stacklok/toolhive/pkg/vmcp/optimizer/internal/tokencounter"
-	"github.com/stacklok/toolhive/pkg/vmcp/optimizer/internal/toolstore"
 	"github.com/stacklok/toolhive/pkg/vmcp/optimizer/internal/types"
 )
 
@@ -276,35 +275,39 @@ func (in *CallToolInput) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// NewOptimizerFactory creates the embedding client and SQLite tool store from
-// the given OptimizerConfig, then returns an OptimizerFactory and a cleanup
+// FactoryOption configures NewOptimizerFactory.
+type FactoryOption func(*types.FactoryOptions)
+
+// NewOptimizerFactory creates the embedding client and tool store from the
+// given OptimizerConfig, then returns an OptimizerFactory and a cleanup
 // function that closes the store. The caller must invoke the cleanup function
-// during shutdown to release resources.
-func NewOptimizerFactory(cfg *Config) (
+// during shutdown to release resources. The SQLite tool store is linked in by
+// importing pkg/vmcp/optimizer/sqlitestore, whose WithSharedEmbeddings also
+// connects to the shared embedding cache, failing if Redis is unreachable.
+func NewOptimizerFactory(cfg *Config, opts ...FactoryOption) (
 	func(context.Context, []server.ServerTool) (Optimizer, error),
 	func(context.Context) error,
 	error,
 ) {
-	embClient, err := similarity.NewEmbeddingClient(cfg)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create embedding client: %w", err)
+	var o types.FactoryOptions
+	for _, opt := range opts {
+		opt(&o)
 	}
 
-	store, err := toolstore.NewSQLiteToolStore(embClient, cfg)
+	newStore := types.RegisteredStoreFactory()
+	if newStore == nil {
+		return nil, nil, errors.New(
+			"optimizer tool store is not linked in: import github.com/stacklok/toolhive/pkg/vmcp/optimizer/sqlitestore")
+	}
+	store, err := newStore(cfg, o)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create optimizer store: %w", err)
+		return nil, nil, err
 	}
 
 	factory := newOptimizerFactoryWithStore(store, tokencounter.NewJSONByteCounter())
 	cleanup := func(_ context.Context) error {
 		return store.Close()
 	}
-
-	slog.Debug("optimizer factory created",
-		"embedding_service", cfg.EmbeddingService,
-		"semantic_search_enabled", embClient != nil,
-	)
-
 	return factory, cleanup, nil
 }
 

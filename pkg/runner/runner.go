@@ -16,24 +16,30 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
 
 	"github.com/stacklok/toolhive-core/redisconn"
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	authsecrets "github.com/stacklok/toolhive/pkg/auth/secrets"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
+	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore" // registers Redis auth server storage
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/config"
 	ct "github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/process"
+	"github.com/stacklok/toolhive/pkg/redisconfig/tlsload"
 	"github.com/stacklok/toolhive/pkg/runtime"
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
@@ -41,6 +47,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/transport"
 	headerfwd "github.com/stacklok/toolhive/pkg/transport/middleware"
 	"github.com/stacklok/toolhive/pkg/transport/session"
+	sessionredis "github.com/stacklok/toolhive/pkg/transport/session/redisstore"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/workloads/statuses"
 )
@@ -51,25 +58,24 @@ var ErrContainerExitedRestartNeeded = errors.New("container exited, restart need
 // probeProtocolVersion is the MCP protocol revision the readiness probe advertises
 // in the JSON-RPC params.protocolVersion of its initialize handshake.
 //
-// It is deliberately pinned to 2025-11-25 — the current stable revision and the
-// newest one that still defines the `initialize` method — rather than tracking
-// mcp.LATEST_PROTOCOL_VERSION. The upcoming 2026-07-28 revision (draft; subject to
-// change until it ships) removes `initialize` entirely (replaced by server/discover
-// + per-request _meta, SEP-2575), so a probe that sent method:"initialize" with a
-// 2026-07-28 version string would be internally inconsistent. When ToolHive adopts
-// 2026-07-28 (issue #5754) the probe must switch to server/discover — which, like
-// all 2026-07-28 Streamable HTTP POSTs, carries the required Mcp-Method/Mcp-Name
-// headers — and fall back to this initialize path for older backends. Pinning here
-// keeps the probe's method and version consistent regardless of what the SDK later
-// declares "latest".
+// It is deliberately pinned to 2025-11-25 rather than tracking
+// mcp.LATEST_PROTOCOL_VERSION, because this probe uses initialize. The final
+// 2026-07-28 revision removes initialize (replaced by server/discover and
+// per-request _meta, SEP-2575), so sending initialize with a 2026-07-28 version
+// would be internally inconsistent. This readiness probe does not yet support
+// Modern requests; that would require a server/discover probe with the required
+// Mcp-Method/Mcp-Name headers and a fallback to initialize for older backends.
+// Pinning here keeps the probe's method and version consistent regardless of
+// what the SDK later declares "latest".
 //
 // The value is sent only in the request body, NOT as an MCP-Protocol-Version
-// header: the spec scopes that header to requests made AFTER initialization
-// (carrying the negotiated version), and requires a server to reject an unsupported
-// header value with HTTP 400. Sending it on the initialize request itself would let
-// a backend that only supports an older revision 400 the probe — a false
-// "not-ready" — whereas body-based version negotiation degrades gracefully (the
-// server answers HTTP 200 with its own supported version).
+// header: for this 2025-11-25 initialize handshake, the spec scopes that header
+// to requests made AFTER initialization (carrying the negotiated version), and
+// requires a server to reject an unsupported header value with HTTP 400. Sending
+// it on the initialize request itself would let a backend that only supports an
+// older revision 400 the probe — a false "not-ready" — whereas body-based version
+// negotiation degrades gracefully (the server answers HTTP 200 with its own
+// supported version).
 const probeProtocolVersion = "2025-11-25"
 
 // Runner is responsible for running an MCP server with the provided configuration
@@ -102,6 +108,11 @@ type Runner struct {
 
 	statusManager statuses.StatusManager
 
+	// statusMu serializes the status writes made by transport callbacks with
+	// the read-then-write that marks the workload running, so a status set by
+	// a callback is never overwritten on the strength of a stale read.
+	statusMu sync.Mutex
+
 	// authenticatedTokenSource is the wrapped token source for remote workloads with authentication monitoring
 	authenticatedTokenSource *auth.MonitoredTokenSource
 
@@ -113,6 +124,11 @@ type Runner struct {
 	// embeddedAuthServer is the embedded OAuth/OIDC authorization server.
 	// Only initialized when Config.EmbeddedAuthServerConfig is set.
 	embeddedAuthServer *authserverrunner.EmbeddedAuthServer
+
+	// authServerAuditor writes the embedded auth server's audit events. It is
+	// built from Config.AuditConfig, so it is nil when audit is off or there
+	// is no embedded auth server, and it is closed after the server.
+	authServerAuditor *audit.AuthServerAuditor
 
 	// upstreamTokenReader provides read-only access to upstream tokens for
 	// identity enrichment in auth middleware. Set when the embedded auth
@@ -198,6 +214,15 @@ func (c *RunConfig) GetPort() int {
 	return c.Port
 }
 
+// GetAuditConfig returns the run's audit configuration, nil when audit is not
+// configured: the setting that adds the audit middleware to the chain. Other
+// middleware read it through types.MiddlewareRunner.GetConfig to write the audit
+// events they produce themselves to the same destination, under the same
+// event filter, as the audit middleware.
+func (c *RunConfig) GetAuditConfig() *audit.Config {
+	return c.AuditConfig
+}
+
 // parseProxyTimeout parses an optional Go duration string from RunConfig. An
 // empty string yields 0, which the proxy treats as "use the package default".
 // Negative durations and unparsable values are rejected.
@@ -250,12 +275,20 @@ func (r *Runner) Run(ctx context.Context) error {
 		return parseErr
 	}
 
+	// Resolve the Redis session key prefix before the workload is deployed, so a
+	// runner that cannot scope its session keys refuses to start without having
+	// created the backend first.
+	sessionKeyPrefix, prefixErr := redisSessionKeyPrefix(r.Config)
+	if prefixErr != nil {
+		return prefixErr
+	}
+
 	// Create transport with runtime
 	transportConfig := types.Config{
 		Type:                     r.Config.Transport,
 		ProxyPort:                r.Config.Port,
 		TargetPort:               r.Config.TargetPort,
-		Host:                     r.Config.Host,
+		Host:                     effectiveBindHost(r.Config),
 		TargetHost:               r.Config.TargetHost,
 		Deployer:                 r.Config.Deployer,
 		Debug:                    r.Config.Debug,
@@ -379,18 +412,17 @@ func (r *Runner) Run(ctx context.Context) error {
 			)
 		}
 
-		var err error
-		r.embeddedAuthServer, err = authserverrunner.NewEmbeddedAuthServer(
-			ctx, r.Config.EmbeddedAuthServerConfig, authserverrunner.WithListenerHost(r.bindHost()),
-		)
-		if err != nil {
-			return fmt.Errorf("failed to create embedded auth server: %w", err)
+		if r.Config.OIDCConfig == nil || strings.TrimSpace(r.Config.OIDCConfig.Audience) == "" {
+			return errors.New(
+				"embedded authorization server requires an OIDC audience (oidc_config.audience): " +
+					"the token validator needs it to admit tokens the embedded server minted",
+			)
 		}
-		defer func() {
-			if err := r.embeddedAuthServer.Close(); err != nil {
-				slog.Warn("failed to close embedded auth server", "error", err)
-			}
-		}()
+
+		if err := r.newEmbeddedAuthServer(ctx); err != nil {
+			return err
+		}
+		defer r.closeEmbeddedAuthServer()
 		slog.Debug("embedded authorization server initialized")
 
 		// Create the upstream token service eagerly now that the auth server exists.
@@ -408,6 +440,20 @@ func (r *Runner) Run(ctx context.Context) error {
 		// (e.g., /.well-known/oauth-protected-resource is an MCP endpoint, not auth server)
 		transportConfig.PrefixHandlers = r.embeddedAuthServer.Routes()
 	}
+
+	// A middleware such as audit can hold a process-wide resource, like a
+	// shared log file handle, that stays held until it is closed. Until the
+	// transport serves through the middlewares, a failed Run releases them
+	// here. Afterwards stopMCPServer releases them through Cleanup, or the
+	// doneCh branch below does once the container has exited; a return while
+	// the transport still serves leaves them open under it.
+	transportStarted := false
+	defer func() {
+		if !transportStarted {
+			// closeMiddlewares logs each failure itself.
+			_ = r.closeMiddlewares()
+		}
+	}()
 
 	// Create middleware from the MiddlewareConfigs instances in the RunConfig.
 	for _, middlewareConfig := range r.Config.MiddlewareConfigs {
@@ -503,8 +549,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.Config.K8sPodTemplatePatch,
 			r.Config.IsolateNetwork,
 			r.Config.AllowDockerGateway,
+			r.Config.ReadOnlyRootfs,
 			r.Config.IgnoreConfig,
-			r.Config.Host,
+			effectiveBindHost(r.Config),
 			r.Config.TargetPort,
 			r.Config.TargetHost,
 			r.Config.Publish,
@@ -515,6 +562,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("failed to set up workload: %w", err)
 		}
 		setupResult = result
+		transportConfig.IngressToken = setupResult.IngressToken
 
 		// Configure the transport with the setup results using options
 		transportOpts = append(transportOpts, transport.WithContainerName(setupResult.ContainerName))
@@ -527,20 +575,16 @@ func (r *Runner) Run(ctx context.Context) error {
 	// so sessions are shared across proxy replicas instead of being pod-local.
 	if r.Config.ScalingConfig != nil && r.Config.ScalingConfig.SessionRedis != nil {
 		redisCfg := r.Config.ScalingConfig.SessionRedis
-		keyPrefix := redisCfg.KeyPrefix
-		if keyPrefix == "" {
-			keyPrefix = "thv:proxy:session:"
-		}
-		tlsCfg, err := redisCfg.TLS.Load()
+		tlsCfg, err := tlsload.Load(redisCfg.TLS)
 		if err != nil {
 			return fmt.Errorf("redis session storage TLS configuration: %w", err)
 		}
-		storage, err := session.NewRedisStorage(ctx, redisconn.Config{
+		storage, err := sessionredis.NewRedisStorage(ctx, redisconn.Config{
 			Addr:     redisCfg.Address,
 			Password: os.Getenv(session.RedisPasswordEnvVar),
 			DB:       int(redisCfg.DB),
 			TLS:      tlsCfg,
-		}, keyPrefix, effectiveSessionTTL)
+		}, sessionKeyPrefix, effectiveSessionTTL)
 		if err != nil {
 			return fmt.Errorf("failed to create Redis session storage: %w", err)
 		}
@@ -548,7 +592,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			"store", redisCfg.Address,
 			"address", redisCfg.Address,
 			"db", redisCfg.DB,
-			"key_prefix", keyPrefix,
+			"key_prefix", sessionKeyPrefix,
 		)
 		transportConfig.SessionStorage = storage
 	}
@@ -601,21 +645,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		// Set the token source on the transport
 		transportHandler.SetTokenSource(tokenSource)
 
-		// Set the health check failure callback for remote servers
-		transportHandler.SetOnHealthCheckFailed(func() {
-			slog.Warn("health check failed for remote server, marking as unhealthy", "server", r.Config.BaseName)
-			// Use Background context for status update callback - this is triggered by health check
-			// failure and is independent of any request context. The callback is fired asynchronously
-			// and needs its own lifecycle separate from the transport's parent context.
-			if err := r.statusManager.SetWorkloadStatus(
-				context.Background(),
-				r.Config.BaseName,
-				rt.WorkloadStatusUnhealthy,
-				"Health check failed",
-			); err != nil {
-				slog.Error("failed to update workload status", "error", err)
-			}
-		})
+		// Set the health check callbacks for remote servers
+		transportHandler.SetOnHealthCheckFailed(r.markRemoteUnhealthy)
+		transportHandler.SetOnHealthCheckRecovered(r.markRemoteRecovered)
 
 		// Set the unauthorized response callback for bearer token authentication
 		errorMsg := "Bearer token authentication failed. Please restart the server with a new token"
@@ -624,9 +656,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			// Use Background context for status update callback - this is triggered by 401 response
 			// and is independent of any request context. The callback is fired asynchronously
 			// and needs its own lifecycle separate from the transport's parent context.
-			if err := r.statusManager.SetWorkloadStatus(
+			if _, err := r.transitionWorkloadStatus(
 				context.Background(),
-				r.Config.BaseName,
+				nil,
 				rt.WorkloadStatusUnauthenticated,
 				errorMsg,
 			); err != nil {
@@ -651,6 +683,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := transportHandler.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start transport: %w", err)
 	}
+	transportStarted = true
 
 	slog.Debug("mcp server started successfully", "container", r.Config.ContainerName)
 
@@ -775,22 +808,13 @@ func (r *Runner) Run(ctx context.Context) error {
 	}()
 
 	// At this point, we can consider the workload started successfully.
-	// However, we should preserve unauthenticated status if it was already set
-	// (e.g., if bearer token authentication failed during initialization)
-	currentWorkload, err := r.statusManager.GetWorkload(ctx, r.Config.BaseName)
-	if err != nil && !errors.Is(err, rt.ErrWorkloadNotFound) {
-		slog.Warn("failed to get current workload status", "error", err)
-	}
-
-	// Only set status to running if it's not already unauthenticated
-	// This preserves the unauthenticated state when bearer token authentication fails
-	if err == nil && currentWorkload.Status == rt.WorkloadStatusUnauthenticated {
-		slog.Debug("preserving unauthenticated status for workload", "workload", r.Config.BaseName)
-	} else {
-		if err := r.statusManager.SetWorkloadStatus(ctx, r.Config.BaseName, rt.WorkloadStatusRunning, ""); err != nil {
-			// If we can't set the status to `running` - treat it as a fatal error.
-			return fmt.Errorf("failed to set workload status: %w", err)
-		}
+	// However, we should preserve a status a transport callback already set:
+	// - unauthenticated: bearer token authentication failed during initialization
+	// - unhealthy: health checks failed before waitForInitializeSuccess returned;
+	//   the health check loop owns the move back to running
+	if _, err := r.transitionWorkloadStatus(ctx, keepStatusOnStartup, rt.WorkloadStatusRunning, ""); err != nil {
+		// If we can't set the status to `running` - treat it as a fatal error.
+		return fmt.Errorf("failed to set workload status: %w", err)
 	}
 
 	// Wait for either a signal or the done channel to be closed
@@ -798,7 +822,12 @@ func (r *Runner) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		stopMCPServer("Context cancelled")
 	case <-doneCh:
-		// The transport has already been stopped (likely by the container exit)
+		// The transport has already been stopped (likely by the container exit),
+		// so nothing serves through the middlewares any more. Release them: on a
+		// restart the caller builds a new Runner with its own. closeMiddlewares
+		// logs each failure itself.
+		_ = r.closeMiddlewares()
+
 		// Remove the old PID from the state file. Use PID-guarded reset to
 		// avoid clobbering a replacement process's PID.
 		if err := r.statusManager.ResetWorkloadPIDIfMatch(ctx, r.Config.BaseName, os.Getpid()); err != nil {
@@ -1009,6 +1038,10 @@ func (r *Runner) persistRefreshToken(
 	if err != nil {
 		return err
 	}
+	previousSecretName := ""
+	if updatedConfig.RemoteAuthConfig != nil {
+		previousSecretName = updatedConfig.RemoteAuthConfig.CachedRefreshTokenRef
+	}
 	secretName, err := authsecrets.GenerateUniqueSecretNameWithPrefix(
 		r.Config.Name,
 		"OAUTH_REFRESH_TOKEN_",
@@ -1028,12 +1061,38 @@ func (r *Runner) persistRefreshToken(
 	updatedRemoteAuthConfig.CachedTokenExpiry = expiry
 
 	if err := updatedConfig.SaveState(ctx); err != nil {
+		// The new secret is already stored but nothing references it, so it
+		// would otherwise be orphaned just like the OAUTH_REFRESH_TOKEN_*
+		// leaks this path is meant to prevent. Best-effort cleanup only: the
+		// storage error is what we report, and the provider may be read-only.
+		if secretName != previousSecretName {
+			if deleteErr := secretManager.DeleteSecret(ctx, secretName); deleteErr != nil {
+				slog.Warn("Failed to delete uncommitted OAuth refresh token secret",
+					"secret_name", secretName, "error", deleteErr)
+			}
+		}
 		return fmt.Errorf("failed to save config with token reference: %w", err)
 	}
 
 	// Preserve pointer identity so the auth handler and runner observe the same
 	// complete config only after the durable write succeeds.
 	*r.Config.RemoteAuthConfig = updatedRemoteAuthConfig
+
+	// The new reference is durable. Remove the previous generation so restarts
+	// do not leave orphaned OAUTH_REFRESH_TOKEN_* secrets behind (#3886). Only
+	// delete a name this workload actually created: a config exported from
+	// another workload can carry that workload's CachedRefreshTokenRef, and a
+	// plain prefix check would let us delete its live secret. This is best
+	// effort: the provider may be read-only, and the new token must not fail to
+	// persist merely because stale cleanup failed.
+	if previousSecretName != "" &&
+		previousSecretName != secretName &&
+		authsecrets.IsWorkloadOwnedSecretName(r.Config.Name, "OAUTH_REFRESH_TOKEN_", previousSecretName) {
+		if err := secretManager.DeleteSecret(ctx, previousSecretName); err != nil {
+			slog.Warn("Failed to delete previous OAuth refresh token secret",
+				"secret_name", previousSecretName, "error", err)
+		}
+	}
 
 	slog.Debug("Stored OAuth refresh token in secret manager", "secret_name", secretName)
 	return nil
@@ -1122,23 +1181,21 @@ func (r *Runner) persistClientCredentials(
 // Cleanup performs cleanup operations for the runner, including shutting down all middleware.
 func (r *Runner) Cleanup(ctx context.Context) error {
 	// For simplicity, return the last error we encounter during cleanup.
-	var lastErr error
+	lastErr := r.closeMiddlewares()
 
-	// Clean up all middleware instances
-	for i, middleware := range r.middlewares {
-		if err := middleware.Close(); err != nil {
-			slog.Warn("Failed to close middleware", "index", i, "error", err)
-			lastErr = err
-		}
-	}
-
-	// Close embedded auth server
+	// Close embedded auth server, then its auditor
 	if r.embeddedAuthServer != nil {
 		if err := r.embeddedAuthServer.Close(); err != nil {
 			slog.Warn("Failed to close embedded auth server", "error", err)
 			if lastErr == nil {
 				lastErr = err
 			}
+		}
+	}
+	if err := r.authServerAuditor.Close(); err != nil {
+		slog.Warn("Failed to close embedded auth server auditor", "error", err)
+		if lastErr == nil {
+			lastErr = err
 		}
 	}
 
@@ -1167,6 +1224,20 @@ func (r *Runner) Cleanup(ctx context.Context) error {
 		r.monitoringCancel = nil
 	}
 
+	return lastErr
+}
+
+// closeMiddlewares closes every middleware instance and forgets them, so a
+// second call closes nothing. It logs each failure and returns the last one.
+func (r *Runner) closeMiddlewares() error {
+	var lastErr error
+	for i, middleware := range r.middlewares {
+		if err := middleware.Close(); err != nil {
+			slog.Warn("Failed to close middleware", "index", i, "error", err)
+			lastErr = err
+		}
+	}
+	r.middlewares = nil
 	return lastErr
 }
 
@@ -1256,9 +1327,13 @@ func waitForInitializeSuccess(
 
 	slog.Info("Waiting for MCP server to be ready", "endpoint", endpoint, "timeout", maxWaitTime)
 
-	// Create HTTP client with a reasonable timeout for requests
+	// Create HTTP client with a reasonable timeout for requests.
+	// Restrict redirects to the same host so a 3xx returned by a transparent
+	// proxy (which does not follow cross-host redirects itself) cannot steer
+	// the readiness probe onto another host.
 	httpClient := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:       10 * time.Second,
+		CheckRedirect: networking.SameHostRedirectPolicy(),
 	}
 
 	for {
@@ -1355,4 +1430,129 @@ func (r *Runner) startEmbeddedAuthServerListener() error {
 		return fmt.Errorf("failed to start auth server TLS listener: %w", err)
 	}
 	return nil
+}
+
+// keepStatusOnStartup reports whether the startup write of running must keep the
+// current status, because a transport callback set it while the workload started.
+// A status that cannot be read, because the workload is not found or the read
+// fails, is not kept: startup writes running regardless.
+func keepStatusOnStartup(current rt.WorkloadStatus, _ error) bool {
+	return current == rt.WorkloadStatusUnauthenticated || current == rt.WorkloadStatusUnhealthy
+}
+
+// keepStatusOnRemoteUnhealthy reports whether a failed health check must keep the
+// current status rather than write unhealthy. It keeps:
+//   - unhealthy, so the repeated callback does not rewrite it;
+//   - unauthenticated, which the health check cannot clear, so letting it through
+//     would let a later recovery report a server that rejects every request as running;
+//   - stopping, stopped and removing, which the workload manager writes while it
+//     shuts the proxy down, during which a health check can still fail;
+//   - a status that cannot be read: a workload that is not found has been deleted,
+//     and writing would recreate its status, and a failed read is retried on the
+//     next failed check.
+func keepStatusOnRemoteUnhealthy(current rt.WorkloadStatus, readErr error) bool {
+	return readErr != nil ||
+		current == rt.WorkloadStatusUnhealthy ||
+		current == rt.WorkloadStatusUnauthenticated ||
+		current == rt.WorkloadStatusStopping ||
+		current == rt.WorkloadStatusStopped ||
+		current == rt.WorkloadStatusRemoving
+}
+
+// keepStatusOnRemoteRecovered reports whether a passing health check must keep the
+// current status rather than write running. It writes only over unhealthy, so it
+// never overrides a status another writer set in the meantime, nor one it cannot read.
+func keepStatusOnRemoteRecovered(current rt.WorkloadStatus, readErr error) bool {
+	return readErr != nil || current != rt.WorkloadStatusUnhealthy
+}
+
+// remoteUnhealthyStatusContext is the status context of a remote workload that
+// failed its health checks.
+const remoteUnhealthyStatusContext = "Remote server failed health checks"
+
+// markRemoteUnhealthy is the health check failure callback for remote servers. It
+// writes unhealthy unless keepStatusOnRemoteUnhealthy keeps the current status. It
+// does not report failures to the proxy: the proxy calls it again on every failed
+// check while the server stays unhealthy, so a failed read or write is retried.
+func (r *Runner) markRemoteUnhealthy() {
+	// Use Background context for status update callback - this is triggered by health check
+	// failure and is independent of any request context. The callback is fired asynchronously
+	// and needs its own lifecycle separate from the transport's parent context.
+	changed, err := r.transitionWorkloadStatus(
+		context.Background(),
+		keepStatusOnRemoteUnhealthy,
+		rt.WorkloadStatusUnhealthy,
+		remoteUnhealthyStatusContext,
+	)
+	if err != nil {
+		slog.Warn("failed to mark remote server unhealthy, retrying on the next failed health check",
+			"server", r.Config.BaseName, "error", err)
+		return
+	}
+	if changed {
+		slog.Warn("health check failed for remote server, marking as unhealthy", "server", r.Config.BaseName)
+	}
+}
+
+// markRemoteRecovered is the health check recovery callback for remote servers. It
+// moves the workload back to running only from unhealthy. It returns nil when the
+// recovery is handled: the status was written, or was deliberately left alone
+// because it is not unhealthy or the workload is not found. It returns an error
+// when the status cannot be read or written, so the proxy calls it again on the
+// next passing check rather than losing the recovery.
+func (r *Runner) markRemoteRecovered() error {
+	_, err := r.transitionWorkloadStatus(
+		context.Background(),
+		keepStatusOnRemoteRecovered,
+		rt.WorkloadStatusRunning,
+		"",
+	)
+	return err
+}
+
+// transitionWorkloadStatus sets the workload status, unless preserve is non-nil
+// and reports that the current status must be kept, and reports whether it wrote.
+// It holds statusMu so the read and the write are atomic with respect to the
+// other callers.
+//
+// preserve receives the current status and the error from reading it. When the
+// read fails, current is unknown and readErr is non-nil; rt.ErrWorkloadNotFound
+// means the workload has no status. If preserve keeps a status whose read failed
+// with any other error, transitionWorkloadStatus returns that error, so the caller
+// can retry; a workload that is not found is not an error. If preserve lets the
+// write through despite a failed read, the write proceeds.
+func (r *Runner) transitionWorkloadStatus(
+	ctx context.Context,
+	preserve func(current rt.WorkloadStatus, readErr error) bool,
+	status rt.WorkloadStatus,
+	statusContext string,
+) (bool, error) {
+	r.statusMu.Lock()
+	defer r.statusMu.Unlock()
+
+	if preserve != nil {
+		workload, readErr := r.statusManager.GetWorkload(ctx, r.Config.BaseName)
+		current := rt.WorkloadStatusUnknown
+		if readErr == nil {
+			current = workload.Status
+		}
+		readFailed := readErr != nil && !errors.Is(readErr, rt.ErrWorkloadNotFound)
+		if preserve(current, readErr) {
+			if readFailed {
+				return false, fmt.Errorf("failed to get current workload status: %w", readErr)
+			}
+			slog.Debug("preserving workload status",
+				"workload", r.Config.BaseName, "status", current, "skipped_status", status)
+			return false, nil
+		}
+		if readFailed {
+			slog.Warn("failed to get current workload status, setting it anyway",
+				"workload", r.Config.BaseName, "status", status, "error", readErr)
+		}
+	}
+
+	if err := r.statusManager.SetWorkloadStatus(ctx, r.Config.BaseName, status, statusContext); err != nil {
+		return false, err
+	}
+	return true, nil
 }

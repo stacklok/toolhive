@@ -89,12 +89,22 @@ func hasControlChar(s string) bool {
 // ContentDigestFromDir walks skillDir and computes the content digest from
 // the on-disk file set. The walk is confined to skillDir via [os.Root], so
 // symlinks cannot escape it.
-func ContentDigestFromDir(skillDir string) (string, error) {
+//
+// exclude lists file paths, relative to skillDir, that are left out of the
+// digest (for example files a client adapter generates on top of the
+// extracted tree). Paths may use native or slash separators; entries that
+// match no file are ignored.
+func ContentDigestFromDir(skillDir string, exclude ...string) (string, error) {
 	root, err := os.OpenRoot(skillDir)
 	if err != nil {
 		return "", fmt.Errorf("opening skill directory: %w", err)
 	}
 	defer func() { _ = root.Close() }()
+
+	skip := make(map[string]struct{}, len(exclude))
+	for _, p := range exclude {
+		skip[filepath.ToSlash(filepath.Clean(p))] = struct{}{}
+	}
 
 	var files []ContentFile
 	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, walkErr error) error {
@@ -102,6 +112,9 @@ func ContentDigestFromDir(skillDir string) (string, error) {
 			return walkErr
 		}
 		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		if _, excluded := skip[path]; excluded {
 			return nil
 		}
 		data, err := fs.ReadFile(root.FS(), path)

@@ -62,6 +62,25 @@ func TestBuildPinnedReferenceRejectsUnparsable(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestIsLocalStorePinAndLockableResolvedReference(t *testing.T) {
+	t.Parallel()
+
+	d := "sha256:" + hexDigestForTest()
+
+	assert.True(t, isLocalStorePin(lockfile.Entry{Source: "my-skill", Digest: d}))
+	assert.True(t, isLocalStorePin(lockfile.Entry{Source: "my-skill:v0.1.0", Digest: d}))
+	assert.True(t, isLocalStorePin(lockfile.Entry{Source: "myorg/my-skill:v0.1.0", Digest: d}))
+	assert.False(t, isLocalStorePin(lockfile.Entry{Source: "ghcr.io/org/my-skill:v1", Digest: d}))
+	assert.False(t, isLocalStorePin(lockfile.Entry{Source: "git://github.com/org/repo", Digest: d}))
+	assert.False(t, isLocalStorePin(lockfile.Entry{Source: "my-skill", ResolvedReference: "ghcr.io/org/my-skill:v1", Digest: d}))
+
+	assert.Empty(t, lockableResolvedReference("my-skill"))
+	assert.Empty(t, lockableResolvedReference("my-skill:v0.1.0"))
+	assert.Empty(t, lockableResolvedReference("myorg/my-skill:v0.1.0"))
+	assert.Equal(t, "ghcr.io/org/my-skill:v1.0.0", lockableResolvedReference("ghcr.io/org/my-skill:v1.0.0"))
+	assert.Equal(t, "git://github.com/org/repo@main", lockableResolvedReference("git://github.com/org/repo@main"))
+}
+
 func TestIsImmutableSource(t *testing.T) {
 	t.Parallel()
 

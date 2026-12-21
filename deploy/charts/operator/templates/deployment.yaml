@@ -64,6 +64,12 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.namespace
+          # Lets the operator recognize a kind cluster by its node names and
+          # skip update checks and usage metrics there, as in CI.
+          - name: TOOLHIVE_NODE_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: spec.nodeName
           - name: TOOLHIVE_USE_CONFIGMAP
             value: "true"
           - name: ENABLE_EXPERIMENTAL_FEATURES

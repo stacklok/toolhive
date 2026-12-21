@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+
+	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 )
 
 // maxLoggedValueBytes caps the attacker-controlled Host and path values
@@ -63,10 +65,17 @@ func truncateForLog(s string) string {
 // plain-text 403 body is deliberate: it matches go-sdk's response.
 // The MCP spec defines no Host check; for the related Origin rejection it
 // requires 403 and makes a JSON-RPC body optional.
+//
+// The 403 marks the audit denial marker, with no reason: the guard refused
+// the request before it ran. The caller may be unauthenticated, when no
+// incoming authentication or anonymous authentication is configured, so with
+// an actor resolver the refusal is built for an anonymous actor and bounded by
+// the refusal limiter like any other.
 func loopbackHostGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 		if ok && localAddr != nil && isLoopbackHost(localAddr.String()) && !isLoopbackHost(r.Host) {
+			mcpparser.MarkDenied(r.Context(), "")
 			slog.Warn("rejected request with a non-loopback Host header on a loopback listener (DNS-rebinding protection)",
 				"host", truncateForLog(r.Host), "method", r.Method, "path", truncateForLog(r.URL.Path))
 			http.Error(w, fmt.Sprintf("Forbidden: invalid Host header %q", r.Host), http.StatusForbidden)
@@ -79,16 +88,16 @@ func loopbackHostGuard(next http.Handler) http.Handler {
 // isLoopbackHost reports whether addr (a host or host:port, IPv6 optionally
 // bracketed) names the loopback interface. It deliberately mirrors go-sdk's
 // internal util.IsLoopback rather than reusing networking.IsLoopbackHost, so
-// the guard accepts exactly the Host values go-sdk does ("localhost",
-// case-sensitive as go-sdk matches it, and any loopback IP literal); Legacy
-// requests that also reach go-sdk get the same decision twice.
+// the guard accepts exactly the Host values go-sdk does ("localhost" in any
+// case, as go-sdk matches it, and any loopback IP literal); Legacy requests
+// that also reach go-sdk get the same decision twice.
 func isLoopbackHost(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		// No port: the whole value is the host.
 		host = strings.Trim(addr, "[]")
 	}
-	if host == "localhost" {
+	if strings.EqualFold(host, "localhost") {
 		return true
 	}
 	ip, err := netip.ParseAddr(host)

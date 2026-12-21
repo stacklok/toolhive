@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -28,26 +29,36 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/oauth2-proxy/mockoidc"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/handlers"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
-	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+)
+
+// idJAGClientID is the confidential client that redeems ID-JAGs signed by
+// setupJWTBearerGrantTestServer.
+const (
+	idJAGClientID     = "id-jag-client"
+	idJAGClientSecret = "id-jag-client-secret"
 )
 
 const (
@@ -99,6 +110,8 @@ type testServerOptions struct {
 	// same exception the upstreamFilter comment below notes.
 	accessTokenType     string
 	oidcSubjectClaim    string
+	cimdEnabled         bool
+	spiffeTrust         *SPIFFETrustConfig
 	accessTokenLifespan time.Duration
 	// storageFactory, when non-nil, supplies the storage backend instead of
 	// the default in-memory implementation. The factory may also return a
@@ -118,7 +131,7 @@ type testServerOptions struct {
 	// default public PKCE test client. Used to install a confidential client for
 	// flows the default public client cannot exercise (e.g. RFC 8693 token
 	// exchange, which requires a confidential acting client).
-	extraClients []fosite.Client
+	extraClients []oauth2.Client
 	// trustedIssuers, when non-empty, is passed through to Config.TrustedIssuers,
 	// enabling RFC 8693 token exchange with subject tokens from external OIDC
 	// issuers in addition to self-issued ones.
@@ -141,7 +154,7 @@ type testServerOptions struct {
 	authorizationDetailsRegistry *authorizationdetails.Registry
 	storageDecorator             func(storage.Storage) storage.Storage
 	// refreshGrantHandlers, when non-empty, sets Config.RefreshGrantHandlers.
-	refreshGrantHandlers []fosite.TokenEndpointHandler
+	refreshGrantHandlers []oauth2.TokenEndpointHandler
 	// disableUpstreamRefreshGuard sets Config.DisableUpstreamRefreshGuard.
 	disableUpstreamRefreshGuard bool
 	// signingKey and hmacSecret, when set, replace the freshly generated key
@@ -153,6 +166,22 @@ type testServerOptions struct {
 	// setupTestServerWithOIDCProvider tolerates clients that are already
 	// registered (RedisStorage.RegisterClient is no-overwrite).
 	sharedStorage bool
+	// authorizationEndpointBaseURL sets the browser-facing authorization origin.
+	authorizationEndpointBaseURL string
+	// userKeyedUpstreamStorage sets Config.UserKeyedUpstreamStorage.
+	userKeyedUpstreamStorage bool
+	// connectEntryPoint sets Config.ConnectEntryPoint.
+	connectEntryPoint bool
+	// auditor sets Config.Auditor.
+	auditor *audit.AuthServerAuditor
+}
+
+// withAuditor sets Config.Auditor, so the server writes its audit events
+// through auditor.
+func withAuditor(auditor *audit.AuthServerAuditor) testServerOption {
+	return func(opts *testServerOptions) {
+		opts.auditor = auditor
+	}
 }
 
 // testServerOption is a functional option for test server setup.
@@ -202,6 +231,23 @@ func withOIDCSubjectClaim(claim string) testServerOption {
 	}
 }
 
+// withCIMDEnabled turns on Config.CIMDEnabled so the CIMD storage decorator,
+// not the shape guard, sits in the storage stack.
+func withCIMDEnabled() testServerOption {
+	return func(opts *testServerOptions) {
+		opts.cimdEnabled = true
+	}
+}
+
+// withSPIFFETrust sets Config.SPIFFETrust so the SPIFFE storage overlay sits in
+// the storage stack. The overlay is installed only when the trust model has
+// associations.
+func withSPIFFETrust(trust *SPIFFETrustConfig) testServerOption {
+	return func(opts *testServerOptions) {
+		opts.spiffeTrust = trust
+	}
+}
+
 // withAccessTokenLifespan configures the access token lifetime for the test server.
 func withAccessTokenLifespan(d time.Duration) testServerOption {
 	return func(opts *testServerOptions) {
@@ -220,7 +266,7 @@ func withUpstreamFilter(f handlers.UpstreamFilter) testServerOption {
 
 // withExtraClient registers an additional client in storage alongside the
 // default public PKCE test client.
-func withExtraClient(c fosite.Client) testServerOption {
+func withExtraClient(c oauth2.Client) testServerOption {
 	return func(opts *testServerOptions) {
 		opts.extraClients = append(opts.extraClients, c)
 	}
@@ -253,19 +299,35 @@ func withDeviceFlowEnabled() testServerOption {
 	}
 }
 
-// withDeviceCodeInterval sets Config.DeviceCodeInterval, overriding the
-// default minimum poll interval so tests can poll the token endpoint
-// repeatedly without tripping slow_down.
-func withDeviceCodeInterval(d time.Duration) testServerOption {
+// withDeviceCodeInterval sets Config.DeviceCodeInterval to one millisecond,
+// overriding the default minimum poll interval so tests can poll the token
+// endpoint repeatedly without tripping slow_down.
+func withDeviceCodeInterval() testServerOption {
 	return func(opts *testServerOptions) {
-		opts.deviceCodeInterval = d
+		opts.deviceCodeInterval = time.Millisecond
 	}
 }
 
 // withRefreshGrantHandlers sets Config.RefreshGrantHandlers.
-func withRefreshGrantHandlers(hs ...fosite.TokenEndpointHandler) testServerOption {
+func withRefreshGrantHandlers(hs ...oauth2.TokenEndpointHandler) testServerOption {
 	return func(opts *testServerOptions) {
 		opts.refreshGrantHandlers = hs
+	}
+}
+
+// withUserKeyedUpstreamStorage sets Config.UserKeyedUpstreamStorage, so the
+// server's storage is the user-keyed wrapper over the (decorated) test backend.
+func withUserKeyedUpstreamStorage() testServerOption {
+	return func(opts *testServerOptions) {
+		opts.userKeyedUpstreamStorage = true
+	}
+}
+
+// withConnectEntryPoint sets Config.ConnectEntryPoint, which also needs
+// withUserKeyedUpstreamStorage.
+func withConnectEntryPoint() testServerOption {
+	return func(opts *testServerOptions) {
+		opts.connectEntryPoint = true
 	}
 }
 
@@ -285,6 +347,13 @@ func withAuthorizationDetailsRegistry(registry *authorizationdetails.Registry) t
 func withStorageDecorator(decorator func(storage.Storage) storage.Storage) testServerOption {
 	return func(opts *testServerOptions) {
 		opts.storageDecorator = decorator
+	}
+}
+
+// withAuthorizationEndpointBaseURL configures the browser-facing authorization origin.
+func withAuthorizationEndpointBaseURL(baseURL string) testServerOption {
+	return func(opts *testServerOptions) {
+		opts.authorizationEndpointBaseURL = baseURL
 	}
 }
 
@@ -308,15 +377,15 @@ func withRedisBackedStorage() testServerOption {
 			t.Cleanup(func() {
 				_ = client.Close()
 			})
-			return storage.NewRedisStorageWithClient(client, "test:auth:{ns:test}:"), mr
+			return storageredis.NewRedisStorageWithClient(client, "test:auth:{ns:test}:"), mr
 		}
 	}
 }
 
 // withSharedMiniredisStorage points the server at an existing miniredis
 // instance instead of starting its own, so several servers built with this
-// option share one storage state. Each server gets its own Redis client, which
-// keeps server.Close() (which closes its client) independent per server.
+// option share one storage state. Each test fixture owns its Redis client and
+// closes it after server shutdown; Server.Close only releases instance resources.
 func withSharedMiniredisStorage(mr *miniredis.Miniredis) testServerOption {
 	return func(opts *testServerOptions) {
 		opts.sharedStorage = true
@@ -326,7 +395,7 @@ func withSharedMiniredisStorage(mr *miniredis.Miniredis) testServerOption {
 			t.Cleanup(func() {
 				_ = client.Close()
 			})
-			return storage.NewRedisStorageWithClient(client, "test:auth:{ns:test}:"), mr
+			return storageredis.NewRedisStorageWithClient(client, "test:auth:{ns:test}:"), mr
 		}
 	}
 }
@@ -394,20 +463,22 @@ func setupTestServer(t *testing.T, opts ...testServerOption) *testServer {
 	// in-memory backend. The mr return value is preserved so tests can
 	// FastForward Redis-side TTLs.
 	var (
-		stor storage.Storage = storage.NewMemoryStorage()
+		stor storage.Storage
 		mr   *miniredis.Miniredis
 	)
 	if options.storageFactory != nil {
 		stor, mr = options.storageFactory(t)
+	} else {
+		stor = storage.NewMemoryStorage()
 	}
+	t.Cleanup(func() { require.NoError(t, stor.Close()) })
 	if options.storageDecorator != nil {
 		stor = options.storageDecorator(stor)
 	}
 
 	// 4. Register test client (public client for PKCE)
-	err = stor.RegisterClient(ctx, &fosite.DefaultClient{
+	err = stor.RegisterClient(ctx, &oauth2.DefaultClient{
 		ID:            testClientID,
-		Secret:        nil, // public client
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},
 		GrantTypes:    []string{"authorization_code", "refresh_token"},
@@ -469,6 +540,9 @@ func setupTestServer(t *testing.T, opts ...testServerOption) *testServer {
 		DeviceCodeInterval:                  options.deviceCodeInterval,
 		RefreshGrantHandlers:                options.refreshGrantHandlers,
 		DisableUpstreamRefreshGuard:         options.disableUpstreamRefreshGuard,
+		AuthorizationEndpointBaseURL:        options.authorizationEndpointBaseURL,
+		UserKeyedUpstreamStorage:            options.userKeyedUpstreamStorage,
+		Auditor:                             options.auditor,
 		// The test server's issuer is a plain-HTTP loopback URL (genuinely
 		// local: an in-process httptest server), so opt in to the same
 		// combination withAllowConfidentialClientRegistration would otherwise
@@ -554,7 +628,17 @@ func setupJWTBearerGrantTestServer(t *testing.T, opts ...testServerOption) (*tes
 	}))
 	t.Cleanup(jwksServer.Close)
 
-	serverOpts := append([]testServerOption{}, opts...)
+	// ID-JAGs are redeemed by a confidential client: AS-2 refuses public ones.
+	idJAGClient, err := registration.New(registration.Config{
+		ID: idJAGClientID, Secret: idJAGClientSecret,
+		TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodClientSecretPost,
+		GrantTypes:              []string{oauthproto.GrantTypeJWTBearer},
+		Scopes:                  registration.DefaultScopes,
+		Audience:                []string{testAudience},
+	})
+	require.NoError(t, err)
+
+	serverOpts := append([]testServerOption{withExtraClient(idJAGClient)}, opts...)
 	serverOpts = append(serverOpts, withTrustedIssuers([]tokenexchange.TrustedIssuer{{
 		IssuerURL:              externalIssuer,
 		ExpectedAudience:       testAudience,
@@ -577,12 +661,14 @@ func setupJWTBearerGrantTestServer(t *testing.T, opts ...testServerOption) (*tes
 	require.NoError(t, err)
 	idjagSigner, err := jose.NewSigner(
 		jose.SigningKey{Algorithm: jose.RS256, Key: externalKey},
-		(&jose.SignerOptions{}).WithHeader("kid", "external-key").WithType("oauth-id-jag+jwt"),
+		(&jose.SignerOptions{}).WithHeader("kid", "external-key").WithType(corejose.JWTTypeIDJAG),
 	)
 	require.NoError(t, err)
 
-	sign := func(subject, audience string, issuedAt, expiry time.Time, id string) string {
+	signWith := func(extra map[string]any, subject, audience string, issuedAt, expiry time.Time, id string) string {
 		t.Helper()
+		claims := map[string]any{"azp": subject}
+		maps.Copy(claims, extra)
 		builder := jwt.Signed(signer).Claims(jwt.Claims{
 			Issuer:   externalIssuer,
 			Subject:  subject,
@@ -590,10 +676,18 @@ func setupJWTBearerGrantTestServer(t *testing.T, opts ...testServerOption) (*tes
 			IssuedAt: jwt.NewNumericDate(issuedAt),
 			Expiry:   jwt.NewNumericDate(expiry),
 			ID:       id,
-		}).Claims(map[string]any{"azp": subject})
+		}).Claims(claims)
 		assertion, err := builder.Serialize()
 		require.NoError(t, err)
 		return assertion
+	}
+	sign := func(subject, audience string, issuedAt, expiry time.Time, id string) string {
+		t.Helper()
+		return signWith(nil, subject, audience, issuedAt, expiry, id)
+	}
+	ts.signAssertionWith = func(extra map[string]any, subject string, issuedAt, expiry time.Time, id string) string {
+		t.Helper()
+		return signWith(extra, subject, testIssuer+"/oauth/token", issuedAt, expiry, id)
 	}
 	signAssertion := func(subject string, issuedAt, expiry time.Time, id string) string {
 		return sign(subject, testIssuer+"/oauth/token", issuedAt, expiry, id)
@@ -601,14 +695,20 @@ func setupJWTBearerGrantTestServer(t *testing.T, opts ...testServerOption) (*tes
 	ts.signSubjectToken = func(subject string, issuedAt, expiry time.Time, id string) string {
 		return sign(subject, testAudience, issuedAt, expiry, id)
 	}
-	ts.signIDJAGAssertion = func(subject string, issuedAt, expiry time.Time, id string) string {
+	ts.signIDJAGAssertionWith = func(clientID string, extra map[string]any, subject string, issuedAt, expiry time.Time, id string) string {
 		t.Helper()
+		claims := map[string]any{"client_id": clientID}
+		maps.Copy(claims, extra)
 		assertion, err := jwt.Signed(idjagSigner).Claims(jwt.Claims{
 			Issuer: externalIssuer, Subject: subject, Audience: jwt.Audience{testIssuer + "/oauth/token"},
 			IssuedAt: jwt.NewNumericDate(issuedAt), Expiry: jwt.NewNumericDate(expiry), ID: id,
-		}).Claims(map[string]any{"client_id": testClientID}).Serialize()
+		}).Claims(claims).Serialize()
 		require.NoError(t, err)
 		return assertion
+	}
+	ts.signIDJAGAssertion = func(subject string, issuedAt, expiry time.Time, id string) string {
+		t.Helper()
+		return ts.signIDJAGAssertionWith(idJAGClientID, nil, subject, issuedAt, expiry, id)
 	}
 	return ts, signAssertion
 }
@@ -716,7 +816,8 @@ func TestIntegration_JWTBearerGrantWithoutClientAuthentication(t *testing.T) {
 	defer exchangeResponse.Body.Close()
 	exchangeResult := parseTokenResponse(t, exchangeResponse)
 	assert.Equal(t, http.StatusBadRequest, exchangeResponse.StatusCode, exchangeResult)
-	assert.Equal(t, "invalid_request", exchangeResult["error"])
+	assert.Equal(t, "invalid_client", exchangeResult["error"])
+	assert.Empty(t, exchangeResponse.Header.Get("WWW-Authenticate"))
 }
 
 func TestIntegration_JWTBearerGrantReplay_RedisStorage(t *testing.T) {
@@ -1338,10 +1439,10 @@ func TestIntegration_TokenExchange_ConfidentialClientHappyPath(t *testing.T) {
 			"client_id": agentClientID,
 			"name":      "Delegated User",
 			"email":     "deleg@example.com",
-			"sub_id": map[string]string{
+			claimnames.SubjectIdentifierKey: map[string]string{
 				"format": "iss_sub", "iss": "https://upstream.example.com", "sub": "upstream-user",
 			},
-			session.UpstreamSubjectClaimKey: map[string]string{
+			claimnames.UpstreamSubjectKey: map[string]string{
 				"iss": "https://upstream.example.com", "claim": "oid", "value": "upstream-oid",
 			},
 		}).
@@ -1381,9 +1482,9 @@ func TestIntegration_TokenExchange_ConfidentialClientHappyPath(t *testing.T) {
 	// RFC 8693 §4.1 "act" (acting party).
 	assert.Equal(t, delegatedUserSub, claims["sub"], "delegated token subject must be the user")
 	assert.Equal(t, testIssuer, claims["iss"])
-	assert.NotContains(t, claims, "sub_id",
+	assert.NotContains(t, claims, claimnames.SubjectIdentifierKey,
 		"token exchange must not carry over a sub_id from the subject token")
-	assert.NotContains(t, claims, session.UpstreamSubjectClaimKey,
+	assert.NotContains(t, claims, claimnames.UpstreamSubjectKey,
 		"token exchange must not carry over the upstream subject claim from the subject token")
 	act, ok := claims["act"].(map[string]any)
 	require.True(t, ok, "delegated token must carry an 'act' claim")
@@ -1654,7 +1755,7 @@ func TestIntegration_TokenExchange_TrustedExternalIssuer(t *testing.T) {
 	// The acting agent is a confidential ToolHive client registered for the
 	// token-exchange grant. Its value is safe to reuse across parallel
 	// subtests: each subtest registers it into its own storage instance.
-	newAgentClient := func(t *testing.T) fosite.Client {
+	newAgentClient := func(t *testing.T) oauth2.Client {
 		t.Helper()
 		c, err := registration.New(registration.Config{
 			ID:                      agentClientID,
@@ -2473,6 +2574,12 @@ type testServerWithUpstream struct {
 	upstreamProvider   upstream.OAuth2Provider
 	signSubjectToken   func(string, time.Time, time.Time, string) string
 	signIDJAGAssertion func(string, time.Time, time.Time, string) string
+	// signAssertionWith signs a plain RFC 7523 assertion with extra claims
+	// merged over the defaults.
+	signAssertionWith func(extra map[string]any, subject string, issuedAt, expiry time.Time, id string) string
+	// signIDJAGAssertionWith signs an ID-JAG naming clientID, with extra claims
+	// merged over the defaults.
+	signIDJAGAssertionWith func(clientID string, extra map[string]any, subject string, issuedAt, expiry time.Time, id string) string
 }
 
 // startMockOIDC starts a mockoidc server with default test user.
@@ -2588,6 +2695,20 @@ func completeAuthorizationFlow(
 	params authorizationParams,
 ) (code string, state string) {
 	t.Helper()
+	code, state, _ = completeAuthorizationFlowWithConsent(t, serverURL, params, testIssuer, false)
+	return code, state
+}
+
+// completeAuthorizationFlowWithConsent also returns cookies issued by the callback.
+// It carries binding cookies explicitly; it does not simulate a browser cookie jar.
+func completeAuthorizationFlowWithConsent(
+	t *testing.T,
+	serverURL string,
+	params authorizationParams,
+	browserOrigin string,
+	remember bool,
+) (code string, state string, cookies []*http.Cookie) {
+	t.Helper()
 	client := noRedirectClient()
 
 	// Step 1: Start authorization flow on our server
@@ -2607,7 +2728,7 @@ func completeAuthorizationFlow(
 
 	resp, err := client.Get(authorizeURL)
 	require.NoError(t, err)
-	resp = approveIntegrationConsent(t, client, serverURL, resp)
+	resp = approveIntegrationConsentWithOptions(t, client, serverURL, resp, browserOrigin, remember)
 	require.Equal(t, http.StatusSeeOther, resp.StatusCode, "expected redirect to mockoidc")
 	mockOIDCLocation, err := resp.Location()
 	require.NoError(t, err)
@@ -2635,18 +2756,26 @@ func completeAuthorizationFlow(
 	require.Equal(t, http.StatusSeeOther, resp.StatusCode, "expected redirect to client")
 	clientLocation, err := resp.Location()
 	require.NoError(t, err)
-	resp.Body.Close()
+	cookies = resp.Cookies()
+	require.NoError(t, drainAndClose(resp.Body))
 
 	// Step 5: Extract the authorization code and state
 	code = clientLocation.Query().Get("code")
 	require.NotEmpty(t, code, "authorization code should be present")
 	state = clientLocation.Query().Get("state")
 
-	return code, state
+	return code, state, cookies
 }
 
 // approveIntegrationConsent performs the browser-bound consent step after /authorize.
 func approveIntegrationConsent(t *testing.T, client *http.Client, serverURL string, resp *http.Response) *http.Response {
+	t.Helper()
+	return approveIntegrationConsentWithOptions(t, client, serverURL, resp, testIssuer, false)
+}
+
+func approveIntegrationConsentWithOptions(
+	t *testing.T, client *http.Client, serverURL string, resp *http.Response, browserOrigin string, remember bool,
+) *http.Response {
 	t.Helper()
 	require.Equal(t, http.StatusOK, resp.StatusCode, "expected consent page")
 	page, err := io.ReadAll(resp.Body)
@@ -2656,10 +2785,13 @@ func approveIntegrationConsent(t *testing.T, client *http.Client, serverURL stri
 	match := regexp.MustCompile(`name="handle" value="([^"]+)"`).FindSubmatch(page)
 	require.Len(t, match, 2, "consent handle missing")
 	form := url.Values{"handle": {string(match[1])}, "decision": {"approve"}}
+	if remember {
+		form.Set("remember", "1")
+	}
 	req, err := http.NewRequest(http.MethodPost, serverURL+"/oauth/consent", strings.NewReader(form.Encode()))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Origin", testIssuer)
+	req.Header.Set("Origin", browserOrigin)
 	for _, cookie := range consentCookies {
 		req.AddCookie(cookie)
 	}
@@ -2680,12 +2812,25 @@ func exchangeCodeForTokens(
 	resource string,
 ) map[string]interface{} {
 	t.Helper()
+	return exchangeCodeForTokensAs(t, serverURL, testClientID, code, verifier, resource)
+}
+
+// exchangeCodeForTokensAs is exchangeCodeForTokens for the given registered client.
+func exchangeCodeForTokensAs(
+	t *testing.T,
+	serverURL string,
+	clientID string,
+	code string,
+	verifier string,
+	resource string,
+) map[string]interface{} {
+	t.Helper()
 
 	params := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {testRedirectURI},
-		"client_id":     {testClientID},
+		"client_id":     {clientID},
 		"code_verifier": {verifier},
 	}
 	if resource != "" {
@@ -2855,7 +3000,7 @@ func TestIntegration_BoundAudience(t *testing.T) {
 	} {
 		t.Run(backend.name, func(t *testing.T) {
 			t.Parallel()
-			client := &fosite.DefaultClient{
+			client := &oauth2.DefaultClient{
 				ID: "two-audience-client", RedirectURIs: []string{testRedirectURI},
 				ResponseTypes: []string{"code"}, GrantTypes: []string{"authorization_code", "refresh_token"},
 				Scopes: registration.DefaultScopes, Audience: []string{testAudience, otherAudience}, Public: true,
@@ -2865,19 +3010,20 @@ func TestIntegration_BoundAudience(t *testing.T) {
 				withAllowedAudiences(testAudience, otherAudience), withExtraClient(client),
 			}, backend.opts...)
 			ts := setupTestServerWithMockOIDC(t, m, opts...)
-			verifier := servercrypto.GeneratePKCEVerifier()
-			challenge := servercrypto.ComputePKCEChallenge(verifier)
-			authorize := func() string {
+			authorize := func() (string, string) {
 				t.Helper()
+				verifier := servercrypto.GeneratePKCEVerifier()
+				challenge := servercrypto.ComputePKCEChallenge(verifier)
 				code, _ := completeAuthorizationFlow(t, ts.Server.URL, authorizationParams{
 					ClientID: client.ID, RedirectURI: testRedirectURI, State: "bound-audience",
 					Challenge: challenge, Scope: "openid profile offline_access", ResponseType: "code", Resource: testAudience,
 				})
-				return code
+				return code, verifier
 			}
+			firstCode, firstVerifier := authorize()
 			form := url.Values{
 				"grant_type": {"authorization_code"}, "client_id": {client.ID},
-				"redirect_uri": {testRedirectURI}, "code": {authorize()}, "code_verifier": {verifier},
+				"redirect_uri": {testRedirectURI}, "code": {firstCode}, "code_verifier": {firstVerifier},
 			}
 			check := func(form url.Values, status int) map[string]interface{} {
 				t.Helper()
@@ -2900,8 +3046,11 @@ func TestIntegration_BoundAudience(t *testing.T) {
 			}
 			form.Set("resource", otherAudience)
 			check(form, http.StatusBadRequest)
-			// Fosite consumes the PKCE session during NewAccessRequest, even on rejection.
-			form.Set("code", authorize())
+			// The provider consumes the PKCE session during NewAccessRequest, even on rejection;
+			// RFC 9700 §2.1.1 also requires a fresh PKCE challenge per authorization flow.
+			secondCode, secondVerifier := authorize()
+			form.Set("code", secondCode)
+			form.Set("code_verifier", secondVerifier)
 			form.Del("resource")
 			body := check(form, http.StatusOK)
 			refresh, ok := body["refresh_token"].(string)
@@ -2919,7 +3068,9 @@ func TestIntegration_BoundAudience(t *testing.T) {
 			refreshForm.Set("resource", testAudience)
 			check(refreshForm, http.StatusOK)
 
-			form.Set("code", authorize())
+			thirdCode, thirdVerifier := authorize()
+			form.Set("code", thirdCode)
+			form.Set("code_verifier", thirdVerifier)
 			form.Set("resource", testAudience)
 			check(form, http.StatusOK)
 		})
@@ -2934,8 +3085,8 @@ func TestIntegration_BoundAudience(t *testing.T) {
 func TestIntegration_EmbedderClientAudience(t *testing.T) {
 	t.Parallel()
 	const scopedResource = testAudience + "/api"
-	newClient := func(id string, audience []string) *fosite.DefaultClient {
-		return &fosite.DefaultClient{
+	newClient := func(id string, audience []string) *oauth2.DefaultClient {
+		return &oauth2.DefaultClient{
 			ID: id, RedirectURIs: []string{testRedirectURI},
 			ResponseTypes: []string{"code"}, GrantTypes: []string{"authorization_code"},
 			Scopes: registration.DefaultScopes, Audience: audience, Public: true,
@@ -3045,26 +3196,28 @@ func setupTestServerWithOIDCProvider(t *testing.T, m *mockoidc.MockOIDC, opts ..
 
 	// 3. Create storage. See setupTestServer for the factory contract.
 	var (
-		stor storage.Storage = storage.NewMemoryStorage()
+		stor storage.Storage
 		mr   *miniredis.Miniredis
 	)
 	if options.storageFactory != nil {
 		stor, mr = options.storageFactory(t)
+	} else {
+		stor = storage.NewMemoryStorage()
 	}
+	t.Cleanup(func() { require.NoError(t, stor.Close()) })
 
 	// 4. Register test client (public client for PKCE)
 	// With shared storage a previous server may have registered the clients
 	// already; RegisterClient reports that as ErrAlreadyExists, which is fine.
-	registerClient := func(client fosite.Client) {
+	registerClient := func(client oauth2.Client) {
 		err := stor.RegisterClient(ctx, client)
 		if options.sharedStorage && errors.Is(err, storage.ErrAlreadyExists) {
 			return
 		}
 		require.NoError(t, err)
 	}
-	registerClient(&fosite.DefaultClient{
+	registerClient(&oauth2.DefaultClient{
 		ID:            testClientID,
-		Secret:        nil, // public client
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},
 		GrantTypes:    []string{"authorization_code", "refresh_token"},
@@ -3106,6 +3259,9 @@ func setupTestServerWithOIDCProvider(t *testing.T, m *mockoidc.MockOIDC, opts ..
 		UpstreamFilter:             options.upstreamFilter,
 		DeviceFlowEnabled:          options.deviceFlowEnabled,
 		DeviceCodeInterval:         options.deviceCodeInterval,
+		UserKeyedUpstreamStorage:   options.userKeyedUpstreamStorage,
+		CIMDEnabled:                options.cimdEnabled,
+		SPIFFETrust:                options.spiffeTrust,
 	}
 
 	// 6. Create server using newServer WITHOUT overriding the upstream factory.
@@ -3147,10 +3303,10 @@ func decodeTestAccessToken(t *testing.T, ts *testServer, raw string) map[string]
 func assertUpstreamSubject(t *testing.T, claims map[string]any, want map[string]any, msgAndArgs ...any) {
 	t.Helper()
 	if want == nil {
-		assert.NotContains(t, claims, session.UpstreamSubjectClaimKey, msgAndArgs...)
+		assert.NotContains(t, claims, claimnames.UpstreamSubjectKey, msgAndArgs...)
 		return
 	}
-	assert.Equal(t, want, claims[session.UpstreamSubjectClaimKey], msgAndArgs...)
+	assert.Equal(t, want, claims[claimnames.UpstreamSubjectKey], msgAndArgs...)
 }
 
 func TestIntegration_SubjectIdentifierDisclosure(t *testing.T) {
@@ -3215,9 +3371,9 @@ func TestIntegration_SubjectIdentifierDisclosure(t *testing.T) {
 			if tc.wantSubID {
 				assert.Equal(t, map[string]interface{}{
 					"format": "iss_sub", "iss": m.Issuer(), "sub": "mock-user-sub-123",
-				}, initialClaims["sub_id"])
+				}, initialClaims[claimnames.SubjectIdentifierKey])
 			} else {
-				assert.NotContains(t, initialClaims, "sub_id")
+				assert.NotContains(t, initialClaims, claimnames.SubjectIdentifierKey)
 			}
 			var wantStable map[string]any
 			if tc.wantClaim != "" {
@@ -3239,9 +3395,9 @@ func TestIntegration_SubjectIdentifierDisclosure(t *testing.T) {
 			assert.Equal(t, localSubject, refreshedClaims["sub"])
 			assert.Equal(t, testIssuer, refreshedClaims["iss"])
 			if tc.wantSubID {
-				assert.Equal(t, initialClaims["sub_id"], refreshedClaims["sub_id"])
+				assert.Equal(t, initialClaims[claimnames.SubjectIdentifierKey], refreshedClaims[claimnames.SubjectIdentifierKey])
 			} else {
-				assert.NotContains(t, refreshedClaims, "sub_id")
+				assert.NotContains(t, refreshedClaims, claimnames.SubjectIdentifierKey)
 			}
 			assertUpstreamSubject(t, refreshedClaims, wantStable)
 		})
@@ -3264,7 +3420,7 @@ func TestIntegration_SubjectIdentifierOmittedForSyntheticIdentity(t *testing.T) 
 	require.True(t, ok)
 	claims := decodeTestAccessToken(t, ts, access)
 	assert.NotEmpty(t, claims["sub"])
-	assert.NotContains(t, claims, "sub_id")
+	assert.NotContains(t, claims, claimnames.SubjectIdentifierKey)
 	assertUpstreamSubject(t, claims, nil)
 
 	refreshToken, ok := tokens["refresh_token"].(string)
@@ -3278,7 +3434,7 @@ func TestIntegration_SubjectIdentifierOmittedForSyntheticIdentity(t *testing.T) 
 	refreshedAccess, ok := refreshed["access_token"].(string)
 	require.True(t, ok)
 	refreshedClaims := decodeTestAccessToken(t, ts, refreshedAccess)
-	assert.NotContains(t, refreshedClaims, "sub_id")
+	assert.NotContains(t, refreshedClaims, claimnames.SubjectIdentifierKey)
 	assertUpstreamSubject(t, refreshedClaims, nil)
 }
 
@@ -3289,7 +3445,7 @@ func TestIntegration_DeviceFlow_SubjectIdentifier(t *testing.T) {
 	deviceClient.Scopes = []string{"openid", "offline_access"}
 	ts := setupTestServerWithOIDCProvider(t, m,
 		withExtraClient(deviceClient), withDeviceFlowEnabled(),
-		withDeviceCodeInterval(time.Millisecond), withSubjectIdentifierAudiences(testAudience))
+		withDeviceCodeInterval(), withSubjectIdentifierAudiences(testAudience))
 
 	resp, body := postDeviceAuthorization(t, ts.Server.URL, url.Values{
 		"client_id": {testDeviceFlowClientID}, "scope": {"openid offline_access"},
@@ -3313,7 +3469,7 @@ func TestIntegration_DeviceFlow_SubjectIdentifier(t *testing.T) {
 	claims := decodeTestAccessToken(t, ts.testServer, access)
 	assert.Equal(t, map[string]interface{}{
 		"format": "iss_sub", "iss": m.Issuer(), "sub": "mock-user-sub-123",
-	}, claims["sub_id"])
+	}, claims[claimnames.SubjectIdentifierKey])
 	wantStable := map[string]interface{}{"iss": m.Issuer(), "claim": "sub", "value": "mock-user-sub-123"}
 	assertUpstreamSubject(t, claims, wantStable)
 
@@ -3328,7 +3484,7 @@ func TestIntegration_DeviceFlow_SubjectIdentifier(t *testing.T) {
 	refreshedAccess, ok := refreshed["access_token"].(string)
 	require.True(t, ok)
 	refreshedClaims := decodeTestAccessToken(t, ts.testServer, refreshedAccess)
-	assert.Equal(t, claims["sub_id"], refreshedClaims["sub_id"])
+	assert.Equal(t, claims[claimnames.SubjectIdentifierKey], refreshedClaims[claimnames.SubjectIdentifierKey])
 	assertUpstreamSubject(t, refreshedClaims, wantStable)
 }
 
@@ -3431,10 +3587,10 @@ func TestIntegration_SubjectIdentifierPolicyChangeAcrossRefresh(t *testing.T) {
 				{"refresh", refreshedClaims, tc.wantRefreshSubID},
 			} {
 				if c.want {
-					assert.Equal(t, wantSubID, c.claims["sub_id"], c.stage)
+					assert.Equal(t, wantSubID, c.claims[claimnames.SubjectIdentifierKey], c.stage)
 					assertUpstreamSubject(t, c.claims, wantStable, c.stage)
 				} else {
-					assert.NotContains(t, c.claims, "sub_id", c.stage)
+					assert.NotContains(t, c.claims, claimnames.SubjectIdentifierKey, c.stage)
 					assertUpstreamSubject(t, c.claims, nil, c.stage)
 				}
 			}
@@ -3453,7 +3609,7 @@ func TestIntegration_SubjectIdentifierPolicyChangeAcrossRefresh(t *testing.T) {
 				access2, ok := tokens2["access_token"].(string)
 				require.True(t, ok)
 				claims2 := decodeTestAccessToken(t, refreshServer.testServer, access2)
-				assert.Equal(t, wantSubID, claims2["sub_id"], "second login")
+				assert.Equal(t, wantSubID, claims2[claimnames.SubjectIdentifierKey], "second login")
 				assertUpstreamSubject(t, claims2, wantStable, "second login")
 			}
 		})
@@ -3481,7 +3637,7 @@ func chainUpstreamOIDC(name string, m *mockoidc.MockOIDC) UpstreamConfig {
 			CommonOAuthConfig: upstream.CommonOAuthConfig{
 				ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret,
 				Scopes:      []string{"openid", "profile", "email"},
-				RedirectURI: testIssuer + "/oauth/callback",
+				RedirectURI: testIssuer + "/oauth/callback/" + name,
 			},
 			Issuer: m.Issuer(),
 		},
@@ -3498,7 +3654,7 @@ func chainUpstreamOAuth2(name string, m *mockoidc.MockOIDC) UpstreamConfig {
 			CommonOAuthConfig: upstream.CommonOAuthConfig{
 				ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret,
 				Scopes:      []string{"openid", "profile", "email"},
-				RedirectURI: testIssuer + "/oauth/callback",
+				RedirectURI: testIssuer + "/oauth/callback/" + name,
 			},
 			AuthorizationEndpoint: m.AuthorizationEndpoint(),
 			TokenEndpoint:         m.TokenEndpoint(),
@@ -3529,8 +3685,20 @@ func setupTestServerWithUpstreamChain(t *testing.T, upstreams []UpstreamConfig, 
 	_, err = rand.Read(secret)
 	require.NoError(t, err)
 
-	stor := storage.NewMemoryStorage()
-	require.NoError(t, stor.RegisterClient(ctx, &fosite.DefaultClient{
+	var (
+		stor storage.Storage
+		mr   *miniredis.Miniredis
+	)
+	if options.storageFactory != nil {
+		stor, mr = options.storageFactory(t)
+	} else {
+		stor = storage.NewMemoryStorage()
+	}
+	t.Cleanup(func() { require.NoError(t, stor.Close()) })
+	if options.storageDecorator != nil {
+		stor = options.storageDecorator(stor)
+	}
+	require.NoError(t, stor.RegisterClient(ctx, &oauth2.DefaultClient{
 		ID:            testClientID,
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},
@@ -3551,6 +3719,7 @@ func setupTestServerWithUpstreamChain(t *testing.T, upstreams []UpstreamConfig, 
 		AllowedAudiences:           []string{testAudience},
 		SubjectIdentifierAudiences: options.subjectIdentifierAudiences,
 		AccessTokenType:            options.accessTokenType,
+		UserKeyedUpstreamStorage:   options.userKeyedUpstreamStorage,
 	}, stor)
 	require.NoError(t, err)
 
@@ -3560,7 +3729,7 @@ func setupTestServerWithUpstreamChain(t *testing.T, upstreams []UpstreamConfig, 
 		require.NoError(t, srv.Close())
 	})
 	return &testServer{
-		Server: httpServer, PrivateKey: privateKey, authServer: srv, storage: srv.IDPTokenStorage(),
+		Server: httpServer, PrivateKey: privateKey, authServer: srv, storage: srv.IDPTokenStorage(), mr: mr,
 	}
 }
 
@@ -3604,12 +3773,12 @@ func TestIntegration_SubjectIdentifierMultiUpstreamChain(t *testing.T) {
 			if tc.wantSubID {
 				assert.Equal(t, map[string]interface{}{
 					"format": "iss_sub", "iss": m1.Issuer(), "sub": "user-from-provider-1",
-				}, claims["sub_id"])
+				}, claims[claimnames.SubjectIdentifierKey])
 				assertUpstreamSubject(t, claims, map[string]interface{}{
 					"iss": m1.Issuer(), "claim": "sub", "value": "user-from-provider-1",
 				})
 			} else {
-				assert.NotContains(t, claims, "sub_id")
+				assert.NotContains(t, claims, claimnames.SubjectIdentifierKey)
 				assertUpstreamSubject(t, claims, nil)
 			}
 		})
@@ -3626,7 +3795,7 @@ func TestIntegration_DeviceFlow_SubjectIdentifierOmittedForSyntheticIdentity(t *
 	deviceClient.Scopes = []string{"openid", "offline_access"}
 	ts := setupTestServer(t, withUpstream(newSyntheticOAuth2Provider(t, m)),
 		withExtraClient(deviceClient), withDeviceFlowEnabled(),
-		withDeviceCodeInterval(time.Millisecond), withSubjectIdentifierAudiences(testAudience))
+		withDeviceCodeInterval(), withSubjectIdentifierAudiences(testAudience))
 
 	resp, body := postDeviceAuthorization(t, ts.Server.URL, url.Values{
 		"client_id": {testDeviceFlowClientID}, "scope": {"openid offline_access"},
@@ -3649,7 +3818,7 @@ func TestIntegration_DeviceFlow_SubjectIdentifierOmittedForSyntheticIdentity(t *
 	require.True(t, ok)
 	claims := decodeTestAccessToken(t, ts, access)
 	assert.NotEmpty(t, claims["sub"])
-	assert.NotContains(t, claims, "sub_id")
+	assert.NotContains(t, claims, claimnames.SubjectIdentifierKey)
 	assertUpstreamSubject(t, claims, nil)
 }
 
@@ -4254,7 +4423,7 @@ func extractTSID(t *testing.T, accessToken string, publicKey any) string {
 	err = parsed.Claims(publicKey, &claims)
 	require.NoError(t, err)
 
-	tsid, ok := claims[session.TokenSessionIDClaimKey].(string)
+	tsid, ok := claims[claimnames.TokenSessionIDKey].(string)
 	require.True(t, ok, "tsid claim should be present in access token")
 	require.NotEmpty(t, tsid)
 
@@ -4454,35 +4623,43 @@ func setupTestServerWithTwoUpstreams(t *testing.T, m1, m2 *mockoidc.MockOIDC, op
 
 	// 3. Create storage. See setupTestServer for the factory contract.
 	var (
-		stor storage.Storage = storage.NewMemoryStorage()
+		stor storage.Storage
 		mr   *miniredis.Miniredis
 	)
 	if options.storageFactory != nil {
 		stor, mr = options.storageFactory(t)
+	} else {
+		stor = storage.NewMemoryStorage()
+	}
+	t.Cleanup(func() { require.NoError(t, stor.Close()) })
+	if options.storageDecorator != nil {
+		stor = options.storageDecorator(stor)
 	}
 
-	// 4. Register test client (public client for PKCE)
-	err = stor.RegisterClient(ctx, &fosite.DefaultClient{
+	// 4. Register test clients (public clients for PKCE)
+	for _, client := range append([]oauth2.Client{&oauth2.DefaultClient{
 		ID:            testClientID,
-		Secret:        nil, // public client
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},
 		GrantTypes:    []string{"authorization_code", "refresh_token"},
 		Scopes:        registration.DefaultScopes,
 		Audience:      []string{testAudience},
 		Public:        true,
-	})
-	require.NoError(t, err)
+	}}, options.extraClients...) {
+		require.NoError(t, stor.RegisterClient(ctx, client))
+	}
 
 	// 5. Build upstream configs from the two mockoidc instances.
-	// Both point their RedirectURI at our auth server's /oauth/callback.
+	// Each points its RedirectURI at its own callback route on our auth server:
+	// provider-1 is a plain OAuth2 upstream without an issuer, so it must not
+	// own /oauth/callback while provider-2's route sits under it.
 	cfg1 := m1.Config()
 	upstreamCfg1 := &upstream.OAuth2Config{
 		CommonOAuthConfig: upstream.CommonOAuthConfig{
 			ClientID:     cfg1.ClientID,
 			ClientSecret: cfg1.ClientSecret,
 			Scopes:       []string{"openid", "profile", "email"},
-			RedirectURI:  testIssuer + "/oauth/callback",
+			RedirectURI:  testIssuer + "/oauth/callback/provider-1",
 		},
 		AuthorizationEndpoint: m1.AuthorizationEndpoint(),
 		TokenEndpoint:         m1.TokenEndpoint(),
@@ -4500,7 +4677,7 @@ func setupTestServerWithTwoUpstreams(t *testing.T, m1, m2 *mockoidc.MockOIDC, op
 			ClientID:     cfg2.ClientID,
 			ClientSecret: cfg2.ClientSecret,
 			Scopes:       []string{"openid", "profile", "email"},
-			RedirectURI:  testIssuer + "/oauth/callback",
+			RedirectURI:  testIssuer + "/oauth/callback/provider-2",
 		},
 		AuthorizationEndpoint: m2.AuthorizationEndpoint(),
 		TokenEndpoint:         m2.TokenEndpoint(),
@@ -4539,6 +4716,9 @@ func setupTestServerWithTwoUpstreams(t *testing.T, m1, m2 *mockoidc.MockOIDC, op
 		AllowedAudiences: []string{testAudience},
 		AccessTokenType:  options.accessTokenType,
 		UpstreamFilter:   options.upstreamFilter,
+
+		UserKeyedUpstreamStorage: options.userKeyedUpstreamStorage,
+		ConnectEntryPoint:        options.connectEntryPoint,
 	}
 
 	// 8. Create server using newServer with a factory that returns the correct provider per name
@@ -4664,9 +4844,13 @@ func TestIntegration_MultiUpstreamSequentialChain(t *testing.T) {
 	// This proves provider-1 was used as the identity source (its UpstreamSubject
 	// is from m1's user) and provider-2 contributed only tokens (its UpstreamSubject
 	// is from m2's user). Both share the same internal UserID (sub) from provider-1.
-	assert.Contains(t, tokens1.UpstreamSubject, "provider1.example.com",
+	// SubjectFields is ["sub", "email"], so the subject is the userinfo "sub"
+	// when the mock returns one and the email otherwise. Older mockoidc
+	// versions omit "sub" from userinfo; newer ones include it. Accept both
+	// so the test does not depend on the mockoidc version.
+	assert.Contains(t, []string{"user-from-provider-1", "user1@provider1.example.com"}, tokens1.UpstreamSubject,
 		"provider-1 UpstreamSubject should come from m1's queued user")
-	assert.Contains(t, tokens2.UpstreamSubject, "provider2.example.com",
+	assert.Contains(t, []string{"user-from-provider-2", "user2@provider2.example.com"}, tokens2.UpstreamSubject,
 		"provider-2 UpstreamSubject should come from m2's queued user")
 	assert.NotEqual(t, tokens1.UpstreamSubject, tokens2.UpstreamSubject,
 		"upstream subjects should differ (different IDPs)")
@@ -4943,19 +5127,31 @@ func TestIntegration_FullFlow_NonExpiringUpstreamToken(t *testing.T) {
 // continue. Callers are responsible for closing the returned response's body.
 func runFirstLeg(t *testing.T, serverURL, challenge, clientState string) *http.Response {
 	t.Helper()
+	return runFirstLegAs(t, serverURL, testClientID, challenge, clientState)
+}
+
+// runFirstLegAs is runFirstLeg for the given registered client.
+func runFirstLegAs(t *testing.T, serverURL, clientID, challenge, clientState string) *http.Response {
+	t.Helper()
+	return runFirstLegWithScopeAs(t, serverURL, clientID, challenge, clientState, "openid profile")
+}
+
+// runFirstLegWithScopeAs is runFirstLegAs requesting the given scope.
+func runFirstLegWithScopeAs(t *testing.T, serverURL, clientID, challenge, clientState, scope string) *http.Response {
+	t.Helper()
 	client := noRedirectClient()
 
 	parsedServerURL, err := url.Parse(serverURL)
 	require.NoError(t, err)
 
 	authorizeURL := serverURL + "/oauth/authorize?" + url.Values{
-		"client_id":             {testClientID},
+		"client_id":             {clientID},
 		"redirect_uri":          {testRedirectURI},
 		"state":                 {clientState},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
 		"response_type":         {"code"},
-		"scope":                 {"openid profile"},
+		"scope":                 {scope},
 	}.Encode()
 
 	resp, err := client.Get(authorizeURL)
@@ -4986,12 +5182,24 @@ func runChainFlow(
 	clientState string,
 ) string {
 	t.Helper()
+	return runChainFlowAs(t, serverURL, testClientID, challenge, clientState)
+}
+
+// runChainFlowAs is runChainFlow for the given registered client.
+func runChainFlowAs(
+	t *testing.T,
+	serverURL string,
+	clientID string,
+	challenge string,
+	clientState string,
+) string {
+	t.Helper()
 
 	parsedServerURL, err := url.Parse(serverURL)
 	require.NoError(t, err)
 
 	// Leg 1: client -> /authorize -> first upstream -> callback
-	resp := runFirstLeg(t, serverURL, challenge, clientState)
+	resp := runFirstLegAs(t, serverURL, clientID, challenge, clientState)
 	require.Equal(t, http.StatusFound, resp.StatusCode,
 		"expected redirect to second upstream, not 303 to client")
 	secondUpstreamLocation, err := resp.Location()
@@ -5038,7 +5246,7 @@ func runChainFlow(
 // orderings. It does NOT exercise the Redis Lua TTL inversion fix
 // (commit fec89b040) because the in-process integration harness uses
 // storage.NewMemoryStorage(); the Lua semantics are covered directly by
-// pkg/authserver/storage/redis_test.go via miniredis.
+// pkg/authserver/storage/redisstore/test.go via miniredis.
 func TestIntegration_MultiUpstreamChain_MixedExpiryOrderings(t *testing.T) {
 	t.Parallel()
 
@@ -5153,7 +5361,7 @@ func TestIntegration_MultiUpstreamChain_MixedExpiryOrderings(t *testing.T) {
 // RefreshTokenLifespan (commit 1b3bc81e2), the integration flow always
 // produces ttlMs > 0 and the buggy Lua branch is unreachable. The Lua
 // invariant is locked down at unit level by
-// pkg/authserver/storage/redis_test.go, which can construct UpstreamTokens
+// pkg/authserver/storage/redisstore/test.go, which can construct UpstreamTokens
 // with both fields zero directly.
 
 // TestIntegration_FullFlow_NonExpiringUpstreamToken_Redis is the Redis-backed
@@ -5234,7 +5442,7 @@ func TestIntegration_FullFlow_NonExpiringUpstreamToken_Redis(t *testing.T) {
 // SessionExpiresAt = now + RefreshTokenLifespan (commit 1b3bc81e2), the
 // integration flow always produces ttlMs > 0 and the buggy Lua branch is
 // unreachable from a real auth chain. The Lua invariant is locked down at
-// unit level by pkg/authserver/storage/redis_test.go.
+// unit level by pkg/authserver/storage/redisstore/test.go.
 func TestIntegration_MultiUpstreamChain_MixedExpiryOrderings_Redis(t *testing.T) {
 	t.Parallel()
 
@@ -5323,7 +5531,7 @@ func TestIntegration_MultiUpstreamChain_MixedExpiryOrderings_Redis(t *testing.T)
 			// the callback unconditionally sets SessionExpiresAt = now + RefreshTokenLifespan
 			// (commit 1b3bc81e2), the integration flow always produces ttlMs > 0 and
 			// the buggy Lua branch is unreachable from a real auth chain. The Lua
-			// invariant is exercised at unit level by pkg/authserver/storage/redis_test.go.
+			// invariant is exercised at unit level by pkg/authserver/storage/redisstore/test.go.
 			tokensMap, _, err := svc.GetAllUpstreamCredentials(ctx, tsid)
 			require.NoError(t, err)
 			require.Len(t, tokensMap, 2, "GetAllUpstreamCredentials must return both providers after chain")
@@ -6170,17 +6378,17 @@ func TestIntegration_ClientSecretPost_NotPersistedInTokenSessions(t *testing.T) 
 // end-user-visible half of D3a's symmetry fix: a legacy-shaped client row —
 // no token_endpoint_auth_method ever recorded, Public=true — must still
 // authenticate at /oauth/token even when the caller presents a non-empty
-// client_secret. clientFromStored (pkg/authserver/storage/redis.go) rebuilds
-// this row shape as a bare *fosite.DefaultClient, which does not satisfy
-// fosite.OpenIDConnectClient, so fosite's method-enforcement checks in
+// client_secret. clientFromStored (pkg/authserver/storage/redisstore/redis.go) rebuilds
+// this row shape as a bare *oauth2.DefaultClient, which does not satisfy
+// oauth2.AuthenticationMethodClient, so fosite's method-enforcement checks in
 // client_authentication.go never run; IsPublic()==true then short-circuits
 // straight past secret verification regardless of what was presented. This
 // is the fail-open tolerance the row always had, before and after D3a — the
 // storage-layer tests in redis_test.go pin the same shape read-back, this
 // pins the behaviour a real token request sees.
 //
-// withExtraClient registers a bare *fosite.DefaultClient (no
-// fosite.OpenIDConnectClient implementation) directly through the public
+// withExtraClient registers a bare *oauth2.DefaultClient (no
+// oauth2.AuthenticationMethodClient implementation) directly through the public
 // Storage.RegisterClient API: RegisterClient only populates
 // token_endpoint_auth_method for clients implementing that interface, so
 // this produces the exact legacy row shape without reaching into storage's
@@ -6191,7 +6399,7 @@ func TestIntegration_LegacyPublicClient_TolerantOfPresentedSecret(t *testing.T) 
 	const legacyClientID = "legacy-public-no-method"
 
 	m := startMockOIDC(t)
-	ts := setupTestServerWithMockOIDC(t, m, withExtraClient(&fosite.DefaultClient{
+	ts := setupTestServerWithMockOIDC(t, m, withExtraClient(&oauth2.DefaultClient{
 		ID:            legacyClientID,
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},
@@ -6448,57 +6656,17 @@ func TestIntegration_ConfidentialClientDCR_PKCEEnforced(t *testing.T) {
 	}.Encode()
 	resp, err := client.Get(authorizeURL)
 	require.NoError(t, err)
-	resp = approveIntegrationConsent(t, client, ts.Server.URL, resp)
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	bindingCookies := resp.Cookies()
-
-	// Consent approval redirects upstream; this branch defers the missing-PKCE
-	// rejection until the callback attempts to issue an authorization code.
-	require.Equal(t, http.StatusSeeOther, resp.StatusCode,
-		"consent approval must reach the upstream before the code-issuance PKCE check")
-
-	// Complete the upstream login to reach the callback, where the challenge-
-	// less code issuance fails closed.
-	mockOIDCLocation, err := resp.Location()
-	require.NoError(t, err)
-	resp, err = client.Get(mockOIDCLocation.String())
-	require.NoError(t, err)
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	require.Equal(t, http.StatusFound, resp.StatusCode, "expected redirect from mockoidc to callback")
-	callbackLocation, err := resp.Location()
-	require.NoError(t, err)
-
-	parsedServerURL, err := url.Parse(ts.Server.URL)
-	require.NoError(t, err)
-	callbackLocation.Scheme = parsedServerURL.Scheme
-	callbackLocation.Host = parsedServerURL.Host
-
-	resp = getWithCookies(t, client, callbackLocation.String(), bindingCookies)
 	defer resp.Body.Close()
 
-	// The PKCE failure IS enforced at code issuance — the error log above shows
-	// pkce.validateNoPKCE rejecting the challenge-less request inside
-	// NewAuthorizeResponse, and no code is issued (fail-closed holds). However
-	// the callback handler wraps that invalid_request as fosite.ErrServerError
-	// (callback.go's "failed to create authorization response" branch), so the
-	// client observes a 303 redirect carrying error=server_error rather than
-	// invalid_request. Criterion 14's security property — no code is issued to
-	// a challenge-less request — is what we assert here; the error-code masking
-	// is a separate known gap, not a silently-changed production behavior.
-	callbackBody, err := io.ReadAll(resp.Body)
+	// Per OAuth 2.1 §4.1.1, missing PKCE is rejected immediately at
+	// /oauth/authorize before rendering consent or redirecting upstream.
+	authBody, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusSeeOther, resp.StatusCode,
-		"issuing a code without a PKCE challenge must fail, got %d (body: %s)", resp.StatusCode, string(callbackBody))
+		"authorizing without a PKCE challenge must fail, got %d (body: %s)", resp.StatusCode, string(authBody))
 	errLocation, err := resp.Location()
 	require.NoError(t, err)
-	// Assert the concrete observed value, not just non-emptiness: when the
-	// callback handler stops masking invalid_request as server_error, this
-	// fails loudly and the assertion can be tightened to the correct code.
-	assert.Equal(t, "server_error", errLocation.Query().Get("error"),
-		"the callback currently masks the PKCE invalid_request as server_error (see callback.go); "+
-			"if this now reads invalid_request, the masking is fixed and this assertion should be updated")
+	assert.Equal(t, "invalid_request", errLocation.Query().Get("error"))
 	assert.Empty(t, errLocation.Query().Get("code"),
 		"no authorization code may be issued to a challenge-less request")
 
@@ -6573,7 +6741,8 @@ func TestIntegration_ConfidentialClientDCR_SecretNeverLogged(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, resp.StatusCode,
 		"setup check: wrong-secret attempt must fail so its log record is captured")
 
-	// Token path, success: a correct redemption of a fresh code.
+	// Token path, success: a correct redemption of a fresh code with a fresh PKCE challenge (RFC 9700 §2.1.1).
+	verifier = servercrypto.GeneratePKCEVerifier()
 	code = completeConfidentialAuthorizationFlow(t, ts.Server.URL, clientID, servercrypto.ComputePKCEChallenge(verifier))
 	params = confidentialAuthCodeParams(code, verifier)
 	params.Set("client_id", clientID)
@@ -6775,7 +6944,7 @@ func TestIntegration_PrivateKeyJWTDCRTokenExchange(t *testing.T) {
 
 			now := time.Now()
 			subjectToken := ts.signSubjectToken("external-subject", now, now.Add(10*time.Minute), "subject-1")
-			assertion := makeAssertion(registered.ClientID, testIssuer+"/oauth/token", now.Add(2*time.Minute), "client-assertion-1")
+			assertion := makeAssertion(registered.ClientID, testIssuer, now.Add(2*time.Minute), "client-assertion-1")
 			response, body := request(assertion, subjectToken)
 			t.Cleanup(func() { response.Body.Close() })
 			require.Equal(t, http.StatusOK, response.StatusCode, body)
@@ -6801,8 +6970,8 @@ func TestIntegration_PrivateKeyJWTDCRTokenExchange(t *testing.T) {
 				assertion string
 			}{
 				{name: "wrong_audience", assertion: makeAssertion(registered.ClientID, "https://wrong.example/token", now.Add(2*time.Minute), "client-assertion-wrong-aud")},
-				{name: "wrong_subject", assertion: makeAssertion("different-client", testIssuer+"/oauth/token", now.Add(2*time.Minute), "client-assertion-wrong-sub")},
-				{name: "expired", assertion: makeAssertion(registered.ClientID, testIssuer+"/oauth/token", now.Add(-time.Minute), "client-assertion-expired")},
+				{name: "wrong_subject", assertion: makeAssertion("different-client", testIssuer, now.Add(2*time.Minute), "client-assertion-wrong-sub")},
+				{name: "expired", assertion: makeAssertion(registered.ClientID, testIssuer, now.Add(-2*time.Minute), "client-assertion-expired")},
 			} {
 				t.Run(negative.name, func(t *testing.T) {
 					response, body := request(negative.assertion, subjectToken)
@@ -6817,8 +6986,9 @@ func TestIntegration_PrivateKeyJWTDCRTokenExchange(t *testing.T) {
 
 // TestIntegration_PrivateKeyJWTClientAssertionAudience drives a DCR
 // private_key_jwt client through the token endpoint with different assertion
-// audiences and JOSE types. The issuer and the token endpoint URL are accepted;
-// any other audience is refused with invalid_client.
+// audiences and JOSE types. Only the issuer, and nothing else, is accepted;
+// the token endpoint URL, an array with another value and any other audience
+// are refused with invalid_client.
 func TestIntegration_PrivateKeyJWTClientAssertionAudience(t *testing.T) {
 	t.Parallel()
 
@@ -6869,7 +7039,8 @@ func TestIntegration_PrivateKeyJWTClientAssertionAudience(t *testing.T) {
 		wantOK   bool
 	}{
 		{name: "issuer", audience: jwt.Audience{testIssuer}, typ: "JWT", wantOK: true},
-		{name: "token URL", audience: jwt.Audience{testIssuer + "/oauth/token"}, typ: "JWT", wantOK: true},
+		{name: "token URL", audience: jwt.Audience{testIssuer + "/oauth/token"}, typ: "JWT"},
+		{name: "issuer and another value in an array", audience: jwt.Audience{testIssuer, "https://other.example.com"}, typ: "JWT"},
 		{name: "unrelated audience", audience: jwt.Audience{"https://other.example.com"}, typ: "JWT"},
 		{name: "rfc7523bis typ header with issuer", audience: jwt.Audience{testIssuer}, typ: "client-authentication+jwt", wantOK: true},
 	}
@@ -6910,30 +7081,13 @@ func TestIntegration_PrivateKeyJWTClientAssertionAudience(t *testing.T) {
 	})
 }
 
-// TestNoUpstreamSessionClaimKeysMatch pins the two spellings of the
-// no-upstream-session marker together. The issuing side (session) and the
-// consuming side (upstreamtoken) deliberately do not import each other, so
-// nothing but this assertion stops one from being edited without the other.
-// A silent divergence is invisible: the auth server would keep stamping a
-// marker no resource server reads, and every RFC 7523 JWT-bearer request
-// would fail closed under a pinned Cedar primaryUpstreamProvider.
-//
-// This file is the seam — it already imports both packages — which is why the
-// test lives here rather than in either of them.
-func TestNoUpstreamSessionClaimKeysMatch(t *testing.T) {
-	t.Parallel()
-
-	assert.Equal(t, session.NoUpstreamSessionClaimKey, upstreamtoken.NoUpstreamSessionClaimKey,
-		"the issuing and consuming spellings of the no-upstream-session claim must stay identical")
-}
-
 const testDeviceFlowClientID = "device-flow-client"
 
 // deviceFlowClient returns the public client this file's device-flow tests
 // register: device_code plus refresh_token, matching the CLI/native-app
 // shape RFC 8628 targets.
-func deviceFlowClient() *fosite.DefaultClient {
-	return &fosite.DefaultClient{
+func deviceFlowClient() *oauth2.DefaultClient {
+	return &oauth2.DefaultClient{
 		ID:         testDeviceFlowClientID,
 		GrantTypes: []string{oauthproto.GrantTypeDeviceCode, oauthproto.GrantTypeRefreshToken},
 		Scopes:     []string{"openid"},
@@ -7092,7 +7246,7 @@ func TestIntegration_DeviceFlow_FullHappyPath(t *testing.T) {
 
 	m := startMockOIDC(t)
 	ts := setupTestServerWithMockOIDC(t, m, withExtraClient(deviceFlowClient()), withDeviceFlowEnabled(),
-		withDeviceCodeInterval(time.Millisecond))
+		withDeviceCodeInterval())
 
 	resp, body := postDeviceAuthorization(t, ts.Server.URL, url.Values{
 		"client_id": {testDeviceFlowClientID},
@@ -7324,10 +7478,11 @@ func TestIntegration_AccessTokenType(t *testing.T) {
 			t.Helper()
 			token := jwtBearerAccessToken(t, opts, func(ts *testServerWithUpstream, _ func(string, time.Time, time.Time, string) string, now time.Time) url.Values {
 				return url.Values{
-					"grant_type": {oauthproto.GrantTypeJWTBearer},
-					"assertion":  {ts.signIDJAGAssertion("external-subject", now, now.Add(2*time.Minute), "typ-id-jag")},
-					"client_id":  {testClientID},
-					"resource":   {testAudience},
+					"grant_type":    {oauthproto.GrantTypeJWTBearer},
+					"assertion":     {ts.signIDJAGAssertion("external-subject", now, now.Add(2*time.Minute), "typ-id-jag")},
+					"client_id":     {idJAGClientID},
+					"client_secret": {idJAGClientSecret},
+					"resource":      {testAudience},
 				}
 			})
 			// The plain JWT-bearer handler would mint a synthetic client_id, so
@@ -7336,7 +7491,7 @@ func TestIntegration_AccessTokenType(t *testing.T) {
 			require.NoError(t, err)
 			var claims map[string]any
 			require.NoError(t, parsed.UnsafeClaimsWithoutVerification(&claims))
-			require.Equal(t, testClientID, claims["client_id"])
+			require.Equal(t, idJAGClientID, claims["client_id"])
 			return token
 		}},
 	}

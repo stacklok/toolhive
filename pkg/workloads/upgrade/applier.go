@@ -299,13 +299,23 @@ func (a *Applier) buildUpgradedConfig(
 		runner.WithTransportAndPorts(old.Transport.String(), old.Port, old.TargetPort),
 		runner.WithExistingPort(old.Port),
 		runner.WithHost(old.Host),
+		runner.WithAllowedOrigins(slices.Clone(old.AllowedOrigins)),
 		runner.WithVolumes(slices.Clone(old.Volumes)),
 		runner.WithSecrets(mergedSecrets),
 		// Intentionally NOT paired with WithNetworkIsolationExplicit: a legacy
 		// config with isolation + a host/none network mode should degrade-and-warn
 		// on upgrade, not hard-fail. See #5775.
 		runner.WithNetworkIsolation(old.IsolateNetwork),
+		// The network mode lives on the resolved permission profile. When the
+		// workload pinned a named profile, the builder reloads that profile from
+		// its name and would otherwise reset the mode chosen with --network.
+		// Accepted trade-off: RunConfig does not store an explicit --network
+		// value apart from the profile's mode, so a workload that pinned a
+		// profile file without --network keeps the mode it ran with, even if
+		// network.mode in that file was edited since.
+		runner.WithNetworkMode(networkModeOf(old)),
 		runner.WithAllowDockerGateway(old.AllowDockerGateway),
+		runner.WithReadOnlyRootfs(old.ReadOnlyRootfs),
 		runner.WithTrustProxyHeaders(old.TrustProxyHeaders),
 		runner.WithStrictProtocolValidation(old.StrictProtocolValidation),
 		runner.WithProxyMode(old.ProxyMode),
@@ -355,10 +365,11 @@ func (a *Applier) buildUpgradedConfig(
 // field that the builder-option list above does NOT already set, so a
 // round-trip upgrade changes only the image, env/secrets, and registry URLs.
 //
-// SchemaVersion, Image, Name, Group, Transport, Host, Port, TargetPort,
-// Volumes, Secrets, EnvVars, ProxyMode, CmdArgs, Stateless, MaxRequestBodySize, EndpointPrefix,
-// network/posture flags, permission profile, container name/labels (standard
-// labels), and registry fields are intentionally NOT copied here: they are
+// SchemaVersion, Image, Name, Group, Transport, Host, AllowedOrigins, Port,
+// TargetPort, Volumes, Secrets, EnvVars, ProxyMode, CmdArgs, Stateless,
+// MaxRequestBodySize, EndpointPrefix, network/posture flags (including the
+// network mode), permission profile, container name/labels (standard labels),
+// and registry fields are intentionally NOT copied here: they are
 // produced by the builder above (with image/env/secrets/registry URLs being the
 // deliberate deltas).
 //
@@ -384,11 +395,15 @@ func preserveUserConfigFields(dst, old *runner.RunConfig) {
 	dst.ToolsFilter = old.ToolsFilter
 	dst.ToolsOverride = maps.Clone(old.ToolsOverride)
 
+	// Instructions the operator adds to the server's own.
+	dst.Instructions = old.Instructions
+
 	// The pre-built middleware chain. It is derived from the fields above; carry
 	// it over verbatim so the upgraded workload keeps the exact same chain rather
 	// than silently losing all middleware (the builder only rebuilds the chain
 	// via WithMiddlewareFromFlags, which we do not call).
 	dst.MiddlewareConfigs = old.MiddlewareConfigs
+	dst.AdditionalMiddlewareConfigs = old.AdditionalMiddlewareConfigs
 	dst.ValidatingWebhooks = old.ValidatingWebhooks
 	dst.MutatingWebhooks = old.MutatingWebhooks
 
@@ -430,6 +445,15 @@ func preserveUserConfigFields(dst, old *runner.RunConfig) {
 	dst.EnvFileDir = old.EnvFileDir
 	dst.ThvCABundle = old.ThvCABundle
 	dst.JWKSAuthTokenFile = old.JWKSAuthTokenFile
+}
+
+// networkModeOf returns the container network mode recorded on the workload's
+// resolved permission profile, or "" when none was recorded.
+func networkModeOf(cfg *runner.RunConfig) string {
+	if cfg.PermissionProfile == nil || cfg.PermissionProfile.Network == nil {
+		return ""
+	}
+	return cfg.PermissionProfile.Network.Mode
 }
 
 // mergeSecrets returns a new slice containing the old secret parameters plus any

@@ -8,18 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"os"
-	"strings"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/stacklok/toolhive-core/httperr"
 	ociplugins "github.com/stacklok/toolhive-core/oci/plugins"
-	"github.com/stacklok/toolhive/pkg/networking"
 )
 
 // maxConfigSize bounds the OCI image config blob read into memory during
@@ -28,78 +23,18 @@ import (
 // config and store a large one), so we check before GetBlob.
 const maxConfigSize int64 = 1024 * 1024 // 1 MB
 
-// qualifiedOCIRef returns the full OCI reference string including the tag or
-// digest. When the user omits a tag (e.g. "ghcr.io/org/plugin"),
-// go-containerregistry's ParseReference defaults to "latest" internally but
-// String() omits it. This function only appends the implicit tag when the
-// original string does not already include one.
-// Mirror skillsvc.qualifiedOCIRef.
-func qualifiedOCIRef(ref nameref.Reference) string {
-	s := ref.String()
-	if _, ok := ref.(nameref.Digest); ok {
-		return s // already has @sha256:...
-	}
-	if strings.Contains(s, ":") {
-		return s // already has an explicit tag
-	}
-	return s + ":" + ref.Identifier()
-}
-
-// parseOCIReference parses a string that may be a plain plugin name or an OCI
-// reference. The bool return reports whether name was structurally an OCI
-// reference (contains '/', ':', or '@'). Mirror skillsvc.parseOCIReference.
-func parseOCIReference(name string) (nameref.Reference, bool, error) {
-	// Structural check: plugin names never contain '/', ':', or '@'.
-	// OCI references always require at least one of these.
-	if !strings.ContainsAny(name, "/:@") {
-		return nil, false, nil
-	}
-
-	ref, err := nameref.ParseReference(name)
-	if err != nil {
-		return nil, true, err
-	}
-	return ref, true, nil
-}
-
-// validateOCIRegistryHost rejects OCI references whose registry host is
-// localhost or a private/loopback IP, preventing SSRF via attacker-controlled
-// references on the install and content endpoints. Mirrors the git install
-// path's validateHost (pkg/skills/gitresolver). In dev mode (TOOLHIVE_DEV=true)
-// the check is relaxed so E2E tests can pull from a local registry.
-//
-// NOTE: This check only validates literal IPs and known localhost strings.
-// Hostnames that DNS-resolve to private IPs (DNS rebinding) are NOT caught.
-func validateOCIRegistryHost(ref nameref.Reference) error {
-	host := ref.Context().RegistryStr()
-
-	// Strip port if present.
-	hostname := host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		hostname = h
-	}
-
-	// Dev-mode bypass mirrors gitresolver.isDevMode() (TOOLHIVE_DEV=true);
-	// that helper is unexported, so the same env-var check is replicated here.
-	if strings.EqualFold(os.Getenv("TOOLHIVE_DEV"), "true") {
-		return nil
-	}
-
-	if networking.IsLocalhost(hostname) {
-		return httperr.WithCode(
-			fmt.Errorf("registry host %q is not allowed: localhost is rejected for SSRF prevention", host),
-			http.StatusBadRequest,
-		)
-	}
-
-	if ip := net.ParseIP(hostname); ip != nil && networking.IsPrivateIP(ip) {
-		return httperr.WithCode(
-			fmt.Errorf("registry host %q is not allowed: private/loopback IPs are rejected for SSRF prevention", host),
-			http.StatusBadRequest,
-		)
-	}
-
-	return nil
+// localBuildNotFoundError returns a 404 error for a missing registry-less local
+// plugin build reference with an explicit hint for callers who intended a
+// remote registry such as Docker Hub.
+func localBuildNotFoundError(ref string) error {
+	return httperr.WithCode(
+		fmt.Errorf(
+			"local plugin build %q not found (for remote registries such as Docker Hub,"+
+				" specify the registry host explicitly, e.g. docker.io/%s)",
+			ref, ref,
+		),
+		http.StatusNotFound,
+	)
 }
 
 // isPluginArtifact reports whether the OCI descriptor at digest d carries

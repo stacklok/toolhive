@@ -7,12 +7,16 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/auth"
 )
 
 func TestShouldAllowAnonymous(t *testing.T) {
 	t.Parallel()
+
+	direct := &auth.Identity{Token: "direct-token"}
+	require.NoError(t, direct.AdmitDirect("direct-idp"))
 
 	tests := []struct {
 		name     string
@@ -49,6 +53,39 @@ func TestShouldAllowAnonymous(t *testing.T) {
 				PrincipalInfo: auth.PrincipalInfo{Claims: nil},
 			},
 			want: true,
+		},
+		{
+			name: "interactive with empty token and claims",
+			identity: &auth.Identity{
+				AdmissionRoute: auth.AdmissionRouteInteractive,
+				PrincipalInfo:  auth.PrincipalInfo{Claims: map[string]any{}},
+			},
+			want: true,
+		},
+		{name: "admitted direct identity", identity: direct, want: false},
+		{
+			name: "tokenless hand-set direct identity with empty claims",
+			identity: &auth.Identity{
+				AdmissionRoute: auth.AdmissionRouteDirect,
+				PrincipalInfo:  auth.PrincipalInfo{Claims: map[string]any{}},
+			},
+			want: false,
+		},
+		{
+			name: "tokenless delegated identity with empty claims",
+			identity: &auth.Identity{
+				AdmissionRoute: auth.AdmissionRouteDelegated,
+				PrincipalInfo:  auth.PrincipalInfo{Claims: map[string]any{}},
+			},
+			want: false,
+		},
+		{
+			name: "tokenless unknown route with empty claims",
+			identity: &auth.Identity{
+				AdmissionRoute: "custom",
+				PrincipalInfo:  auth.PrincipalInfo{Claims: map[string]any{}},
+			},
+			want: false,
 		},
 		{
 			name: "empty token and missing iss",

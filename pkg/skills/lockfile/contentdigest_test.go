@@ -167,18 +167,34 @@ func TestContentDigestFromDir(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("# Skill"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "plugin.json"), []byte("{}"), 0o644))
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "refs"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "refs", "guide.md"), []byte("guide"), 0o644))
 
-	got, err := ContentDigestFromDir(dir)
-	require.NoError(t, err)
+	skill := ContentFile{Path: "SKILL.md", Content: []byte("# Skill")}
+	manifest := ContentFile{Path: "plugin.json", Content: []byte("{}")}
+	guide := ContentFile{Path: "refs/guide.md", Content: []byte("guide")}
 
-	want, err := ContentDigest([]ContentFile{
-		{Path: "SKILL.md", Content: []byte("# Skill")},
-		{Path: "refs/guide.md", Content: []byte("guide")},
-	})
-	require.NoError(t, err)
-	assert.Equal(t, want, got)
+	tests := []struct {
+		name    string
+		exclude []string
+		want    []ContentFile
+	}{
+		{name: "no exclusions", want: []ContentFile{skill, manifest, guide}},
+		{name: "root file excluded", exclude: []string{"plugin.json"}, want: []ContentFile{skill, guide}},
+		{name: "nested file excluded", exclude: []string{filepath.Join("refs", "guide.md")}, want: []ContentFile{skill, manifest}},
+		{name: "unmatched exclusion ignored", exclude: []string{"mcp_config.json"}, want: []ContentFile{skill, manifest, guide}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ContentDigestFromDir(dir, tt.exclude...)
+			require.NoError(t, err)
+			want, err := ContentDigest(tt.want)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
 }
 
 func TestContentDigestFromDirRejectsMissingDir(t *testing.T) {

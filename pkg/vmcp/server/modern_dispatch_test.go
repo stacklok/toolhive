@@ -22,6 +22,7 @@ import (
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/ratelimit"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/core"
 )
 
@@ -537,10 +538,12 @@ func TestDispatchModern_Complete(t *testing.T) {
 
 		parsed := &mcpparser.ParsedMCPRequest{Method: "completion/complete", IsRequest: true, ID: "1", Params: validPromptRef}
 		fc := &modernFakeCore{completeErr: fmt.Errorf("%w: denied", vmcp.ErrAuthorizationFailed)}
+		marker := &mcpparser.AuthzDenialMarker{}
 
-		rec, body := dispatchModernTest(t.Context(), t, fc, true, parsed)
+		rec, body := dispatchModernTest(mcpparser.WithAuthzDenialMarker(t.Context(), marker), t, fc, true, parsed)
 
 		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker)
 		errObj, ok := body["error"].(map[string]any)
 		require.True(t, ok)
 		assert.Equal(t, float64(mcpparser.JSONRPCCodeDenied), errObj["code"])
@@ -552,10 +555,12 @@ func TestDispatchModern_Complete(t *testing.T) {
 
 		parsed := &mcpparser.ParsedMCPRequest{Method: "completion/complete", IsRequest: true, ID: "1", Params: validResourceRef}
 		fc := &modernFakeCore{completeErr: fmt.Errorf("%w: denied", vmcp.ErrAuthorizationFailed)}
+		marker := &mcpparser.AuthzDenialMarker{}
 
-		rec, body := dispatchModernTest(t.Context(), t, fc, true, parsed)
+		rec, body := dispatchModernTest(mcpparser.WithAuthzDenialMarker(t.Context(), marker), t, fc, true, parsed)
 
 		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker)
 		errObj, ok := body["error"].(map[string]any)
 		require.True(t, ok)
 		assert.Equal(t, vmcp.DenyMessageResourceRead, errObj["message"])
@@ -650,10 +655,14 @@ func TestDispatchModern_AuthzGate(t *testing.T) {
 		t.Run(c.method+"/denied pre-dispatch returns 403", func(t *testing.T) {
 			t.Parallel()
 			fc := &modernFakeCore{checkToolErr: deny, checkResourceErr: deny, checkPromptErr: deny}
+			// The audit middleware wraps the dispatcher and injects a denial marker.
+			marker := &mcpparser.AuthzDenialMarker{}
 
-			rec, body := dispatchModernTest(t.Context(), t, fc, true, parsed)
+			rec, body := dispatchModernTest(mcpparser.WithAuthzDenialMarker(t.Context(), marker), t, fc, true, parsed)
 
 			assert.Equal(t, http.StatusForbidden, rec.Code)
+			assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker,
+				"a policy denial is marked for the audit middleware")
 			errObj, ok := body["error"].(map[string]any)
 			require.True(t, ok)
 			assert.Equal(t, float64(mcpparser.JSONRPCCodeDenied), errObj["code"])
@@ -667,10 +676,13 @@ func TestDispatchModern_AuthzGate(t *testing.T) {
 			// Check* allows (nil), but the real call denies -- the aggregation
 			// re-run at dispatch time disagrees with the pre-flight check.
 			fc := &modernFakeCore{callToolErr: deny, readResourceErr: deny, getPromptErr: deny}
+			marker := &mcpparser.AuthzDenialMarker{}
 
-			rec, body := dispatchModernTest(t.Context(), t, fc, true, parsed)
+			rec, body := dispatchModernTest(mcpparser.WithAuthzDenialMarker(t.Context(), marker), t, fc, true, parsed)
 
 			assert.Equal(t, http.StatusForbidden, rec.Code, "a dispatch-time authz denial must audit as 403/denied")
+			assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker,
+				"a dispatch-time policy denial is marked for the audit middleware")
 			errObj, ok := body["error"].(map[string]any)
 			require.True(t, ok)
 			assert.Equal(t, float64(mcpparser.JSONRPCCodeDenied), errObj["code"],
@@ -696,10 +708,12 @@ func TestDispatchModern_AuthzGate(t *testing.T) {
 		t.Run(c.method+"/non-authz error at dispatch time maps to -32603 not 403", func(t *testing.T) {
 			t.Parallel()
 			fc := &modernFakeCore{callToolErr: infra, readResourceErr: infra, getPromptErr: infra}
+			marker := &mcpparser.AuthzDenialMarker{}
 
-			rec, body := dispatchModernTest(t.Context(), t, fc, true, parsed)
+			rec, body := dispatchModernTest(mcpparser.WithAuthzDenialMarker(t.Context(), marker), t, fc, true, parsed)
 
 			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.False(t, marker.Denied, "a failed call is not a refusal")
 			errObj, ok := body["error"].(map[string]any)
 			require.True(t, ok)
 			assert.Equal(t, float64(jsonRPCCodeInternalError), errObj["code"])
@@ -718,6 +732,64 @@ func TestDispatchModern_AuthzGate(t *testing.T) {
 			assert.Contains(t, result, c.wantKey)
 			assert.False(t, fc.checkCalled, "Check* must not run when authzGateEnabled is false")
 			assert.True(t, fc.callCalled)
+		})
+	}
+}
+
+func TestDispatchModern_DelegatedCredentials(t *testing.T) {
+	t.Parallel()
+
+	authReq := authtypes.NewDelegatedAuthRequiredError("github", errors.New("private cause"))
+	unavailable := authtypes.ErrDelegatedCredentialUnavailable
+	answer := twoURLAnswer(t)
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   int
+		wantText   string
+	}{
+		{"authorization required", fmt.Errorf("calling legacy-x: %w", authReq), http.StatusOK, 0,
+			`provider "github" requires upstream authorization`},
+		{"unavailable", unavailable, http.StatusOK, -32603, "upstream credential unavailable"},
+		{"wrapped unavailable", fmt.Errorf("calling legacy-x at https://backend.example: %w", unavailable),
+			http.StatusOK, -32603, "upstream credential unavailable"},
+		{"authorization required wins over unavailable", errors.Join(unavailable, authReq),
+			http.StatusOK, 0, authReq.Error()},
+		// The request declares no elicitation.url, so the answer renders as -32021.
+		{"URL elicitation wins over authorization required", errors.Join(unavailable, authReq, answer),
+			http.StatusBadRequest, -32021, ""},
+		{"URL elicitation wins over unavailable", errors.Join(answer, unavailable),
+			http.StatusBadRequest, -32021, ""},
+		{"denial wins over authorization required", errors.Join(vmcp.ErrAuthorizationFailed, authReq),
+			http.StatusForbidden, 403, vmcp.DenyMessageToolCall},
+		{"denial wins over unavailable", errors.Join(vmcp.ErrAuthorizationFailed, unavailable),
+			http.StatusForbidden, 403, vmcp.DenyMessageToolCall},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			parsed := &mcpparser.ParsedMCPRequest{Method: "tools/call", ResourceID: "echo", IsRequest: true, ID: "1"}
+			rec, body := dispatchModernTest(t.Context(), t, &modernFakeCore{callToolErr: tc.err}, true, parsed)
+
+			assert.Equal(t, tc.wantStatus, rec.Code)
+			if tc.wantCode != 0 {
+				assert.NotContains(t, body, "result")
+				errObj, ok := body["error"].(map[string]any)
+				require.True(t, ok, "got %v", body)
+				assert.Equal(t, float64(tc.wantCode), errObj["code"])
+				if tc.wantText != "" {
+					assert.Equal(t, tc.wantText, errObj["message"])
+				} else {
+					assert.Contains(t, errObj["message"], answer.Message())
+				}
+				return
+			}
+			assert.NotContains(t, body, "error")
+			result, ok := body["result"].(map[string]any)
+			require.True(t, ok, "got %v", body)
+			assert.Equal(t, "complete", result["resultType"])
+			assert.Equal(t, true, result["isError"])
+			assert.Equal(t, []any{map[string]any{"type": "text", "text": tc.wantText}}, result["content"])
 		})
 	}
 }
@@ -979,4 +1051,37 @@ func TestDispatchModern_NoBackendIDSkipsAuditLabel(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Empty(t, bi.BackendName, "an empty BackendID must leave the audit label untouched")
+}
+
+// TestMarkAuthorizationDenial pins which dispatch errors mark the request as a
+// policy refusal for the audit middleware.
+func TestMarkAuthorizationDenial(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want mcpparser.AuthzDenialMarker
+	}{
+		{
+			name: "authorization denial",
+			err:  fmt.Errorf("%w: policy said no", vmcp.ErrAuthorizationFailed),
+			want: mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied},
+		},
+		{
+			// writeScopeChallenge marks it, without a reason, wherever it is found.
+			name: "insufficient scope",
+			err:  fmt.Errorf("dispatch: %w", &vmcp.InsufficientScopeError{RequiredScopes: []string{"write"}}),
+		},
+		{name: "infrastructure error", err: errors.New("aggregation exploded")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			marker := &mcpparser.AuthzDenialMarker{}
+			markAuthorizationDenial(mcpparser.WithAuthzDenialMarker(t.Context(), marker), tt.err)
+			assert.Equal(t, tt.want, *marker)
+		})
+	}
 }

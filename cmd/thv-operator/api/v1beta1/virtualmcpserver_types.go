@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	vmcptypes "github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
@@ -21,6 +22,12 @@ import (
 // +kubebuilder:validation:XValidation:rule="!has(self.config) || !has(self.config.rateLimiting) || !has(self.config.rateLimiting.tools) || self.config.rateLimiting.tools.all(t, !has(t.perUser)) || (has(self.incomingAuth) && self.incomingAuth.type == 'oidc')",message="per-tool perUser rate limiting requires incomingAuth.type oidc"
 // +kubebuilder:validation:XValidation:rule="!has(self.config) || !has(self.config.sessionStorage) || !has(self.config.sessionStorage.tls)",message="config.sessionStorage.tls is ignored by the operator; set sessionStorage.tls instead"
 // +kubebuilder:validation:XValidation:rule="!(has(self.embeddingServerRef) && has(self.config) && has(self.config.optimizer) && has(self.config.optimizer.embeddingProvider) && self.config.optimizer.embeddingProvider == 'openai')",message="embeddingServerRef provisions a managed TEI server and cannot be combined with optimizer.embeddingProvider 'openai'; openai mode uses embeddingService directly"
+//
+// +kubebuilder:validation:XValidation:rule="!(has(self.instructions) && has(self.config) && has(self.config.instructions))",message="set instructions or config.instructions, not both"
+// +kubebuilder:validation:XValidation:rule="!has(self.config) || !has(self.config.incomingAuth) || !has(self.config.incomingAuth.scopeAuthorization)",message="set incomingAuth.scopeAuthorization instead of config.incomingAuth.scopeAuthorization"
+// +kubebuilder:validation:XValidation:rule="!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization) || ((!has(self.config) || !has(self.config.optimizer)) && !has(self.embeddingServerRef))",message="scope authorization does not support optimizer or embeddingServerRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization) || !has(self.config) || !has(self.config.codeMode) || !has(self.config.codeMode.enabled) || !self.config.codeMode.enabled",message="scope authorization does not support enabled code mode"
+// +kubebuilder:validation:XValidation:rule="!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization) || !has(self.config) || ((!has(self.config.compositeTools) || size(self.config.compositeTools) == 0) && (!has(self.config.compositeToolRefs) || size(self.config.compositeToolRefs) == 0))",message="scope authorization does not support composite tools or compositeToolRefs"
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.authServerUpstreamFilter) || has(self.authServerConfig)",message="authServerUpstreamFilter requires authServerConfig to be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.authServerUpstreamFilter) || (has(self.authServerConfig) && has(self.authServerConfig.upstreamProviders) && size(self.authServerConfig.upstreamProviders) >= 2)",message="authServerUpstreamFilter requires at least two configured upstream providers"
@@ -44,10 +51,14 @@ type VirtualMCPServerSpec struct {
 	// +kubebuilder:validation:Required
 	IncomingAuth *IncomingAuthConfig `json:"incomingAuth"`
 
-	// OutgoingAuth configures authentication from Virtual MCP to backend MCPServers.
+	// OutgoingAuth configures authentication from Virtual MCP to backend resources.
 	// This field takes precedence over config.OutgoingAuth and should be preferred because it
 	// supports Kubernetes-native secret references (SecretKeyRef, ConfigMapRef) for secure
 	// dynamic discovery of credentials, rather than requiring secrets to be embedded in config.
+	// Referenced MCPExternalAuthConfig types supported by VirtualMCPServer are tokenExchange,
+	// headerInjection, unauthenticated, awsSts, upstreamInject, xaa, and obo.
+	// Unsupported types are reported per backend in
+	// status.conditions with Reason: UnsupportedAuthType.
 	// +optional
 	OutgoingAuth *OutgoingAuthConfig `json:"outgoingAuth,omitempty"`
 
@@ -59,6 +70,14 @@ type VirtualMCPServerSpec struct {
 	// +optional
 	// +listType=atomic
 	PassthroughHeaders []string `json:"passthroughHeaders,omitempty"`
+
+	// Instructions sets the instructions clients receive in the result of a successful
+	// initialize or server/discover request: the Virtual MCP server combines it with
+	// any instructions it produces, as mode says. Clients commonly add server
+	// instructions to the model's context, so this adds policy or usage guidance
+	// without changing the server. Set this or config.instructions, not both.
+	// +optional
+	Instructions *instructions.Config `json:"instructions,omitempty"`
 
 	// ServiceType specifies the Kubernetes service type for the Virtual MCP server
 	// +kubebuilder:validation:Enum=ClusterIP;NodePort;LoadBalancer
@@ -142,6 +161,7 @@ type VirtualMCPServerSpec struct {
 	// When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
 	// management to an HPA or other external controller.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 
@@ -198,6 +218,9 @@ type EmbeddingServerRef struct {
 //
 // +kubebuilder:validation:XValidation:rule="self.type == 'oidc' ? has(self.oidcConfigRef) : true",message="spec.incomingAuth.oidcConfigRef is required when type is oidc"
 // +kubebuilder:validation:XValidation:rule="!(has(self.authzConfig) && has(self.authzConfigRef))",message="authzConfig and authzConfigRef are mutually exclusive; use authzConfigRef to reference a shared MCPAuthzConfig"
+// +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || self.type == 'oidc'",message="scope authorization requires incomingAuth.type oidc"
+// +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || (has(self.oidcConfigRef) && has(self.oidcConfigRef.resourceUrl) && (self.oidcConfigRef.resourceUrl.startsWith('http://') || self.oidcConfigRef.resourceUrl.startsWith('https://')))",message="scope authorization requires explicit incomingAuth.oidcConfigRef.resourceUrl"
+// +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || !has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader) || size(self.oidcConfigRef.tokenHeader) == 0 || self.oidcConfigRef.tokenHeader.matches('(?i)^authorization$')",message="scope authorization requires the Authorization token header"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type IncomingAuthConfig struct {
@@ -229,12 +252,21 @@ type IncomingAuthConfig struct {
 	// error because the vMCP runtime authz middleware is Cedar-only.
 	// +optional
 	AuthzConfigRef *MCPAuthzConfigReference `json:"authzConfigRef,omitempty"`
+
+	// ScopeAuthorization optionally requires incoming-token scopes for direct tools.
+	// Omitted configuration preserves existing authorization behavior. Requires an
+	// explicit HTTP(S) oidcConfigRef.resourceUrl and the Authorization token header.
+	// +optional
+	ScopeAuthorization *config.ScopeAuthorizationConfig `json:"scopeAuthorization,omitempty"`
 }
 
-// OutgoingAuthConfig configures authentication from Virtual MCP to backend MCPServers
+// OutgoingAuthConfig configures authentication from Virtual MCP to backend resources.
+// Referenced MCPExternalAuthConfig resources support tokenExchange, headerInjection,
+// unauthenticated, awsSts, upstreamInject, xaa, and obo.
 type OutgoingAuthConfig struct {
 	// Source defines how backend authentication configurations are determined
-	// - discovered: Automatically discover from backend's MCPServer.spec.externalAuthConfigRef
+	// - discovered: Automatically discover from backend MCPServer, MCPRemoteProxy,
+	//   and MCPServerEntry externalAuthConfigRef fields
 	// - inline: Explicit per-backend configuration in VirtualMCPServer
 	// +kubebuilder:validation:Enum=discovered;inline
 	// +kubebuilder:default=discovered
@@ -245,21 +277,26 @@ type OutgoingAuthConfig struct {
 	// +optional
 	Default *BackendAuthConfig `json:"default,omitempty"`
 
-	// Backends defines per-backend authentication overrides
-	// Works in all modes (discovered, inline)
+	// Backends defines per-backend authentication overrides, keyed by backend name.
+	// Works in all modes (discovered, inline). An externalAuthConfigRef entry wins
+	// over the auth the backend's workload references; a discovered entry keeps the
+	// workload's own auth.
 	// +optional
 	Backends map[string]BackendAuthConfig `json:"backends,omitempty"`
 }
 
-// BackendAuthConfig defines authentication configuration for a backend MCPServer
+// BackendAuthConfig defines authentication configuration for a backend resource.
 type BackendAuthConfig struct {
 	// Type defines the authentication type
 	// +kubebuilder:validation:Enum=discovered;externalAuthConfigRef
 	// +kubebuilder:validation:Required
 	Type string `json:"type"`
 
-	// ExternalAuthConfigRef references an MCPExternalAuthConfig resource
-	// Only used when Type is "externalAuthConfigRef"
+	// ExternalAuthConfigRef references an MCPExternalAuthConfig resource.
+	// Only used when Type is "externalAuthConfigRef". Supported referenced types are
+	// tokenExchange, headerInjection, unauthenticated, awsSts, upstreamInject, xaa,
+	// and obo. Unsupported types are reported for the affected backend in
+	// status.conditions with Reason: UnsupportedAuthType.
 	// +optional
 	ExternalAuthConfigRef *ExternalAuthConfigRef `json:"externalAuthConfigRef,omitempty"`
 }
@@ -389,6 +426,8 @@ type VirtualMCPServerRuntimeStatus struct {
 	DiscoveredBackends []DiscoveredBackend `json:"discoveredBackends,omitempty"`
 
 	// BackendCount is the number of routable backends observed by the runtime.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	BackendCount int32 `json:"backendCount,omitempty"`
 }
@@ -431,6 +470,8 @@ type VirtualMCPServerStatus struct {
 
 	// BackendCount is the number of routable backends (ready + unauthenticated).
 	// Excludes unavailable, degraded, and unknown backends.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	BackendCount int32 `json:"backendCount,omitempty"`
 
@@ -500,9 +541,19 @@ const (
 	// ConditionTypeVirtualMCPServerTelemetryConfigRefValidated indicates whether the TelemetryConfigRef is valid
 	ConditionTypeVirtualMCPServerTelemetryConfigRefValidated = "TelemetryConfigRefValidated"
 
+	// ConditionTypeVirtualMCPServerCABundleRefValidated indicates whether the incoming OIDC CA bundle reference is valid.
+	ConditionTypeVirtualMCPServerCABundleRefValidated = "CABundleRefValidated"
+
 	// ConditionTypeVirtualMCPServerDeprecatedInboundGrantConfiguration reports
 	// whether inline auth uses released legacy inbound grant fields.
 	ConditionTypeVirtualMCPServerDeprecatedInboundGrantConfiguration = "DeprecatedInboundGrantConfiguration"
+
+	// ConditionTypeVirtualMCPServerBackendNameConflict is an advisory condition set
+	// to True when objects of different kinds in the group share a name. Backend
+	// IDs are the bare object name, so only the first in the order MCPServer,
+	// MCPRemoteProxy, MCPServerEntry becomes a backend; the message names the
+	// skipped objects. The condition is removed once every name is unique.
+	ConditionTypeVirtualMCPServerBackendNameConflict = "BackendNameConflict"
 )
 
 // Condition reasons for VirtualMCPServer
@@ -570,6 +621,11 @@ const (
 	// ConditionReasonAuthServerConfigInvalid indicates the AuthServerConfig is invalid
 	ConditionReasonAuthServerConfigInvalid = "AuthServerConfigInvalid"
 
+	// ConditionReasonVirtualMCPServerBackendNameConflict indicates that a group
+	// member was skipped because an object of a higher-precedence kind in the
+	// group has the same name.
+	ConditionReasonVirtualMCPServerBackendNameConflict = "NameConflict"
+
 	// ConditionReasonVirtualMCPServerLegacyInboundGrantFields indicates that
 	// inline auth uses released legacy inbound grant fields.
 	ConditionReasonVirtualMCPServerLegacyInboundGrantFields = "LegacyInboundGrantFields"
@@ -615,6 +671,15 @@ const (
 
 	// ConditionReasonVirtualMCPServerTelemetryConfigRefFetchError indicates a transient error occurred fetching the config
 	ConditionReasonVirtualMCPServerTelemetryConfigRefFetchError = "TelemetryConfigRefFetchError"
+
+	// ConditionReasonVirtualMCPServerCABundleRefValid indicates the CA ConfigMap and selected key exist.
+	ConditionReasonVirtualMCPServerCABundleRefValid = "CABundleRefValid"
+
+	// ConditionReasonVirtualMCPServerCABundleRefNotFound indicates the CA ConfigMap does not exist.
+	ConditionReasonVirtualMCPServerCABundleRefNotFound = "CABundleRefNotFound"
+
+	// ConditionReasonVirtualMCPServerCABundleRefInvalid indicates an invalid reference or missing CA key.
+	ConditionReasonVirtualMCPServerCABundleRefInvalid = "CABundleRefInvalid"
 )
 
 // Backend authentication types
@@ -710,8 +775,19 @@ func (r *VirtualMCPServer) ExplicitPrimaryUpstreamProvider() (name string, fromD
 	return "", false
 }
 
+// ApplyDefaults applies controller-side defaults that are intentionally not
+// persisted to the API server. Call it before Validate during reconciliation.
+// Keeping defaulting out of Validate makes validation pure: it runs against
+// cached objects and its mutations would never be written back to the API.
+func (r *VirtualMCPServer) ApplyDefaults() {
+	if r.Spec.EmbeddingServerRef != nil && r.Spec.Config.Optimizer == nil {
+		r.Spec.Config.Optimizer = &config.OptimizerConfig{}
+	}
+}
+
 // Validate performs validation for VirtualMCPServer
-// This method is called by the controller during reconciliation
+// This method is called by the controller during reconciliation.
+// It must not mutate the spec; use ApplyDefaults for defaulting.
 func (r *VirtualMCPServer) Validate() error {
 	// Validate Group is set — spec.groupRef.name is required
 	// Note: CEL cannot validate embedded types from other packages
@@ -755,8 +831,9 @@ func (r *VirtualMCPServer) Validate() error {
 // Rules:
 // - embeddingServerRef.name must be non-empty when ref is provided
 // - optimizer requires either embeddingServerRef or a manually set embeddingService
-// - if embeddingServerRef is set without optimizer, auto-populate optimizer with defaults
 //
+// EmbeddingServerRef without an optimizer is materialized by ApplyDefaults before
+// validation; validation itself must stay side-effect free.
 // The controller handles the remaining cases at runtime (event emission, URL population).
 func (r *VirtualMCPServer) validateEmbeddingServer() error {
 	// Validate ref name is non-empty
@@ -774,13 +851,6 @@ func (r *VirtualMCPServer) validateEmbeddingServer() error {
 		return fmt.Errorf(
 			"spec.config.optimizer requires an embedding service: " +
 				"set spec.embeddingServerRef (recommended) or spec.config.optimizer.embeddingService")
-	}
-
-	// EmbeddingServerRef is set but optimizer is not configured: auto-populate
-	// optimizer with default values so the embedding server is actually used.
-	// The controller emits a Kubernetes event for this case.
-	if hasRef && !hasOptimizer {
-		r.Spec.Config.Optimizer = &config.OptimizerConfig{}
 	}
 
 	return nil

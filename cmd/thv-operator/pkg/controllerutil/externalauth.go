@@ -5,9 +5,14 @@
 package controllerutil
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
+
+	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
 var (
@@ -68,7 +73,68 @@ func GenerateUniqueXAATargetSecretEnvVarName(configName string) string {
 	return fmt.Sprintf("TOOLHIVE_XAA_TARGET_CLIENT_SECRET_%s", sanitized)
 }
 
+// GenerateUniqueOBOSecretEnvVarName generates a unique environment variable name for
+// an OBO client secret mounted into the vMCP pod, incorporating the
+// ExternalAuthConfig name so several OBO backends in one vMCP never collide.
+// Used by both the converter enrichment and the deployment controller for
+// consistent naming. (The proxyrunner pod carries at most one OBO config and
+// uses the fixed obo.ClientSecretEnvVar.)
+//
+// The sanitized, upper-cased name keeps the env var readable, but sanitizing
+// is lossy ("my-cfg" and "my.cfg" both become MY_CFG), so the first 8 hex
+// characters (upper-cased) of the SHA-256 of the raw name are appended to keep
+// distinct config names on distinct env vars.
+//
+// Example: For an ExternalAuthConfig named "my-auth-config", this returns:
+// "TOOLHIVE_OBO_CLIENT_SECRET_MY_AUTH_CONFIG_EB7C1742"
+func GenerateUniqueOBOSecretEnvVarName(configName string) string {
+	sanitized := strings.ToUpper(strings.ReplaceAll(configName, "-", "_"))
+	sanitized = envVarSanitizer.ReplaceAllString(sanitized, "_")
+	sum := sha256.Sum256([]byte(configName))
+	suffix := strings.ToUpper(hex.EncodeToString(sum[:4]))
+	return fmt.Sprintf("TOOLHIVE_OBO_CLIENT_SECRET_%s_%s", sanitized, suffix)
+}
+
 // Header-forward env-var helpers (constants + name generators + the shared
 // header-name normalizer) moved to pkg/vmcp/headerforward/wirefmt so the
 // runtime can consume them without inverting Go layering. Operator code
 // imports them from there.
+
+// SetUniqueSecretEnvNames points each secret-bearing field of a vMCP outgoing
+// auth strategy at the env var name the VirtualMCPServer Deployment mounts that
+// secret under. The names incorporate the ExternalAuthConfig name so several
+// configs of one type never collide. Both the reconciler and the vmcp config
+// converter call it, so a strategy written to the ConfigMap always names an env
+// var the Deployment actually mounts.
+func SetUniqueSecretEnvNames(
+	strategy *authtypes.BackendAuthStrategy,
+	externalAuthConfig *mcpv1beta1.MCPExternalAuthConfig,
+) {
+	if strategy == nil || externalAuthConfig == nil {
+		return
+	}
+	spec := externalAuthConfig.Spec
+	if strategy.TokenExchange != nil && spec.TokenExchange != nil && spec.TokenExchange.ClientSecretRef != nil {
+		strategy.TokenExchange.ClientSecretEnv = GenerateUniqueTokenExchangeEnvVarName(externalAuthConfig.Name)
+	}
+	if strategy.HeaderInjection != nil && spec.HeaderInjection != nil && spec.HeaderInjection.ValueSecretRef != nil {
+		strategy.HeaderInjection.HeaderValueEnv = GenerateUniqueHeaderInjectionEnvVarName(externalAuthConfig.Name)
+	}
+	if strategy.OBO != nil && spec.OBO != nil && spec.OBO.ClientSecretRef != nil {
+		strategy.OBO.ClientSecretEnv = GenerateUniqueOBOSecretEnvVarName(externalAuthConfig.Name)
+	}
+	if strategy.XAA != nil && spec.XAA != nil {
+		setXAASecretEnvNames(strategy.XAA, spec.XAA, externalAuthConfig.Name)
+	}
+}
+
+// setXAASecretEnvNames is the xaa part of SetUniqueSecretEnvNames: XAA carries
+// two independent client secrets, each mounted under its own env var.
+func setXAASecretEnvNames(xaa *authtypes.XAAConfig, spec *mcpv1beta1.XAASpec, configName string) {
+	if spec.IDPClientSecretRef != nil {
+		xaa.IDPClientSecretEnv = GenerateUniqueXAAIDPSecretEnvVarName(configName)
+	}
+	if spec.TargetClientSecretRef != nil {
+		xaa.TargetClientSecretEnv = GenerateUniqueXAATargetSecretEnvVarName(configName)
+	}
+}

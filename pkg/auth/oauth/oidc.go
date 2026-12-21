@@ -7,12 +7,14 @@ package oauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -102,79 +104,23 @@ func discoverOIDCEndpointsWithClientAndValidation(
 	}
 
 	if client == nil {
-		client = &http.Client{
-			Timeout:       30 * time.Second,
-			Transport:     newOIDCDiscoveryTransport(blockPrivateIPs),
-			CheckRedirect: networking.SameHostRedirectPolicy(),
-		}
+		client = newOIDCDiscoveryClient(blockPrivateIPs)
 	}
 
 	try := func(urlStr string, oidc bool) (*oauthproto.OIDCDiscoveryDocument, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-		if err != nil {
-			return nil, fmt.Errorf("build request: %w", err)
-		}
-		req.Header.Set("User-Agent", oauthproto.UserAgent)
-		req.Header.Set("Accept", "application/json")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("GET %s: %w", urlStr, err)
-		}
-		defer func() {
-			if err := resp.Body.Close(); err != nil {
-				slog.Debug("Failed to close response body", "error", err)
-			}
-		}()
-
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("%s: HTTP %d", urlStr, resp.StatusCode)
-		}
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		if !strings.Contains(ct, "application/json") {
-			return nil, fmt.Errorf("%s: unexpected content-type %q", urlStr, ct)
-		}
-
-		// Limit response size to prevent DoS
-		const maxResponseSize = 1024 * 1024 // 1MB
-		var doc oauthproto.OIDCDiscoveryDocument
-		if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseSize)).Decode(&doc); err != nil {
-			return nil, fmt.Errorf("%s: unexpected response: %w", urlStr, err)
-		}
-		expectedIssuer := issuer
-		if !validateIssuer && doc.Issuer != "" {
-			// When not validating, use the discovered issuer as the expected one
-			expectedIssuer = doc.Issuer
-		}
-		if err := validateOIDCDocument(&doc, expectedIssuer, oidc, insecureAllowHTTP); err != nil {
-			return nil, fmt.Errorf("%s: invalid metadata: %w", urlStr, err)
-		}
-		return &doc, nil
+		return fetchMetadataDocument(ctx, client, urlStr, issuer, validateIssuer, oidc, insecureAllowHTTP)
 	}
 
 	doc, err := try(oidcURL, true)
 	if err == nil {
-		// OIDC discovery succeeded, but check if we need registration_endpoint
-		// If it's missing, try OAuth authorization server well-known URL as fallback
-		if doc.RegistrationEndpoint == "" {
-			slog.Debug("OIDC discovery succeeded but registration_endpoint is missing, " +
+		// OIDC discovery succeeded. If registration_endpoint or the RFC 9207
+		// flag is missing, the OAuth authorization server document may carry
+		// them, so fetch it too.
+		if doc.RegistrationEndpoint == "" || !doc.AuthorizationResponseIssParameterSupported {
+			slog.Debug("OIDC discovery succeeded but registration_endpoint or the RFC 9207 flag is missing, " +
 				"trying OAuth authorization server well-known URL")
-			oauthDoc, oauthErr := try(oauthURL, false)
-			if oauthErr == nil && oauthDoc.RegistrationEndpoint != "" {
-				// Validate issuer matches before merging
-				if oauthDoc.Issuer == doc.Issuer {
-					doc.RegistrationEndpoint = oauthDoc.RegistrationEndpoint
-					slog.Debug("Found registration_endpoint in OAuth authorization server metadata", "endpoint", doc.RegistrationEndpoint)
-					// Merge CIMD support flag — some servers (e.g. Granola) only advertise
-					// client_id_metadata_document_supported in the OAuth AS metadata, not
-					// in the OIDC discovery document.
-					if oauthDoc.ClientIDMetadataDocumentSupported {
-						doc.ClientIDMetadataDocumentSupported = true
-					}
-				} else {
-					slog.Warn("Issuer mismatch between OIDC and OAuth discovery documents, not merging registration_endpoint",
-						"oidc_issuer", doc.Issuer, "oauth_issuer", oauthDoc.Issuer)
-				}
+			if oauthDoc, oauthErr := try(oauthURL, false); oauthErr == nil {
+				mergeOAuthMetadata(doc, oauthDoc)
 			}
 		}
 		return doc, nil
@@ -188,6 +134,136 @@ func discoverOIDCEndpointsWithClientAndValidation(
 
 	return nil, fmt.Errorf("unable to discover OIDC endpoints at %q or %q: OIDC error: %v, OAuth error: %v",
 		oidcURL, oauthURL, oidcErr, oauthErr)
+}
+
+// mergeOAuthMetadata fills in what the OAuth authorization server document of
+// the same issuer adds to its OIDC document. The RFC 9207 flag is merged
+// whenever both documents name the same issuer, so a server that only
+// advertises it in the OAuth document still has iss required. The registration
+// endpoint, and with it the CIMD flag, is merged only when the OIDC document
+// has none.
+func mergeOAuthMetadata(doc, oauthDoc *oauthproto.OIDCDiscoveryDocument) {
+	if oauthDoc.Issuer != doc.Issuer {
+		if doc.RegistrationEndpoint == "" && oauthDoc.RegistrationEndpoint != "" {
+			slog.Warn("Issuer mismatch between OIDC and OAuth discovery documents, not merging registration_endpoint",
+				"oidc_issuer", doc.Issuer, "oauth_issuer", oauthDoc.Issuer)
+		}
+		return
+	}
+	if oauthDoc.AuthorizationResponseIssParameterSupported {
+		doc.AuthorizationResponseIssParameterSupported = true
+	}
+	if doc.RegistrationEndpoint == "" && oauthDoc.RegistrationEndpoint != "" {
+		doc.RegistrationEndpoint = oauthDoc.RegistrationEndpoint
+		slog.Debug("Found registration_endpoint in OAuth authorization server metadata", "endpoint", doc.RegistrationEndpoint)
+		// Merge CIMD support flag — some servers (e.g. Granola) only advertise
+		// client_id_metadata_document_supported in the OAuth AS metadata, not
+		// in the OIDC discovery document.
+		if oauthDoc.ClientIDMetadataDocumentSupported {
+			doc.ClientIDMetadataDocumentSupported = true
+		}
+		if len(doc.ScopesSupported) == 0 && len(oauthDoc.ScopesSupported) > 0 {
+			doc.ScopesSupported = slices.Clone(oauthDoc.ScopesSupported)
+		}
+		if len(doc.GrantTypesSupported) == 0 && len(oauthDoc.GrantTypesSupported) > 0 {
+			doc.GrantTypesSupported = slices.Clone(oauthDoc.GrantTypesSupported)
+		}
+	}
+}
+
+// DiscoverIssuerMetadata fetches the metadata issuer publishes at both of its
+// well-known locations (OpenID Connect, then OAuth authorization server), with
+// the same client and policy as DiscoverOIDCEndpoints, and returns every
+// document that is valid and names issuer (RFC 8414 section 3.3). Unlike
+// DiscoverOIDCEndpoints it does not stop at the first one, because an issuer
+// may list different endpoints in each.
+func DiscoverIssuerMetadata(
+	ctx context.Context,
+	issuer string,
+	blockPrivateIPs bool,
+) ([]*oauthproto.OIDCDiscoveryDocument, error) {
+	oidcURL, oauthURL, err := buildWellKnownURLs(issuer, false)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build well-known URLs: %w", err)
+	}
+	client := newOIDCDiscoveryClient(blockPrivateIPs)
+	var docs []*oauthproto.OIDCDiscoveryDocument
+	var errs []error
+	for _, loc := range []struct {
+		url  string
+		oidc bool
+	}{{oidcURL, true}, {oauthURL, false}} {
+		doc, err := fetchMetadataDocument(ctx, client, loc.url, issuer, true, loc.oidc, false)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		docs = append(docs, doc)
+	}
+	if len(docs) == 0 {
+		return nil, errors.Join(errs...)
+	}
+	return docs, nil
+}
+
+// newOIDCDiscoveryClient is the default client for discovery documents: the
+// transport of newOIDCDiscoveryTransport with same-host redirects only.
+func newOIDCDiscoveryClient(blockPrivateIPs bool) *http.Client {
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		Transport:     newOIDCDiscoveryTransport(blockPrivateIPs),
+		CheckRedirect: networking.SameHostRedirectPolicy(),
+	}
+}
+
+// fetchMetadataDocument fetches and validates one discovery document at urlStr.
+// With validateIssuer the document must name issuer; otherwise it may name any.
+func fetchMetadataDocument(
+	ctx context.Context,
+	client networking.HTTPClient,
+	urlStr, issuer string,
+	validateIssuer, oidc, insecureAllowHTTP bool,
+) (*oauthproto.OIDCDiscoveryDocument, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("User-Agent", oauthproto.UserAgent)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("GET %s: %w", urlStr, err)
+	}
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			slog.Debug("Failed to close response body", "error", err)
+		}
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: HTTP %d", urlStr, resp.StatusCode)
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.Contains(ct, "application/json") {
+		return nil, fmt.Errorf("%s: unexpected content-type %q", urlStr, ct)
+	}
+
+	// Limit response size to prevent DoS
+	const maxResponseSize = 1024 * 1024 // 1MB
+	var doc oauthproto.OIDCDiscoveryDocument
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseSize)).Decode(&doc); err != nil {
+		return nil, fmt.Errorf("%s: unexpected response: %w", urlStr, err)
+	}
+	expectedIssuer := issuer
+	if !validateIssuer && doc.Issuer != "" {
+		// When not validating, use the discovered issuer as the expected one
+		expectedIssuer = doc.Issuer
+	}
+	if err := validateOIDCDocument(&doc, expectedIssuer, oidc, insecureAllowHTTP); err != nil {
+		return nil, fmt.Errorf("%s: invalid metadata: %w", urlStr, err)
+	}
+	return &doc, nil
 }
 
 // validateOIDCDocument validates the OIDC discovery document.
@@ -295,10 +371,15 @@ func createOAuthConfigFromOIDCWithClient(
 		AuthURL:               doc.AuthorizationEndpoint,
 		IntrospectionEndpoint: doc.IntrospectionEndpoint,
 		TokenURL:              doc.TokenEndpoint,
-		Scopes:                scopes,
-		UsePKCE:               usePKCE,
-		CallbackPort:          callbackPort,
-		Resource:              resource,
+		// doc.Issuer was verified against issuer by the discovery above
+		// (RFC 8414 section 3.3), so it is what authorization responses from
+		// these endpoints must name in iss (RFC 9207).
+		Issuer:              doc.Issuer,
+		RequireIssParameter: doc.AuthorizationResponseIssParameterSupported,
+		Scopes:              scopes,
+		UsePKCE:             usePKCE,
+		CallbackPort:        callbackPort,
+		Resource:            resource,
 	}, nil
 }
 

@@ -64,6 +64,25 @@ const (
 	EventTypeHTTPRequest = coreaudit.EventTypeHTTPRequest
 )
 
+// Event types for the MCP Events extension. They are defined here rather than
+// aliased from toolhive-core's audit package because toolhive-core does not
+// define them yet; they move there once it does.
+const (
+	// EventTypeMCPEventSubscribe represents a request to receive an event
+	// type: events/poll, events/stream, events/subscribe or
+	// events/unsubscribe. The target name is the event name.
+	EventTypeMCPEventSubscribe = "mcp_event_subscribe"
+	// EventTypeMCPEventsList represents an MCP events list event
+	EventTypeMCPEventsList = "mcp_events_list"
+)
+
+// EventTypeOBOTokenExchange is the type of the audit event an On-Behalf-Of token
+// exchange writes when Entra refuses it with a conditional-access or claims
+// challenge. Unlike the other event types, the audit middleware does not write
+// it: the OBO middleware and the vMCP OBO auth strategy do, under the same event
+// filter (Config.EventTypes and Config.ExcludeEventTypes).
+const EventTypeOBOTokenExchange = "obo_token_exchange" //nolint:gosec // G101: an event type name, not a credential.
+
 // MCP target types for audit events
 const (
 	// TargetTypeTool represents a tool target
@@ -120,8 +139,14 @@ const (
 const (
 	// SourceExtraKeyUserAgent is the key for the user agent in the source extra map
 	SourceExtraKeyUserAgent = coreaudit.SourceExtraKeyUserAgent
-	// SourceExtraKeyRequestID is the key for the request ID in the source extra map
+	// SourceExtraKeyRequestID is the key for the client's X-Request-ID header in
+	// the source extra map. It is the client's claim, kept apart from the
+	// server-side request id under MetadataExtraKeyRequestID.
 	SourceExtraKeyRequestID = coreaudit.SourceExtraKeyRequestID
+	// SourceExtraKeyForwardedFor is the key for the client's X-Forwarded-For
+	// header in the source extra map, capped and kept from its right end. It is
+	// the client's claim; source.value is always the connection address.
+	SourceExtraKeyForwardedFor = "forwarded_for"
 	// SourceExtraKeySessionID is the key for the session ID in the source extra map
 	SourceExtraKeySessionID = coreaudit.SourceExtraKeySessionID
 )
@@ -142,4 +167,23 @@ const (
 	MetadataExtraKeyStepCount = coreaudit.MetadataExtraKeyStepCount
 	// MetadataExtraKeyTimeout is the key for the workflow timeout in milliseconds
 	MetadataExtraKeyTimeout = coreaudit.MetadataExtraKeyTimeout
+	// MetadataExtraKeyRequestID is the key for the request id the context
+	// carries, set with toolhive-core's audit.ContextWithRequestID
+	MetadataExtraKeyRequestID = coreaudit.MetadataExtraKeyRequestID
+	// MetadataExtraKeyTraceID is the key for the W3C trace ID of the request that produced the event
+	MetadataExtraKeyTraceID = "trace_id"
+	// MetadataExtraKeySpanID is the key for the ID of the span active when the event was recorded
+	MetadataExtraKeySpanID = "span_id"
+	// MetadataExtraKeyDenialReason is the key for the reason an inner
+	// middleware gave for a denial, when it gave one. Identity mode only:
+	// builder mode (see WithActorResolver) writes the reason as
+	// metadata.extra.reason instead
+	MetadataExtraKeyDenialReason = "denial_reason"
+	// MetadataExtraKeyAdmittedAfterExpiry is the key that marks a request whose
+	// access token the validator accepted after it expired, as a message of a
+	// call already running (auth.WithExpiredTokenAdmission)
+	MetadataExtraKeyAdmittedAfterExpiry = "admitted_after_expiry"
+	// MetadataExtraKeyOperationID is the key for the operation ID of the call
+	// that a request admitted after its token expired belongs to
+	MetadataExtraKeyOperationID = "operation_id"
 )

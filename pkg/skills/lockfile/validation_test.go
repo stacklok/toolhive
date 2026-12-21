@@ -131,6 +131,103 @@ func TestValidateLockfile(t *testing.T) {
 			}},
 		},
 		{
+			name: "valid embedded dependency",
+			lf: Lockfile{Version: EmbeddedVersion, Skills: []Entry{
+				{Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest, Embedded: []EmbeddedEntry{
+					{Name: "base", Path: "base", Source: "ghcr.io/org/base:1.0.0", ResolvedReference: "ghcr.io/org/base:1.0.0", Digest: validSHA256Digest, Unsigned: true},
+				}},
+			}},
+		},
+		{
+			name: "embedded dependency in a version 1 lock file",
+			lf: Lockfile{Version: CurrentVersion, Skills: []Entry{
+				{Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest, Embedded: []EmbeddedEntry{
+					{Name: "base", Path: "base", Source: "ghcr.io/org/base:1.0.0", ResolvedReference: "ghcr.io/org/base:1.0.0", Digest: validSHA256Digest, Unsigned: true},
+				}},
+			}},
+			wantErr: "embedded dependencies need lock file version 2",
+		},
+		{
+			name: "version 2 without embedded dependencies",
+			lf: Lockfile{Version: EmbeddedVersion, Skills: []Entry{
+				{Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest},
+			}},
+		},
+		{
+			name: "embedded entry without trust state",
+			lf: Lockfile{Version: EmbeddedVersion, Skills: []Entry{
+				{Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest, Embedded: []EmbeddedEntry{
+					{Name: "base", Path: "base", Source: "ghcr.io/org/base:1.0.0", ResolvedReference: "ghcr.io/org/base:1.0.0", Digest: validSHA256Digest},
+				}},
+			}},
+			wantErr: "provenance or unsigned is required",
+		},
+		{
+			name: "plugin entry with embedded dependencies",
+			lf: Lockfile{Version: EmbeddedVersion, Plugins: []Entry{
+				{Name: "my-plugin", Source: "my-plugin", Digest: validSHA256Digest, Embedded: []EmbeddedEntry{
+					{Name: "base", Path: "base", Source: "ghcr.io/org/base:1.0.0", ResolvedReference: "ghcr.io/org/base:1.0.0", Digest: validSHA256Digest, Unsigned: true},
+				}},
+			}},
+			wantErr: "only valid on skills",
+		},
+		{
+			name: "embedded path differs from name",
+			lf: Lockfile{Version: EmbeddedVersion, Skills: []Entry{
+				{Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest, Embedded: []EmbeddedEntry{
+					{Name: "base", Path: "../base", Source: "ghcr.io/org/base:1.0.0", ResolvedReference: "ghcr.io/org/base:1.0.0", Digest: validSHA256Digest, Unsigned: true},
+				}},
+			}},
+			wantErr: "path must equal name",
+		},
+		{
+			name: "duplicate embedded names",
+			lf: Lockfile{Version: EmbeddedVersion, Skills: []Entry{
+				{Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest, Embedded: []EmbeddedEntry{
+					{Name: "base", Path: "base", Source: "ghcr.io/org/base:1.0.0", ResolvedReference: "ghcr.io/org/base:1.0.0", Digest: validSHA256Digest, Unsigned: true},
+					{Name: "base", Path: "base", Source: "ghcr.io/org/base:2.0.0", ResolvedReference: "ghcr.io/org/base:2.0.0", Digest: validSHA256Digest, Unsigned: true},
+				}},
+			}},
+			wantErr: "duplicate embedded entry",
+		},
+		{
+			name: "skill embeds itself",
+			lf: Lockfile{Version: EmbeddedVersion, Skills: []Entry{
+				{Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest, Embedded: []EmbeddedEntry{
+					{Name: "my-skill", Path: "my-skill", Source: "ghcr.io/org/my-skill:1.0.0", ResolvedReference: "ghcr.io/org/my-skill:1.0.0", Digest: validSHA256Digest, Unsigned: true},
+				}},
+			}},
+			wantErr: "cannot embed itself",
+		},
+		{
+			name: "embedded missing digest",
+			lf: Lockfile{Version: EmbeddedVersion, Skills: []Entry{
+				{Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest, Embedded: []EmbeddedEntry{
+					{Name: "base", Path: "base", Source: "ghcr.io/org/base:1.0.0"},
+				}},
+			}},
+			wantErr: "embedded: entry \"base\": digest is required",
+		},
+		{
+			name: "embedded entry without resolvedReference",
+			lf: Lockfile{Version: EmbeddedVersion, Skills: []Entry{
+				{Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest, Embedded: []EmbeddedEntry{
+					{Name: "base", Path: "base", Source: "ghcr.io/org/base:1.0.0", Digest: validSHA256Digest, Unsigned: true},
+				}},
+			}},
+			wantErr: "resolvedReference is required",
+		},
+		{
+			name: "embedded entry signed with a key pair",
+			lf: Lockfile{Version: EmbeddedVersion, Skills: []Entry{
+				{Name: "my-skill", Source: "my-skill", Digest: validSHA256Digest, Embedded: []EmbeddedEntry{
+					{Name: "base", Path: "base", Source: "ghcr.io/org/base:1.0.0", ResolvedReference: "ghcr.io/org/base:1.0.0",
+						Digest: validSHA256Digest, Provenance: &Provenance{PublicKey: testPublicKeyB64}},
+				}},
+			}},
+			wantErr: "key-pair-signed dependencies cannot be embedded",
+		},
+		{
 			name:    "unsupported version",
 			lf:      Lockfile{Version: 99},
 			wantErr: "unsupported lock file version",

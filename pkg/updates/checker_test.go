@@ -9,6 +9,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -335,6 +337,69 @@ func TestNotifyIfUpdateAvailable(t *testing.T) {
 	})
 }
 
+// TestCheckLatestVersion_WithoutNotice tests that a checker created WithoutNotice
+// never announces a newer version, whether it asks the API or reuses the
+// version cached by a recent check.
+//
+//nolint:paralleltest // Replaces the process-wide os.Stderr.
+func TestCheckLatestVersion_WithoutNotice(t *testing.T) {
+	tests := []struct {
+		name string
+		// cached is the update file content before the check; empty means none.
+		cached *updateFile
+	}{
+		{name: "fresh check asks the API"},
+		{
+			name: "recent check reuses the cached version",
+			cached: &updateFile{
+				InstanceID:    testInstanceID,
+				LatestVersion: testLatestVersion,
+				Components:    map[string]componentInfo{testComponentCLI: {LastCheck: time.Now().UTC()}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockClient := setupMockVersionClient(t)
+			updateFilePath := filepath.Join(t.TempDir(), "updates.json")
+			if tt.cached == nil {
+				mockClient.On("GetLatestVersion", testInstanceID, testCurrentVersion).Return(testLatestVersion, nil)
+			} else {
+				data, err := json.Marshal(tt.cached)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(updateFilePath, data, 0600))
+			}
+
+			checker := &defaultUpdateChecker{
+				instanceID:     testInstanceID,
+				currentVersion: testCurrentVersion,
+				updateFilePath: updateFilePath,
+				versionClient:  mockClient,
+				component:      testComponentCLI,
+			}
+			WithoutNotice()(checker)
+
+			oldStderr := os.Stderr
+			r, w, err := os.Pipe()
+			require.NoError(t, err)
+			os.Stderr = w
+			t.Cleanup(func() { os.Stderr = oldStderr })
+
+			err = checker.CheckLatestVersion()
+			w.Close()
+			os.Stderr = oldStderr
+			require.NoError(t, err)
+
+			var buf bytes.Buffer
+			_, err = buf.ReadFrom(r)
+			require.NoError(t, err)
+			assert.Empty(t, buf.String(), "a newer version must not be announced")
+			mockClient.AssertExpectations(t)
+		})
+	}
+}
+
 // TestNotifyIfUpdateAvailableDesktopManaged tests that update messages are suppressed
 // for desktop-managed CLI installations
 func TestNotifyIfUpdateAvailableDesktopManaged(t *testing.T) {
@@ -458,4 +523,201 @@ func TestCorruptedJSONRecovery(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unable to recover corrupted JSON")
 	})
+}
+
+// fileCheckingVersionClient records the instance ID of each check and the
+// instance ID the update file held when the check was sent.
+type fileCheckingVersionClient struct {
+	path string
+
+	mu      sync.Mutex
+	sentIDs []string
+	fileIDs []string
+}
+
+func (c *fileCheckingVersionClient) GetLatestVersion(instanceID string, _ string) (string, error) {
+	fileID := readInstanceID(c.path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sentIDs = append(c.sentIDs, instanceID)
+	c.fileIDs = append(c.fileIDs, fileID)
+	return testLatestVersion, nil
+}
+
+func (*fileCheckingVersionClient) GetComponent() string {
+	return testComponentCLI
+}
+
+func TestNewUpdateChecker_ConcurrentFirstRunUsesOneInstanceID(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "updates.json")
+	client := &fileCheckingVersionClient{path: path}
+
+	const workers = 20
+	ids := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			checker, err := newUpdateChecker(path, client, WithoutNotice())
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			ids[i] = checker.instanceID
+			errs[i] = checker.CheckLatestVersion()
+		}(i)
+	}
+	waitWithTimeout(t, &wg)
+
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	require.NotEmpty(t, ids[0])
+	for _, id := range ids {
+		assert.Equal(t, ids[0], id, "every checker must use the same instance ID")
+	}
+	// The update file throttles checks, but concurrent checkers can still
+	// race past it; whatever got sent must carry the one ID.
+	require.NotEmpty(t, client.sentIDs)
+	for i, sent := range client.sentIDs {
+		assert.Equal(t, ids[0], sent, "every check must send the same instance ID")
+		assert.Equal(t, ids[0], client.fileIDs[i], "the instance ID must be saved before a check is sent")
+	}
+	assert.Equal(t, ids[0], readInstanceID(path))
+}
+
+func TestNewUpdateChecker_UnwritableFileReusesInstanceID(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("directory permissions do not make files unwritable on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to read-only directories")
+	}
+
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+	path := filepath.Join(dir, "updates.json")
+	client := &fileCheckingVersionClient{path: path}
+
+	first, err := newUpdateChecker(path, client, WithoutNotice())
+	require.NoError(t, err)
+	second, err := newUpdateChecker(path, client, WithoutNotice())
+	require.NoError(t, err)
+
+	require.NotEmpty(t, first.instanceID)
+	assert.Equal(t, first.instanceID, second.instanceID)
+	_, statErr := os.Stat(path)
+	assert.True(t, os.IsNotExist(statErr), "the update file must not exist")
+
+	// The check itself still fails to save, but it reports the same ID.
+	assert.Error(t, second.CheckLatestVersion())
+	assert.Equal(t, []string{first.instanceID}, client.sentIDs)
+}
+
+func TestNewUpdateChecker_EmptyFileGetsInstanceID(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "updates.json")
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	client := &fileCheckingVersionClient{path: path}
+
+	checker, err := newUpdateChecker(path, client, WithoutNotice())
+	require.NoError(t, err, "an empty update file is not corrupted")
+	require.NotEmpty(t, checker.instanceID)
+	assert.Empty(t, checker.previousAPIResponse)
+	assert.Equal(t, checker.instanceID, readInstanceID(path), "the new ID must be saved to the empty file")
+}
+
+func TestNewUpdateChecker_KeepsInstanceIDFromFile(t *testing.T) {
+	t.Parallel()
+
+	path := createTempUpdateFile(t, updateFile{InstanceID: testInstanceID})
+	client := &fileCheckingVersionClient{path: path}
+
+	checker, err := newUpdateChecker(path, client)
+	require.NoError(t, err)
+	assert.Equal(t, testInstanceID, checker.instanceID)
+}
+
+func TestSaveInstanceID(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		existing *updateFile
+		wantID   string
+		wantFile updateFile
+	}{
+		{
+			name:     "no file saves the new ID",
+			wantID:   "ours",
+			wantFile: updateFile{InstanceID: "ours", Components: map[string]componentInfo{}},
+		},
+		{
+			name:     "an ID another process saved first wins",
+			existing: &updateFile{InstanceID: "theirs"},
+			wantID:   "theirs",
+			wantFile: updateFile{InstanceID: "theirs"},
+		},
+		{
+			name:     "a file without an ID keeps its other fields",
+			existing: &updateFile{LatestVersion: testLatestVersion},
+			wantID:   "ours",
+			wantFile: updateFile{InstanceID: "ours", LatestVersion: testLatestVersion, Components: map[string]componentInfo{}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "updates.json")
+			if tt.existing != nil {
+				path = createTempUpdateFile(t, *tt.existing)
+			}
+
+			id, err := saveInstanceID(path, "ours")
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantID, id)
+
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err)
+			var got updateFile
+			require.NoError(t, json.Unmarshal(raw, &got))
+			assert.Equal(t, tt.wantFile, got)
+		})
+	}
+}
+
+// readInstanceID returns the instance ID in the update file at path, or ""
+// when there is none.
+func readInstanceID(path string) string {
+	// #nosec G304: test file path
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var contents updateFile
+	if err := json.Unmarshal(raw, &contents); err != nil {
+		return ""
+	}
+	return contents.InstanceID
+}
+
+func waitWithTimeout(t *testing.T, wg *sync.WaitGroup) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for goroutines")
+	}
 }

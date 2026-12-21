@@ -7,8 +7,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/authz"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 )
@@ -19,8 +21,9 @@ import (
 //
 // The seam re-platforms the authorization decision that runs as HTTP middleware
 // today (AuthzMiddleware + AnnotationEnrichmentMiddleware) into the core, so that
-// List* (filter) and Call/Read/Get (deny) enforce the SAME decision from one
-// source — closing the "list says yes / call says no" gap. Identity is an explicit
+// List* (filter) asks the read check (tool:read); Call/Read/Get (deny) ask the call
+// check (tool:call). A tool:call grant also shows the tool, and a tool:read allow does
+// not grant a call, so a listed tool can still be refused when called. Identity is an explicit
 // parameter (never read from ctx, vmcp anti-pattern #1); the adapter re-injects it
 // into the ctx the wrapped authorizer reads. A seam can only SUBTRACT reachability
 // (filter list output / refuse a call), never widen it ([VMCP] contract).
@@ -36,17 +39,24 @@ import (
 // seam. That fail-fast lands with the core-enforcement switch in #5442 (#5441 keeps the
 // legacy server.New path, which retains the HTTP authz middleware).
 type Admission interface {
-	// FilterTools returns the subset of tools the identity may call. Mirrors
-	// pkg/authz authorizedToolIndexes: a per-tool AuthorizeWithJWTClaims(call) using
+	// FilterTools returns the subset of tools the identity may see. Mirrors
+	// pkg/authz authorizedToolIndexes: a per-tool AuthorizeWithJWTClaims(read) using
 	// the tool's annotations; a per-tool authorizer error skips that tool
 	// (log-and-continue), it is not a hard failure.
 	FilterTools(ctx context.Context, identity *auth.Identity, tools []vmcp.Tool) ([]vmcp.Tool, error)
-	// AllowToolCall mirrors pkg/authz authorizeToolCall (MCPFeatureTool/Call),
-	// sourcing the tool's annotations for when-clause evaluation.
+	// AllowToolCall mirrors the pkg/authz tool:call check (MCPFeatureTool/Call),
+	// sourcing the tool's annotations for when-clause evaluation, with the MCP
+	// default for every hint the tool does not declare.
 	AllowToolCall(ctx context.Context, identity *auth.Identity, tool *vmcp.Tool, args map[string]any) (bool, error)
-	// FilterResources / AllowResourceRead use MCPFeatureResource/Read.
+	// FilterResources / AllowResourceRead / AllowResourceTemplateRead use
+	// MCPFeatureResource/Read. Implementations may refuse a URI that
+	// authorizers.CheckResourceURI rejects (AllowResourceRead) or a template that
+	// authorizers.CheckResourceTemplateURI rejects (AllowResourceTemplateRead),
+	// returning authorizers.ErrInvalidResourceURI. The allow-all admission
+	// refuses nothing. FilterResources applies neither check.
 	FilterResources(ctx context.Context, identity *auth.Identity, resources []vmcp.Resource) ([]vmcp.Resource, error)
 	AllowResourceRead(ctx context.Context, identity *auth.Identity, resource *vmcp.Resource) (bool, error)
+	AllowResourceTemplateRead(ctx context.Context, identity *auth.Identity, tmpl *vmcp.ResourceTemplate) (bool, error)
 	// FilterPrompts / AllowPromptGet use MCPFeaturePrompt/Get.
 	FilterPrompts(ctx context.Context, identity *auth.Identity, prompts []vmcp.Prompt) ([]vmcp.Prompt, error)
 	AllowPromptGet(ctx context.Context, identity *auth.Identity, prompt *vmcp.Prompt) (bool, error)
@@ -112,27 +122,30 @@ func newAdmission(authzCfg *authorizers.Config, serverName string) (Admission, e
 // uniformly — no optimizer meta-tool carve-out (see the [Admission] doc).
 type cedarAdmission struct {
 	authorizer authorizers.Authorizer
-	// logger receives the per-item "skipping" warnings. It defaults to
-	// slog.Default(); tests inject a buffer-backed logger (via withLogger) so they
-	// can assert on output WITHOUT swapping the process-global slog default — that
-	// global swap races (-race) against parallel sibling tests that also log.
+	// logger receives the per-item "skipping" warnings and the invalid-resource-URI
+	// denial warning. It defaults to slog.Default(); tests inject a buffer-backed
+	// logger (via withLogger) so they can assert on output WITHOUT swapping the
+	// process-global slog default — that global swap races (-race) against
+	// parallel sibling tests that also log.
 	logger *slog.Logger
+	// filterBudget bounds the time FilterTools may spend on authorization decisions.
+	filterBudget time.Duration
 }
 
 // cedarOption configures a cedarAdmission at construction.
 type cedarOption func(*cedarAdmission)
 
-// withLogger overrides the logger the seam emits skip warnings to. Used by tests
-// to capture log output without mutating the global slog default.
-func withLogger(logger *slog.Logger) cedarOption {
-	return func(c *cedarAdmission) { c.logger = logger }
-}
-
 // newCedarAdmission wraps an already-built authorizer. Separated from newAdmission
 // so tests can inject a stub authorizer (or a real cedar.NewCedarAuthorizer)
 // without round-tripping through the config/factory.
 func newCedarAdmission(a authorizers.Authorizer, opts ...cedarOption) *cedarAdmission {
-	adm := &cedarAdmission{authorizer: a, logger: slog.Default()}
+	// Wrap here so every caller gets the tool:call implication: FilterTools asks
+	// tool:read, and AllowToolCall asks tool:call, which the decorator passes through.
+	adm := &cedarAdmission{
+		authorizer:   authorizers.WithToolCallImpliesRead(a),
+		logger:       slog.Default(),
+		filterBudget: authz.MaxDerivedAuthzBudget,
+	}
 	for _, opt := range opts {
 		opt(adm)
 	}
@@ -140,17 +153,27 @@ func newCedarAdmission(a authorizers.Authorizer, opts ...cedarOption) *cedarAdmi
 }
 
 // FilterTools mirrors pkg/authz authorizedToolIndexes: each tool is authorized for
-// call with its annotations injected, and a per-tool authorizer error skips that
-// tool (log-and-continue).
+// read with its annotations injected, and a per-tool authorizer error skips that
+// tool (log-and-continue). A tool:call grant also satisfies the read check.
 func (a *cedarAdmission) FilterTools(
 	ctx context.Context, identity *auth.Identity, tools []vmcp.Tool,
 ) ([]vmcp.Tool, error) {
 	ctx = auth.WithIdentity(ctx, identity)
+	// One deadline covers the whole list, so a slow PDP cannot stretch it by the tool
+	// count. Tools checked after it expires are hidden.
+	ctx, cancel := context.WithTimeout(ctx, a.filterBudget)
+	defer cancel()
 	// A filter returns a subset, so build a fresh non-nil slice. The allow-all
 	// seam returns the input as-is instead. nil-vs-[] wire normalization is the
 	// Serve layer's concern.
 	filtered := make([]vmcp.Tool, 0, len(tools))
 	for i := range tools {
+		if ctx.Err() != nil {
+			// The context is done, so the remaining checks would fail too. They stay hidden.
+			a.logger.Warn("admission: deadline reached or request cancelled while filtering tools, hiding the rest",
+				"remaining", len(tools)-i)
+			break
+		}
 		tool := &tools[i]
 		// An empty BackendID is deliberate: composites have no Backend parent,
 		// so backend-scoped permits fail closed for them.
@@ -159,8 +182,14 @@ func (a *cedarAdmission) FilterTools(
 			Annotations: convertAnnotations(tool.Annotations),
 		})
 		allowed, err := a.authorizer.AuthorizeWithJWTClaims(
-			toolCtx, authorizers.MCPFeatureTool, authorizers.MCPOperationCall, tool.Name, nil)
+			toolCtx, authorizers.MCPFeatureTool, authorizers.MCPOperationRead, tool.Name, nil)
 		if err != nil {
+			if ctx.Err() != nil {
+				// The context is done (cancelled or past its deadline), so every remaining check would fail too.
+				a.logger.Warn("admission: request context ended or deadline reached while filtering tools, hiding the rest",
+					"tool", tool.Name, "error", err)
+				break
+			}
 			a.logger.Warn("admission: tool authorization check failed, skipping", "tool", tool.Name, "error", err)
 			continue
 		}
@@ -171,8 +200,11 @@ func (a *cedarAdmission) FilterTools(
 	return filtered, nil
 }
 
-// AllowToolCall mirrors pkg/authz authorizeToolCall (MCPFeatureTool/Call), sourcing
-// the tool's annotations for when-clause evaluation. It authorizes the tool named in
+// AllowToolCall mirrors the pkg/authz tool:call check (MCPFeatureTool/Call), sourcing
+// the tool's annotations for when-clause evaluation. Every hint the tool does not
+// declare takes its MCP default (authorizers.WithMCPDefaults), as on the HTTP path,
+// so a tool without hints, or a stub for a name that is not advertised, is
+// evaluated as destructive and open-world. It authorizes the tool named in
 // `tool.Name` — there is no optimizer meta-tool special-casing here (see the
 // [Admission] doc): the optimizer's call_tool inner-target authorization is deferred
 // to a dedicated optimizer-admission PR; the (Authz + optimizer) fail-fast that keeps that
@@ -181,10 +213,11 @@ func (a *cedarAdmission) AllowToolCall(
 	ctx context.Context, identity *auth.Identity, tool *vmcp.Tool, args map[string]any,
 ) (bool, error) {
 	ctx = auth.WithIdentity(ctx, identity)
-	// Keep the list and call paths identical for backendless composite tools.
+	// BackendID matches the list path, including the empty one of backendless
+	// composite tools. Annotations differ: only the call fills in the MCP defaults.
 	ctx = authorizers.WithResourceMetadata(ctx, authorizers.ResourceMetadata{
 		BackendID:   tool.BackendID,
-		Annotations: convertAnnotations(tool.Annotations),
+		Annotations: authorizers.WithMCPDefaults(convertAnnotations(tool.Annotations)),
 	})
 	return a.authorizer.AuthorizeWithJWTClaims(
 		ctx, authorizers.MCPFeatureTool, authorizers.MCPOperationCall, tool.Name, args)
@@ -213,12 +246,53 @@ func (a *cedarAdmission) FilterResources(
 }
 
 // AllowResourceRead authorizes a single resource read (MCPFeatureResource/Read).
+// A URI that is not in canonical form (authorizers.CheckResourceURI) is refused
+// with authorizers.ErrInvalidResourceURI before any policy is evaluated, because
+// a backend that normalizes the URI could resolve it to a resource the policy
+// names by its exact spelling. FilterResources does not apply this check.
 func (a *cedarAdmission) AllowResourceRead(
 	ctx context.Context, identity *auth.Identity, resource *vmcp.Resource,
 ) (bool, error) {
+	if err := authorizers.CheckResourceURI(resource.URI); err != nil {
+		// The URI is caller-chosen and may carry control characters, so it is not
+		// logged. Logging here and returning the error is not a double log: the core
+		// wraps it into ErrAuthorizationFailed and the transport replaces that with a
+		// fixed deny message without logging it. This relies on call_gate.go
+		// (gateDenied), serve_handlers.go and modern_dispatch.go not logging
+		// ErrAuthorizationFailed.
+		a.logger.Warn("admission: denied resource URI not in canonical form",
+			"rule", authorizers.ResourceURIRule(err))
+		return false, err
+	}
 	ctx = auth.WithIdentity(ctx, identity)
 	return a.authorizer.AuthorizeWithJWTClaims(
 		ctx, authorizers.MCPFeatureResource, authorizers.MCPOperationRead, resource.URI, nil)
+}
+
+// AllowResourceTemplateRead authorizes a completion on a resource template
+// (MCPFeatureResource/Read on the raw template string). A template is not a URI
+// and SDKs match template refs by exact string, so it is refused with
+// authorizers.ErrInvalidResourceURI only when it contains a control character or
+// space (authorizers.CheckResourceTemplateURI) or is empty, before any policy is
+// evaluated. FilterResources does not apply this check.
+func (a *cedarAdmission) AllowResourceTemplateRead(
+	ctx context.Context, identity *auth.Identity, tmpl *vmcp.ResourceTemplate,
+) (bool, error) {
+	// An empty template must never reach a policy, whose permit might otherwise
+	// match an empty identifier; pkg/authz refuses it the same way.
+	if tmpl.URITemplate == "" {
+		a.logger.Warn("admission: denied empty resource template")
+		return false, authorizers.ErrInvalidResourceURI
+	}
+	if err := authorizers.CheckResourceTemplateURI(tmpl.URITemplate); err != nil {
+		// Not logged with the template: it is caller-chosen. See AllowResourceRead
+		// for why logging here and returning the error is not a double log.
+		a.logger.Warn("admission: denied resource template with a control character or space")
+		return false, err
+	}
+	ctx = auth.WithIdentity(ctx, identity)
+	return a.authorizer.AuthorizeWithJWTClaims(
+		ctx, authorizers.MCPFeatureResource, authorizers.MCPOperationRead, tmpl.URITemplate, nil)
 }
 
 // FilterPrompts mirrors the response filter's filterPromptsResponse
@@ -280,6 +354,12 @@ func (allowAllAdmission) AllowResourceRead(_ context.Context, _ *auth.Identity, 
 	return true, nil
 }
 
+func (allowAllAdmission) AllowResourceTemplateRead(
+	_ context.Context, _ *auth.Identity, _ *vmcp.ResourceTemplate,
+) (bool, error) {
+	return true, nil
+}
+
 func (allowAllAdmission) FilterPrompts(
 	_ context.Context, _ *auth.Identity, prompts []vmcp.Prompt,
 ) ([]vmcp.Prompt, error) {
@@ -291,17 +371,11 @@ func (allowAllAdmission) AllowPromptGet(_ context.Context, _ *auth.Identity, _ *
 }
 
 // convertAnnotations maps vmcp.ToolAnnotations to authorizers.ToolAnnotations,
-// returning nil when no hint field is set so the adapter only writes annotation
-// ctx when a hint exists (matching the existing hasAnyHint gate). Only
-// authorization-relevant hints are mapped; informational fields like Title are not
-// used in policy evaluation.
-//
-// This duplicates server.convertAnnotations (annotation_enrichment.go:92) rather
-// than reusing it: that copy lives in package server, which imports this core
-// package, so importing it here would create a cycle (server -> core). Like the
-// filterHealthyBackends C2 duplication in this package, it is intentional and
-// temporary — Phase 3 (#5445) retires the server-side middleware (and its copy) on the
-// domain path. Keep the two in sync until then.
+// returning nil when no hint field is set, as pkg/authz does for a listed tool
+// that declares no hints. Only authorization-relevant hints are mapped;
+// informational fields like Title are not used in policy evaluation. It applies no
+// defaults: FilterTools uses the result as is, and AllowToolCall passes it through
+// authorizers.WithMCPDefaults.
 func convertAnnotations(ann *vmcp.ToolAnnotations) *authorizers.ToolAnnotations {
 	if ann == nil {
 		return nil
@@ -321,8 +395,9 @@ func convertAnnotations(ann *vmcp.ToolAnnotations) *authorizers.ToolAnnotations 
 // findAdvertisedTool returns a pointer to the advertised tool with the given name,
 // or nil. CallTool uses it to source the tool's annotations for the admission
 // decision — mirroring the annotation cache the HTTP middleware populates from
-// tools/list. A name absent from the advertised set carries no annotations
-// (nil), and routing remains the authority on whether the call resolves.
+// tools/list. A name absent from the advertised set returns nil; AllowToolCall
+// then evaluates it with all four MCP default hints, and routing remains the
+// authority on whether the call resolves.
 func findAdvertisedTool(tools []vmcp.Tool, name string) *vmcp.Tool {
 	for i := range tools {
 		if tools[i].Name == name {

@@ -21,16 +21,17 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	upstreammocks "github.com/stacklok/toolhive/pkg/authserver/upstream/mocks"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
-// newDCRCapTestServer builds a server on stor with the given registration
-// rate limit (nil keeps the default) and closes it, and with it stor, at
-// cleanup.
+// newDCRCapTestServer owns stor and closes it after the server at cleanup.
+// A nil registration rate limit keeps the default.
 func newDCRCapTestServer(t *testing.T, stor storage.Storage, rateLimit *RegistrationRateLimitRunConfig) *server {
 	t.Helper()
+	t.Cleanup(func() { _ = stor.Close() })
 	mockUpstream := upstreammocks.NewMockOAuth2Provider(gomock.NewController(t))
 	cfg := Config{
 		Issuer:                "https://example.com",
@@ -56,7 +57,7 @@ func TestNewServer_BackfillsDCRClientIndex(t *testing.T) {
 	t.Parallel()
 
 	mr := miniredis.RunT(t)
-	stor := storage.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}),
+	stor := storageredis.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}),
 		storage.DeriveKeyPrefix("ns", "server"))
 
 	client, err := registration.New(registration.Config{
@@ -85,7 +86,7 @@ func TestNewServer_StartsWhenBackfillFails(t *testing.T) {
 
 	mr := miniredis.RunT(t)
 	prefix := storage.DeriveKeyPrefix("ns", "server")
-	stor := storage.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), prefix)
+	stor := storageredis.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), prefix)
 
 	client, err := registration.New(registration.Config{
 		ID:                      "legacy",

@@ -8,17 +8,19 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -101,7 +103,7 @@ func TestRegisterClientHandler(t *testing.T) {
 			stor := mocks.NewMockStorage(ctrl)
 			stor.EXPECT().RegisterClient(gomock.Any(), gomock.Any()).Return(tc.storageErr).AnyTimes()
 			cfg := &server.AuthorizationServerConfig{
-				Config:          &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+				Config:          &oauth2.Config{Issuer: "https://test-authserver"},
 				ScopesSupported: registration.DefaultScopes,
 			}
 			handler := &Handler{storage: stor, config: cfg}
@@ -154,6 +156,62 @@ func testRSAPublicKey(t *testing.T) *rsa.PublicKey {
 	return &key.PublicKey
 }
 
+// go-jose v3 accepted trailing "=" on base64url JWK members; v4 does not, so
+// the handler restores that for inline jwks.
+func TestRegisterClientHandler_PrivateKeyJWTPaddedJWKS(t *testing.T) {
+	t.Parallel()
+
+	pub := testRSAPublicKey(t)
+	n := base64.URLEncoding.EncodeToString(pub.N.Bytes())
+	require.True(t, strings.HasSuffix(n, "="), "test needs a padded modulus")
+	e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes())
+	jwk := fmt.Sprintf(`{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":%q,"e":%q}`, n, e)
+
+	handler, storedClient := newPrivateKeyJWTRegistrationHandler(t, false)
+	body := fmt.Sprintf(`{"redirect_uris":["https://example.com/callback"],`+
+		`"grant_types":[%q],"token_endpoint_auth_method":"private_key_jwt",`+
+		`"token_endpoint_auth_signing_alg":"RS256","jwks":{"keys":[%s]}}`,
+		oauthproto.GrantTypeTokenExchange, jwk)
+
+	req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.RegisterClientHandler(w, req)
+
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	oidc, ok := storedClient().(oauth2.AuthenticationMethodClient)
+	require.True(t, ok)
+	got, ok := oidc.GetJSONWebKeys().Keys[0].Key.(*rsa.PublicKey)
+	require.True(t, ok)
+	assert.True(t, pub.Equal(got))
+}
+
+// newPrivateKeyJWTRegistrationHandler returns a handler whose storage accepts exactly one
+// registration. The returned func yields the client that storage received.
+func newPrivateKeyJWTRegistrationHandler(t *testing.T, tokenOnly bool) (*Handler, func() oauth2.Client) {
+	t.Helper()
+
+	ctrl := gomock.NewController(t)
+	stor := mocks.NewMockStorage(ctrl)
+	var stored oauth2.Client
+	stor.EXPECT().RegisterClient(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, client oauth2.Client) error {
+			stored = client
+			return nil
+		})
+	handler := &Handler{
+		storage:   stor,
+		tokenOnly: tokenOnly,
+		config: &server.AuthorizationServerConfig{
+			Config:                         &oauth2.Config{Issuer: "https://test-authserver"},
+			ScopesSupported:                registration.DefaultScopes,
+			AllowPrivateKeyJWTRegistration: true,
+			TokenExchangeEnabled:           true,
+		},
+	}
+	return handler, func() oauth2.Client { return stored }
+}
+
 func TestRegisterClientHandler_PrivateKeyJWTResponseAndClient(t *testing.T) {
 	t.Parallel()
 
@@ -175,24 +233,7 @@ func testRegisterClientHandlerPrivateKeyJWTResponseAndClient(t *testing.T, token
 		Use:       "sig",
 		Algorithm: string(jose.RS256),
 	}}}
-	ctrl := gomock.NewController(t)
-	stor := mocks.NewMockStorage(ctrl)
-	var stored fosite.Client
-	stor.EXPECT().RegisterClient(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, client fosite.Client) error {
-			stored = client
-			return nil
-		})
-	handler := &Handler{
-		storage:   stor,
-		tokenOnly: tokenOnly,
-		config: &server.AuthorizationServerConfig{
-			Config:                         &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
-			ScopesSupported:                registration.DefaultScopes,
-			AllowPrivateKeyJWTRegistration: true,
-			TokenExchangeEnabled:           true,
-		},
-	}
+	handler, storedClient := newPrivateKeyJWTRegistrationHandler(t, tokenOnly)
 	body, err := json.Marshal(oauthproto.DynamicClientRegistrationRequest{
 		RedirectURIs:                []string{"https://example.com/callback"},
 		GrantTypes:                  []string{oauthproto.GrantTypeTokenExchange},
@@ -221,15 +262,16 @@ func testRegisterClientHandlerPrivateKeyJWTResponseAndClient(t *testing.T, token
 	assert.Equal(t, jwks.Keys[0].KeyID, response.JWKS.Keys[0].KeyID)
 	assert.Equal(t, jwks.Keys[0].Algorithm, response.JWKS.Keys[0].Algorithm)
 	assert.Equal(t, jwks.Keys[0].Use, response.JWKS.Keys[0].Use)
+	stored := storedClient()
 	assert.NotNil(t, stored)
 	assert.False(t, stored.IsPublic())
 	assert.True(t, registration.DCRIssued(stored))
-	assert.Empty(t, stored.GetHashedSecret())
+	assert.Empty(t, registration.ClientSecretHash(stored.GetClientSecret()))
 	assert.Empty(t, stored.GetResponseTypes(), "stored private_key_jwt client must not represent an authorization-code flow")
-	oidc, ok := stored.(fosite.OpenIDConnectClient)
+	oidc, ok := stored.(oauth2.AuthenticationMethodClient)
 	require.True(t, ok)
 	assert.Equal(t, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT, oidc.GetTokenEndpointAuthMethod())
-	assert.Equal(t, string(jose.RS256), oidc.GetTokenEndpointAuthSigningAlgorithm())
+	assert.Equal(t, string(jose.RS256), oidc.GetTokenEndpointAuthSigningAlg())
 	assert.Equal(t, jwks.Keys[0].KeyID, oidc.GetJSONWebKeys().Keys[0].KeyID)
 	assert.Equal(t, jwks.Keys[0].Algorithm, oidc.GetJSONWebKeys().Keys[0].Algorithm)
 	assert.Equal(t, jwks.Keys[0].Use, oidc.GetJSONWebKeys().Keys[0].Use)
@@ -309,7 +351,7 @@ func TestRegisterClientHandler_TokenExchangeDisabledRejectsGrant(t *testing.T) {
 			handler := &Handler{
 				storage: stor,
 				config: &server.AuthorizationServerConfig{
-					Config:                         &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+					Config:                         &oauth2.Config{Issuer: "https://test-authserver"},
 					ScopesSupported:                registration.DefaultScopes,
 					AllowPrivateKeyJWTRegistration: true,
 					TokenExchangeEnabled:           tc.tokenExchangeEnabled,
@@ -345,7 +387,7 @@ func TestRegisterClientHandler_ScopeInResponse(t *testing.T) {
 	handler := &Handler{
 		storage: stor,
 		config: &server.AuthorizationServerConfig{
-			Config:          &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+			Config:          &oauth2.Config{Issuer: "https://test-authserver"},
 			ScopesSupported: registration.DefaultScopes,
 		},
 	}
@@ -382,7 +424,7 @@ func TestRegisterClientHandler_OmittedScopeGrantsIntersection(t *testing.T) {
 	handler := &Handler{
 		storage: stor,
 		config: &server.AuthorizationServerConfig{
-			Config:          &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+			Config:          &oauth2.Config{Issuer: "https://test-authserver"},
 			ScopesSupported: []string{"openid", "email", "offline_access"}, // lacks "profile"
 		},
 	}
@@ -472,9 +514,9 @@ func TestRegisterClientHandler_BaselineClientScopes(t *testing.T) {
 
 			ctrl := gomock.NewController(t)
 			stor := mocks.NewMockStorage(ctrl)
-			var capturedClient fosite.Client
+			var capturedClient oauth2.Client
 			stor.EXPECT().RegisterClient(gomock.Any(), gomock.Any()).DoAndReturn(
-				func(_ context.Context, c fosite.Client) error {
+				func(_ context.Context, c oauth2.Client) error {
 					capturedClient = c
 					return nil
 				})
@@ -483,7 +525,7 @@ func TestRegisterClientHandler_BaselineClientScopes(t *testing.T) {
 			// so per-case extraScopesSupported never mutates the global.
 			scopesSupported := append(append([]string{}, registration.DefaultScopes...), tc.extraScopesSupported...)
 			cfg := &server.AuthorizationServerConfig{
-				Config:               &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+				Config:               &oauth2.Config{Issuer: "https://test-authserver"},
 				ScopesSupported:      scopesSupported,
 				BaselineClientScopes: tc.baselineClientScopes,
 			}
@@ -509,7 +551,7 @@ func TestRegisterClientHandler_BaselineClientScopes(t *testing.T) {
 				"DCR response scope must equal the union of requested and baseline scopes")
 
 			require.NotNil(t, capturedClient, "storage was not called")
-			assert.Equal(t, fosite.Arguments(tc.expectedScopes), capturedClient.GetScopes(),
+			assert.Equal(t, oauth2.Arguments(tc.expectedScopes), capturedClient.GetScopes(),
 				"the union of requested and baseline scopes must reach storage")
 		})
 	}
@@ -520,16 +562,16 @@ func TestRegisterClientHandler_ClientIsStored(t *testing.T) {
 
 	ctrl := gomock.NewController(t)
 	stor := mocks.NewMockStorage(ctrl)
-	var storedClient fosite.Client
+	var storedClient oauth2.Client
 	stor.EXPECT().RegisterClient(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, client fosite.Client) error {
+		func(_ context.Context, client oauth2.Client) error {
 			storedClient = client
 			return nil
 		})
 
 	allowedAudiences := []string{"https://mcp.example.com"}
 	cfg := &server.AuthorizationServerConfig{
-		Config:           &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+		Config:           &oauth2.Config{Issuer: "https://test-authserver"},
 		ScopesSupported:  registration.DefaultScopes,
 		AllowedAudiences: allowedAudiences,
 	}
@@ -558,13 +600,13 @@ func TestRegisterClientHandler_ClientIsStored(t *testing.T) {
 	assert.Equal(t, resp.ClientID, storedClient.GetID())
 	assert.True(t, storedClient.IsPublic())
 	assert.Equal(t, []string{"http://127.0.0.1:8080/callback"}, storedClient.GetRedirectURIs())
-	assert.Equal(t, fosite.Arguments(allowedAudiences), storedClient.GetAudience(),
+	assert.Equal(t, oauth2.Arguments(allowedAudiences), storedClient.GetAudience(),
 		"DCR client must inherit server's AllowedAudiences so refresh token requests with resource= succeed")
 
 	// The stored client must carry the OIDC shape so the "none" auth method is
 	// recorded and enforced at the token endpoint.
-	oidc, ok := storedClient.(fosite.OpenIDConnectClient)
-	require.True(t, ok, "stored DCR client must satisfy fosite.OpenIDConnectClient")
+	oidc, ok := storedClient.(oauth2.AuthenticationMethodClient)
+	require.True(t, ok, "stored DCR client must satisfy oauth2.AuthenticationMethodClient")
 	assert.Equal(t, "none", oidc.GetTokenEndpointAuthMethod())
 }
 
@@ -623,9 +665,9 @@ func TestRegisterClientHandler_ScopeAsJSONArray(t *testing.T) {
 
 			ctrl := gomock.NewController(t)
 			stor := mocks.NewMockStorage(ctrl)
-			var capturedClient fosite.Client
+			var capturedClient oauth2.Client
 			stor.EXPECT().RegisterClient(gomock.Any(), gomock.Any()).DoAndReturn(
-				func(_ context.Context, c fosite.Client) error {
+				func(_ context.Context, c oauth2.Client) error {
 					capturedClient = c
 					return nil
 				}).AnyTimes()
@@ -633,7 +675,7 @@ func TestRegisterClientHandler_ScopeAsJSONArray(t *testing.T) {
 			handler := &Handler{
 				storage: stor,
 				config: &server.AuthorizationServerConfig{
-					Config:          &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+					Config:          &oauth2.Config{Issuer: "https://test-authserver"},
 					ScopesSupported: registration.DefaultScopes,
 				},
 			}
@@ -667,7 +709,7 @@ func TestRegisterClientHandler_ScopeAsJSONArray(t *testing.T) {
 				"granted scopes must reflect the array-form request")
 
 			require.NotNil(t, capturedClient, "storage was not called")
-			assert.Equal(t, fosite.Arguments(tc.expectedScopes), capturedClient.GetScopes(),
+			assert.Equal(t, oauth2.Arguments(tc.expectedScopes), capturedClient.GetScopes(),
 				"the array-form scopes must reach storage")
 		})
 	}
@@ -682,7 +724,7 @@ var confidentialClientSecretRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 // this file.
 func confidentialConfig(allowConfidential bool) *server.AuthorizationServerConfig {
 	return &server.AuthorizationServerConfig{
-		Config:                              &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+		Config:                              &oauth2.Config{Issuer: "https://test-authserver"},
 		ScopesSupported:                     registration.DefaultScopes,
 		AllowConfidentialClientRegistration: allowConfidential,
 	}
@@ -690,16 +732,16 @@ func confidentialConfig(allowConfidential bool) *server.AuthorizationServerConfi
 
 // runDCR fires a single DCR request at a fresh handler with the given config
 // and body, returning the recorded response. Storage is set up to capture the
-// fosite.Client handed to RegisterClient (or nil when RegisterClient is not
+// oauth2.Client handed to RegisterClient (or nil when RegisterClient is not
 // expected to be called).
 func runDCR(t *testing.T, cfg *server.AuthorizationServerConfig, body string) (
-	w *httptest.ResponseRecorder, capturedClient fosite.Client,
+	w *httptest.ResponseRecorder, capturedClient oauth2.Client,
 ) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	stor := mocks.NewMockStorage(ctrl)
 	stor.EXPECT().RegisterClient(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, c fosite.Client) error {
+		func(_ context.Context, c oauth2.Client) error {
 			capturedClient = c
 			return nil
 		}).AnyTimes()
@@ -721,7 +763,7 @@ func TestDCRIgnoresCallerClientIDAndPreservesExistingRegistration(t *testing.T) 
 	handler := &Handler{
 		storage: stor,
 		config: &server.AuthorizationServerConfig{
-			Config:          &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+			Config:          &oauth2.Config{Issuer: "https://test-authserver"},
 			ScopesSupported: registration.DefaultScopes,
 		},
 	}
@@ -977,8 +1019,8 @@ func TestRegisterClientHandler_ConfidentialClientStored(t *testing.T) {
 		require.Equal(t, http.StatusCreated, w.Code)
 
 		require.NotNil(t, captured, "storage.RegisterClient must be called")
-		oidc, ok := captured.(fosite.OpenIDConnectClient)
-		require.True(t, ok, "confidential client must satisfy fosite.OpenIDConnectClient")
+		oidc, ok := captured.(oauth2.AuthenticationMethodClient)
+		require.True(t, ok, "confidential client must satisfy oauth2.AuthenticationMethodClient")
 		assert.Equal(t, oauthproto.TokenEndpointAuthMethodClientSecretBasic, oidc.GetTokenEndpointAuthMethod())
 		assert.False(t, captured.IsPublic(), "confidential client must not be public")
 		assert.Equal(t, []string{"https://app.example/cb"}, captured.GetRedirectURIs())
@@ -992,7 +1034,7 @@ func TestRegisterClientHandler_ConfidentialClientStored(t *testing.T) {
 		t.Parallel()
 		allowedAudiences := []string{"https://mcp.example.com", "https://api.example.com"}
 		cfg := &server.AuthorizationServerConfig{
-			Config:                              &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+			Config:                              &oauth2.Config{Issuer: "https://test-authserver"},
 			ScopesSupported:                     registration.DefaultScopes,
 			AllowedAudiences:                    allowedAudiences,
 			AllowConfidentialClientRegistration: true,
@@ -1002,7 +1044,7 @@ func TestRegisterClientHandler_ConfidentialClientStored(t *testing.T) {
 		require.Equal(t, http.StatusCreated, w.Code)
 
 		require.NotNil(t, captured, "storage.RegisterClient must be called")
-		assert.Equal(t, fosite.Arguments(allowedAudiences), captured.GetAudience(),
+		assert.Equal(t, oauth2.Arguments(allowedAudiences), captured.GetAudience(),
 			"confidential client must inherit server AllowedAudiences")
 	})
 }
@@ -1012,7 +1054,7 @@ func TestRegisterClientHandler_ConfidentialClientStored(t *testing.T) {
 // matching the pattern of confidentialConfig above.
 func forceConfidentialConfig(forceURIs []string) *server.AuthorizationServerConfig {
 	return &server.AuthorizationServerConfig{
-		Config:                              &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+		Config:                              &oauth2.Config{Issuer: "https://test-authserver"},
 		ScopesSupported:                     registration.DefaultScopes,
 		AllowConfidentialClientRegistration: true,
 		ForceConfidentialRedirectURIs:       forceURIs,
@@ -1048,7 +1090,7 @@ func TestRegisterClientHandler_ForceConfidentialOverride(t *testing.T) {
 
 		require.NotNil(t, captured, "storage.RegisterClient must be called")
 		assert.False(t, captured.IsPublic(), "overridden client must not be public")
-		_, isOIDC := captured.(fosite.OpenIDConnectClient)
+		_, isOIDC := captured.(oauth2.AuthenticationMethodClient)
 		assert.False(t, isOIDC,
 			"overridden client must be the plain shape (no pinned token_endpoint_auth_method), "+
 				"since fosite only enforces the method on an OpenIDConnectClient and we don't know "+
@@ -1131,8 +1173,62 @@ func TestRegisterClientHandler_ForceConfidentialOverride(t *testing.T) {
 			"an explicit confidential request must go through the ordinary path unchanged")
 
 		require.NotNil(t, captured)
-		oidc, ok := captured.(fosite.OpenIDConnectClient)
+		oidc, ok := captured.(oauth2.AuthenticationMethodClient)
 		require.True(t, ok, "an explicit confidential registration keeps the OIDC shape")
 		assert.Equal(t, oauthproto.TokenEndpointAuthMethodClientSecretBasic, oidc.GetTokenEndpointAuthMethod())
 	})
+}
+
+// TestRegisterClientHandler_InlineJWKSRejectedBeforeParse checks the responses
+// for inline key sets the request decoder refuses before go-jose parses them.
+func TestRegisterClientHandler_InlineJWKSRejectedBeforeParse(t *testing.T) {
+	t.Parallel()
+
+	n := base64.RawURLEncoding.EncodeToString(testRSAPublicKey(t).N.Bytes())
+	bodyWithJWKS := func(jwks string) string {
+		return fmt.Sprintf(`{"grant_types":[%q],"token_endpoint_auth_method":"private_key_jwt",`+
+			`"token_endpoint_auth_signing_alg":"RS256","jwks":%s}`, oauthproto.GrantTypeTokenExchange, jwks)
+	}
+	tests := []struct {
+		name     string
+		jwks     string
+		wantDesc string
+	}{
+		{
+			name:     "private key member",
+			jwks:     fmt.Sprintf(`{"keys":[{"kty":"RSA","use":"sig","n":%q,"e":"AQAB","d":"AQAB"}]}`, n),
+			wantDesc: "jwks must contain valid public signing keys",
+		},
+		{
+			name:     "oversized key set",
+			jwks:     `{"keys":[{"kty":"RSA","kid":"` + strings.Repeat("k", oauthproto.MaxInlineJWKSSize) + `"}]}`,
+			wantDesc: oauthproto.ErrInlineJWKSTooLarge.Error(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// No storage expectations: a rejected request must not register.
+			handler := &Handler{
+				storage: mocks.NewMockStorage(gomock.NewController(t)),
+				config: &server.AuthorizationServerConfig{
+					Config:                         &oauth2.Config{Issuer: "https://test-authserver"},
+					ScopesSupported:                registration.DefaultScopes,
+					AllowPrivateKeyJWTRegistration: true,
+					TokenExchangeEnabled:           true,
+				},
+			}
+			req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(bodyWithJWKS(tt.jwks)))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+
+			handler.RegisterClientHandler(w, req)
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var dcrErr registration.DCRError
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &dcrErr))
+			assert.Equal(t, registration.DCRErrorInvalidClientMetadata, dcrErr.Error)
+			assert.Equal(t, tt.wantDesc, dcrErr.ErrorDescription)
+		})
+	}
 }

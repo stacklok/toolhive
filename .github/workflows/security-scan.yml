@@ -36,16 +36,50 @@ jobs:
         with:
           persist-credentials: false
 
+      # scan-action downloads Grype from GitHub Releases and checks it against
+      # the release's checksums file, and those downloads fail transiently
+      # (HTTP 618 on the checksums file). The download therefore runs on its
+      # own first, tried up to three times. download-grype adds Grype to the
+      # runner's tool cache only after the checksum passes, and the scan step
+      # below finds it there instead of downloading again. The last attempt is
+      # not continue-on-error, so a persistent failure still fails the job.
+      #
+      # Keep download-grype and scan-action on the same commit so they resolve
+      # the same Grype version. If they drift, the scan step downloads its own
+      # copy, verified the same way, just without these retries.
+      - name: Download Grype
+        id: grype-attempt-1
+        continue-on-error: true
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+
+      - name: Wait before retrying the Grype download
+        if: steps.grype-attempt-1.outcome == 'failure'
+        run: sleep 30
+
+      - name: Download Grype (attempt 2)
+        id: grype-attempt-2
+        if: steps.grype-attempt-1.outcome == 'failure'
+        continue-on-error: true
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+
+      - name: Wait before the final Grype download
+        if: steps.grype-attempt-2.outcome == 'failure'
+        run: sleep 60
+
+      - name: Download Grype (attempt 3)
+        if: steps.grype-attempt-2.outcome == 'failure'
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+
       - name: Run Grype vulnerability scanner
         id: grype-scan
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           path: "."
           output-format: "sarif"
           fail-build: false
 
       - name: Upload Grype scan results to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         if: always()
         with:
           sarif_file: ${{ steps.grype-scan.outputs.sarif }}
@@ -70,9 +104,9 @@ jobs:
       # code when the output format is SARIF, which is what advanced-security
       # selects. The upload happens inside the action.
       - name: Report findings
-        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
-          version: "1.31.1"
+          version: "1.33.1"
           inputs: .github/
           persona: regular
 
@@ -88,9 +122,9 @@ jobs:
       # expressions carrying values GitHub constrains to characters that cannot
       # reach a shell. Lowering this threshold means dealing with those first.
       - name: Fail on new findings
-        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
-          version: "1.31.1"
+          version: "1.33.1"
           inputs: .github/
           persona: regular
           min-severity: medium
@@ -118,49 +152,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # GO-2026-5932: golang.org/x/crypto/openpgp is deprecated-by-design
-          # ("unsafe, not maintained, should not be used"). No fixed version
-          # exists and none is planned.
-          #
-          # ToolHive does not import openpgp. It arrives four levels up:
-          #   pkg/skills/signer -> sigstore-go/pkg/sign -> rekor/pkg/pki
-          #     -> rekor/pkg/pki/pgp -> golang.org/x/crypto/openpgp
-          # rekor/pkg/pki is a pluggable signature-format registry, so
-          # importing it links every format, PGP included. Every govulncheck
-          # trace is package-init reachability, not a call: the code is
-          # linked but never parses PGP data on any ToolHive path.
-          #
-          # REMOVAL TRIGGER: rekor migrated to ProtonMail/go-crypto/openpgp
-          # in sigstore/rekor#2883 (merged 2026-07-15), which landed after
-          # v1.5.3 (2026-07-02) and so is not in any release yet. Bump rekor
-          # past v1.5.3 once a release contains it, then drop this entry.
-          #
-          # GO-2026-6354 (CVE-2026-78662) and GO-2026-6355 (CVE-2026-56855):
-          # both are DoS in golang.org/x/crypto/ssh, where a malicious SSH
-          # peer deadlocks a connection. Both are fixed in x/crypto v0.56.0.
-          #
-          # We cannot take that fix yet. x/crypto v0.56.0 declares `go
-          # 1.26.0`, and Go orders the bare language version `1.26` below
-          # the release `1.26.0`, so the toolchain refuses to build until
-          # go.mod says `1.26.0`. The lint workflow's "Check go.mod version
-          # format" step forbids a patch version in the go directive, so
-          # that bump cannot land.
-          #
-          # ToolHive never opens an SSH connection. x/crypto/ssh is linked
-          # only because go-git registers every transport at package init:
-          #   pkg/git.Clone -> go-git CloneContext
-          #     -> transport registry -> plumbing/transport/ssh
-          # Every caller of pkg/git.Clone routes through
-          # gitresolver.CloneConfigForRef, and ParseGitReference
-          # (pkg/skills/gitresolver/reference.go) hardcodes the clone scheme
-          # to https (http under TOOLHIVE_DEV). No user-supplied ssh:// or
-          # git@host: URL can reach the SSH transport, so neither DoS is
-          # reachable on any ToolHive path.
-          #
-          # REMOVAL TRIGGER: `go 1.27` sorts above `1.26.0`, so moving the
-          # go directive to 1.27 satisfies x/crypto v0.56.0 without a patch
-          # version. Bump x/crypto and drop both entries then.
-          IGNORED_VULNS="GO-2026-5932 GO-2026-6354 GO-2026-6355"
+          # Add space-separated GO-YYYY-NNNN IDs here only when an advisory has a
+          # documented mitigation and removal trigger.
+          IGNORED_VULNS=""
 
           # Show the raw output for debugging
           # A scan that produced nothing is a failed scan, not a clean one.

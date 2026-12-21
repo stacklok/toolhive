@@ -30,6 +30,7 @@ flowchart LR
     Service --> Adapters[MaterializationAdapter]
     Adapters --> Claude[Claude Code files and settings]
     Adapters --> Codex[Codex files and marketplace.json]
+    Adapters --> Antigravity[Antigravity files, plugin.json, and mcp_config.json]
 ```
 
 The CLI is an HTTP client even for local operation. `pkg/api/v1/plugins.go`
@@ -42,6 +43,11 @@ The API exposes install, uninstall, list, info, validate, build, push, local
 build listing/removal, content inspection, sync, and upgrade. `/sync` and
 `/upgrade` return `501 Not Implemented` only when an injected service does not
 implement `PluginLockService`; the normal `pluginsvc.New` service does.
+Content inspection (`GET /content`) refuses browser requests from other sites
+(`Sec-Fetch-Site` other than `same-origin` or `none`) with `403 Forbidden`, as
+the skill content route does; see the skills
+[API section](12-skills-system.md#api). Registry hosts are checked with the
+shared `skills.ValidateOCIRegistryHost` before every OCI pull.
 
 ## Core Concepts
 
@@ -79,10 +85,33 @@ explicit client names are validated against configured materializers.
 |---|---|---|
 | Claude Code | `~/.claude/plugins/<name>/` or `<project>/.claude/plugins/<name>/` | ToolHive maintains the shared `.claude-plugin/marketplace.json` and the `enabledPlugins` and `extraKnownMarketplaces.toolhive` entries in the scope's `settings.json`. |
 | Codex | `~/.agents/plugins/toolhive/<name>/` or `<project>/.agents/plugins/toolhive/<name>/` | ToolHive maintains the scope's `.agents/plugins/marketplace.json`. It does not edit `config.toml` or invoke Codex; the user must run `codex plugin install <name>@toolhive`. |
+| Antigravity | `~/.gemini/config/plugins/<name>/` or `<project>/.agents/plugins/<name>/` | None: Antigravity loads plugin directories as drop-ins, enabled by default. ToolHive writes a root `plugin.json` (from `.claude-plugin/plugin.json`) and, when the plugin declares MCP servers, a root `mcp_config.json` next to the extracted tree. Skills, agents, and MCP servers load; commands and hooks do not. The plugin name `toolhive` is reserved in the client config and rejected with a 400 during path resolution, at both scopes, before install, rollback, or sync reads or writes the directory: at project scope it would be the Codex marketplace directory. When install or sync expands `all` (or no `--clients`), clients that reserve the name are skipped, so the plugin still installs for the others. |
 
 `Materialize`, `Dematerialize`, `EnsureRegistered`, and `Health` make adapter
 changes reversible and check both the source tree and required registration.
 Shared JSON files are updated under a file lock and written atomically.
+
+An adapter that writes files into the plugin directory on top of the extracted
+layer (Antigravity's root `plugin.json` and `mcp_config.json`) reports them
+through the optional `GeneratedFilesReporter` interface, and sync leaves them
+out of the on-disk content digest it compares to the lock. The adapter's
+`Health` verifies them instead: it regenerates both files from the extracted
+tree and requires each to be a regular file with exactly those bytes, and
+`mcp_config.json` to be absent when the plugin declares no MCP servers, so a
+deleted, edited, or planted file is reported by `sync --check`. A plugin that
+ships its own file at one of those paths has it overwritten, so its
+Antigravity copy is reported as drifted. Any adapter that implements
+`GeneratedFilesReporter` must verify its generated files in `Health` this way,
+because sync no longer does.
+
+Antigravity's `mcp_config.json` merges the servers in the root `.mcp.json` with
+those in the manifest's `mcpServers`: an inline object, a path, or an array of
+paths. Each file can be wrapped (`{"mcpServers": {...}}`) or a bare server
+map. A server name declared twice is rejected with a 422. So is a manifest
+path that is absolute, escapes the plugin, is repeated, or names (or resolves
+to) one of the generated root files, since reading the generated
+`mcp_config.json` back as input would make the `Health` check circular. Every
+input file must be a regular file of at most 64 KiB.
 
 ## Plugin Lifecycle
 
@@ -107,15 +136,42 @@ name clobbering; it is not proof of publisher identity.
 
 ### 2. Building
 
-`thv ai-plugin validate <path>` validates a local plugin tree. `thv ai-plugin
-build <path>` parses the manifest, packages the complete tree as one tar.gz OCI
+`thv ai-plugin validate <path>` validates a local plugin tree, including each
+bundled skill; see [Skill and plugin validation](../skills-validation.md) for
+the result format and rule IDs. `thv ai-plugin
+build <path>` validates the path and `--tag` syntax fail-fast via `pkg/oci`,
+parses the manifest, packages the complete tree as one tar.gz OCI
 layer, records the component inventory in the OCI config, and writes the
-artifact to the local plugin OCI store. Local-build metadata distinguishes
-builds from artifacts cached by pull or content inspection.
+artifact to the local plugin OCI store.
+
+Tag resolution shares `pkg/oci` with skills: omitting `--tag` defaults to
+`<plugin-name>:latest`, bare tags (e.g. `--tag v1.0.0`) scope to
+`<plugin-name>:<tag>`, and `name:tag`, `org/name[:tag]`, and registry-qualified
+references are all accepted. Retagging the same plugin overwrites silently
+(including over an unmarked pull-cache entry at a registry-qualified reference);
+overwriting a tag pointing to a different plugin, an unknown/non-plugin
+artifact, or an unmarked non-registry tag fails with HTTP `409 Conflict` unless
+`--force` is passed. Local-build metadata
+(`dev.stacklok.toolhive.local-build`) distinguishes builds from artifacts
+cached by pull or content inspection. Existing legacy bare-tagged builds remain
+listable, removable, and resolvable via fallback lookup.
+
+> **Explicit registry host requirement:** References without an explicit
+> registry host (such as `org/plugin:v1`) are resolved only against the local
+> OCI store and are no longer expanded implicitly to Docker Hub
+> (`index.docker.io`). To pull from Docker Hub, specify the host explicitly
+> (`docker.io/org/plugin:v1` or `index.docker.io/org/plugin:v1`). Registry
+> catalog entries whose OCI package identifier omits a registry host are
+> rejected with HTTP `422`. Pre-existing lockfile entries with an unqualified
+> `resolvedReference` still restore via `sync`, while `upgrade` re-resolves
+> unqualified `source` values locally instead of pulling from Docker Hub.
 
 ### 3. Publishing
 
-`thv ai-plugin push <reference>` publishes a local build. Push is signed by
+`thv ai-plugin push <reference>` publishes a local build and requires an
+explicit registry host (bare tags and registry-less local references like
+`my-plugin:v1.0.0` or `org/my-plugin:v1.0.0` are rejected with HTTP `400`). Push
+is signed by
 default, keylessly unless a key is given: an OIDC identity token can be supplied
 with `--identity-token`, acquired from GitHub Actions OIDC, or acquired through
 an interactive browser sign-in, and `--key` signs with a cosign private key
@@ -165,7 +221,7 @@ repeated removal safe and join partial-cleanup errors rather than hiding them.
 membership, and project trust state. `UnmaterializedComponents` is the static
 difference between the plugin inventory and each adapter's capability list; it
 does not assert those files were omitted. `ProjectScopeDegradedClients` reports
-scope degradation declared by adapters (neither current adapter degrades).
+scope degradation declared by adapters (no current adapter degrades).
 
 ## Lock, Sync, and Upgrade
 
@@ -351,6 +407,7 @@ ToolHive plugins remain.
 | `pkg/plugins/adapter.go` | Client materialization contract |
 | `pkg/plugins/adapters/claudecode.go` | Claude Code materializer |
 | `pkg/plugins/adapters/codex.go` | Codex filesystem and marketplace materializer |
+| `pkg/plugins/adapters/antigravity.go` | Antigravity drop-in materializer (root `plugin.json` and `mcp_config.json`) |
 | `pkg/plugins/client/` | HTTP client |
 | `pkg/storage/sqlite/plugin_store.go` | Installed-plugin persistence |
 | `pkg/registry/api/plugins_client.go` | Registry plugin search client |

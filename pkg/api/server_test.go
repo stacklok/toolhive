@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
@@ -159,6 +160,85 @@ func TestSecurityHeaders(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, rec.Code)
 	assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
 	assert.Equal(t, "same-origin", rec.Header().Get("Cross-Origin-Resource-Policy"))
+}
+
+func TestStudioClientMiddleware(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		clientTypes []string // X-Client-Type of each request, in order
+		wantSeen    bool
+	}{
+		{name: "no client type", clientTypes: []string{""}},
+		{name: "other client type", clientTypes: []string{"vscode-extension"}},
+		{name: "studio request", clientTypes: []string{studioClientType}, wantSeen: true},
+		{name: "stays set after a later non-studio request", clientTypes: []string{studioClientType, ""}, wantSeen: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var seen atomic.Bool
+			nextCalls := 0
+			handler := studioClientMiddleware(&seen)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				nextCalls++
+			}))
+			for _, clientType := range tt.clientTypes {
+				req := httptest.NewRequest(http.MethodGet, "/health", nil)
+				if clientType != "" {
+					req.Header.Set("X-Client-Type", clientType)
+				}
+				handler.ServeHTTP(httptest.NewRecorder(), req)
+			}
+
+			assert.Equal(t, tt.wantSeen, seen.Load())
+			assert.Equal(t, len(tt.clientTypes), nextCalls, "every request must reach the next handler")
+		})
+	}
+}
+
+// TestStudioClientFlagAfterCustomMiddleware checks that the Studio flag runs
+// after middleware added with WithMiddleware, which embedders use for their own
+// authentication: a request that middleware rejects must not set it.
+//
+//nolint:paralleltest // t.Setenv forbids t.Parallel in this test and its subtests.
+func TestStudioClientFlagAfterCustomMiddleware(t *testing.T) {
+	// Not parallel: t.Setenv keeps the update check middleware from calling
+	// the real update service for these Studio requests.
+	t.Setenv("TOOLHIVE_SKIP_UPDATE_CHECK", "true")
+
+	tests := []struct {
+		name     string
+		reject   bool
+		wantSeen bool
+	}{
+		{name: "custom middleware allows the request", wantSeen: true},
+		{name: "custom middleware rejects the request", reject: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, rt := newTestServerBuilder(t)
+			rt.EXPECT().IsRunning(gomock.Any()).Return(nil).AnyTimes()
+			b.WithMiddleware(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if tt.reject {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					next.ServeHTTP(w, r)
+				})
+			})
+			router, err := b.Build(context.Background())
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "/health", nil)
+			req.Header.Set("X-Client-Type", studioClientType)
+			router.ServeHTTP(httptest.NewRecorder(), req)
+
+			assert.Equal(t, tt.wantSeen, b.studioClientSeen.Load())
+		})
+	}
 }
 
 // TestServerBuilderExtensionPoints exercises WithMiddleware and WithRoute so
@@ -343,8 +423,8 @@ func TestPluginHitsFromRegistry(t *testing.T) {
 // application/json content type is rejected (415), and a request bearing a
 // disallowed Origin is rejected (403). Legitimate same-origin and non-browser
 // (no Origin) JSON requests pass, as do empty-body mutating requests. A
-// non-loopback bind intentionally disables the Origin gate (pass-through) but
-// keeps the content-type gate; UNIX-socket mode is exempt from both.
+// non-loopback bind without --allowed-origins rejects every Origin
+// (GHSA-9x86-xxq3-6xmj); UNIX-socket mode is exempt from both gates.
 func TestCrossOriginCSRFProtection(t *testing.T) {
 	t.Parallel()
 
@@ -364,6 +444,7 @@ func TestCrossOriginCSRFProtection(t *testing.T) {
 	// an empty-body request (ContentLength 0).
 	send := func(router http.Handler, method, contentType, origin string, body io.Reader) int {
 		req := httptest.NewRequest(method, "/ext/", body)
+		req.Host = "127.0.0.1:8080"
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
 		}
@@ -421,18 +502,20 @@ func TestCrossOriginCSRFProtection(t *testing.T) {
 			doEmpty(router, http.MethodPost, "", ""))
 	})
 
-	t.Run("non-loopback bind disables Origin gate but keeps content-type gate", func(t *testing.T) {
+	t.Run("non-loopback bind without allowlist rejects every Origin", func(t *testing.T) {
 		t.Parallel()
-		// Pins the intentional pass-through: a non-loopback bind derives no
-		// allowlist, so the Origin gate does not run. A future change that
-		// silently started rejecting or allowing here would flip this.
+		// A non-loopback bind derives no allowlist. The gate fails closed:
+		// any request carrying an Origin is refused, including an empty-body
+		// stop/restart (GHSA-9x86-xxq3-6xmj). Non-browser clients pass.
 		router := build(t, "0.0.0.0:8080", false)
 
-		// Origin gate is off: a foreign-Origin JSON request is NOT rejected.
-		assert.Equal(t, http.StatusOK,
+		assert.Equal(t, http.StatusForbidden,
 			do(router, http.MethodPost, "application/json", "https://evil.example"))
-		// Content-type gate is still on: the no-Content-Type bypass is closed
-		// even in this mode, where it is the only remaining barrier.
+		assert.Equal(t, http.StatusForbidden,
+			doEmpty(router, http.MethodPost, "", "https://evil.example"))
+		assert.Equal(t, http.StatusOK,
+			do(router, http.MethodPost, "application/json", ""))
+		// Content-type gate is still on: the no-Content-Type bypass is closed.
 		assert.Equal(t, http.StatusUnsupportedMediaType,
 			do(router, http.MethodPost, "", ""))
 		assert.Equal(t, http.StatusUnsupportedMediaType,
@@ -449,4 +532,122 @@ func TestCrossOriginCSRFProtection(t *testing.T) {
 		assert.Equal(t, http.StatusOK,
 			do(router, http.MethodPost, "application/json", "http://127.0.0.1:9999"))
 	})
+}
+
+// TestDNSRebindingProtection verifies the Host check and the Sec-Fetch-Site
+// gate on TCP listeners (GHSA-5rmv-vp45-994h). A DNS-rebinding page reaches
+// the API with its own hostname in Host and, on a same-origin GET, no Origin
+// header, so only the Host check can tell it apart from a local client. A
+// cross-site no-cors GET also carries no Origin; Sec-Fetch-Site identifies it.
+func TestDNSRebindingProtection(t *testing.T) {
+	t.Parallel()
+
+	build := func(t *testing.T, addr string, socket bool, allowedOrigins ...string) http.Handler {
+		t.Helper()
+		b, _ := newTestServerBuilder(t)
+		b.WithAddress(addr).WithUnixSocket(socket).WithAllowedOrigins(allowedOrigins)
+		hit := chi.NewRouter()
+		hit.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+		b.WithRoute("/ext", hit)
+		router, err := b.Build(context.Background())
+		require.NoError(t, err)
+		return router
+	}
+	get := func(router http.Handler, host string, headers map[string]string) int {
+		req := httptest.NewRequest(http.MethodGet, "/ext/", nil)
+		req.Host = host
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	t.Run("loopback bind", func(t *testing.T) {
+		t.Parallel()
+		router := build(t, "127.0.0.1:8080", false)
+
+		for _, host := range []string{
+			"127.0.0.1:8080", "localhost:8080", "LOCALHOST:8080", "[::1]:8080", "127.0.0.1", "localhost.:8080", "localhost.",
+		} {
+			assert.Equal(t, http.StatusOK, get(router, host, nil), "host %q", host)
+		}
+		// The rebinding read: same-origin GET, attacker hostname, no Origin.
+		assert.Equal(t, http.StatusForbidden,
+			get(router, "attacker.example:8080", map[string]string{"Sec-Fetch-Site": "same-origin"}))
+		assert.Equal(t, http.StatusForbidden, get(router, "localhost.attacker.example:8080", nil))
+		assert.Equal(t, http.StatusForbidden, get(router, "attacker.example.:8080", nil))
+		assert.Equal(t, http.StatusForbidden, get(router, "localhost..:8080", nil))
+		// No Host at all (HTTP/1.0 health checkers): browsers always send one.
+		assert.Equal(t, http.StatusOK, get(router, "", nil))
+		// Cross-site and same-site requests without Origin (e.g. <img>, no-cors fetch).
+		assert.Equal(t, http.StatusForbidden,
+			get(router, "127.0.0.1:8080", map[string]string{"Sec-Fetch-Site": "cross-site"}))
+		assert.Equal(t, http.StatusForbidden,
+			get(router, "127.0.0.1:8080", map[string]string{"Sec-Fetch-Site": "same-site"}))
+		// Same-origin page (e.g. /api/doc) and typed-URL navigation still work.
+		assert.Equal(t, http.StatusOK,
+			get(router, "localhost:8080", map[string]string{"Sec-Fetch-Site": "same-origin"}))
+		assert.Equal(t, http.StatusOK,
+			get(router, "localhost:8080", map[string]string{"Sec-Fetch-Site": "none"}))
+	})
+
+	t.Run("non-loopback bind accepts loopback literals and the bind name only", func(t *testing.T) {
+		t.Parallel()
+		router := build(t, "0.0.0.0:8080", false)
+		assert.Equal(t, http.StatusOK, get(router, "127.0.0.1:8080", nil))
+		assert.Equal(t, http.StatusOK, get(router, "[::1]:8080", nil))
+		assert.Equal(t, http.StatusForbidden, get(router, "192.168.1.10:8080", nil))
+		assert.Equal(t, http.StatusForbidden, get(router, "[fd00::1]:8080", nil))
+		assert.Equal(t, http.StatusForbidden, get(router, "thv.internal:8080", nil))
+
+		// A LAN address is admitted when it is the bind address or listed.
+		lan := build(t, "192.168.1.10:8080", false)
+		assert.Equal(t, http.StatusOK, get(lan, "192.168.1.10:8080", nil))
+		listed := build(t, "0.0.0.0:8080", false, "http://192.168.1.10:8080")
+		assert.Equal(t, http.StatusOK, get(listed, "192.168.1.10:8080", nil))
+
+		named := build(t, "thv.lan:8080", false)
+		assert.Equal(t, http.StatusOK, get(named, "thv.lan:8080", nil))
+		assert.Equal(t, http.StatusOK, get(named, "THV.LAN:8080", nil))
+		assert.Equal(t, http.StatusOK, get(named, "thv.lan.:8080", nil))
+		assert.Equal(t, http.StatusForbidden, get(named, "attacker.example:8080", nil))
+	})
+
+	t.Run("allowed origins admit their host names and origins", func(t *testing.T) {
+		t.Parallel()
+		router := build(t, "0.0.0.0:8080", false, "https://thv.internal", "http://toolhive:8080")
+		assert.Equal(t, http.StatusOK, get(router, "thv.internal", nil))
+		assert.Equal(t, http.StatusOK, get(router, "toolhive:8080", nil))
+		assert.Equal(t, http.StatusOK,
+			get(router, "thv.internal", map[string]string{"Origin": "https://thv.internal", "Sec-Fetch-Site": "same-origin"}))
+		assert.Equal(t, http.StatusForbidden,
+			get(router, "thv.internal", map[string]string{"Origin": "https://evil.example"}))
+		assert.Equal(t, http.StatusForbidden, get(router, "attacker.example:8080", nil))
+	})
+
+	t.Run("UNIX socket mode is exempt", func(t *testing.T) {
+		t.Parallel()
+		router := build(t, "/tmp/thv-test.sock", true)
+		assert.Equal(t, http.StatusOK,
+			get(router, "attacker.example", map[string]string{"Sec-Fetch-Site": "cross-site"}))
+	})
+}
+
+func TestBuildRejectsInvalidAllowedOrigins(t *testing.T) {
+	t.Parallel()
+
+	for _, o := range []string{"toolhive.example.com", "https://user@toolhive.example.com", "https://toolhive.example.com/ui", "*"} {
+		b, _ := newTestServerBuilder(t)
+		b.WithAddress("127.0.0.1:8080").WithAllowedOrigins([]string{"http://localhost:8080", o})
+		_, err := b.Build(context.Background())
+		require.Error(t, err, o)
+		assert.Contains(t, err.Error(), "invalid --allowed-origins entry", o)
+	}
+
+	b, _ := newTestServerBuilder(t)
+	b.WithAddress("127.0.0.1:8080").WithAllowedOrigins([]string{"https://toolhive.example.com/"})
+	_, err := b.Build(context.Background())
+	require.NoError(t, err)
 }

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -19,18 +19,10 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 )
 
 func TestIntegration_EmbeddedAuthServer_SPIFFERedisRestartAndCollision(t *testing.T) {
-	t.Skip("RunConfig.Validate() now hard-rejects any non-empty spiffe_trust_domains " +
-		"(config.go's validateSPIFFENotYetEnforced, per PR #6467 review) until a real " +
-		"SVID-verification consumer lands, so a server can no longer be constructed with " +
-		"a SPIFFE association configured at all -- there is no way to exercise the " +
-		"Redis-backed restart/collision behavior this test proved through " +
-		"NewEmbeddedAuthServerWithStorage without routing around cfg.Validate() in " +
-		"production code. Re-enable this test -- unmodified -- when the future PR that " +
-		"adds real SVID verification removes the hard-reject.")
-
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 
@@ -49,13 +41,13 @@ func TestIntegration_EmbeddedAuthServer_SPIFFERedisRestartAndCollision(t *testin
 	require.NoError(t, err)
 	port, err := container.MappedPort(ctx, "6379/tcp")
 	require.NoError(t, err)
-	newStorage := func() *storage.RedisStorage {
-		return storage.NewRedisStorageWithClient(redis.NewClient(&redis.Options{
+	newStorage := func() *storageredis.RedisStorage {
+		return storageredis.NewRedisStorageWithClient(redis.NewClient(&redis.Options{
 			Addr: fmt.Sprintf("%s:%s", host, port.Port()),
 		}), "integration:spiffe:")
 	}
-	newStorageWithPrefix := func(prefix string) *storage.RedisStorage {
-		return storage.NewRedisStorageWithClient(redis.NewClient(&redis.Options{
+	newStorageWithPrefix := func(prefix string) *storageredis.RedisStorage {
+		return storageredis.NewRedisStorageWithClient(redis.NewClient(&redis.Options{
 			Addr: fmt.Sprintf("%s:%s", host, port.Port()),
 		}), prefix)
 	}
@@ -81,32 +73,25 @@ func TestIntegration_EmbeddedAuthServer_SPIFFERedisRestartAndCollision(t *testin
 		if !includeAssociation {
 			return cfg
 		}
+		cfg.TLSListener = writeTestSPIFFEListener(t)
 		cfg.SPIFFETrustDomains = []authserver.SPIFFETrustDomainRunConfig{{
 			Name: "production", TrustDomain: "example.org",
 			Methods: []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
 			BundleSource: authserver.SPIFFEBundleSourceRunConfig{
-				Type:        authserver.SPIFFEBundleSourceTypeWorkloadAPI,
-				WorkloadAPI: &authserver.SPIFFEWorkloadAPIBundleSourceRunConfig{},
+				Type: authserver.SPIFFEBundleSourceTypeFile,
+				File: &authserver.SPIFFEFileBundleSourceRunConfig{Path: writeTestSPIFFEBundleFile(t)},
 			},
 		}}
 		cfg.InboundGrants = &authserver.InboundGrantsRunConfig{
-			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{{
-				TrustDomainRef:   "production",
-				PrincipalPattern: "spiffe://example.org/ns/default/agent",
-				ClientID:         "spiffe-client",
-				Methods:          []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
-				Scopes:           []string{"openid"},
-				Audiences:        []string{"https://mcp.example.com"},
-				GrantTypes:       []string{authserver.SPIFFEGrantTypeTokenExchange},
-			}},
+			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{testSPIFFEAssociation("spiffe-client", "spiffe://example.org/ns/default/agent")},
 		}
 		return cfg
 	}
 
 	firstStorage := newStorage()
-	require.NoError(t, firstStorage.RegisterClient(ctx, &fosite.DefaultClient{ID: "dynamic-client"}))
+	require.NoError(t, firstStorage.RegisterClient(ctx, &oauth2.DefaultClient{ID: "dynamic-client"}))
 	initial := config(true)
-	first, err := NewEmbeddedAuthServerWithStorage(ctx, &initial, firstStorage)
+	first, err := NewEmbeddedAuthServerWithStorage(ctx, &initial, firstStorage, WithListenerHost("localhost"))
 	require.NoError(t, err)
 	require.NoError(t, first.Close())
 
@@ -122,21 +107,21 @@ func TestIntegration_EmbeddedAuthServer_SPIFFERedisRestartAndCollision(t *testin
 	// claim is not retracted just because a later boot's config no longer
 	// configures the association. The claim must remain unauthenticatable:
 	// no secret and not a public client, so it can never pass client
-	// authentication for any grant. (fosite.DefaultClient.GetGrantTypes
+	// authentication for any grant. (oauth2.DefaultClient.GetGrantTypes
 	// applies its own single-grant default when the underlying field reads
 	// back empty from Redis, so "no grant types" is asserted directly
 	// against MemoryStorage in storage/spiffe_decorator_test.go instead.)
 	claimed, err := secondStorage.GetClient(ctx, "spiffe-client")
 	require.NoError(t, err, "the earlier durable claim for spiffe-client must persist")
-	require.Nil(t, claimed.GetHashedSecret())
+	require.Nil(t, claimed.GetClientSecret())
 	require.False(t, claimed.IsPublic())
 	require.NoError(t, second.Close())
 
 	// Isolated keyspace so this collision seed isn't itself rejected by the
 	// durable claim the earlier steps above left behind.
 	collisionStorage := newStorageWithPrefix("integration:spiffe-collision:")
-	require.NoError(t, collisionStorage.RegisterClient(ctx, &fosite.DefaultClient{ID: "spiffe-client"}))
+	require.NoError(t, collisionStorage.RegisterClient(ctx, &oauth2.DefaultClient{ID: "spiffe-client"}))
 	collision := config(true)
-	_, err = NewEmbeddedAuthServerWithStorage(ctx, &collision, collisionStorage)
+	_, err = NewEmbeddedAuthServerWithStorage(ctx, &collision, collisionStorage, WithListenerHost("localhost"))
 	require.ErrorIs(t, err, storage.ErrAlreadyExists)
 }

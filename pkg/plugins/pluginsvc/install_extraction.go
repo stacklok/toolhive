@@ -550,12 +550,18 @@ func restoreDir(dir string, tree treeSnapshot) error {
 	return errors.Join(errs...)
 }
 
-// pluginInstallPath resolves the on-disk plugin directory for a client.
+// pluginInstallPath resolves the on-disk plugin directory for a client. A name
+// the client reserves is a caller error (400): it is rejected here, before any
+// snapshot, restore, or digest reads the directory it would collide with.
 func (s *service) pluginInstallPath(clientType, name string, scope plugins.Scope, projectRoot string) (string, error) {
 	if s.clientManager == nil {
 		return "", errors.New("client manager is not configured")
 	}
-	return s.clientManager.GetPluginPath(client.ClientApp(clientType), name, scope, projectRoot)
+	dir, err := s.clientManager.GetPluginPath(client.ClientApp(clientType), name, scope, projectRoot)
+	if errors.Is(err, client.ErrReservedPluginName) {
+		return "", httperr.WithCode(err, http.StatusBadRequest)
+	}
+	return dir, err
 }
 
 // dematerializeAll reverts materializations performed in this call.
@@ -606,7 +612,13 @@ func (s *service) resolveAndValidateClients(
 				http.StatusBadRequest,
 			)
 		}
-		requested = available
+		requested = s.withoutReservingClients(available, opts.Name)
+		if len(requested) == 0 {
+			return nil, httperr.WithCode(
+				fmt.Errorf("plugin name %q is reserved by every detected client", opts.Name),
+				http.StatusBadRequest,
+			)
+		}
 	default:
 		for _, c := range opts.Clients {
 			if c == "" {
@@ -644,6 +656,20 @@ func (s *service) resolveAndValidateClients(
 		}
 	}
 	return requested, nil
+}
+
+// withoutReservingClients drops the clients that reserve pluginName (see
+// client.ClientManager.ReservesPluginName) from an expanded "all" client list,
+// so a name one client reserves still installs for the others. An explicit
+// --clients naming such a client is not filtered and fails with a 400 at path
+// resolution.
+func (s *service) withoutReservingClients(clientTypes []string, pluginName string) []string {
+	if s.clientManager == nil {
+		return clientTypes
+	}
+	return slices.DeleteFunc(slices.Clone(clientTypes), func(ct string) bool {
+		return s.clientManager.ReservesPluginName(client.ClientApp(ct), pluginName)
+	})
 }
 
 // availableMaterializerClients returns the sorted list of client types that

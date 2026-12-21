@@ -95,6 +95,12 @@ type bridgeNetworkAPI interface {
 	NetworkInspect(context.Context, string, mobyclient.NetworkInspectOptions) (mobyclient.NetworkInspectResult, error)
 }
 
+// networkCreateAPI is the subset of the Docker API that createNetwork uses.
+type networkCreateAPI interface {
+	NetworkList(context.Context, mobyclient.NetworkListOptions) (mobyclient.NetworkListResult, error)
+	NetworkCreate(context.Context, string, mobyclient.NetworkCreateOptions) (mobyclient.NetworkCreateResult, error)
+}
+
 type deployOps interface {
 	createExternalNetworks(ctx context.Context) error
 	createNetwork(ctx context.Context, name string, labels map[string]string, internal bool) error
@@ -121,7 +127,12 @@ type deployOps interface {
 		isolateNetwork bool,
 	) error
 	getContainerNetworkIP(ctx context.Context, containerName, networkName string) (string, error)
-	discoverBridgeGateways(ctx context.Context) ([]netip.Addr, error)
+	discoverBridgeGateways(ctx context.Context) ([]netip.Addr, []netip.Prefix, error)
+	hostInterfaceAddrs() ([]netip.Addr, error)
+	networkSubnets(ctx context.Context, name string) ([]netip.Prefix, error)
+	// cleanupFailedIsolation best-effort removes the given sidecars and the
+	// internal network of a workload whose setup failed.
+	cleanupFailedIsolation(ctx context.Context, name, networkName string, sidecars []string)
 }
 
 // Client implements the Deployer interface for Docker (and compatible runtimes)
@@ -134,6 +145,7 @@ type Client struct {
 	ops          deployOps
 	proxy        networkProxy // selected at construction time via newNetworkProxy
 	bridgeAPI    bridgeNetworkAPI
+	networkAPI   networkCreateAPI
 	hostAPI      hostDiscoveryAPI
 }
 
@@ -153,6 +165,7 @@ func NewClient(ctx context.Context) (*Client, error) {
 		api:          dockerClient,
 		imageManager: imageManager,
 		bridgeAPI:    dockerClient,
+		networkAPI:   dockerClient,
 		hostAPI:      dockerClient,
 	}
 	// Default ops implementation uses the real client methods.
@@ -165,6 +178,12 @@ func NewClient(ctx context.Context) (*Client, error) {
 	c.proxy = proxy
 
 	return c, nil
+}
+
+// RuntimeType returns the container runtime this client is connected to
+// (docker, podman or colima).
+func (c *Client) RuntimeType() runtime.Type {
+	return c.runtimeType
 }
 
 // DeployWorkload creates and starts a workload.
@@ -183,15 +202,23 @@ func (c *Client) DeployWorkload(
 	transportType string,
 	options *runtime.DeployWorkloadOptions,
 	isolateNetwork bool,
-) (int, error) {
+) (_ int, retErr error) {
 	// Get permission config from profile
 	var ignoreConfig *ignore.Config
 	if options != nil {
 		ignoreConfig = options.IgnoreConfig
+		// Set below only when this deployment creates an ingress, so options
+		// reused from an earlier deployment cannot make the proxy runner send
+		// an old token straight to an MCP server.
+		options.IngressToken = ""
 	}
 	permissionConfig, err := c.getPermissionConfigFromProfile(permissionProfile, transportType, ignoreConfig)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get permission config: %w", err)
+	}
+	permissionConfig.ReadOnlyRootfs = options != nil && options.ReadOnlyRootfs
+	if err := c.validateNetworkMode(ctx, permissionConfig.NetworkMode); err != nil {
+		return 0, err
 	}
 
 	// Determine if we should attach stdio
@@ -243,9 +270,16 @@ func (c *Client) DeployWorkload(
 		if err != nil {
 			return 0, err // extractFirstPort already wraps the error with context.
 		}
+		// The ingress admits only requests that carry this token, which the
+		// caller, the proxy runner, gets back in options.
+		options.IngressToken = newIngressToken()
 	}
 
 	networkIsolation := false
+	// mcpCreated is set once the MCP container exists. From then on `thv rm`
+	// can find the auxiliary containers and network through it, and removing
+	// them here would leave the MCP container without its network.
+	mcpCreated := false
 	// pspec and egress are populated in the isolation block and reused by
 	// SetupIngress after the MCP container is created.
 	var (
@@ -255,15 +289,41 @@ func (c *Client) DeployWorkload(
 	if effectiveIsolation {
 		networkIsolation = true
 
+		// A restart reaches this point with the stopped MCP container still in
+		// place, so the network and sidecars below belong to an existing
+		// workload and must survive a failed attempt. If the lookup fails,
+		// assume the container exists: leaving resources behind beats removing
+		// ones a workload depends on.
+		existingMcpID, lookupErr := c.findExistingContainer(ctx, name)
+		mcpExisted := lookupErr != nil || existingMcpID != ""
+
 		internalNetworkLabels := map[string]string{}
 		lb.AddNetworkLabels(internalNetworkLabels, networkName)
 		err := c.ops.createNetwork(ctx, networkName, internalNetworkLabels, true)
 		if err != nil {
 			return 0, fmt.Errorf("failed to create internal network: %w", err)
 		}
+		// sidecars lists the auxiliary containers this attempt has started
+		// to create. Ingress is only set up after the MCP container exists,
+		// so it is never part of a rollback.
+		var sidecars []string
+		// The internal network and the dns/egress containers are not
+		// tied to the MCP container yet, so `thv rm` cannot find them if setup
+		// fails before the MCP container is created. Remove them in that case,
+		// but only for a new workload (see mcpExisted above).
+		defer func() {
+			if retErr != nil && !mcpCreated && !mcpExisted {
+				// Detach from the caller's cancellation so a cancelled request
+				// still cleans up, but bound the cleanup so it cannot hang.
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				c.ops.cleanupFailedIsolation(cleanupCtx, name, networkName, sidecars)
+			}
+		}()
 
 		// Start or reuse DNS normally before reading Podman's generated hosts.
 		dnsContainerName := fmt.Sprintf("%s-dns", name)
+		sidecars = append(sidecars, "dns")
 		dnsContainerID, dnsContainerIP, err := c.ops.createDnsContainer(
 			ctx, dnsContainerName, attachStdio, networkName, externalEndpointsConfig,
 		)
@@ -273,34 +333,63 @@ func (c *Client) DeployWorkload(
 		additionalDNS = dnsContainerIP
 
 		// Snapshot after DNS startup, which may recreate a missing network.
-		// Bridges or host mappings changed later require a workload redeploy.
-		gatewayIPs, err := c.ops.discoverBridgeGateways(ctx)
+		// Bridges, host mappings or host addresses changed later require a
+		// workload redeploy.
+		gatewayIPs, bridgeSubnets, err := c.ops.discoverBridgeGateways(ctx)
 		if err != nil {
 			return 0, fmt.Errorf("failed to discover Docker bridge gateways: %w", err)
 		}
-		if c.runtimeType == runtime.TypePodman {
-			aliases, err := c.discoverHostAliases(ctx, dnsContainerID)
+		aliases, err := c.discoverHostAliases(ctx, dnsContainerID)
+		if err != nil {
+			return 0, fmt.Errorf("failed to discover runtime host addresses: %w", err)
+		}
+		gatewayIPs = slices.Concat(gatewayIPs, aliases)
+		allowDockerGateway := options != nil && options.AllowDockerGateway
+		// The host's own interface addresses are refused with the gateways,
+		// but never allowed with them: with --allow-docker-gateway the gateway
+		// set is allowed on any port ahead of the profile, so they are left
+		// out and the profile decides about them.
+		if !allowDockerGateway {
+			hostAddrs, err := c.ops.hostInterfaceAddrs()
 			if err != nil {
-				return 0, fmt.Errorf("failed to discover Podman host addresses: %w", err)
+				return 0, fmt.Errorf("failed to discover host interface addresses: %w", err)
 			}
-			gatewayIPs = append(slices.Clone(gatewayIPs), aliases...)
-			slices.SortFunc(gatewayIPs, netip.Addr.Compare)
-			gatewayIPs = slices.Compact(gatewayIPs)
+			gatewayIPs = append(gatewayIPs, hostAddrs...)
+		}
+		slices.SortFunc(gatewayIPs, netip.Addr.Compare)
+		gatewayIPs = slices.Compact(gatewayIPs)
+		//nolint:gosec // G706: workload name from config
+		slog.Debug("egress proxy host addresses",
+			"workload", name, "addresses", gatewayIPs, "allow_docker_gateway", allowDockerGateway)
+
+		// The running DNS sidecar pins the internal network.
+		internalSubnets, err := c.ops.networkSubnets(ctx, networkName)
+		if err != nil {
+			return 0, fmt.Errorf("failed to inspect internal network: %w", err)
 		}
 
 		pspec = proxySpec{
 			WorkloadName:       name,
 			Permissions:        permissionProfile.Network,
-			AllowDockerGateway: options != nil && options.AllowDockerGateway,
+			AllowDockerGateway: allowDockerGateway,
 			GatewayIPs:         gatewayIPs,
+			BridgeSubnets:      bridgeSubnets,
+			InternalSubnets:    internalSubnets,
+			IngressToken:       options.IngressToken,
 			TransportType:      transportType,
 			UpstreamPort:       upstreamPort,
 			AttachStdio:        attachStdio,
 			Endpoints:          externalEndpointsConfig,
 		}
+		// Squid treats a nil network profile as allow-all, Envoy as deny-all.
+		if _, squid := c.proxy.(*squidProxy); pspec.allowsAnyHost(squid) {
+			//nolint:gosec // G706: workload name from config
+			slog.Warn(networking.AnyHostWarning, "workload", name)
+		}
 
 		// SetupEgress runs before createMcpContainer so its env vars can be
 		// injected into the workload and the egress proxy has a head start.
+		sidecars = append(sidecars, "egress")
 		egress, err = c.proxy.SetupEgress(ctx, pspec)
 		if err != nil {
 			return 0, fmt.Errorf("failed to set up egress proxy: %w", err)
@@ -339,6 +428,7 @@ func (c *Client) DeployWorkload(
 	if err != nil {
 		return 0, fmt.Errorf("failed to create mcp container: %w", err)
 	}
+	mcpCreated = true
 
 	// Don't try and set up an ingress proxy if the transport type is stdio.
 	if transportType == "stdio" {
@@ -719,7 +809,8 @@ func (*Client) addReadOnlyMounts(
 	config *runtime.PermissionConfig,
 	mounts []permissions.MountDeclaration,
 	ignoreConfig *ignore.Config,
-) {
+	processors *[]*ignore.Processor,
+) error {
 	for _, mountDecl := range mounts {
 		source, target, err := mountDecl.Parse()
 		if err != nil {
@@ -748,8 +839,11 @@ func (*Client) addReadOnlyMounts(
 		})
 
 		// Process ignore patterns and add tmpfs overlays
-		addIgnoreOverlays(config, absPath, target, ignoreConfig)
+		if err := addIgnoreOverlays(config, absPath, target, ignoreConfig, processors); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // addReadWriteMounts adds read-write mounts to the permission config
@@ -757,7 +851,8 @@ func (*Client) addReadWriteMounts(
 	config *runtime.PermissionConfig,
 	mounts []permissions.MountDeclaration,
 	ignoreConfig *ignore.Config,
-) {
+	processors *[]*ignore.Processor,
+) error {
 	for _, mountDecl := range mounts {
 		source, target, err := mountDecl.Parse()
 		if err != nil {
@@ -800,37 +895,50 @@ func (*Client) addReadWriteMounts(
 		}
 
 		// Process ignore patterns and add tmpfs overlays
-		addIgnoreOverlays(config, absPath, target, ignoreConfig)
+		if err := addIgnoreOverlays(config, absPath, target, ignoreConfig, processors); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-// addIgnoreOverlays processes ignore patterns for a mount and adds overlay mounts
-func addIgnoreOverlays(config *runtime.PermissionConfig, sourceDir, containerPath string, ignoreConfig *ignore.Config) {
+// addIgnoreOverlays processes ignore patterns for a mount and adds overlay mounts.
+// It returns an error when an ignore file exists but cannot be read, or when a
+// path it names cannot be hidden, so the container is not started with that
+// path visible. A missing ignore file is not an error.
+func addIgnoreOverlays(
+	config *runtime.PermissionConfig, sourceDir, containerPath string, ignoreConfig *ignore.Config,
+	processors *[]*ignore.Processor,
+) error {
 	// Skip if no ignore configuration is provided
 	if ignoreConfig == nil {
-		return
+		return nil
 	}
 
 	// Create ignore processor with configuration
 	ignoreProcessor := ignore.NewProcessor(ignoreConfig)
+	// Record the processor so the caller can remove its artifacts if a later
+	// step of building the permission config fails.
+	*processors = append(*processors, ignoreProcessor)
 
 	// Load global ignore patterns if enabled
 	if ignoreConfig.LoadGlobal {
 		if err := ignoreProcessor.LoadGlobal(); err != nil {
-			slog.Debug("failed to load global ignore patterns", "error", err)
-			// Continue without global patterns
+			return fmt.Errorf("failed to load global ignore patterns "+
+				"(fix the file, or disable global patterns with thv run --ignore-globally=false): %w", err)
 		}
 	}
 
 	// Load local ignore patterns from the source directory
 	if err := ignoreProcessor.LoadLocal(sourceDir); err != nil {
-		//nolint:gosec // G706: source directory from mount config
-		slog.Debug("failed to load local ignore patterns", "dir", sourceDir, "error", err)
-		// Continue without local patterns
+		return fmt.Errorf("failed to load ignore patterns for mount %s: %w", sourceDir, err)
 	}
 
 	// Get overlay mounts (all using bind mounts now)
-	overlayMounts := ignoreProcessor.GetOverlayMounts(sourceDir, containerPath)
+	overlayMounts, err := ignoreProcessor.GetOverlayMounts(sourceDir, containerPath)
+	if err != nil {
+		return fmt.Errorf("failed to set up .thvignore overlays for mount %s: %w", sourceDir, err)
+	}
 
 	// Add overlay mounts to the configuration
 	for _, overlayMount := range overlayMounts {
@@ -846,6 +954,7 @@ func addIgnoreOverlays(config *runtime.PermissionConfig, sourceDir, containerPat
 			"host_path", overlayMount.HostPath,
 			"container_path", overlayMount.ContainerPath)
 	}
+	return nil
 }
 
 // convertRelativePathToAbsolute converts a relative path to an absolute path
@@ -878,7 +987,21 @@ func (c *Client) getPermissionConfigFromProfile(
 	profile *permissions.Profile,
 	transportType string,
 	ignoreConfig *ignore.Config,
-) (*runtime.PermissionConfig, error) {
+) (_ *runtime.PermissionConfig, err error) {
+	// Overlay artifacts are created per mount. When building the config fails
+	// after some exist, remove them all so a failed run leaves nothing behind.
+	var processors []*ignore.Processor
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, processor := range processors {
+			if cleanupErr := processor.Cleanup(); cleanupErr != nil {
+				slog.Warn("failed to clean up ignore overlay artifacts", "error", cleanupErr)
+			}
+		}
+	}()
+
 	// Get network mode from permission profile
 	networkMode := ""
 	if profile.Network != nil && profile.Network.Mode != "" {
@@ -896,8 +1019,12 @@ func (c *Client) getPermissionConfigFromProfile(
 	}
 
 	// Add mounts
-	c.addReadOnlyMounts(config, profile.Read, ignoreConfig)
-	c.addReadWriteMounts(config, profile.Write, ignoreConfig)
+	if err := c.addReadOnlyMounts(config, profile.Read, ignoreConfig, &processors); err != nil {
+		return nil, err
+	}
+	if err := c.addReadWriteMounts(config, profile.Write, ignoreConfig, &processors); err != nil {
+		return nil, err
+	}
 
 	// Validate transport type
 	switch transportType {
@@ -913,13 +1040,23 @@ func (c *Client) getPermissionConfigFromProfile(
 // findExistingContainer finds a container with the exact name
 // Uses container runtime's name filter for efficiency but then verifies exact match to prevent partial matching
 func (c *Client) findExistingContainer(ctx context.Context, name string) (string, error) {
+	found, err := c.findContainerByName(ctx, name)
+	if err != nil || found == nil {
+		return "", err
+	}
+	return found.ID, nil
+}
+
+// findContainerByName returns the container with the exact name, or nil when
+// there is none.
+func (c *Client) findContainerByName(ctx context.Context, name string) (*container.Summary, error) {
 	// Use name filter to narrow results, then verify exact match
 	listResult, err := c.api.ContainerList(ctx, mobyclient.ContainerListOptions{
 		All:     true, // Include stopped containers
 		Filters: mobyclient.Filters{}.Add("name", name),
 	})
 	if err != nil {
-		return "", NewContainerError(err, "", fmt.Sprintf("failed to list containers: %v", err))
+		return nil, NewContainerError(err, "", fmt.Sprintf("failed to list containers: %v", err))
 	}
 
 	// Verify exact name match from the filtered results (name filter does partial matching)
@@ -927,12 +1064,12 @@ func (c *Client) findExistingContainer(ctx context.Context, name string) (string
 		for _, containerName := range cont.Names {
 			// Container names in the API have a leading slash
 			if containerName == "/"+name || containerName == name {
-				return cont.ID, nil
+				return &cont, nil
 			}
 		}
 	}
 
-	return "", nil
+	return nil, nil
 }
 
 // compareBasicConfig compares basic container configuration (image, command, env vars, labels, stdio settings)
@@ -1014,7 +1151,8 @@ func compareLabels(existingLabels, desiredLabels map[string]string) bool {
 	return true
 }
 
-// compareHostConfig compares host configuration (network mode, capabilities, security options)
+// compareHostConfig compares host configuration (network mode, capabilities, security options,
+// privileged mode, read-only rootfs, restart policy)
 func compareHostConfig(existing *container.InspectResponse, desired *container.HostConfig) bool {
 	// Compare network mode
 	if string(existing.HostConfig.NetworkMode) != string(desired.NetworkMode) {
@@ -1039,8 +1177,21 @@ func compareHostConfig(existing *container.InspectResponse, desired *container.H
 		return false
 	}
 
+	// Compare read-only root filesystem
+	if existing.HostConfig.ReadonlyRootfs != desired.ReadonlyRootfs {
+		return false
+	}
+
 	// Compare restart policy
 	if existing.HostConfig.RestartPolicy.Name != desired.RestartPolicy.Name {
+		return false
+	}
+
+	// Compare requested host mappings, so DNS sidecars created before the
+	// host-gateway mapping was added are recreated rather than reused without
+	// it. Containers that request none are not compared: runtimes may report
+	// mappings they add themselves.
+	if len(desired.ExtraHosts) > 0 && !compareStringSlices(existing.HostConfig.ExtraHosts, desired.ExtraHosts) {
 		return false
 	}
 
@@ -1188,16 +1339,25 @@ func (c *Client) handleExistingContainer(
 	return false, nil
 }
 
-// CreateNetwork creates a network following configuration.
+// CreateNetwork creates a network following configuration. An internal network
+// is created without a host address on its bridge (see internalNetworkOptions).
 func (c *Client) createNetwork(
 	ctx context.Context,
 	name string,
 	labels map[string]string,
 	internal bool,
 ) error {
+	api := c.networkAPI
+	if api == nil {
+		if c.client == nil {
+			return errors.New("docker client is unavailable")
+		}
+		api = c.client
+	}
+
 	// Check if the network already exists
 	// Use name filter for efficiency but verify exact match to avoid partial matching
-	networks, err := c.client.NetworkList(ctx, mobyclient.NetworkListOptions{
+	networks, err := api.NetworkList(ctx, mobyclient.NetworkListOptions{
 		Filters: mobyclient.Filters{}.Add("name", name),
 	})
 	if err != nil {
@@ -1207,6 +1367,9 @@ func (c *Client) createNetwork(
 	for _, n := range networks.Items {
 		if n.Name == name {
 			// Network already exists
+			if internal {
+				warnIfInternalNetworkReachesHost(c.runtimeType, n.Network)
+			}
 			return nil
 		}
 	}
@@ -1216,8 +1379,20 @@ func (c *Client) createNetwork(
 		Internal: internal,
 		Labels:   labels,
 	}
+	if internal {
+		networkCreate.Options = internalNetworkOptions(c.runtimeType)
+	}
 
-	_, err = c.client.NetworkCreate(ctx, name, networkCreate)
+	_, err = api.NetworkCreate(ctx, name, networkCreate)
+	if err != nil && networkCreate.Options != nil && errdefs.IsInvalidArgument(err) {
+		// Docker Engine 27 rejects gateway mode "isolated". Keep the host off
+		// the network over IPv4, which every supported engine can do.
+		slog.Warn("container runtime does not support isolated bridge gateways (Docker Engine 28 or later); "+
+			"the workload can reach host services over IPv6 if the network has IPv6 enabled",
+			"network", name, "error", err)
+		networkCreate.Options = legacyInternalNetworkOptions()
+		_, err = api.NetworkCreate(ctx, name, networkCreate)
+	}
 	if err != nil {
 		// The existence check above is not atomic with the create: another
 		// process (e.g. a second `thv run` sharing the "toolhive-external"
@@ -1251,25 +1426,23 @@ func (c *Client) getContainerNetworkIP(ctx context.Context, containerName, netwo
 	return netSettings.IPAddress.String(), nil
 }
 
-// discoverBridgeGateways returns every gateway configured on every bridge
-// network. Networks are inspected by immutable ID; a concurrent deletion causes
-// one bounded relist before failing closed.
-func (c *Client) discoverBridgeGateways(ctx context.Context) ([]netip.Addr, error) {
-	api := c.bridgeAPI
-	if api == nil {
-		if c.client == nil {
-			return nil, errors.New("docker client is unavailable")
-		}
-		api = c.client
+// discoverBridgeGateways returns every gateway and every subnet configured on
+// every bridge network. Networks are inspected by immutable ID; a concurrent
+// deletion causes one bounded relist before failing closed.
+func (c *Client) discoverBridgeGateways(ctx context.Context) ([]netip.Addr, []netip.Prefix, error) {
+	api, err := c.bridgeNetworkAPI()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		networks, err := api.NetworkList(ctx, mobyclient.NetworkListOptions{})
 		if err != nil {
-			return nil, fmt.Errorf("list Docker networks: %w", err)
+			return nil, nil, fmt.Errorf("list Docker networks: %w", err)
 		}
 
 		gateways := make(map[netip.Addr]struct{})
+		subnets := make(map[netip.Prefix]struct{})
 		relist := false
 		bridgeCount := 0
 		for _, summary := range networks.Items {
@@ -1277,10 +1450,10 @@ func (c *Client) discoverBridgeGateways(ctx context.Context) ([]netip.Addr, erro
 				continue
 			}
 			if summary.ID == "" {
-				return nil, errors.New("docker daemon returned a bridge network without an ID")
+				return nil, nil, errors.New("docker daemon returned a bridge network without an ID")
 			}
 			bridgeCount++
-			networkGateways, err := inspectBridgeNetworkGateways(
+			networkGateways, networkSubnets, err := inspectBridgeNetworkGateways(
 				ctx,
 				api,
 				summary,
@@ -1291,24 +1464,29 @@ func (c *Client) discoverBridgeGateways(ctx context.Context) ([]netip.Addr, erro
 					relist = true
 					break
 				}
-				return nil, err
+				return nil, nil, err
 			}
 			for _, gateway := range networkGateways {
 				gateways[gateway] = struct{}{}
+			}
+			for _, subnet := range networkSubnets {
+				subnets[subnet] = struct{}{}
 			}
 		}
 		if relist {
 			continue
 		}
 		if bridgeCount == 0 || len(gateways) == 0 {
-			return nil, errors.New("docker daemon returned no bridge gateways")
+			return nil, nil, errors.New("docker daemon returned no bridge gateways")
 		}
 
 		result := slices.Collect(maps.Keys(gateways))
 		slices.SortFunc(result, netip.Addr.Compare)
-		return result, nil
+		subnetList := slices.Collect(maps.Keys(subnets))
+		slices.SortFunc(subnetList, netip.Prefix.Compare)
+		return result, subnetList, nil
 	}
-	return nil, errors.New("docker bridge networks changed during discovery")
+	return nil, nil, errors.New("docker bridge networks changed during discovery")
 }
 
 func inspectBridgeNetworkGateways(
@@ -1316,32 +1494,39 @@ func inspectBridgeNetworkGateways(
 	api bridgeNetworkAPI,
 	summary network.Summary,
 	allowAbsentGateways bool,
-) ([]netip.Addr, error) {
+) (gateways []netip.Addr, subnets []netip.Prefix, err error) {
 	inspected, err := api.NetworkInspect(ctx, summary.ID, mobyclient.NetworkInspectOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("inspect Docker bridge network %s: %w", summary.ID, err)
+		return nil, nil, fmt.Errorf("inspect Docker bridge network %s: %w", summary.ID, err)
 	}
 	if inspected.Network.ID != summary.ID || inspected.Network.Driver != "bridge" {
-		return nil, fmt.Errorf("docker bridge network %s inspection returned inconsistent identity", summary.ID)
+		return nil, nil, fmt.Errorf("docker bridge network %s inspection returned inconsistent identity", summary.ID)
 	}
 	if len(inspected.Network.IPAM.Config) == 0 {
-		return nil, fmt.Errorf("docker bridge network %s has no IPAM configuration", summary.ID)
+		return nil, nil, fmt.Errorf("docker bridge network %s has no IPAM configuration", summary.ID)
 	}
 
-	gateways := make([]netip.Addr, 0, len(inspected.Network.IPAM.Config))
 	for _, config := range inspected.Network.IPAM.Config {
+		if config.Subnet.IsValid() {
+			subnets = append(subnets, config.Subnet.Masked())
+		}
 		if !config.Gateway.IsValid() {
+			if gatewayAbsentByDesign(inspected.Network.Options, config.Subnet) {
+				// The host holds no address on this network (for example a
+				// workload's internal network), so there is nothing to deny.
+				continue
+			}
 			if allowAbsentGateways {
 				// The Podman compatibility transport maps its explicit "<nil>"
 				// sentinel to an invalid address. Malformed non-empty values fail
 				// during JSON decoding before discovery reaches this case.
 				continue
 			}
-			return nil, fmt.Errorf("docker bridge network %s has an invalid IPAM gateway", summary.ID)
+			return nil, nil, fmt.Errorf("docker bridge network %s has an invalid IPAM gateway", summary.ID)
 		}
 		gateways = append(gateways, config.Gateway.Unmap())
 	}
-	return gateways, nil
+	return gateways, subnets, nil
 }
 
 // DeleteNetwork deletes a network by name.
@@ -1373,6 +1558,36 @@ func (c *Client) deleteNetwork(ctx context.Context, name string) error {
 		return fmt.Errorf("failed to remove network %s: %w", name, err)
 	}
 	return nil
+}
+
+// cleanupFailedIsolation best-effort removes the given sidecars and the internal
+// network of a workload whose setup failed. A container is only removed when it
+// carries the auxiliary label, because a user workload may be named like a
+// sidecar (e.g. "app-egress"). Every sidecar is attempted and the network is
+// always deleted, even when an earlier step fails. Failures are logged: the
+// original setup error is what the caller needs.
+func (c *Client) cleanupFailedIsolation(ctx context.Context, name, networkName string, sidecars []string) {
+	var errs []error
+	for _, suffix := range sidecars {
+		sidecarName := fmt.Sprintf("%s-%s", name, suffix)
+		found, err := c.findContainerByName(ctx, sidecarName)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("find %s container: %w", suffix, err))
+			continue
+		}
+		if found == nil || found.Labels[ToolhiveAuxiliaryWorkloadLabel] != LabelValueTrue {
+			continue
+		}
+		if err := c.removeContainer(ctx, found.ID); err != nil {
+			errs = append(errs, fmt.Errorf("remove %s container: %w", suffix, err))
+		}
+	}
+	if err := c.deleteNetwork(ctx, networkName); err != nil {
+		errs = append(errs, fmt.Errorf("remove internal network %s: %w", networkName, err))
+	}
+	if err := errors.Join(errs...); err != nil {
+		slog.Warn("failed to fully clean up after failed setup", "name", name, "error", err)
+	}
 }
 
 // removeContainer removes a container by ID, without removing any associated networks or proxy containers.
@@ -1446,6 +1661,35 @@ func convertEnvVars(envVars map[string]string) []string {
 		env = append(env, fmt.Sprintf("%s=%s", k, v))
 	}
 	return env
+}
+
+// readOnlyScratchPaths are the paths given a writable tmpfs when the root
+// filesystem is read-only.
+var readOnlyScratchPaths = []string{"/tmp", "/var/tmp", "/run"}
+
+// readOnlyScratchTmpfsOptions caps each scratch tmpfs, because MCP containers
+// run without memory limits and an uncapped tmpfs could consume host memory.
+const readOnlyScratchTmpfsOptions = "rw,nosuid,nodev,noexec,size=64m"
+
+// readOnlyRootfsTmpfs returns the tmpfs mounts for a read-only root filesystem.
+//
+// Setting them explicitly keeps Docker and Podman consistent: Podman's compat
+// API adds its own executable, uncapped tmpfs on /tmp, /var/tmp and /run
+// whenever ReadonlyRootfs is set, but only for paths nothing else mounts,
+// while Docker adds none. Paths already targeted by a mount are skipped,
+// since Docker refuses to start a container with a duplicate mount point.
+func readOnlyRootfsTmpfs(mounts []runtime.Mount) map[string]string {
+	taken := make(map[string]bool, len(mounts))
+	for _, m := range mounts {
+		taken[m.Target] = true
+	}
+	tmpfs := make(map[string]string, len(readOnlyScratchPaths))
+	for _, p := range readOnlyScratchPaths {
+		if !taken[p] {
+			tmpfs[p] = readOnlyScratchTmpfsOptions
+		}
+	}
+	return tmpfs
 }
 
 // convertMounts converts internal mount format to Docker mount format
@@ -1644,6 +1888,7 @@ func (c *Client) createDnsContainer(ctx context.Context, dnsContainerName string
 	dnsHostConfig := &container.HostConfig{
 		Mounts:      nil,
 		NetworkMode: container.NetworkMode("bridge"),
+		ExtraHosts:  dnsExtraHosts(c.runtimeType),
 		CapAdd:      nil,
 		CapDrop:     nil,
 		SecurityOpt: []string{"label:disable"},
@@ -1707,12 +1952,13 @@ func (c *Client) createMcpContainer(
 
 	// Create host configuration
 	hostConfig := &container.HostConfig{
-		Mounts:      convertMounts(permissionConfig.Mounts),
-		NetworkMode: container.NetworkMode(permissionConfig.NetworkMode),
-		CapAdd:      permissionConfig.CapAdd,
-		CapDrop:     permissionConfig.CapDrop,
-		SecurityOpt: permissionConfig.SecurityOpt,
-		Privileged:  permissionConfig.Privileged,
+		Mounts:         convertMounts(permissionConfig.Mounts),
+		NetworkMode:    container.NetworkMode(permissionConfig.NetworkMode),
+		CapAdd:         permissionConfig.CapAdd,
+		CapDrop:        permissionConfig.CapDrop,
+		SecurityOpt:    permissionConfig.SecurityOpt,
+		Privileged:     permissionConfig.Privileged,
+		ReadonlyRootfs: permissionConfig.ReadOnlyRootfs,
 		RestartPolicy: container.RestartPolicy{
 			Name: "unless-stopped",
 		},
@@ -1723,6 +1969,9 @@ func (c *Client) createMcpContainer(
 			return NewContainerError(err, "", fmt.Sprintf("invalid additional DNS address %q: %v", additionalDNS, err))
 		}
 		hostConfig.DNS = []netip.Addr{dnsAddr}
+	}
+	if permissionConfig.ReadOnlyRootfs {
+		hostConfig.Tmpfs = readOnlyRootfsTmpfs(permissionConfig.Mounts)
 	}
 
 	// Configure ports if options are provided
@@ -1800,8 +2049,7 @@ func mergeEnvVars(base, extra map[string]string) map[string]string {
 // setupIngressContainer creates the ingress Squid reverse-proxy container for
 // the workload and returns the host-side port it is bound on.
 func (c *Client) setupIngressContainer(ctx context.Context, containerName, upstreamHost string, upstreamPort int,
-	attachStdio bool, externalEndpointsConfig map[string]*network.EndpointSettings,
-	networkPermissions *permissions.NetworkPermissions) (int, error) {
+	attachStdio bool, externalEndpointsConfig map[string]*network.EndpointSettings, ingressToken string) (int, error) {
 	// A random port avoids every same-image workload racing to bind the same
 	// preferred port when starting concurrently (see #6063).
 	squidPort, err := networking.FindOrUsePort(0)
@@ -1832,7 +2080,7 @@ func (c *Client) setupIngressContainer(ctx context.Context, containerName, upstr
 		squidExposedPorts,
 		externalEndpointsConfig,
 		squidPortBindings,
-		networkPermissions,
+		ingressToken,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("failed to create ingress container: %w", err)

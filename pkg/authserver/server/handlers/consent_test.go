@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,6 +26,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -69,7 +70,7 @@ func authorizePage(t *testing.T, h *Handler) *httptest.ResponseRecorder {
 	params := url.Values{
 		"client_id": {testAuthClientID}, "redirect_uri": {testAuthRedirectURI},
 		"response_type": {"code"}, "state": {"client-state"},
-		"code_challenge": {"challenge123"}, "code_challenge_method": {"S256"},
+		"code_challenge": {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"}, "code_challenge_method": {"S256"},
 		"scope": {"openid"},
 	}
 	page := httptest.NewRecorder()
@@ -236,14 +237,14 @@ func TestConsentPage_DCRClientName(t *testing.T) {
 					mr := miniredis.RunT(t)
 					client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 					t.Cleanup(func() { require.NoError(t, client.Close()) })
-					s = storage.NewRedisStorageWithClient(client, "consent:name:")
+					s = storageredis.NewRedisStorageWithClient(client, "consent:name:")
 				} else {
 					mem := storage.NewMemoryStorage()
 					t.Cleanup(func() { require.NoError(t, mem.Close()) })
 					s = mem
 				}
 				h := &Handler{storage: s, config: &server.AuthorizationServerConfig{
-					Config:          &fosite.Config{AccessTokenIssuer: "https://auth.example.com"},
+					Config:          &oauth2.Config{Issuer: "https://auth.example.com"},
 					ScopesSupported: registration.DefaultScopes,
 				}}
 				body, err := json.Marshal(oauthproto.DynamicClientRegistrationRequest{
@@ -261,7 +262,7 @@ func TestConsentPage_DCRClientName(t *testing.T) {
 				require.NoError(t, err)
 				assert.True(t, registration.DCRIssued(client))
 				assert.Equal(t, name, registration.ClientName(client))
-				assert.Equal(t, "none", client.(fosite.OpenIDConnectClient).GetTokenEndpointAuthMethod())
+				assert.Equal(t, "none", client.(oauth2.AuthenticationMethodClient).GetTokenEndpointAuthMethod())
 				page := httptest.NewRecorder()
 				h.renderConsent(page, "handle", &storage.PendingAuthorization{
 					RedirectURI: "http://127.0.0.1:8080/callback", ClientID: response.ClientID,
@@ -390,7 +391,7 @@ func TestConsentPage_LayoutAndNameTruncation(t *testing.T) {
 		assert.Contains(t, body, field)
 	}
 
-	named := namedConsentClient{DefaultClient: &fosite.DefaultClient{ID: "c"}, name: strings.Repeat("é", 200)}
+	named := namedConsentClient{DefaultClient: &oauth2.DefaultClient{ID: "c"}, name: strings.Repeat("é", 200)}
 	rec = httptest.NewRecorder()
 	h.renderConsent(rec, handle, &storage.PendingAuthorization{RedirectURI: "https://app.example.com/cb"}, named)
 	assert.Contains(t, rec.Body.String(), "<dd>"+strings.Repeat("é", maxConsentTextRunes)+"…</dd>")
@@ -411,7 +412,7 @@ func TestConsentPage_ClientNameStripsInvisibleRunes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			named := namedConsentClient{DefaultClient: &fosite.DefaultClient{ID: "c"}, name: tc.in}
+			named := namedConsentClient{DefaultClient: &oauth2.DefaultClient{ID: "c"}, name: tc.in}
 			rec := httptest.NewRecorder()
 			h.renderConsent(rec, handle, &storage.PendingAuthorization{RedirectURI: "https://app.example.com/cb"}, named)
 			assert.Contains(t, rec.Body.String(), "<dd>"+tc.want+"</dd>")
@@ -420,7 +421,7 @@ func TestConsentPage_ClientNameStripsInvisibleRunes(t *testing.T) {
 }
 
 type namedConsentClient struct {
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 	name string
 }
 
@@ -632,7 +633,7 @@ func TestDisplayNameChangeKeepsStoredRecordsValid(t *testing.T) {
 				mr := miniredis.RunT(t)
 				client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 				t.Cleanup(func() { require.NoError(t, client.Close()) })
-				s = storage.NewRedisStorageWithClient(client, "consent:display:")
+				s = storageredis.NewRedisStorageWithClient(client, "consent:display:")
 			} else {
 				mem := storage.NewMemoryStorage()
 				t.Cleanup(func() { require.NoError(t, mem.Close()) })

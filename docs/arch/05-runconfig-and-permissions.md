@@ -47,7 +47,7 @@ The complete `RunConfig` struct is defined in `pkg/runner/config.go`.
 
 **Name sanitization**: Special characters replaced with `-`, reserved words handled
 
-**Implementation**: `pkg/workloads/types/validate.go`
+**Implementation**: `pkg/workloads/naming/naming.go`
 
 #### What to Run
 
@@ -202,6 +202,27 @@ thv run uvx://mcp-server \
 
 **Implementation**: `pkg/runner/config.go`
 
+**Hiding paths with `.thvignore`** (Docker-compatible runtimes: Docker, Podman, Colima): when a mounted
+directory contains a `.thvignore` file, or a global ignore file exists at
+`$XDG_CONFIG_HOME/toolhive/thvignore` and `--ignore-globally` is on (the
+default), each path a pattern matches is covered in the container by an empty
+file or directory bind-mounted over it. Patterns use `filepath.Match` syntax;
+a trailing `/` matches directories only. Patterns that reach outside the
+mount, or match the mount itself, are skipped with a warning. A mount of a
+single file has no ignore file and is mounted as is.
+
+The workload is not started when a listed path cannot be hidden: when an
+ignore file exists but cannot be read, holds a malformed pattern (the error
+names the file and line), or when the empty file or directory for an overlay
+cannot be created. Matching runs as the current user, so a path below a
+subdirectory that user cannot read is not found and is not hidden. In the
+default detached mode `thv run` itself returns before the workload starts;
+the error appears as the `error` status in `thv list` and in `thv logs
+<name> --proxy`. A malformed global pattern affects every run with a mount; fix the
+file or pass `--ignore-globally=false`.
+
+**Implementation**: `pkg/ignore/processor.go`, `pkg/container/docker/client.go`
+
 #### Secrets
 
 **Format**: `"<secret-name>,target=<ENV_VAR>"`
@@ -268,6 +289,7 @@ thv run uvx://mcp-server \
 - `header-forward` - Forward request headers to upstream (constant: `HeaderForwardMiddlewareName`)
 - `validating-webhook` - Validating admission webhook
 - `mutating-webhook` - Mutating admission webhook
+- `instructions` - Set the instructions of `initialize` and `server/discover` results
 
 **Implementation**: `pkg/runner/config.go`, `pkg/transport/types/transport.go`
 
@@ -296,6 +318,24 @@ thv run uvx://mcp-server \
 ```
 
 **Implementation**: `pkg/runner/config.go`
+
+### Instructions
+
+**Add text to the instructions the server returns:**
+```json
+{
+  "instructions": {
+    "mode": "append",
+    "value": "Label any output that includes customer data."
+  }
+}
+```
+
+`mode` is `replace`, `append` (the default) or `prepend`. See [Instructions Middleware](../middleware.md#13-instructions-middleware).
+
+A RunConfig written by `thv run` holds the setting twice: as `instructions`, and as the `instructions` entry in `middleware_configs` that the proxy builds its chain from. When that entry is present it is what takes effect, so editing or removing `instructions` alone in an exported config changes nothing. `tools_filter` and the other middleware the CLI builds behave the same way.
+
+**Implementation**: `pkg/mcp/instructions`, `pkg/mcp/instructions_middleware.go`
 
 ## RunConfig Lifecycle
 
@@ -468,6 +508,12 @@ Three formats supported:
 }
 ```
 
+With network isolation, this allows any host, including LAN, VPN and other
+private addresses, but not loopback, link-local or cloud metadata addresses, nor
+the container runtime's own networks unless the workload runs with
+`--allow-docker-gateway` (see
+[Private and metadata destinations](#private-and-metadata-destinations)).
+
 **Whitelist hosts:**
 ```json
 {
@@ -478,6 +524,14 @@ Three formats supported:
   }
 }
 ```
+
+Entries match the host the workload asks the egress proxy for, as text. A
+request for an IP address matches only if that address is itself listed; the
+proxy does not look up the address's reverse DNS name to match it against a
+host-name entry. Both the Squid and Envoy backends behave this way. A
+`*.example.com` entry matches the domain's subdomains on both backends; Squid's
+`dstdomain` does not read `*.` as a wildcard, so ToolHive writes it there as
+`.example.com`.
 
 **Whitelist ports:**
 ```json
@@ -506,18 +560,13 @@ Three formats supported:
 
 #### Inbound Connections
 
-**Whitelist sources:**
-```json
-{
-  "network": {
-    "inbound": {
-      "allow_host": ["192.168.1.0/24", "10.0.0.100"]
-    }
-  }
-}
-```
-
-**Note**: Inbound restrictions currently have limited implementation.
+`network.inbound.allow_host` has no effect. It used to be a `Host` header
+allowlist on the Squid ingress of a network-isolated workload, which let other
+containers call the MCP server directly by a listed name. Both ingress proxies
+now admit only the workload's own proxy runner, by its ingress token, and check
+no `Host` header (see [Ingress token](#ingress-token)). Clients reach the MCP
+server through the proxy runner's URL (`thv list`). Profiles that still set
+`allow_host` are accepted; the field is ignored.
 
 **Implementation**: `github.com/stacklok/toolhive-core/permissions`
 
@@ -538,28 +587,89 @@ When `isolate_network: true` in RunConfig:
 
 **Implementation**: `pkg/container/docker/squid.go`, `pkg/networking/`
 
+##### Host isolation of the internal network
+
+The egress proxy only sees traffic from clients that honor `HTTP_PROXY`. A
+workload that opens raw sockets is contained by its internal network instead.
+Docker's `internal` flag stops traffic from being forwarded off the bridge, but
+on its own the host keeps the bridge's gateway address, so a workload could
+connect directly to any host service listening on that address or on a wildcard
+address such as `0.0.0.0`.
+
+On Docker (including Colima), ToolHive therefore creates the internal network
+with the bridge driver options `gateway_mode_ipv4=isolated`,
+`gateway_mode_ipv6=isolated` and `inhibit_ipv4=true`, which leave the host with
+no address on the bridge. Containers on the network still reach each other,
+which is all the DNS, egress and ingress sidecars need.
+
+| Docker Engine | Result |
+| --- | --- |
+| 28 and later | No host address on the bridge in either address family |
+| 27 | Rejects gateway mode `isolated`; ToolHive retries with `inhibit_ipv4` and logs a `WARN`. No host IPv4 address; the host stays reachable over IPv6 only if the daemon enables IPv6 on new networks |
+| 26 and earlier | Ignores gateway mode `isolated`; `inhibit_ipv4` removes the host IPv4 address. Networks created by ToolHive have no IPv6 on these engines |
+
+Docker cannot change these options on an existing network, so ToolHive logs a
+`WARN` naming the network each time it reuses one that leaves the host
+reachable:
+
+- A network created by an earlier ToolHive version keeps its gateway until the
+  workload is removed and run again.
+- A network created on Docker Engine 27 with IPv6 enabled keeps the host
+  reachable over IPv6. Running the workload again on the same engine creates
+  the same network; the warning says to upgrade Docker Engine to 28 or later
+  and recreate the network.
+
+Podman networks are created without these options.
+
+Explicit host access does not use this path: `--allow-docker-gateway` permits
+the host through the egress proxy, which sits on the external network.
+
 ##### Host gateway protection (Docker and Podman)
 
 For isolated bridge workloads, both Squid and Envoy block host access by default,
 including when outbound permissions allow all traffic. The shared protected set
-contains all daemon bridge gateway IPs and the names `host.docker.internal`,
-`gateway.docker.internal`, and `host.containers.internal`. On Podman it also
-contains every address mapped to those names in the running DNS sidecar's
-`/etc/hosts`; these addresses need not be bridge gateways and are not a fixed
-link-local IP or subnet. Squid checks destination IPs before outbound allows;
-Envoy applies both authority matching and resolved-address filtering.
+contains all daemon bridge gateway IPs, the addresses of the host's own network
+interfaces, and the names `host.docker.internal`,
+`gateway.docker.internal`, and `host.containers.internal`. It also contains
+every address mapped to those names in the running DNS sidecar's `/etc/hosts`;
+these addresses need not be bridge gateways and are not a fixed link-local IP or
+subnet. On Docker Desktop, for example, `host.docker.internal` is the VM host
+address (such as `192.168.65.254`), which reaches host loopback services but is
+not the gateway of any bridge network. Squid checks destination IPs before
+outbound allows; Envoy applies both authority matching and resolved-address
+filtering.
 
-Podman discovery reads the running DNS sidecar's `/etc/hosts` through the runtime
+The host interface addresses come from the machine ToolHive runs on
+(`net.InterfaceAddrs`), so a workload cannot reach host services bound to
+`0.0.0.0` or to a LAN, Wi-Fi, VPN or public address of the host. Loopback,
+link-local and unspecified addresses are left out because the egress proxy
+refuses those ranges anyway, and multicast addresses because they are never a
+TCP destination. When the container runtime runs in a VM (Docker Desktop,
+Colima, Podman machine) or behind a remote `DOCKER_HOST`, or ToolHive itself
+runs in a container, these are not the runtime host's addresses. A discovery
+failure fails deployment.
+
+The host interface addresses are deny-only. With `--allow-docker-gateway` the
+protected set is allowed on any port ahead of the profile, so ToolHive leaves
+them out of it, and the profile decides about them as about any other
+address.
+
+Host discovery reads the running DNS sidecar's `/etc/hosts` through the runtime
 archive API before proxy or MCP setup. ToolHive uses `dockurr/dnsmasq:latest` in
-bridge mode with the same endpoint map as its proxies, without mounts or extra
-hosts entries. Workload mounts do not propagate to sidecars. Runtime-generated
-hosts are a prerequisite: ToolHive does not configure image-owned hosts or
-disable runtime hosts management. Rootless sidecars use the same runtime host
-endpoint; all bridge gateways cover rootful Podman's gateway selection.
-Proxy image selection and image entrypoints are unchanged.
+bridge mode with the same endpoint map as its proxies, without mounts. Podman
+writes `host.containers.internal` itself. On Docker, which resolves
+`host.docker.internal` through its DNS rather than the hosts file, the sidecar
+is created with the extra hosts entry `host.docker.internal:host-gateway`, so the
+daemon writes its own host address into the file. A sidecar that lacks this
+entry is recreated rather than reused. Workload mounts do not propagate to
+sidecars. Runtime-generated hosts are a prerequisite: ToolHive does not configure
+image-owned hosts or disable runtime hosts management. Rootless sidecars use the
+same runtime host endpoint; all bridge gateways cover rootful Podman's gateway
+selection. Proxy image selection and image entrypoints are unchanged.
 
-`host.containers.internal` must be present with a valid address;
-`host.docker.internal` and `gateway.docker.internal` are protected when present. Missing/malformed/oversized hosts data or runtime read failures
+The runtime's own alias must be present with a valid address:
+`host.containers.internal` on Podman, `host.docker.internal` on Docker. The other
+names are protected when present. Missing/malformed/oversized hosts data or runtime read failures
 fail deployment with an error, **even with `--allow-docker-gateway`**. The archive
 read is bounded in size and time, with no host DNS, process-host filesystem, or
 hardcoded-address fallback. No extra discovery container is created.
@@ -568,14 +678,283 @@ hardcoded-address fallback. No extra discovery container is created.
 **any port**, for Podman as well as Docker. Merely adding a host alias to an
 outbound allowlist does not override the default host deny. Previously, Podman
 host aliases resolving to non-bridge IPs could escape that protection; they now
-require this explicit opt-in.
+require this explicit opt-in. Under a profile that allows any host, and for
+wildcard `allow_host` matches, it also lifts the refusal of the runtime's bridge
+subnets (see [Private and metadata destinations](#private-and-metadata-destinations)).
 
 This policy is a **deployment-time snapshot**, taken after DNS startup (including
 any startup network recreation), not continuous runtime discovery. Redeploy
 isolated workloads after changing runtime host mappings, rootless network
-configuration, or bridge networks. Restarting an existing container alone does
-not refresh policy. Docker retains its bridge-discovery path without the hosts
+configuration, bridge networks, or the host's interface addresses. Restarting
+an existing container alone does not refresh policy. Docker retains its bridge-discovery path without the hosts
 archive read; Kubernetes uses its separate network policy path.
+
+##### Ingress token
+
+The DNS, egress and ingress sidecars of every isolated workload join one bridge
+network, `toolhive-external`, which gives them a route out. Workloads without
+network isolation join it too when they run in bridge mode (the default; `host`,
+`none` and other custom network modes do not join it), and on it they can open
+connections to each other. The ingress publishes its port on `127.0.0.1` only, but that limits who
+reaches it from the host, not from other containers. Other clients can also
+reach the published port the way the host does:
+
+- Containers on `toolhive-external`, directly or through their own egress
+  proxy, by the ingress container's name or address.
+- Containers on other bridge networks, where the runtime forwards traffic to
+  published ports (observed on Docker Desktop 29.9.3; netavark on Podman),
+  including containers ToolHive does not manage.
+- On Docker Desktop, Podman machine and Colima/Lima, the host aliases
+  (`host.docker.internal`, `host.containers.internal`) forward to the host's
+  loopback, where the ingress port is published. Workloads without isolation,
+  and isolated workloads run with `--allow-docker-gateway`, can use them.
+- Containers in host network mode, and local processes, which reach the
+  loopback port directly.
+
+Any of them could call the MCP server without passing its proxy runner, and so
+without its authentication, authorization, tool filter and audit.
+
+Every time the runtime deploys a network-isolated HTTP workload with an ingress
+proxy, it generates a random token (256 bits from `crypto/rand`, hex-encoded)
+and returns it to the proxy runner in `DeployWorkloadOptions.IngressToken`. The
+ingress requires it in the `X-ToolHive-Ingress-Token` header of every request
+and removes the header before the request reaches
+the MCP server: Squid with a `req_header` ACL and
+`request_header_access ... deny all`, Envoy with an RBAC header match and
+`request_headers_to_remove`. A request without the token gets `403 Forbidden`.
+The proxy runner sends the token on every request to the ingress, including
+health checks and session re-initialization, and overwrites any value a client
+supplies. Those requests never go through an HTTP proxy from the runner's
+environment (`HTTP_PROXY`), even when `--target-host` is a name, so the token
+goes only to the ingress. Only the proxy runner is given the token, so this
+closes every path above, whatever address the request arrives from. The
+ingress checks that the token is present, not which process sent the request:
+anything that reads the token (see below) gets through as the runner does.
+
+A health check that the ingress itself refuses fails, so a stale or mismatched
+token (for example after another proxy runner recreated the ingress) makes
+`/health` report the workload unhealthy instead of staying green while every
+MCP request fails. The runner tells the ingress's refusal from a `403` the MCP
+server returns, which still counts as healthy: both ingresses add
+`X-ToolHive-Ingress-Refused: true` to their own refusals (Squid with
+`reply_header_add` on every reply to a request without the token, Envoy with a
+`local_reply_config` mapper on its local `403`) and strip that header from the
+MCP server's responses. A `403` that an MCP server's own Squid or Envoy sends,
+with `X-Squid-Error` or `RBAC: access denied`, therefore still counts as
+healthy.
+
+Neither ingress checks the `Host` header, so the proxy runner is admitted
+whatever `--target-host` it uses, and `inbound.allow_host` has no effect. A
+`Host` check cannot keep other clients out, since a client chooses the header;
+Squid's former allowlist also admitted `127.0.0.1` by resolved address, which
+let a DNS-rebinding page send a `Host` such as `127.0.0.1.nip.io`. The token
+refuses such requests, as it refuses every request that does not come from the
+proxy runner.
+
+The ingress also keeps the token from leaking back out:
+
+- Squid's packaged error templates print the request, headers included, for
+  some errors (`%R` in `ERR_INVALID_REQ` and `ERR_INVALID_RESP`, and `%W` with
+  `email_err_data`). The proxy runner passes error bodies through to the MCP
+  client, so a client of the proxy runner could read the token from an error
+  page. The ingress therefore sets `email_err_data off`, points
+  `error_directory` at the packaged templates' path, and mounts an empty
+  read-only tmpfs there, so every error gets Squid's built-in static page
+  (`Internal Error: Missing Template ERR_...`) with the status code unchanged.
+  Envoy's local replies (`RBAC: access denied`, `upstream connect error ...`) do
+  not include request headers.
+- CONNECT is refused, since header stripping does not apply inside a tunnel.
+  Squid's accelerator port already rejects it (405); an explicit
+  `http_access deny` rule backs that up. Envoy has no CONNECT route (404).
+- TRACE is refused on Squid (`http_access deny`, before the token rule): Squid
+  answers a TRACE with `Max-Forwards: 0` itself and echoes the request headers.
+  The proxy runner does not forward TRACE either.
+
+The token lives only in the proxy runner's memory and in the ingress proxy's
+configuration file (Squid config or Envoy bootstrap). ToolHive writes that file
+into a new directory below `$XDG_STATE_HOME/toolhive/proxy-configs` on every
+deployment (`proxy-*`, mode `0700`) and bind-mounts the file into the
+container. The egress Squid config and its error page are written the same
+way. ToolHive refuses to use the directory unless it and its parent are owned
+by the current user and not writable by others, and passes the runtime a path
+with no symlinks in it. The file itself is `0644` so that the proxy user in the
+container can read it through the mount, but other local users cannot reach it
+through the private directory. Processes running as the same user, and
+workloads whose permission profile mounts the state directory or one of its
+parents, can still read the token and so reach the ingress without the proxy
+runner. The new path on every deployment makes ToolHive recreate the proxy
+rather than reuse one with an old token. A file is removed only when its proxy
+fails to start; a leftover file holds the token of an ingress that no longer
+runs, and stays in the state directory until removed by hand.
+
+The token is not stored in the run configuration, labels or any state store,
+and it is never logged. No restart path needs it back: every start of the proxy
+runner deploys the workload again, which writes a new configuration and
+recreates the ingress with a new token. If the ingress container restarts on
+its own, it keeps its configuration and token, and the running proxy runner
+keeps working. The runtime sets the token only when it creates an ingress proxy,
+so the proxy runner never sends it to an MCP server directly; `DeployWorkload`
+clears any token left in reused options first, and both ingress proxies refuse
+to start with a token that is not 64 hex characters, since an empty one would
+admit a request with an empty header.
+
+The token protects the ingress only. The egress proxy and network-mode rules
+below close the paths to the MCP container that do not pass the ingress. The
+container port of a workload without network isolation, which has no ingress,
+stays reachable from other containers on `toolhive-external`.
+
+These rules apply when ToolHive deploys the workload. A workload started by an
+earlier version keeps its old proxies until it is stopped and started again
+(`thv stop <name>`, then `thv start <name>`); `thv restart` does nothing to a
+workload that is still running.
+
+##### Egress clients and network modes
+
+**Clients.** The egress proxy admits only clients on the workload's internal
+network, where the workload reaches it (Squid `src` ACL, Envoy RBAC on
+`direct_remote_ip`, before any other rule). The egress proxy also sits on that
+internal network, next to the MCP container. Without this rule, any container on
+`toolhive-external` could send `GET http://<mcp-container>:<port>/` through
+another workload's egress proxy and reach that MCP server directly, without its
+ingress or proxy runner, or use the other workload's egress policy as its own.
+ToolHive reads the internal network's subnets once the DNS sidecar is running
+and fails the deployment if the network reports no subnet.
+
+**Network modes.** ToolHive also refuses network modes that reach into its own
+containers or networks: `container:<name>` naming a container ToolHive manages
+(for example another workload's ingress, which sits on that workload's internal
+network, or the MCP container of a workload without isolation), and a mode
+naming a network ToolHive manages (by name, any name starting with `toolhive-`
+even if ToolHive did not create it, label or ID). The check runs for every
+Docker deployment, with or without network isolation, so a saved run
+configuration with such a mode fails on its next start. Other custom modes are
+allowed.
+
+**Changes for existing workloads** (after `thv stop` and `thv start`):
+
+- Requests to the ingress port that do not come through the workload's proxy
+  runner get `403 Forbidden`.
+- Containers other than the workload can no longer use its egress proxy.
+- Workloads whose network mode names a ToolHive container or network fail to
+  deploy, with or without network isolation.
+- `inbound.allow_host` no longer lets other containers call the MCP server
+  through the ingress.
+
+##### Private and metadata destinations
+
+The egress proxy refuses some destination addresses before any allow rule when
+the permission profile allows any host: `insecure_allow_all` (as the built-in
+`network` profile does, which images without registry metadata and `npx://`,
+`uvx://` and `go://` builds get by default), `allow_port` without `allow_host`,
+or, on the Squid backend, a profile with no `network` section. An `outbound`
+section with neither hosts nor ports (the built-in `none` profile) denies
+everything on both backends and is not affected. The list holds only
+destinations no workload has a reason to reach:
+
+| Addresses | Refused |
+| --- | --- |
+| Loopback and "this network": `0.0.0.0/8`, `127.0.0.0/8`, `::`, `::1` | Always |
+| Link-local and cloud metadata: `169.254.0.0/16` (instance metadata at `169.254.169.254`, ECS task credentials, the EKS Pod Identity agent), `fe80::/10`, `100.100.100.200` (Alibaba), `168.63.129.16` (Azure WireServer), `192.0.0.192` (Oracle), `fd00:ec2::254` (AWS over IPv6) | Always |
+| The container runtime's own networks: the subnets of every bridge network (`toolhive-external`, the workloads' internal networks, the default bridge), read from the runtime together with the gateways when the workload is deployed | Unless `--allow-docker-gateway` (API field `allow_docker_gateway`) |
+| Docker gateways, host aliases and the host's own interface addresses | Unless `--allow-docker-gateway` (see [Host gateway protection](#host-gateway-protection-docker-and-podman)), for every profile |
+
+Every IPv4 range is also refused in the IPv6 forms that embed it, which reach
+the IPv4 address through a translator or tunnel. On Envoy these are
+IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96` and 6to4 `2002::/16`, so the
+result does not depend on how Envoy treats an IPv6 literal; Envoy resolves IPv4
+only, so these are dormant today. Squid matches an IPv4-mapped address against
+the IPv4 range itself, and its `dst` ACL lists the NAT64, 6to4 and
+IPv4-compatible (`::a.b.c.d`) forms. They matter only where the host has IPv6
+egress and a NAT64 or 6to4 path.
+
+Under `--allow-docker-gateway` the gateway addresses are cut out of the refused
+ranges, so a gateway inside one (Podman's `169.254.1.2`) stays reachable, and
+on Squid the refusal is checked before the gateway allow. A `dst` ACL matches
+a name when any of its addresses matches, so checking the gateway allow first
+would also admit a name that resolves to a gateway and to a refused address.
+
+The bridge subnets are read from every bridge network on the host, not only
+ToolHive's: networks created by Docker Compose, kind's `172.18.0.0/16` and its
+IPv6 subnet, and so on. A route that falls inside one of them, such as a VPN
+route to `172.18.5.0/24` on native Linux, is refused too; name the host in
+`allow_host`, or use `--allow-docker-gateway`, to reach it. The host's own
+interface addresses are reached only with `--allow-docker-gateway`: they are
+refused with the gateways, ahead of `allow_host`. On Podman,
+netavark does not isolate bridge networks from each other by default, so an
+allow-any-host workload may have reached containers on the `podman` network
+(`10.88.0.0/16`) by address; it no longer can. The Podman behaviour has not
+been verified.
+
+`0.0.0.0/8` covers the unspecified address, which reaches the proxy's own
+host. The host's addresses on its other interfaces are refused with the
+gateways (see [Host gateway protection](#host-gateway-protection-docker-and-podman)),
+so anything the host publishes on `0.0.0.0` is not reachable through them
+either. The rest of the LAN is not refused.
+
+Everything else stays reachable, including `10.0.0.0/8`, the rest of
+`172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`: LAN hosts,
+on-premises services, corporate VPNs and split-horizon names, Tailscale. A
+profile that allows any host is therefore not an SSRF boundary for the LAN.
+When ToolHive deploys a network-isolated workload whose profile allows any
+host, it logs a `WARN` that says the workload can reach private networks and
+that an `allow_host` list limits it: when the run configuration is built (shown
+by `thv run`, or in the API server's log; not for remote servers, which have no
+egress proxy) and at deploy time (in the proxy runner log,
+`thv logs <name> --proxy`).
+
+A profile that lists hosts in `allow_host` (without `insecure_allow_all`)
+reaches the hosts it names exactly, and IP literals it lists, wherever they
+resolve, including loopback and metadata addresses: no list is applied to it
+at all. Naming a host is the decision to allow it, and the allowlist already
+refuses every other host. So `allow_host: ["169.254.169.254"]`, or an exact name
+that resolves there, reaches the metadata service. A wildcard entry
+(`.example.com` or `*.example.com`) is different, since whoever controls the
+domain can point a subdomain at any address (`.nip.io` names resolve to the
+address they spell). Requests that a wildcard entry matches and no exact entry
+does get the same refused list as an allow-any-host profile. On Envoy the list
+lives in the shared DNS cache, so a profile with a wildcard entry also applies
+it to its exact host names; its IP-literal entries stay exempt. A profile that
+sets `insecure_allow_all` and also lists hosts is treated as allow-all.
+
+The check applies to the address the proxy connects to, not just the name in
+the request:
+
+- **Envoy** removes refused addresses from the DNS cache's answers
+  (`resolved_address_filter`) before the cluster can pick them, for host names
+  and IP literals alike, including short and decimal IPv4 forms such as
+  `127.1`. A name that re-resolves to a refused address (DNS rebinding) never
+  becomes eligible for a connection. Envoy resolves IPv4 only (`V4_ONLY`), so
+  IPv6 literals are not reachable through it at all.
+- **Squid** (the default backend) uses a `dst` ACL, which resolves the
+  request's host and matches if any of its addresses is refused. Squid then
+  connects using the same cached DNS answer, which it keeps for at least
+  `negative_dns_ttl` (one minute by default) even when the record's TTL is
+  shorter. Squid has no check at connection time, so when the cached answer
+  expires between the check and the connection, Squid resolves the name again
+  and connects to whatever the new answer is. **This is a DNS rebinding bypass,
+  not a theoretical one:** the attacker runs the name's DNS server, so they see
+  when Squid looked the name up and know when the entry expires, and a stream of
+  requests across that instant can land one on a refused address about once a
+  minute, with the response telling them when it worked. The same applies to
+  the existing gateway deny. The user guide, the `--allow-docker-gateway` help
+  and the refusal page say so too. Use the Envoy backend
+  (`TOOLHIVE_NETWORK_PROXY=envoy`) for workloads with a profile that allows
+  any host when this matters.
+
+A refused request gets a `403` from Squid with the `ERR_TOOLHIVE_PRIVATE_ADDRESS`
+page (`X-Squid-Error: ERR_TOOLHIVE_PRIVATE_ADDRESS`), which says why, names
+`--allow-docker-gateway` and the API field, and carries the rebinding caveat.
+The page and the ingress refusal header need a Squid that understands
+`deny_info` with a custom page and `reply_header_add`; an older image pinned
+with `TOOLHIVE_EGRESS_IMAGE` may fail to parse the generated configuration.
+An HTTPS client sends `CONNECT` and only sees that its `CONNECT` got `403`.
+Envoy answers `503` with `DNS resolution failure`, since the refused answers
+are removed from the DNS result; the reply does not name the cause.
+
+These rules apply when ToolHive deploys the workload: a running workload keeps
+its old egress proxy until it is stopped and started again (`thv stop <name>`,
+then `thv start <name>`); `thv restart` does nothing to a workload that is
+still running.
 
 ##### Network isolation requires bridge networking
 
@@ -626,6 +1005,34 @@ as a safety net for restart paths). See issue #5775.
 
 **Implementation**: `github.com/stacklok/toolhive-core/permissions`
 
+### Read-Only Root Filesystem
+
+`read_only_rootfs` in RunConfig (`thv run --read-only-rootfs`, or
+`read_only_rootfs` in the workload API) mounts the MCP server container's root
+filesystem read-only. It is a RunConfig field rather than a permission profile
+field, so it needs no change to `toolhive-core`.
+
+- **Opt-in**: off by default, because servers that write to their root
+  filesystem today would break.
+- **Scratch space**: `/tmp`, `/var/tmp` and `/run` get a tmpfs mounted
+  `rw,nosuid,nodev,noexec,size=64m`. Setting these explicitly keeps Docker and
+  Podman consistent: Podman's compat API otherwise adds its own executable,
+  uncapped tmpfs on those paths while Docker adds none. A path already targeted
+  by a volume or profile mount is skipped, since Docker rejects duplicate mount
+  points. Any other writable path must come from the profile's `write` mounts.
+- **Docker/Podman only**: the Docker runtime sets `HostConfig.ReadonlyRootfs`.
+  The Kubernetes runtime ignores the field; the operator already sets
+  `readOnlyRootFilesystem: true` on MCP server containers.
+- **Reconciliation**: `compareHostConfig` includes the setting, so changing it
+  recreates an existing container instead of reusing it.
+
+**Example:**
+```json
+{
+  "read_only_rootfs": true
+}
+```
+
 ### Built-in Profiles
 
 #### `none` Profile
@@ -671,6 +1078,11 @@ as a safety net for restart paths). See issue #5775.
 ```
 
 **Use for**: API calls, web scraping, external services
+
+With network isolation, this profile reaches the internet and private
+networks, but not loopback, link-local or cloud metadata addresses, nor the
+container runtime's own networks unless `--allow-docker-gateway`. See
+[Private and metadata destinations](#private-and-metadata-destinations).
 
 **Implementation**: `github.com/stacklok/toolhive-core/permissions`
 

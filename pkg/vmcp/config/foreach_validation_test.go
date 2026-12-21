@@ -4,7 +4,9 @@
 package config
 
 import (
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,7 +33,7 @@ func TestValidateForEachStep(t *testing.T) {
 				Type:       WorkflowStepTypeForEach,
 				Collection: "{{json .steps.get_packages.output.packages}}",
 				ItemVar:    "pkg",
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:        "inner",
 					Type:      "tool",
 					Tool:      "osv.query_vulnerability",
@@ -44,7 +46,7 @@ func TestValidateForEachStep(t *testing.T) {
 			step: WorkflowStepConfig{
 				ID:   "bad",
 				Type: WorkflowStepTypeForEach,
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:   "inner",
 					Type: "tool",
 					Tool: "osv.query_vulnerability",
@@ -68,7 +70,7 @@ func TestValidateForEachStep(t *testing.T) {
 				Type:       WorkflowStepTypeForEach,
 				Tool:       "some.tool",
 				Collection: "{{json .steps.get_packages.output.packages}}",
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:   "inner",
 					Type: "tool",
 					Tool: "osv.query_vulnerability",
@@ -83,7 +85,7 @@ func TestValidateForEachStep(t *testing.T) {
 				Type:       WorkflowStepTypeForEach,
 				Message:    "hello",
 				Collection: "{{json .steps.get_packages.output.packages}}",
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:   "inner",
 					Type: "tool",
 					Tool: "osv.query_vulnerability",
@@ -97,7 +99,7 @@ func TestValidateForEachStep(t *testing.T) {
 				ID:         "bad",
 				Type:       WorkflowStepTypeForEach,
 				Collection: "{{json .steps.get_packages.output.packages}}",
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:      "inner",
 					Type:    "elicitation",
 					Message: "hello",
@@ -112,7 +114,7 @@ func TestValidateForEachStep(t *testing.T) {
 				Type:       WorkflowStepTypeForEach,
 				Collection: "{{json .steps.get_packages.output.packages}}",
 				ItemVar:    "123invalid",
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:   "inner",
 					Type: "tool",
 					Tool: "osv.query_vulnerability",
@@ -127,7 +129,7 @@ func TestValidateForEachStep(t *testing.T) {
 				Type:          WorkflowStepTypeForEach,
 				Collection:    "{{json .steps.get_packages.output.packages}}",
 				MaxIterations: 1001,
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:   "inner",
 					Type: "tool",
 					Tool: "osv.query_vulnerability",
@@ -141,7 +143,7 @@ func TestValidateForEachStep(t *testing.T) {
 				ID:         "bad",
 				Type:       WorkflowStepTypeForEach,
 				Collection: "{{.steps.get_packages.output.packages",
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:   "inner",
 					Type: "tool",
 					Tool: "osv.query_vulnerability",
@@ -155,7 +157,7 @@ func TestValidateForEachStep(t *testing.T) {
 				ID:         "bad",
 				Type:       WorkflowStepTypeForEach,
 				Collection: "{{json .steps.get_packages.output.packages}}",
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:   "inner",
 					Type: "tool",
 				},
@@ -169,7 +171,7 @@ func TestValidateForEachStep(t *testing.T) {
 				Type:       WorkflowStepTypeForEach,
 				Collection: "{{json .steps.get_packages.output.packages}}",
 				ItemVar:    "index",
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:   "inner",
 					Type: "tool",
 					Tool: "osv.query_vulnerability",
@@ -184,7 +186,7 @@ func TestValidateForEachStep(t *testing.T) {
 				Type:        WorkflowStepTypeForEach,
 				Collection:  "{{json .steps.get_packages.output.packages}}",
 				MaxParallel: 51,
-				InnerStep: &WorkflowStepConfig{
+				InnerStep: &ForEachInnerStepConfig{
 					ID:   "inner",
 					Type: "tool",
 					Tool: "osv.query_vulnerability",
@@ -233,5 +235,60 @@ func TestIsValidGoIdentifier(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.valid, isValidGoIdentifier(tt.input))
 		})
+	}
+}
+
+// TestForEachInnerStepConfigFields checks that the inner step has every
+// WorkflowStepConfig field except the nested step, with the same type and
+// tags, so a stored inner step keeps the JSON and YAML shape it had when it
+// was a WorkflowStepConfig, and that WorkflowStep copies every field.
+func TestForEachInnerStepConfigFields(t *testing.T) {
+	t.Parallel()
+
+	inner := reflect.TypeFor[ForEachInnerStepConfig]()
+	step := reflect.TypeFor[WorkflowStepConfig]()
+	var want []string
+	for i := range step.NumField() {
+		if name := step.Field(i).Name; name != "InnerStep" {
+			want = append(want, name)
+		}
+	}
+	var got []string
+	for i := range inner.NumField() {
+		f := inner.Field(i)
+		got = append(got, f.Name)
+		sf, ok := step.FieldByName(f.Name)
+		if assert.True(t, ok, "WorkflowStepConfig has no field %s", f.Name) {
+			assert.Equal(t, sf.Type, f.Type, "type of %s", f.Name)
+			assert.Equal(t, sf.Tag, f.Tag, "tags of %s", f.Name)
+		}
+	}
+	assert.Equal(t, want, got)
+
+	full := ForEachInnerStepConfig{
+		ID:             "inner",
+		Type:           WorkflowStepTypeToolCall,
+		Tool:           "backend.echo",
+		Arguments:      thvjson.NewMap(map[string]any{"a": "b"}),
+		Condition:      "{{true}}",
+		DependsOn:      []string{"other"},
+		OnError:        &StepErrorHandling{Action: "retry", RetryCount: 2, RetryDelay: Duration(time.Second)},
+		Message:        "message",
+		Schema:         thvjson.NewMap(map[string]any{"type": "object"}),
+		Timeout:        Duration(time.Minute),
+		OnDecline:      &ElicitationResponseConfig{Action: "abort"},
+		OnCancel:       &ElicitationResponseConfig{Action: "continue"},
+		DefaultResults: thvjson.NewMap(map[string]any{"x": 1}),
+		Collection:     "{{json .params.items}}",
+		ItemVar:        "item",
+		MaxParallel:    2,
+		MaxIterations:  3,
+	}
+	converted := reflect.ValueOf(*full.WorkflowStep())
+	value := reflect.ValueOf(full)
+	for i := range inner.NumField() {
+		name := inner.Field(i).Name
+		require.False(t, value.Field(i).IsZero(), "set %s in the test value", name)
+		assert.Equal(t, value.Field(i).Interface(), converted.FieldByName(name).Interface(), "WorkflowStep must copy %s", name)
 	}
 }

@@ -34,11 +34,9 @@ func computeContentDigest(pathResolver skills.PathResolver, sk skills.InstalledS
 }
 
 // readSkillMD reads and parses SKILL.md from an installed skill's directory,
-// for discovering toolhive.requires dependencies at install time. The
-// artifact source (OCI labels or a git checkout) is not normalized to expose
-// requires before extraction, but every installed skill has SKILL.md on disk
-// once extraction succeeds, so reading it back is the uniform way to recover
-// dependency declarations regardless of source type.
+// for discovering toolhive.requires dependencies at install time. Every
+// installed skill has SKILL.md on disk once extraction succeeds, so reading
+// it back recovers the dependency list the same way for OCI and git sources.
 func readSkillMD(pathResolver skills.PathResolver, sk skills.InstalledSkill) (*skills.ParseResult, error) {
 	dir, err := installedSkillDir(pathResolver, sk)
 	if err != nil {

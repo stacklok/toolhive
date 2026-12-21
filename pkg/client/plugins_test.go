@@ -28,10 +28,20 @@ func TestSupportsPlugins(t *testing.T) {
 
 	assert.True(t, cm.SupportsPlugins(ClaudeCode))
 	assert.True(t, cm.SupportsPlugins(Codex))
+	assert.True(t, cm.SupportsPlugins(Antigravity))
 	// Zed does not support plugins.
 	assert.False(t, cm.SupportsPlugins(Zed))
 	// Unknown client returns false.
 	assert.False(t, cm.SupportsPlugins(ClientApp("nonexistent")))
+}
+
+func TestReservesPluginName(t *testing.T) {
+	t.Parallel()
+	cm := newPluginsTestManager()
+	assert.True(t, cm.ReservesPluginName(Antigravity, "toolhive"))
+	assert.False(t, cm.ReservesPluginName(Antigravity, "other"))
+	assert.False(t, cm.ReservesPluginName(Codex, "toolhive"))
+	assert.False(t, cm.ReservesPluginName(ClientApp("unknown"), "toolhive"))
 }
 
 func TestListPluginSupportingClients(t *testing.T) {
@@ -39,9 +49,9 @@ func TestListPluginSupportingClients(t *testing.T) {
 	cm := newPluginsTestManager()
 
 	clients := cm.ListPluginSupportingClients()
-	// The production integrations currently enable plugins for ClaudeCode
-	// and Codex only.
-	require.ElementsMatch(t, []ClientApp{ClaudeCode, Codex}, clients)
+	// The production integrations currently enable plugins for ClaudeCode,
+	// Codex, and Antigravity only.
+	require.ElementsMatch(t, []ClientApp{Antigravity, ClaudeCode, Codex}, clients)
 
 	// Verify sorted order.
 	for i := 1; i < len(clients); i++ {
@@ -84,6 +94,13 @@ func TestGetPluginPath(t *testing.T) {
 			wantPath:   codexGlobalWant,
 		},
 		{
+			name:       "ScopeUser Antigravity",
+			client:     Antigravity,
+			pluginName: "my-plugin",
+			scope:      plugins.ScopeUser,
+			wantPath:   filepath.Join(testHomeDir, ".gemini", "config", "plugins", "my-plugin"),
+		},
+		{
 			name:        "ScopeProject ClaudeCode with explicit root",
 			client:      ClaudeCode,
 			pluginName:  "my-plugin",
@@ -98,6 +115,46 @@ func TestGetPluginPath(t *testing.T) {
 			scope:       plugins.ScopeProject,
 			projectRoot: "/tmp/myproject",
 			wantPath:    filepath.Join("/tmp/myproject", ".agents", "plugins", "toolhive", "my-plugin"),
+		},
+		{
+			name:        "ScopeProject Antigravity with explicit root",
+			client:      Antigravity,
+			pluginName:  "my-plugin",
+			scope:       plugins.ScopeProject,
+			projectRoot: "/tmp/myproject",
+			wantPath:    filepath.Join("/tmp/myproject", ".agents", "plugins", "my-plugin"),
+		},
+		// The "toolhive" name is reserved for Antigravity only: at project
+		// scope it would resolve to the Codex marketplace directory.
+		{
+			name:       "Antigravity reserved name at user scope",
+			client:     Antigravity,
+			pluginName: "toolhive",
+			scope:      plugins.ScopeUser,
+			wantErr:    ErrReservedPluginName,
+		},
+		{
+			name:        "Antigravity reserved name at project scope",
+			client:      Antigravity,
+			pluginName:  "toolhive",
+			scope:       plugins.ScopeProject,
+			projectRoot: "/tmp/myproject",
+			wantErr:     ErrReservedPluginName,
+		},
+		{
+			name:        "Codex allows the Antigravity reserved name",
+			client:      Codex,
+			pluginName:  "toolhive",
+			scope:       plugins.ScopeProject,
+			projectRoot: "/tmp/myproject",
+			wantPath:    filepath.Join("/tmp/myproject", ".agents", "plugins", "toolhive", "toolhive"),
+		},
+		{
+			name:       "ClaudeCode allows the Antigravity reserved name",
+			client:     ClaudeCode,
+			pluginName: "toolhive",
+			scope:      plugins.ScopeUser,
+			wantPath:   filepath.Join(testHomeDir, ".claude", "plugins", "toolhive"),
 		},
 		// Security-relevant: path traversal is rejected by the name validator.
 		{

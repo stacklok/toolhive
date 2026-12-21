@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -66,7 +68,8 @@ type coreVMCP struct {
 	// admission enforces the authorization decision for List* (filter) and
 	// Call/Read/Get (deny) from one source. Never nil: New installs an allow-all
 	// seam when authz is unconfigured.
-	admission Admission
+	admission          Admission
+	scopeAuthorization *vmcp.ScopeAuthorizationConfig
 
 	// workflowDefs holds the validated composite-tool workflow definitions keyed
 	// by advertised tool name.
@@ -80,16 +83,34 @@ type coreVMCP struct {
 	// table, generalizing server.New's sessionComposerFactory (server.go:393).
 	composerFactory func(sessionRT *vmcp.RoutingTable, sessionTools []vmcp.Tool) composer.Composer
 
+	// connectAnswerer converts a tools/call authorization-required error into a
+	// URL elicitation answer. Nil means no conversion.
+	connectAnswerer vmcp.ConnectAnswerer
+
 	// stopStore stops the workflow state store's background cleanup goroutine.
 	// Captured at construction (the store is created internally, not injected) so
 	// Close is not a silent capability assertion. Guarded by closeOnce.
 	stopStore func()
 
+	// passedOverWarned records the composite steps warnPassedOverKeys has
+	// logged, keyed by composite, step tool and key owner. Bounded by the
+	// workflow definitions (fixed at New) times the group's workloads.
+	passedOverWarned sync.Map
+
+	// shadowWarned records the backend tools unshadowedTools has logged
+	// as hidden by a composite of the same name, keyed by tool name and backend.
+	// Bounded by the workflow definitions (fixed at New) times the group's
+	// workloads.
+	shadowWarned sync.Map
+
 	closeOnce sync.Once
 	closeErr  error
 }
 
-var _ VMCP = (*coreVMCP)(nil)
+var (
+	_ VMCP                      = (*coreVMCP)(nil)
+	_ BackendCapabilitiesLookup = (*coreVMCP)(nil)
+)
 
 // New constructs the core [VMCP] by relocating the domain wiring that lives in
 // server.New today (server.go:330-405): telemetry backend-client decoration, the
@@ -138,7 +159,11 @@ func New(cfg *Config) (VMCP, error) {
 			return nil, fmt.Errorf("invalid audit configuration: %w", err)
 		}
 		var err error
-		workflowAuditor, err = audit.NewWorkflowAuditor(cfg.AuditConfig)
+		workflowAuditor, err = audit.NewWorkflowAuditor(
+			cfg.AuditConfig,
+			audit.WithSubjectEnricher(cfg.AuditSubjectEnricher),
+			audit.WithLogger(cfg.AuditLogger),
+			audit.WithActorResolver(cfg.AuditActorResolver))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create workflow auditor: %w", err)
 		}
@@ -232,16 +257,18 @@ func New(cfg *Config) (VMCP, error) {
 	}
 
 	return &coreVMCP{
-		aggregator:      cfg.Aggregator,
-		backendRegistry: cfg.BackendRegistry,
-		backendClient:   backendClient,
-		health:          healthProvider,
-		healthMonitor:   healthMonitor,
-		admission:       admission,
-		workflowDefs:    workflowDefs,
-		workflowAuditor: workflowAuditor,
-		composerFactory: composerFactory,
-		stopStore:       stopStore,
+		aggregator:         cfg.Aggregator,
+		backendRegistry:    cfg.BackendRegistry,
+		backendClient:      backendClient,
+		health:             healthProvider,
+		healthMonitor:      healthMonitor,
+		admission:          admission,
+		scopeAuthorization: cfg.ScopeAuthorization.DeepCopy(),
+		workflowDefs:       workflowDefs,
+		workflowAuditor:    workflowAuditor,
+		composerFactory:    composerFactory,
+		stopStore:          stopStore,
+		connectAnswerer:    cfg.ConnectAnswerer,
 	}, nil
 }
 
@@ -289,14 +316,16 @@ func (c *coreVMCP) BackendHealth() health.Reporter {
 
 // ListTools health-filters the registry, aggregates backend capabilities on
 // demand, appends the composite tools reachable in the current view, and returns
-// only the subset identity is admitted to call (the admission seam — the same
-// decision CallTool enforces).
+// only the tools identity may see (the read visibility check). CallTool still
+// enforces the call check, so a listed tool can still be refused when called.
 //
 // A nil identity is treated as anonymous, consistent with
 // session/types.ShouldAllowAnonymous — bound-session caller enforcement
 // (ErrNilCaller/ErrUnauthorizedCaller) lives in the Serve session layer, not
 // here. identity is never logged.
 func (c *coreVMCP) ListTools(ctx context.Context, identity *auth.Identity) ([]vmcp.Tool, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	agg, err := c.aggregatedView(ctx)
 	if err != nil {
 		return nil, err
@@ -307,6 +336,8 @@ func (c *coreVMCP) ListTools(ctx context.Context, identity *auth.Identity) ([]vm
 // ListResources health-filters the registry, aggregates resources on demand, and
 // returns only those identity is admitted to read.
 func (c *coreVMCP) ListResources(ctx context.Context, identity *auth.Identity) ([]vmcp.Resource, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	agg, err := c.aggregatedView(ctx)
 	if err != nil {
 		return nil, err
@@ -324,6 +355,8 @@ func (c *coreVMCP) ListResources(ctx context.Context, identity *auth.Identity) (
 func (c *coreVMCP) ListResourceTemplates(
 	ctx context.Context, identity *auth.Identity,
 ) ([]vmcp.ResourceTemplate, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	agg, err := c.aggregatedView(ctx)
 	if err != nil {
 		return nil, err
@@ -365,6 +398,8 @@ func (c *coreVMCP) filterResourceTemplates(
 // ListPrompts health-filters the registry, aggregates prompts on demand, and
 // returns only those identity is admitted to get.
 func (c *coreVMCP) ListPrompts(ctx context.Context, identity *auth.Identity) ([]vmcp.Prompt, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	agg, err := c.aggregatedView(ctx)
 	if err != nil {
 		return nil, err
@@ -381,6 +416,8 @@ func (c *coreVMCP) ListPrompts(ctx context.Context, identity *auth.Identity) ([]
 // filtering -- is what guarantees a flag can never drift from what the
 // corresponding List* verb would show for the same identity.
 func (c *coreVMCP) Discover(ctx context.Context, identity *auth.Identity) (DiscoverCapabilities, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	agg, err := c.aggregatedView(ctx)
 	if err != nil {
 		return DiscoverCapabilities{}, err
@@ -408,51 +445,17 @@ func (c *coreVMCP) Discover(ctx context.Context, identity *auth.Identity) (Disco
 		HasResources:         len(resources) > 0,
 		HasResourceTemplates: len(templates) > 0,
 		HasPrompts:           len(prompts) > 0,
-		BackendInstructions:  admittedInstructions(agg.BackendInstructions, tools, resources, templates, prompts),
 	}, nil
-}
-
-// admittedInstructions keeps the entries of byBackend whose backend owns at
-// least one of the admitted capabilities, so instructions follow the same
-// admission (and health) filter as the capability lists and are never derived
-// from the raw aggregate. Returns nil when nothing survives.
-func admittedInstructions(
-	byBackend map[string]string,
-	tools []vmcp.Tool, resources []vmcp.Resource, templates []vmcp.ResourceTemplate, prompts []vmcp.Prompt,
-) map[string]string {
-	if len(byBackend) == 0 {
-		return nil
-	}
-	allowed := make(map[string]struct{})
-	for i := range tools {
-		allowed[tools[i].BackendID] = struct{}{}
-	}
-	for i := range resources {
-		allowed[resources[i].BackendID] = struct{}{}
-	}
-	for i := range templates {
-		allowed[templates[i].BackendID] = struct{}{}
-	}
-	for i := range prompts {
-		allowed[prompts[i].BackendID] = struct{}{}
-	}
-	out := make(map[string]string)
-	for backendID, text := range byBackend {
-		if _, ok := allowed[backendID]; ok && text != "" {
-			out[backendID] = text
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 // LookupTool resolves an advertised tool name (incl. composite tools) to its
 // capability without invoking it. It delegates to ListTools, so it applies the
-// same health/advertising AND admission view: a name that is unknown, unadvertised,
-// or denied to identity returns vmcp.ErrNotFound (a denied tool is never resolved).
+// same health/advertising AND visibility view: a name that is unknown, unadvertised,
+// or not visible to identity returns vmcp.ErrNotFound. A visible tool can still be
+// refused when called, because CallTool runs its own tool:call check.
 func (c *coreVMCP) LookupTool(ctx context.Context, identity *auth.Identity, name string) (*vmcp.Tool, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	tools, err := c.ListTools(ctx, identity)
 	if err != nil {
 		return nil, err
@@ -482,6 +485,8 @@ func (c *coreVMCP) LookupTool(ctx context.Context, identity *auth.Identity, name
 // subscribe's admission aligned with read: any URI ReadResource would serve is a
 // valid subscription target.
 func (c *coreVMCP) LookupResource(ctx context.Context, identity *auth.Identity, uri string) (*vmcp.Resource, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	resources, err := c.ListResources(ctx, identity)
 	if err != nil {
 		return nil, err
@@ -520,6 +525,11 @@ func (c *coreVMCP) LookupResource(ctx context.Context, identity *auth.Identity, 
 	}
 
 	for i := range templates {
+		// Each match is uncancellable, so check between templates to stop
+		// promptly once the request is cancelled or times out.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if templateMatches(templates[i].URITemplate, uri) {
 			// Project the template onto a resource (the same projection
 			// filterResourceTemplates uses) so lookup and list agree on the shape.
@@ -555,6 +565,8 @@ func templateMatches(tmplStr, uri string) bool {
 // retrieving it. Delegates to ListPrompts, so a name that is unknown, unadvertised,
 // or denied to identity returns vmcp.ErrNotFound.
 func (c *coreVMCP) LookupPrompt(ctx context.Context, identity *auth.Identity, name string) (*vmcp.Prompt, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	prompts, err := c.ListPrompts(ctx, identity)
 	if err != nil {
 		return nil, err
@@ -576,6 +588,8 @@ func (c *coreVMCP) LookupPrompt(ctx context.Context, identity *auth.Identity, na
 func (c *coreVMCP) ListBackends(
 	ctx context.Context, identity *auth.Identity, filterUnauthorized bool,
 ) ([]vmcp.Backend, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	all := c.backendRegistry.List(ctx)
 	if !filterUnauthorized {
 		return all, nil
@@ -599,6 +613,8 @@ func (c *coreVMCP) ListBackends(
 func (c *coreVMCP) LookupBackend(
 	ctx context.Context, identity *auth.Identity, backendID string,
 ) (*vmcp.Backend, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	backends, err := c.ListBackends(ctx, identity, true)
 	if err != nil {
 		return nil, err
@@ -610,6 +626,212 @@ func (c *coreVMCP) LookupBackend(
 		}
 	}
 	return nil, fmt.Errorf("%w: backend %q", vmcp.ErrNotFound, backendID)
+}
+
+// LookupBackendCapabilities implements BackendCapabilitiesLookup. It takes the
+// registry once and decides everything from that one snapshot.
+//
+// An empty registry has no backend to find, so every backendID gets
+// vmcp.ErrNotFound without aggregating, as LookupBackend answers it. Otherwise
+// every backendID is first looked up in one aggregation of the backends the
+// lists include, so conflict resolution matches the lists; a backend the lists
+// include that offers identity something there is answered from that
+// aggregation alone, after admission of its own items only. When the lists
+// include every backend, that aggregation is the whole registry's too and
+// decides every other outcome, including its error. Otherwise every other
+// outcome (unknown name, hidden, nothing admitted, failed discovery, left out
+// for its health) is decided from an aggregation of the whole registry, as
+// ListBackends aggregates it.
+//
+// So, for a given registry and health state, every refusal (vmcp.ErrNotFound
+// or vmcp.ErrBackendUnavailable) runs the same aggregations, and in each of them
+// runs admission over every item once (padRefusal), as filtering the whole view
+// does, whichever backendID it names: neither its time nor an aggregation
+// error's 503 tells an unknown name from a backend identity cannot see. When no
+// backend in the whole registry answers, every name gets that error, which a
+// list call answers with 503.
+func (c *coreVMCP) LookupBackendCapabilities(
+	ctx context.Context, identity *auth.Identity, backendID string,
+) (*AdmittedBackendCapabilities, error) {
+	ctx = withExplicitIdentity(ctx, identity)
+
+	all := c.backendRegistry.List(ctx)
+	if len(all) == 0 {
+		return nil, backendNotFound(backendID)
+	}
+	healthy := filterHealthyBackends(all, c.health)
+
+	caps, agg, err := c.admittedIn(ctx, identity, healthy, backendID)
+	if len(healthy) == len(all) {
+		// healthy is all of the registry: a second aggregation of the same
+		// backends could only disagree with this one.
+		switch {
+		case err != nil:
+			return nil, err
+		case caps == nil || !hasBackend(all, backendID):
+			c.padRefusal(ctx, identity, agg, backendID)
+			return nil, backendNotFound(backendID)
+		}
+		return caps, nil
+	}
+	if err != nil && (ctx.Err() != nil || !errors.Is(err, aggregator.ErrNoBackendCapabilities)) {
+		return nil, err
+	}
+	if caps != nil && hasBackend(healthy, backendID) {
+		return caps, nil
+	}
+	c.padRefusal(ctx, identity, agg, backendID)
+	return nil, c.refuseFromRegistry(ctx, identity, all, healthy, backendID)
+}
+
+// refuseFromRegistry returns LookupBackendCapabilities' error for a backendID
+// the lists' aggregation did not answer, decided from an aggregation of the
+// whole registry, all. When no backend there answers, the error is returned as
+// it is, so the caller can answer it as an outage: it depends on no name.
+func (c *coreVMCP) refuseFromRegistry(
+	ctx context.Context, identity *auth.Identity, all, healthy []vmcp.Backend, backendID string,
+) error {
+	visible, agg, err := c.admittedIn(ctx, identity, all, backendID)
+	if err != nil {
+		return err
+	}
+	c.padRefusal(ctx, identity, agg, backendID)
+	switch {
+	case visible == nil || !hasBackend(all, backendID):
+		return backendNotFound(backendID)
+	case hasBackend(healthy, backendID):
+		// In the lists' backends, but it contributed nothing to their
+		// aggregation, while the whole registry's has it: its discovery
+		// changed between the two.
+		return fmt.Errorf("%w: backend %q could not be discovered consistently now",
+			vmcp.ErrBackendUnavailable, backendID)
+	}
+	return fmt.Errorf("%w: backend %q is left out of the lists for its health status",
+		vmcp.ErrBackendUnavailable, backendID)
+}
+
+// padRefusal runs admission over agg's items of every backend but backendID,
+// whose items admittedIn has checked already, and discards the result. So a
+// refusal decided from agg checks every item in agg once, with the same
+// authorizer calls the lists make, whichever backendID it names: an unknown
+// name costs what a hidden backend with many items costs. Nothing it does
+// changes the refusal: no item it admits is returned, an error it meets is
+// dropped, and it stops once ctx ends. A nil agg, from an aggregation in which
+// no backend answered, has no items to check.
+func (c *coreVMCP) padRefusal(
+	ctx context.Context, identity *auth.Identity, agg *aggregator.AggregatedCapabilities, backendID string,
+) {
+	if agg == nil {
+		return
+	}
+	_, _ = c.admitted(ctx, identity, agg, func(id string) bool { return id != backendID })
+}
+
+// hasBackend reports whether backends holds a backend with the non-empty id.
+func hasBackend(backends []vmcp.Backend, id string) bool {
+	return id != "" && slices.ContainsFunc(backends, func(b vmcp.Backend) bool { return b.ID == id })
+}
+
+// backendNotFound is LookupBackendCapabilities' vmcp.ErrNotFound for id.
+func backendNotFound(id string) error {
+	return fmt.Errorf("%w: backend %q", vmcp.ErrNotFound, id)
+}
+
+// admittedIn aggregates backends and returns what identity is admitted to on
+// backendID there, with an error for each of backendID's transiently
+// unavailable lists, or nil when it offers identity nothing, along with the
+// aggregation. A failed aggregation, including one in which no backend
+// answered (aggregator.ErrNoBackendCapabilities), returns its error and no
+// aggregation.
+func (c *coreVMCP) admittedIn(
+	ctx context.Context, identity *auth.Identity, backends []vmcp.Backend, backendID string,
+) (*AdmittedBackendCapabilities, *aggregator.AggregatedCapabilities, error) {
+	agg, err := c.aggregateBackends(ctx, backends)
+	if err != nil {
+		return nil, nil, err
+	}
+	caps, err := c.admittedOn(ctx, identity, agg, backendID)
+	if err != nil || caps == nil {
+		return nil, agg, err
+	}
+	for _, method := range agg.UnavailableLists[backendID] {
+		if caps.ListErrors == nil {
+			caps.ListErrors = map[string]error{}
+		}
+		caps.ListErrors[method] = fmt.Errorf("%w: backend %q could not list %s now",
+			vmcp.ErrBackendUnavailable, backendID, method)
+	}
+	return caps, agg, nil
+}
+
+// admittedOn is admitted for the one backend backendID, or nil when identity is
+// admitted to nothing on it.
+func (c *coreVMCP) admittedOn(
+	ctx context.Context, identity *auth.Identity, agg *aggregator.AggregatedCapabilities, backendID string,
+) (*AdmittedBackendCapabilities, error) {
+	caps, err := c.admitted(ctx, identity, agg, func(id string) bool { return id == backendID })
+	if err != nil {
+		return nil, err
+	}
+	if len(caps.Tools) == 0 && len(caps.Resources) == 0 &&
+		len(caps.ResourceTemplates) == 0 && len(caps.Prompts) == 0 {
+		return nil, nil
+	}
+	return caps, nil
+}
+
+// admitted runs admission over agg's items whose backend keep accepts, with
+// the same filters the List* methods apply, and returns what it lets through.
+// It stops between kinds of item once ctx ends. Composite tools are not in
+// agg.Tools: they have no backend. A backend tool named like a configured
+// composite is not offered either (unshadowedTools), as tools/list does not
+// list it.
+func (c *coreVMCP) admitted(
+	ctx context.Context, identity *auth.Identity, agg *aggregator.AggregatedCapabilities, keep func(string) bool,
+) (*AdmittedBackendCapabilities, error) {
+	tools, err := c.admission.FilterTools(ctx, identity, ofBackend(c.unshadowedTools(agg.Tools), keep,
+		func(t vmcp.Tool) string { return t.BackendID }))
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	resources, err := c.admission.FilterResources(ctx, identity, ofBackend(agg.Resources, keep,
+		func(r vmcp.Resource) string { return r.BackendID }))
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	templates, err := c.filterResourceTemplates(ctx, identity, ofBackend(agg.ResourceTemplates, keep,
+		func(t vmcp.ResourceTemplate) string { return t.BackendID }))
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	prompts, err := c.admission.FilterPrompts(ctx, identity, ofBackend(agg.Prompts, keep,
+		func(p vmcp.Prompt) string { return p.BackendID }))
+	if err != nil {
+		return nil, err
+	}
+	return &AdmittedBackendCapabilities{
+		Tools: tools, Resources: resources, ResourceTemplates: templates, Prompts: prompts,
+	}, nil
+}
+
+// ofBackend returns a new slice of the items whose backend keep accepts, in order.
+func ofBackend[T any](items []T, keep func(string) bool, backend func(T) string) []T {
+	out := make([]T, 0)
+	for _, item := range items {
+		if keep(backend(item)) {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // InvalidateCapabilityCache implements VMCP.InvalidateCapabilityCache. It
@@ -661,8 +883,49 @@ func (c *coreVMCP) Close() error {
 // Serve caches): every List/Lookup/Call re-derives the advertised view, so a
 // lookup-then-call flow aggregates twice. This is intentional — caching is the
 // Serve layer's responsibility, not the core's (vmcp anti-patterns #8/#9).
+//
+// The view's routing table lists in WorkloadIDs every registry backend,
+// healthy or not, and every configured member the registry holds as reserved
+// (vmcp.ReservedIDLister: known without a routable backend), so a composite
+// step "{workloadID}.{tool}" naming such a workload is never resolved to
+// another backend's tool literally named that way (router.ResolveToolRef). A
+// reserved member gets no routing entries, so it stays unroutable. A registry
+// that does not implement vmcp.ReservedIDLister has no reserved members.
 func (c *coreVMCP) aggregatedView(ctx context.Context) (*aggregator.AggregatedCapabilities, error) {
-	return c.aggregateBackends(ctx, filterHealthyBackends(c.backendRegistry.List(ctx), c.health))
+	// Reservations are read both before and after List, so a member that
+	// moves between the two sets while they are read is in at least one:
+	// reserved then upserted is caught by the first read, listed then reserved
+	// by the second. All three reads happen before the (possibly slow)
+	// aggregation, so the window is a few map reads, not a backend round trip.
+	reserved := reservedIDs(c.backendRegistry)
+	all := c.backendRegistry.List(ctx)
+	reserved = append(reserved, reservedIDs(c.backendRegistry)...)
+	agg, err := c.aggregateBackends(ctx, filterHealthyBackends(all, c.health))
+	if err != nil || agg.RoutingTable == nil {
+		return agg, err
+	}
+	// Shallow copies: the aggregator may share agg and its routing table with
+	// other callers (cachingAggregator), so neither is modified in place.
+	rt := *agg.RoutingTable
+	rt.WorkloadIDs = make(map[string]struct{}, len(all)+len(reserved))
+	for i := range all {
+		rt.WorkloadIDs[all[i].ID] = struct{}{}
+	}
+	for _, id := range reserved {
+		rt.WorkloadIDs[id] = struct{}{}
+	}
+	view := *agg
+	view.RoutingTable = &rt
+	return &view, nil
+}
+
+// reservedIDs returns the registry's reserved member IDs, or nil when the
+// registry does not implement vmcp.ReservedIDLister.
+func reservedIDs(registry vmcp.BackendRegistry) []string {
+	if lister, ok := registry.(vmcp.ReservedIDLister); ok {
+		return lister.ReservedIDs()
+	}
+	return nil
 }
 
 // aggregateBackends aggregates capabilities across the given backends. The caller
@@ -686,9 +949,10 @@ func (c *coreVMCP) aggregateBackends(
 // runs the same admission seam List{Tools,Resources,Prompts} use, and unions the
 // surviving capabilities' BackendIDs. Composite tools are excluded (agg.Tools, not
 // advertisedTools): they are workflows with no single backend, so they cannot make
-// a backend visible. Callers guard the empty-group case before calling this (see
-// ListBackends) so an empty group never reaches the aggregator's "no backends"
-// sentinel here.
+// a backend visible. A backend tool named like a configured composite does not
+// count either (unshadowedTools). Callers guard the empty-group case before
+// calling this (see ListBackends) so an empty group never reaches the
+// aggregator's "no backends" sentinel here.
 func (c *coreVMCP) authorizedBackends(
 	ctx context.Context, identity *auth.Identity, all []vmcp.Backend,
 ) ([]vmcp.Backend, error) {
@@ -697,7 +961,7 @@ func (c *coreVMCP) authorizedBackends(
 		return nil, err
 	}
 
-	tools, err := c.admission.FilterTools(ctx, identity, agg.Tools)
+	tools, err := c.admission.FilterTools(ctx, identity, c.unshadowedTools(agg.Tools))
 	if err != nil {
 		return nil, err
 	}
@@ -730,47 +994,87 @@ func (c *coreVMCP) authorizedBackends(
 	return out, nil
 }
 
-// advertisedTools returns the aggregated backend tools followed by the composite
-// tools reachable in agg's routing table.
+// advertisedTools returns the aggregated backend tools, without those named
+// like a configured composite, followed by the served composite tools.
 //
 // Composite tools must be added here rather than by a Serve decorator: decorators
 // may only SUBTRACT reachability ([VMCP] contract), so the core is the only layer
 // that can advertise them.
 func (c *coreVMCP) advertisedTools(agg *aggregator.AggregatedCapabilities) []vmcp.Tool {
-	return advertisedToolsWith(agg, c.accessibleComposites(agg))
+	return c.advertisedToolsWith(agg, c.accessibleComposites(agg))
 }
 
 // advertisedToolsWith is advertisedTools against an ALREADY-RESOLVED composite set.
 // CallTool needs the same composites map for its own dispatch, and resolving it is
-// not free (FilterWorkflowDefsForSession + ValidateNoToolConflicts +
+// not free (FilterWorkflowDefsForSession + FilterWorkflowDefsByAnnotations +
 // ConvertWorkflowDefsToTools), so it resolves once and passes the result here
 // rather than having this recompute it.
-func advertisedToolsWith(
+func (c *coreVMCP) advertisedToolsWith(
 	agg *aggregator.AggregatedCapabilities, defs map[string]*composer.WorkflowDefinition,
 ) []vmcp.Tool {
+	backend := c.unshadowedTools(agg.Tools)
 	if len(defs) == 0 {
-		return agg.Tools
+		return backend
 	}
 
 	composite := compositetools.ConvertWorkflowDefsToTools(defs, stepAnnotationResolver(agg))
-	out := make([]vmcp.Tool, 0, len(agg.Tools)+len(composite))
-	out = append(out, agg.Tools...)
+	out := make([]vmcp.Tool, 0, len(backend)+len(composite))
+	out = append(out, backend...)
 	out = append(out, composite...)
+	return out
+}
+
+// unshadowedTools returns tools without the backend tools named like a
+// configured composite. A configured composite owns its name: composite names
+// are operator configuration, so the rule is fixed by configuration and does
+// not depend on the caller, on admission or on backend health. While the
+// composite cannot be served, the name is answered as unavailable (CallTool)
+// and never runs the backend tool. tools/list, the per-backend list answer and
+// the backend visibility check all read the backend tools through here. The
+// backend tool stays in the routing table, so a composite step can still call
+// it. A sign-in tool is never hidden: its name is reserved, and a composite of
+// that name is withheld instead (withoutReservedNames). Each hidden tool is
+// logged at WARN once per process per tool name and backend. It returns tools
+// itself, without copying, when nothing is hidden; the copy is made at the
+// first hidden tool.
+func (c *coreVMCP) unshadowedTools(tools []vmcp.Tool) []vmcp.Tool {
+	if len(c.workflowDefs) == 0 {
+		return tools
+	}
+	var out []vmcp.Tool
+	for i := range tools {
+		if _, shadowed := c.workflowDefs[tools[i].Name]; !shadowed || tools[i].SignIn != nil {
+			if out != nil {
+				out = append(out, tools[i])
+			}
+			continue
+		}
+		if out == nil {
+			out = make([]vmcp.Tool, i, len(tools)-1)
+			copy(out, tools[:i])
+		}
+		if _, seen := c.shadowWarned.LoadOrStore(tools[i].Name+"\x00"+tools[i].BackendID, struct{}{}); !seen {
+			slog.Warn("backend tool is hidden by the composite tool of the same name",
+				"tool", tools[i].Name, "backend", tools[i].BackendID)
+		}
+	}
+	if out == nil {
+		return tools
+	}
 	return out
 }
 
 // accessibleComposites returns the composite-tool definitions the core advertises
 // (and therefore executes) for agg's view: those whose every tool step is reachable
-// in the routing table, whose names do not collide with a backend tool, AND whose
-// explicit annotations do not contradict the derived safety floor. On a name
-// collision ALL composites are dropped so the backend tool wins, matching the legacy
-// compositeToolsDecorator (sessionmanager/factory.go:158-168, decorator.go:83-86).
-// On an annotation contradiction the offending composite is dropped (with a warning)
-// so CallTool and ListTools share the same set.
+// in the routing table AND whose explicit annotations do not contradict the derived
+// safety floor. On an annotation contradiction the offending composite is dropped
+// (with a warning) so CallTool and ListTools share the same set. A backend tool
+// named like a configured composite is hidden whether or not the composite is
+// served here (unshadowedTools).
 //
 // This is the single source of truth shared by advertisedTools (what ListTools shows)
 // and CallTool (what executes), so a withheld composite is never executed — advertised
-// equals executed. Returns nil when there are no composites or a conflict drops them.
+// equals executed. Returns nil when there are no composites.
 func (c *coreVMCP) accessibleComposites(
 	agg *aggregator.AggregatedCapabilities,
 ) map[string]*composer.WorkflowDefinition {
@@ -778,20 +1082,74 @@ func (c *coreVMCP) accessibleComposites(
 		return nil
 	}
 
-	defs := compositetools.FilterWorkflowDefsForSession(c.workflowDefs, agg.RoutingTable)
+	c.warnPassedOverKeys(agg.RoutingTable)
+	defs := withoutReservedNames(
+		compositetools.FilterWorkflowDefsForSession(c.workflowDefs, agg.RoutingTable), agg.SignInNames)
 	if len(defs) == 0 {
-		return nil
-	}
-	// Name-only conflict check — must not run annotation conversion, which can
-	// drop composites carrying optimistic hints and hide a colliding name.
-	if err := compositetools.ValidateNoToolConflicts(
-		agg.Tools, compositetools.CompositeToolNames(defs)); err != nil {
-		slog.Warn("composite tool name conflict detected; omitting composite tools", "error", err)
 		return nil
 	}
 	// Annotation guardrail: drop contradicting composites so CallTool and
 	// ListTools share the same set (advertised equals executed).
 	return compositetools.FilterWorkflowDefsByAnnotations(defs, stepAnnotationResolver(agg))
+}
+
+// warnPassedOverKeys logs a composite step whose reference is the exact
+// routing key of one backend's tool but names another workload, so resolution
+// passes that key over (router.PassedOverKeyOwner): the step reaches the named
+// workload's tool, or the composite drops out of tools/list when that workload
+// has none. Each composite step and key owner is logged once per process, so
+// the volume is bounded by configuration, not by the request rate.
+func (c *coreVMCP) warnPassedOverKeys(rt *vmcp.RoutingTable) {
+	for name, def := range c.workflowDefs {
+		for i := range def.Steps {
+			step := &def.Steps[i]
+			if step.Type == composer.StepTypeForEach && step.InnerStep != nil {
+				step = step.InnerStep
+			}
+			if step.Type != composer.StepTypeTool {
+				continue
+			}
+			owner, named, ok := router.PassedOverKeyOwner(rt, step.Tool)
+			if !ok {
+				continue
+			}
+			if _, seen := c.passedOverWarned.LoadOrStore(name+"\x00"+step.Tool+"\x00"+owner, struct{}{}); seen {
+				continue
+			}
+			slog.Warn("composite tool step names a workload, so another backend's tool of that exact name is not used",
+				"composite", name, "step_tool", step.Tool, "named_workload", named, "key_owner", owner)
+		}
+	}
+}
+
+// withoutReservedNames returns defs without the composites named like a sign-in
+// tool in signInNames, which are reserved for the sign-in answer. It returns
+// defs itself when none is.
+func withoutReservedNames(
+	defs map[string]*composer.WorkflowDefinition, signInNames map[string]string,
+) map[string]*composer.WorkflowDefinition {
+	if len(signInNames) == 0 {
+		return defs
+	}
+	reserved := make(map[string]struct{}, len(signInNames))
+	for _, name := range signInNames {
+		reserved[name] = struct{}{}
+	}
+	var out map[string]*composer.WorkflowDefinition
+	for name := range defs {
+		if _, ok := reserved[name]; !ok {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(defs)
+		}
+		slog.Debug("omitting composite tool whose name is reserved for a sign-in tool", "tool", name)
+		delete(out, name)
+	}
+	if out == nil {
+		return defs
+	}
+	return out
 }
 
 // stepAnnotationResolver returns a StepAnnotationResolver that maps a composite
@@ -843,6 +1201,12 @@ func validateConfig(cfg *Config) error {
 	if cfg.Elicitation == nil && workflowsRequireElicitation(cfg.WorkflowDefs) {
 		return fmt.Errorf(
 			"%w: Elicitation is required when a workflow contains an elicitation step", vmcp.ErrInvalidConfig)
+	}
+	if err := cfg.ScopeAuthorization.Validate(); err != nil {
+		return fmt.Errorf("%w: scope authorization: %w", vmcp.ErrInvalidConfig, err)
+	}
+	if cfg.ScopeAuthorization != nil && len(cfg.WorkflowDefs) != 0 {
+		return fmt.Errorf("%w: scope authorization does not support composite workflows", vmcp.ErrInvalidConfig)
 	}
 	return nil
 }

@@ -493,6 +493,87 @@ func TestHandleGet_DefaultEnabledRegistersAndDeregistersStream(t *testing.T) {
 	assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
 }
 
+// failingLoadStorage fails every Load with err while leaving metadata reads,
+// and therefore ownership checks, intact.
+type failingLoadStorage struct {
+	session.Storage
+	err error
+}
+
+func (s failingLoadStorage) Load(context.Context, string) (session.Session, error) {
+	return nil, s.err
+}
+
+// TestHandleGet_StreamTracksSessionLiveness verifies that an open standalone
+// GET stream keeps its session alive, and that it ends, dropping the
+// session's routing state, once the session record is gone. Start is not
+// called, so the sessionTTL/2 reaper never runs and cannot mask either result.
+func TestHandleGet_StreamTracksSessionLiveness(t *testing.T) {
+	t.Parallel()
+
+	const (
+		ttl = 200 * time.Millisecond
+		uri = "file:///docs/readme.md"
+	)
+	tests := []struct {
+		name          string
+		loadErr       error
+		removeSession bool
+	}{
+		{name: "listening stream keeps its session alive"},
+		{name: "stream ends when its session record is removed", removeSession: true},
+		{name: "storage error keeps the stream open", loadErr: errors.New("storage unavailable")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var storage session.Storage = session.NewLocalStorage()
+			if tc.loadErr != nil {
+				storage = failingLoadStorage{Storage: storage, err: tc.loadErr}
+			}
+			proxy := NewHTTPProxy("localhost", 0, nil, nil, WithSessionTTL(ttl), WithSessionStorage(storage))
+			t.Cleanup(func() { _ = proxy.Stop(context.Background()) })
+			sessID := uuid.NewString()
+			require.NoError(t, proxy.ensureSession(httptest.NewRequest(http.MethodPost, "/mcp", nil), sessID))
+			proxy.routing.addSubscription(uri, sessID)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			req := httptest.NewRequest(http.MethodGet, StreamableHTTPEndpoint, nil).WithContext(ctx)
+			req.Header.Set("Mcp-Session-Id", sessID)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				proxy.handleGet(httptest.NewRecorder(), req)
+			}()
+			require.Eventually(t, func() bool { return proxy.serverStreams.streamCount() == 1 },
+				time.Second, 5*time.Millisecond, "stream was not registered")
+
+			if !tc.removeSession {
+				// Several TTLs pass with no POST; the session manager's own
+				// cleanup would have removed an idle record by now.
+				time.Sleep(4 * ttl)
+				if tc.loadErr == nil {
+					_, err := proxy.sessionManager.LookupOwner(t.Context(), sessID)
+					require.NoError(t, err, "an open stream must keep its session alive")
+				}
+				require.Equal(t, 1, proxy.serverStreams.streamCount())
+				require.Equal(t, []string{sessID}, proxy.routing.subscribersOf(uri))
+				return
+			}
+
+			require.NoError(t, proxy.sessionManager.Delete(sessID))
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stream outlived its session record")
+			}
+			require.Zero(t, proxy.serverStreams.streamCount())
+			require.Empty(t, proxy.routing.subscribersOf(uri))
+		})
+	}
+}
+
 // TestHandleGet_SessionDecisionMatrix verifies handleGet's Mcp-Session-Id
 // resolution matrix directly (without a full HTTP round-trip): no header is
 // rejected with 400, an unknown session with 404, and a known session opens

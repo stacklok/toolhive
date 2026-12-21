@@ -1178,8 +1178,8 @@ type sseFirstEvent struct {
 }
 
 // feed reads chunk and returns the data read so far, the unfinished line's
-// included, and whether the first event with data is complete or that data has
-// grown past errorDetectionBufferSize: it is then read as it stands.
+// included, and whether the first event with data is complete or it, or its
+// unfinished line, outgrew errorDetectionBufferSize: it is then read as it stands.
 func (s *sseFirstEvent) feed(chunk []byte) ([]byte, bool) {
 	for _, c := range chunk {
 		afterCR := s.cr
@@ -1200,7 +1200,7 @@ func (s *sseFirstEvent) feed(chunk []byte) ([]byte, bool) {
 		}
 	}
 	data := appendSSEData(slices.Clone(s.data), s.line)
-	return data, len(data) > errorDetectionBufferSize
+	return data, len(data) > errorDetectionBufferSize || len(s.line) > len(sseDataField)+errorDetectionBufferSize
 }
 
 var sseDataField = []byte("data:")

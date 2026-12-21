@@ -978,10 +978,10 @@ mode writes the differences described in
   not count, and are not kept in memory: lines other than `data:`, such as
   comments and `id:` or `event:` fields, are dropped as they arrive, however
   long. Lines may end with CRLF, LF or a lone CR, and an event split across
-  writes is read whole; one whose data passes 512 bytes before it completes is
-  recorded as it stands, with the error detection reading the data received so
-  far. A stream that ends
-  before its first event completes is recorded when it ends, with the error
+  writes is read whole; one whose data, or unfinished `data:` line, passes 512
+  bytes before it completes is recorded as it stands, with the error detection
+  reading the data received so far. A stream that ends before its first event
+  completes is recorded when it ends, with the error
   detection reading that event's data, not the SSE framing. By then authentication
   and authorization have decided, so the record carries the caller's identity
   and the event name, and a first event that is a JSON-RPC error is recorded as

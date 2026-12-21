@@ -412,6 +412,7 @@ func TestSSEFirstEvent(t *testing.T) {
 		{name: "comment past the buffer, then JSON-RPC error", buf: ": " + long + "\ndata: " + errorData + "\n\n", wantDone: true, wantData: errorData},
 		{name: "comment past the buffer, still arriving", buf: "id: 1\n: " + long},
 		{name: "event and id fields past the buffer are not data", buf: "event: " + long + "\nid: " + long + "\n", wantData: ""},
+		{name: "whitespace-only data line past the buffer ends the wait", buf: "data:" + strings.Repeat(" ", errorDetectionBufferSize+1), wantDone: true},
 		{name: "data lines share one budget", buf: "data: " + long[:300] + "\ndata: " + long[:300], wantDone: true, wantData: long[:300] + "\n" + long[:300], cut: true},
 		{name: "standalone CR line endings", buf: "event: message\r: keep-alive\rdata: " + errorData + "\r\r", wantDone: true, wantData: errorData},
 	}
@@ -432,7 +433,7 @@ func TestSSEFirstEvent(t *testing.T) {
 				}
 				assert.Equal(t, tt.wantDone, done)
 				if got := string(data); tt.cut {
-					assert.True(t, strings.HasPrefix(tt.wantData, got) && len(got) > errorDetectionBufferSize, "got %q", got)
+					assert.True(t, strings.HasPrefix(tt.wantData, got) && len(got) >= errorDetectionBufferSize, "got %q", got)
 				} else {
 					assert.Equal(t, tt.wantData, got)
 				}

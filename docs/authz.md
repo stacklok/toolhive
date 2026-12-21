@@ -802,8 +802,11 @@ give an `events/list` page those poll members.
 
 `events/list` has no list policy of its own. Its response lists only the event
 types `subscribe_event` permits, with the same caching rules as the other filtered
-lists (see [List operations](#list-operations)). With no policy that names an event
-type, it lists none, and every other Events request is denied. The push stream of
+lists (see [List operations](#list-operations)). With no permit that matches
+`subscribe_event` for an event type, it lists none, and every other Events request
+is denied. A broad permit that matches any action, such as
+`permit(principal, action, resource);`, matches `subscribe_event` as well, so an
+existing wildcard policy now authorizes the Events methods too. The push stream of
 `events/stream` is not held or filtered: it is authorized when it opens and then
 passes through as the server sends it.
 

@@ -237,6 +237,23 @@ func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 			wantOutcome: OutcomeSuccess,
 		},
 		{
+			// Read as it stands, the cut-off error is still detected.
+			name: "JSON-RPC error larger than the detection buffer, still arriving",
+			chunks: []string{"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32025,\"message\":\"" +
+				strings.Repeat("x", errorDetectionBufferSize)},
+			wantOutcome:   OutcomeApplicationError,
+			wantErrorCode: -32025,
+		},
+		{
+			// Comments are dropped as they end, so they never fill the buffer.
+			name:             "keep-alive comments with no blank line, then JSON-RPC error",
+			chunks:           []string{strings.Repeat(": keep-alive\n", errorDetectionBufferSize), errorFrame},
+			recordAt:         1,
+			wantOutcome:      OutcomeApplicationError,
+			wantErrorCode:    -32025,
+			wantErrorMessage: "x",
+		},
+		{
 			name:             "priming event and JSON-RPC error in one chunk",
 			chunks:           []string{primingEvent + errorFrame},
 			wantOutcome:      OutcomeApplicationError,
@@ -342,75 +359,90 @@ func TestMiddlewareEventsStreamAbortBeforeData(t *testing.T) {
 	}
 }
 
-// TestNextSSEData pins which payload of an event stream prefix opens the
-// stream and is read by error detection: the data of the first complete event
-// that has any, trimmed, and the unread rest of the prefix. An event that is
-// still arriving gives no payload and stays in the rest.
-func TestNextSSEData(t *testing.T) {
+// TestSSEFirstEvent pins how an event stream prefix is read up to the event
+// that opens the stream: the data of the first complete event that has any,
+// trimmed, or, while it is still arriving, the data read so far, which error
+// detection reads when the stream ends early. Comments and events with no data
+// are not kept.
+func TestSSEFirstEvent(t *testing.T) {
 	t.Parallel()
 
 	const (
 		errorData        = `{"jsonrpc":"2.0","id":1,"error":{"code":-32025,"message":"x"}}`
 		notificationData = `{"jsonrpc":"2.0","method":"notifications/events/active","params":{"name":"clock-tick"}}`
 	)
+	long := strings.Repeat("a", errorDetectionBufferSize+1)
 	tests := []struct {
-		name string
-		buf  string
-		// want is the expected payload; "" means nil.
-		want string
-		// wantRest is the expected unread rest.
-		wantRest string
+		name     string
+		buf      string
+		wantDone bool
+		// wantData is the event's data when done, else the data read so far.
+		wantData string
+		// cut means a long event may be read as it stands: wantData's prefix.
+		cut bool
 	}{
 		{name: "empty", buf: ""},
 		{name: "no data line", buf: "event: message\nid: 1\n: keep-alive\n\n"},
 		{name: "only empty data lines", buf: "id: 1\ndata:\n\ndata: \r\n\r\n"},
-		{name: "data line after event and id lines", buf: "event: message\nid: 1\ndata: " + errorData + "\n\n", want: errorData},
-		{name: "data: without a space", buf: "event: message\ndata:" + errorData + "\n\n", want: errorData},
-		{name: "CRLF line endings", buf: "event: message\r\ndata: " + errorData + "\r\n\r\n", want: errorData},
-		{name: "event without its closing blank line", buf: "data: " + errorData + "\n", wantRest: "data: " + errorData + "\n"},
-		{name: "unterminated last line", buf: "data: " + errorData, wantRest: "data: " + errorData},
-		{name: "data line cut off mid-JSON", buf: "data: " + errorData[:30], wantRest: "data: " + errorData[:30]},
-		{name: "data: with the payload still to come", buf: "event: message\ndata:", wantRest: "event: message\ndata:"},
-		{
-			name: "several data lines of one event are joined",
-			buf:  "data: {\"a\":\ndata: 1}\n\n",
-			want: "{\"a\":\n1}",
-		},
-		{
-			name: "empty event skipped for a later one",
-			buf:  "id: 1\ndata:\n\nevent: message\ndata: " + errorData + "\n\n",
-			want: errorData,
-		},
-		{
-			name:     "priming event dropped from the rest, the next one still arriving",
-			buf:      "id: 1\ndata:\n\nevent: message\ndata: " + errorData[:20],
-			wantRest: "event: message\ndata: " + errorData[:20],
-		},
-		{
-			name:     "first event wins over a later error, which stays in the rest",
-			buf:      "data: " + notificationData + "\n\ndata: " + errorData + "\n\n",
-			want:     notificationData,
-			wantRest: "data: " + errorData + "\n\n",
-		},
-		{
-			name: "first event wins over a later notification",
-			buf:  "data: " + errorData + "\n\ndata: " + notificationData + "\n\n",
-			want: errorData, wantRest: "data: " + notificationData + "\n\n",
-		},
+		{name: "data line after event and id lines", buf: "event: message\nid: 1\ndata: " + errorData + "\n\n", wantDone: true, wantData: errorData},
+		{name: "data: without a space", buf: "event: message\ndata:" + errorData + "\n\n", wantDone: true, wantData: errorData},
+		{name: "CRLF line endings", buf: "event: message\r\ndata: " + errorData + "\r\n\r\n", wantDone: true, wantData: errorData},
+		{name: "event without its closing blank line", buf: "data: " + errorData + "\n", wantData: errorData},
+		{name: "unterminated last line", buf: "data: " + errorData, wantData: errorData},
+		{name: "data line cut off mid-JSON", buf: "data: " + errorData[:30], wantData: errorData[:30]},
+		{name: "data: with the payload still to come", buf: "event: message\ndata:"},
+		{name: "several data lines of one event are joined", buf: "data: {\"a\":\ndata: 1}\n\n", wantDone: true, wantData: "{\"a\":\n1}"},
+		{name: "empty event skipped for a later one", buf: "id: 1\ndata:\n\nevent: message\ndata: " + errorData + "\n\n", wantDone: true, wantData: errorData},
+		{name: "priming event dropped, the next one still arriving", buf: "id: 1\ndata:\n\nevent: message\ndata: " + errorData[:20], wantData: errorData[:20]},
+		{name: "first event wins over a later error", buf: "data: " + notificationData + "\n\ndata: " + errorData + "\n\n", wantDone: true, wantData: notificationData},
+		{name: "first event wins over a later notification", buf: "data: " + errorData + "\n\ndata: " + notificationData, wantDone: true, wantData: errorData},
+		{name: "keep-alive comments with no blank line are not kept", buf: strings.Repeat(": keep-alive\n", 100)},
+		{name: "a line past the buffer ends the wait", buf: "data: " + long, wantDone: true, wantData: long, cut: true},
+		{name: "data past the buffer ends the wait", buf: "data: " + long + "\n", wantDone: true, wantData: long, cut: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, rest := nextSSEData([]byte(tt.buf))
-			if tt.want == "" {
-				assert.Nil(t, got)
-			} else {
-				assert.Equal(t, tt.want, string(got))
+			var first sseFirstEvent
+			// Byte by byte too: an event may arrive across any number of writes.
+			for _, chunks := range [][]string{{tt.buf}, strings.Split(tt.buf, "")} {
+				first = sseFirstEvent{}
+				done := false
+				for _, chunk := range chunks {
+					if done = first.feed([]byte(chunk)); done {
+						break
+					}
+				}
+				assert.Equal(t, tt.wantDone, done)
+				if got := string(first.soFar()); tt.cut {
+					assert.True(t, strings.HasPrefix(tt.wantData, got) && len(got) >= errorDetectionBufferSize-len("data: "), "got %q", got)
+				} else {
+					assert.Equal(t, tt.wantData, got)
+				}
+				assert.NotContains(t, string(first.line), "\n", "only the unfinished line is kept")
 			}
-			assert.Equal(t, tt.wantRest, string(rest))
 		})
 	}
+}
+
+// TestMiddlewareEventsStreamEndsBeforeEventCompletes pins that a stream whose
+// backend ends it before the closing blank line of its first event is still
+// read by error detection on that event's data, not on the SSE framing.
+func TestMiddlewareEventsStreamEndsBeforeEventCompletes(t *testing.T) {
+	t.Parallel()
+	auditor, logBuf := newBufferAuditorWithConfig(t, &Config{Component: "test"})
+	handler := mcp.ParsingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32025,\"message\":\"x\"}}\n")
+	}))
+	auditor.Middleware(handler).ServeHTTP(httptest.NewRecorder(), newMCPPost(eventsStreamBody))
+
+	events := decodeAuditEvents(t, logBuf)
+	require.Len(t, events, 1)
+	requireEventsStreamRecord(t, events[0], OutcomeApplicationError)
+	extra := events[0]["metadata"].(map[string]any)["extra"].(map[string]any)
+	assert.EqualValues(t, -32025, extra["jsonrpc_error_code"])
 }
 
 // TestMiddlewareRecordsOtherAnswersOnCompletion pins that only an

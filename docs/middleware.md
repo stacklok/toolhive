@@ -975,8 +975,11 @@ mode writes the differences described in
   is the exception: it is recorded once, at the first complete SSE event with
   a non-empty `data:` payload, because the stream lasts until the client closes
   it. Headers, flushes, comments and priming events (an id with empty data) do
-  not count, and an event split across writes is read whole; one still
-  incomplete after 512 bytes is recorded as it stands. By then authentication
+  not count, and are not kept in memory, and an event split across writes is
+  read whole; one still incomplete after 512 bytes is recorded as it stands,
+  with the error detection reading the data received so far. A stream that ends
+  before its first event completes is recorded when it ends, with the error
+  detection reading that event's data, not the SSE framing. By then authentication
   and authorization have decided, so the record carries the caller's identity
   and the event name, and a first event that is a JSON-RPC error is recorded as
   an `application_error`. Closing the stream writes no second record, and in

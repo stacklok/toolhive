@@ -731,6 +731,9 @@ func listMethodForResult(result json.RawMessage) (string, error) {
 				return "", errors.New("result carried a list member name that differs only in case")
 			}
 		}
+		if mcpparser.MemberNameAliases(member, "nextCursor") { // it would escape the check below
+			return "", errors.New("result carried a nextCursor member name that is an alias")
+		}
 		if m, ok := listMembers[member]; ok {
 			method = m
 			matches++

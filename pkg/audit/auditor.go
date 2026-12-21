@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -343,25 +344,27 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 		// is recorded once, at the first event that carries data: the backend
 		// has answered by then, which headers alone do not show, as a proxy may
 		// commit them first. A JSON-RPC error there is the backend refusing the
-		// stream. Writes are joined until that event is complete; one over
-		// errorDetectionBufferSize is recorded as it stands. It is keyed on the
-		// parsed method, not the Mcp-Method header. Any other answer, such as a
-		// denial, is recorded when it completes.
-		var pending []byte
+		// stream, so error detection reads that event's data, not the framing,
+		// also when the stream ends early. An event over errorDetectionBufferSize
+		// is recorded as it stands. It is keyed on the parsed method, not the
+		// Mcp-Method header. Any other answer, such as a denial, is recorded when
+		// it completes.
+		var first sseFirstEvent
 		rw.recordStreamOpen = func(chunk []byte) bool {
 			if mcpMethodFor(r) != methodEventsStream || !isEventStreamResponse(rw.Header()) {
 				rw.recordStreamOpen = nil
 				return false
 			}
-			payload, rest := nextSSEData(append(pending, chunk...))
-			pending = rest
-			if len(payload) == 0 && len(pending) <= errorDetectionBufferSize {
+			done := first.feed(chunk)
+			if rw.errorDetectionBody != nil {
+				data := first.soFar()
+				rw.errorDetectionBody.Reset()
+				rw.errorDetectionBody.Write(data[:min(len(data), errorDetectionBufferSize)])
+			}
+			if !done {
 				return false
 			}
-			if len(payload) > 0 && rw.errorDetectionBody != nil { // detection reads the first event's data
-				rw.errorDetectionBody.Reset()
-				rw.errorDetectionBody.Write(payload[:min(len(payload), errorDetectionBufferSize)])
-			}
+			first = sseFirstEvent{} // release what was buffered
 			a.logAuditEvent(r, source, rw, requestData, requestOversized, time.Since(startTime), "")
 			return true
 		}
@@ -1167,36 +1170,53 @@ func isEventStreamResponse(header http.Header) bool {
 	return strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
 }
 
-// nextSSEData returns the data of the first complete event in buf that has
-// any, and the rest of buf after the events it skipped. A priming event or a
-// comment has none. An event is complete once its closing blank line is in buf.
-func nextSSEData(buf []byte) (payload, rest []byte) {
-	var data []byte
-	start, pos := 0, 0
-	for line := range bytes.Lines(buf) {
-		pos += len(line)
-		if !bytes.HasSuffix(line, []byte("\n")) {
-			break
+// sseFirstEvent reads an SSE stream one write at a time, up to its first event
+// with data. It keeps only the unfinished line and that event's data: comments
+// and events with no data, such as a priming event, are dropped as they end.
+type sseFirstEvent struct {
+	line []byte // the unfinished line
+	data []byte // the data of the event being read, lines joined by '\n'
+}
+
+// feed reads chunk and reports whether the first event with data is complete,
+// or has grown, or has a line, past errorDetectionBufferSize: it is then read
+// as it stands.
+func (s *sseFirstEvent) feed(chunk []byte) bool {
+	s.line = append(s.line, chunk...)
+	for i := bytes.IndexByte(s.line, '\n'); i >= 0; i = bytes.IndexByte(s.line, '\n') {
+		line := bytes.TrimSuffix(s.line[:i], []byte("\r"))
+		s.line = s.line[i+1:]
+		if len(line) == 0 && len(s.data) > 0 {
+			s.line = nil // the next event is not part of this one
+			return true
 		}
-		line = bytes.TrimRight(line, "\r\n")
-		if v, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			if v = bytes.TrimSpace(v); len(v) > 0 {
-				data = append(append(data, '\n'), v...)
-			}
-		} else if len(line) == 0 {
-			if len(data) > 0 {
-				return data[1:], buf[pos:]
-			}
-			start = pos
-		}
+		s.data = appendSSEData(s.data, line)
 	}
-	return nil, buf[start:]
+	return len(s.data) > errorDetectionBufferSize || len(s.line) > errorDetectionBufferSize
+}
+
+// soFar returns the data read so far, the unfinished line's included.
+func (s *sseFirstEvent) soFar() []byte {
+	return appendSSEData(slices.Clone(s.data), s.line)
+}
+
+// appendSSEData appends the value of line to data if line is a data field.
+func appendSSEData(data, line []byte) []byte {
+	v, ok := bytes.CutPrefix(line, []byte("data:"))
+	if v = bytes.TrimSpace(v); !ok || len(v) == 0 {
+		return data
+	}
+	if len(data) > 0 {
+		data = append(data, '\n')
+	}
+	return append(data, v...)
 }
 
 // redactDeliverySecret replaces params.delivery.secret, the key a webhook
 // receiver signs deliveries with, with redactedValue in a decoded request body,
 // in place. It does so whichever method the body names, matching member names
-// case-insensitively as a lenient backend decoder would, in each batch element.
+// as leniently as a backend decoder might (see memberNameMatches), in each
+// batch element.
 func redactDeliverySecret(body any) {
 	switch v := body.(type) {
 	case []any:
@@ -1207,7 +1227,7 @@ func redactDeliverySecret(body any) {
 		for _, params := range objectMembersFold(v, "params") {
 			for _, delivery := range objectMembersFold(params, "delivery") {
 				for name := range delivery {
-					if strings.EqualFold(name, "secret") {
+					if memberNameMatches(name, "secret") {
 						delivery[name] = redactedValue
 					}
 				}
@@ -1217,15 +1237,21 @@ func redactDeliverySecret(body any) {
 }
 
 // objectMembersFold returns the object values of obj's members whose name
-// matches name case-insensitively.
+// matches name (see memberNameMatches).
 func objectMembersFold(obj map[string]any, name string) []map[string]any {
 	var members []map[string]any
 	for key, value := range obj {
-		if member, ok := value.(map[string]any); ok && strings.EqualFold(key, name) {
+		if member, ok := value.(map[string]any); ok && memberNameMatches(key, name) {
 			members = append(members, member)
 		}
 	}
 	return members
+}
+
+// memberNameMatches reports whether member is name, or an alias a lenient
+// decoder reads as name: another letter case, '_' or '-', a U+0000 suffix.
+func memberNameMatches(member, name string) bool {
+	return member == name || strings.EqualFold(member, name) || mcp.MemberNameAliases(member, name)
 }
 
 // undecodableRequestPlaceholder replaces a request body that may hold a JSON

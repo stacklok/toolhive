@@ -655,9 +655,10 @@ func TestListMethodForResultTellsEventsPollFromEventsList(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name   string
-		result string
-		want   string
+		name    string
+		result  string
+		want    string
+		wantErr bool
 	}{
 		{
 			name:   "events/list page with nextCursor",
@@ -684,12 +685,27 @@ func TestListMethodForResultTellsEventsPollFromEventsList(t *testing.T) {
 			result: `{"events":[{"name":"clock-tick"}],"nextCursor":"x","cursor":null,"hasMore":false}`,
 			want:   "events/list",
 		},
+		{
+			// A lenient client reads nextcursor as nextCursor: fail closed.
+			name:    "nextCursor in another case with poll members",
+			result:  `{"events":[{"name":"clock-tick"}],"nextcursor":"x","cursor":"c1"}`,
+			wantErr: true,
+		},
+		{
+			name:    "nextCursor alias with a separator",
+			result:  `{"events":[{"name":"clock-tick"}],"next_cursor":"x","hasMore":true}`,
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			got, err := listMethodForResult(json.RawMessage(tt.result))
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})

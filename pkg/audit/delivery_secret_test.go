@@ -78,6 +78,15 @@ func TestMiddlewareRedactsDeliverySecret(t *testing.T) {
 				"Params": map[string]any{"name": "clock-tick", "DELIVERY": map[string]any{"Secret": "[REDACTED]"}}},
 		},
 		{
+			name: "member name aliases a lenient decoder accepts",
+			cfg:  withData,
+			body: `{"jsonrpc":"2.0","id":8,"method":"events/subscribe","_params":{"name":"clock-tick",` +
+				`"de-livery":{"secret\u0000":"` + deliverySecret + `","sec_ret":"` + deliverySecret + `"}}}`,
+			wantRequest: map[string]any{"jsonrpc": "2.0", "id": float64(8), "method": "events/subscribe",
+				"_params": map[string]any{"name": "clock-tick",
+					"de-livery": map[string]any{"secret\u0000": "[REDACTED]", "sec_ret": "[REDACTED]"}}},
+		},
+		{
 			name: "every element of a batch",
 			cfg:  withData,
 			body: `[{"jsonrpc":"2.0","id":4,"method":"events/subscribe","params":{"name":"a","delivery":{"secret":"` +

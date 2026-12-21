@@ -2314,7 +2314,7 @@ func TestTransparentProxy_IsRunningDoesNotBlockDuringStop(t *testing.T) {
 	actualPort := proxy.listener.Addr().(*net.TCPAddr).Port
 
 	// Establish an SSE connection through the proxy
-	client := &http.Client{Timeout: 0} // no client timeout
+	client := &http.Client{Transport: newTestTransport(t), Timeout: 0} // no client timeout
 	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/", actualPort))
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -2397,7 +2397,7 @@ func TestTransparentProxy_StopForcesCloseAfterTimeout(t *testing.T) {
 	actualPort := proxy.listener.Addr().(*net.TCPAddr).Port
 
 	// Establish an SSE connection through the proxy
-	client := &http.Client{Timeout: 0}
+	client := &http.Client{Transport: newTestTransport(t), Timeout: 0}
 	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/", actualPort))
 	require.NoError(t, err)
 	defer resp.Body.Close()

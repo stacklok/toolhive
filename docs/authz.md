@@ -830,8 +830,10 @@ the JSON-RPC error `-32024` (Forbidden) without forwarding them:
   or ToolHive's own token for the remote server (`--remote-auth`). Authorization
   decides first. A caller with no client authentication is not refused, since every
   caller is then the same principal anyway. A RunConfig whose pre-built middleware
-  chain shares a credential without `auth` and `mcp-parser` before it is refused at
-  startup. `thv proxy` does not parse MCP requests, so it does not apply this refusal.
+  chain has `auth` and shares a credential is refused at startup unless `auth` and
+  `mcp-parser` both come before the credential; a chain with no `auth` starts, as
+  the first limit below describes. `thv proxy` does not parse MCP requests, so it
+  does not apply this refusal.
 
 Two limits remain. A workload that accepts unauthenticated callers and forwards a
 fixed credential lets every caller share one webhook principal, so enable

@@ -64,6 +64,18 @@ const (
 	EventTypeHTTPRequest = coreaudit.EventTypeHTTPRequest
 )
 
+// Event types for the MCP Events extension. They are defined here rather than
+// aliased from toolhive-core's audit package because toolhive-core does not
+// define them yet; they move there once it does.
+const (
+	// EventTypeMCPEventSubscribe represents a request to receive an event
+	// type: events/poll, events/stream, events/subscribe or
+	// events/unsubscribe. The target name is the event name.
+	EventTypeMCPEventSubscribe = "mcp_event_subscribe"
+	// EventTypeMCPEventsList represents an MCP events list event
+	EventTypeMCPEventsList = "mcp_events_list"
+)
+
 // EventTypeOBOTokenExchange is the type of the audit event an On-Behalf-Of token
 // exchange writes when Entra refuses it with a conditional-access or claims
 // challenge. Unlike the other event types, the audit middleware does not write

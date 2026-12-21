@@ -688,6 +688,8 @@ request fails with 403 and the decision is audited.
 - `mcp_resources_list` - Resource listing events
 - `mcp_prompt_get` - Prompt retrieval events
 - `mcp_prompts_list` - Prompt listing events
+- `mcp_event_subscribe` - MCP Events requests that receive an event type (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`); `target.name` is the event name
+- `mcp_events_list` - MCP Events listing events (`events/list`)
 - `mcp_notification` - Notification message events
 - `mcp_ping` - Ping events
 - `mcp_logging` - Logging level change events
@@ -796,8 +798,10 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 - `excludeEventTypes` takes precedence over `eventTypes`
 - Requests rejected before the MCP parser runs (e.g. authentication failures) are typed `http_request`, not `mcp_*`. An `eventTypes` allowlist containing only `mcp_*` types will drop those rejection events — include `http_request` to keep them.
 - The `auth_server.*` events of the embedded auth server follow the same filter, and `Validate` accepts their types in both lists. An `eventTypes` allowlist that omits them drops them.
+- **Upgrade note:** MCP Events requests (`events/*`) used to be typed `mcp_request`. They are now `mcp_event_subscribe` (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`) and `mcp_events_list` (`events/list`). An `eventTypes` allowlist that relies on `mcp_request` to keep them now drops them; add the new types to keep auditing Events, including webhook subscriptions.
 - The `obo_token_exchange` events of the On-Behalf-Of exchange follow the same filter. An `eventTypes` allowlist that omits `obo_token_exchange` drops them; list it in `eventTypes` to keep them, or in `excludeEventTypes` to drop them.
 - When `includeRequestData` or `includeResponseData` is enabled, **`maxDataSize` must be set** (non-zero) for data capture to work
+- A webhook signing secret is not recorded: in a captured request body, `params.delivery.secret`, which an `events/subscribe` or `events/unsubscribe` request carries, is replaced with `"[REDACTED]"` in `data.request`. Member names are matched ignoring letter case, and every request is checked, whatever its method. A body that does not decode as JSON (the MCP parser rejects it before it reaches the server) and contains a `{` is recorded as `"[OMITTED: request body is not valid JSON]"` instead of its text, for every method, because a secret inside it cannot be redacted; a leading UTF-8 byte order mark is accepted, as the parser accepts it. Other bodies that are not JSON are still recorded as a string unchanged
 - The limit applies separately to each logged body. A body exactly at the limit is captured. If it exceeds the limit, audit omits the entire body and records the reason in `metadata.extra`. For example, an oversized request with a small response produces these event fields:
 
   ```json
@@ -978,6 +982,27 @@ mode writes the differences described in
   `defer` — with outcome `failure` for `http.ErrAbortHandler` and `error` for
   any other panic — before re-panicking so `net/http` or an outer recovery
   middleware handles it as usual.
+  An `events/stream` request answered with a `text/event-stream` push stream
+  is the exception: it is recorded once, at the first complete SSE event with
+  a non-empty `data:` payload, because the stream lasts until the client closes
+  it. Headers, flushes, comments and priming events (an id with empty data) do
+  not count, and are not kept in memory: lines other than `data:`, such as
+  comments and `id:` or `event:` fields, are dropped as they arrive, however
+  long. Lines may end with CRLF, LF or a lone CR, and an event split across
+  writes is read whole; one whose data, or unfinished `data:` line, passes 512
+  bytes before it completes is recorded as it stands, with the error detection
+  reading the data received so far. A stream that ends before its first event
+  completes is recorded when it ends, with the error
+  detection reading that event's data, not the SSE framing. By then authentication
+  and authorization have decided, so the record carries the caller's identity
+  and the event name, and a first event that is a JSON-RPC error is recorded as
+  an `application_error`. Closing the stream writes no second record, and in
+  particular no `failure`. The duration and response size are those at the
+  moment the stream opened. The request is
+  identified by its parsed JSON-RPC method, not by the `Mcp-Method` header. Any
+  other answer to `events/stream`, such as a 403 denial or a JSON-RPC error
+  sent as `application/json`, is recorded when it completes, like any other
+  request.
 - `component`: Service/component that generated the event
 - `source`: Information about the request source
   - `type`: Source type (`network` for HTTP requests)
@@ -1082,13 +1107,14 @@ mode writes the differences described in
   - `denial_reason`: Why an inner check refused the request, when it names a reason. A fixed string that never carries request data. Present only on denied events, including the `sse_connection` event of a refused stream-opening GET. The values are:
     - `invalid_token`: the token validator answered 401, for a missing token, a token it did not accept, or a token session whose upstream credentials are unusable. Recorded when the audit middleware wraps the authentication middleware, as in the vMCP
     - `policy_denied`: the authorization middleware, or the vMCP's authorization gate, refused the request with 403. A request the authorization middleware refuses with 400, because it carries no parsed MCP message or because the arguments it would authorize hold a number a float64 round trip changes, is denied with no reason, and so is a vMCP insufficient-scope refusal (the scope challenge), including the tool-result rendering that answers HTTP 200
+    - `unsupported_method`: the authorization middleware refused the request with 403 because its method has no authorization rule (methods not listed in its method table are denied by default), before any policy was consulted
     - a vMCP call-binding refusal: `token_reused` or `token_expired`, answered with 401, or `arguments_mismatch`, answered with 403
 
     The vMCP loopback Host guard's 403 is denied with no reason too. A 401 or 403 that a backend returned has no `denial_reason`: the call reached the backend.
   - `admitted_after_expiry`: `true` when the token validator accepted the request's access token after it expired, as a message of a vMCP call that outlived its token. Present only on such events, whether the vMCP then admitted or refused the request, including the stream-open (`sse_connection`) event of a GET
   - `operation_id`: on an `admitted_after_expiry` event, the operation ID from the token's `mcp_tool_call` entry, which names the call the message belongs to
 - `data`: Captured request/response data (only present if enabled)
-  - `request`: Request body (parsed as JSON if possible, otherwise string)
+  - `request`: Request body (parsed as JSON if possible; otherwise the string, or `"[OMITTED: request body is not valid JSON]"` when it contains a `{`)
   - `response`: Response body (parsed as JSON if possible, otherwise string)
 
 #### Embedder-supplied subjects
@@ -1215,7 +1241,9 @@ checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
   `denial_reason`.
 - A request that a check inside the audit middleware refused and marked (the
   token validator's 401s, `invalid_token`; the authorization middleware's and
-  the vMCP gate's policy denials, `policy_denied`; the vMCP call binding's
+  the vMCP gate's policy denials, `policy_denied`; the authorization
+  middleware's refusal of a method it has no rule for, `unsupported_method`;
+  the vMCP call binding's
   refusals; the vMCP scope challenge and loopback Host guard, with no reason)
   is a **refusal**: one
   event with outcome `denied`, the marked reason in `metadata.extra.reason`

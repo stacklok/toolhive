@@ -235,7 +235,6 @@ func (m *HTTPMiddleware) Handler(next http.Handler) http.Handler {
 			fmt.Sprintf("%s %s", r.Method, r.URL.Path),
 			trace.WithSpanKind(trace.SpanKindServer),
 		)
-		defer span.End()
 
 		// Create a response writer wrapper to capture response details
 		rw := &responseWriter{
@@ -258,10 +257,16 @@ func (m *HTTPMiddleware) Handler(next http.Handler) http.Handler {
 		// attributed, and counted. httputil.ReverseProxy panics with
 		// http.ErrAbortHandler when the client goes away, which is how every
 		// HTTP push stream ends; any other panic is re-raised as well, so the
-		// HTTP server still sees it.
+		// HTTP server still sees it. A deferred span.End records the panic that
+		// unwinds through it as an exception event: the span of a client abort
+		// is ended before the panic is re-raised, so it gets none.
 		defer func() {
 			rec := recover()
-			m.finishRequest(ctx, span, r, rw, parsedHolder, time.Since(startTime), rec)
+			if m.finishRequest(ctx, span, r, rw, parsedHolder, time.Since(startTime), rec) {
+				span.End()
+			} else {
+				defer span.End()
+			}
 			if rec != nil {
 				panic(rec)
 			}
@@ -274,7 +279,7 @@ func (m *HTTPMiddleware) Handler(next http.Handler) http.Handler {
 
 // finishRequest names the span, adds the MCP attributes, finalizes the span,
 // and records the request metrics once the inner chain has returned or
-// panicked with rec.
+// panicked with rec. It reports whether the client aborted the request.
 func (m *HTTPMiddleware) finishRequest(
 	ctx context.Context,
 	span trace.Span,
@@ -283,7 +288,7 @@ func (m *HTTPMiddleware) finishRequest(
 	parsedHolder *mcpparser.ParsedRequestHolder,
 	duration time.Duration,
 	rec any,
-) {
+) bool {
 	// A mutating webhook publishes its replacement parse through the shared
 	// holder. Use that final parse for all MCP identity exported by telemetry.
 	finalCtx := contextWithFinalParsedMCPRequest(ctx, parsedHolder)
@@ -320,6 +325,7 @@ func (m *HTTPMiddleware) finishRequest(
 	}
 	m.finalizeSpan(span, rw, duration, clientAborted)
 	m.recordMetrics(finalCtx, r, rw, duration)
+	return clientAborted
 }
 
 // isCanceled reports whether ctx was canceled, which net/http does when the

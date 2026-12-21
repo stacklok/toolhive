@@ -708,7 +708,8 @@ replaced with `[REDACTED]` at any nesting depth, including inside arrays.
   recorded as HTTP 500 (`http.response.status_code`, `error.type`, span
   status `Error` and the metrics), whatever status was written before it, as
   the recovery middleware would have answered. The panic is re-raised after
-  the span is finalized
+  the span is finalized, and the span keeps the `exception` event the OTel
+  SDK records for it. A client abort gets no `exception` event
 - A 5xx answer to a request the client abandoned: span status left as
   `Unset`, with no `error.type` (see [Abandoned Requests](#abandoned-requests))
 
@@ -748,6 +749,11 @@ answers, the transparent proxy's upstream request fails and the proxy writes
 502. That is not a server fault, so the span status is left `Unset` and no
 `error.type` is set. The metrics still record the HTTP status. The attribute
 tells a tool call the client gave up on apart from one that completed.
+
+A client abort is told apart from a server fault by the request context,
+which `net/http` cancels when an HTTP/1 connection drops. The proxies serve
+HTTP/1.1. Over HTTP/2, `net/http` can fail a write to a dropped connection
+before it cancels the context, so such an abort would be recorded as a 500.
 
 ### Environment and Custom Attributes
 

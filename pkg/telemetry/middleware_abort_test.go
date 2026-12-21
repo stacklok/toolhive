@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -306,6 +307,9 @@ func TestHTTPMiddleware_FinalizesEveryExitPath(t *testing.T) {
 			span := spans[0]
 			assert.Equal(t, tt.method+" "+tt.target, span.Name())
 			assert.Equal(t, tt.wantStatus, span.Status().Code)
+			// The SDK records a panic unwinding through span.End as an exception
+			// event: a server fault keeps it, a client abort must not get one.
+			assert.Equal(t, tt.wantPanic != nil && !tt.wantAborted, hasExceptionEvent(span))
 
 			attrs := make(map[string]any, len(span.Attributes()))
 			for _, kv := range span.Attributes() {
@@ -516,7 +520,6 @@ func TestHTTPMiddleware_ReverseProxyAbortAttribution(t *testing.T) {
 				tt.upstream(w, release)
 			}))
 			t.Cleanup(upstream.Close)
-			t.Cleanup(func() { close(release) }) // runs first: upstream.Close waits for its handlers
 			target, err := url.Parse(upstream.URL)
 			require.NoError(t, err)
 
@@ -529,6 +532,9 @@ func TestHTTPMiddleware_ReverseProxyAbortAttribution(t *testing.T) {
 			}
 			proxy := httptest.NewServer(withParse(h.middleware(httputil.NewSingleHostReverseProxy(target))))
 			t.Cleanup(proxy.Close)
+			// Registered last, so it runs first: each Close waits for its handlers,
+			// and the proxy's waits for the upstream's, which waits for release.
+			t.Cleanup(func() { close(release) })
 
 			resp, err := http.Get(proxy.URL) //nolint:gosec,noctx // G107: the URL is the test's own server
 			if tt.clientLeave {
@@ -549,6 +555,7 @@ func TestHTTPMiddleware_ReverseProxyAbortAttribution(t *testing.T) {
 				attrs[string(kv.Key)] = kv.Value.AsInterface()
 			}
 			assert.Equal(t, tt.wantStatus, span.Status().Code)
+			assert.Equal(t, !tt.wantAborted, hasExceptionEvent(span), "only a server fault is an exception")
 			if tt.wantAborted {
 				assert.Equal(t, true, attrs["mcp.request.client_aborted"])
 			} else {
@@ -557,4 +564,9 @@ func TestHTTPMiddleware_ReverseProxyAbortAttribution(t *testing.T) {
 			}
 		})
 	}
+}
+
+// hasExceptionEvent reports whether span carries an OTel exception event.
+func hasExceptionEvent(span sdktrace.ReadOnlySpan) bool {
+	return slices.ContainsFunc(span.Events(), func(e sdktrace.Event) bool { return e.Name == "exception" })
 }

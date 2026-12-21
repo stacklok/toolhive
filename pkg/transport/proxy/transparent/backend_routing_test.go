@@ -218,7 +218,7 @@ func TestRewriteRoutesViaBackendURL(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Mcp-Session-Id", sessionID)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newTestClient(t).Do(req)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
@@ -255,7 +255,7 @@ func TestRewriteFallsBackToStaticTargetWhenNoBackendURL(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Mcp-Session-Id", sessionID)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newTestClient(t).Do(req)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
@@ -294,7 +294,7 @@ func TestRewriteFallsBackToStaticTargetForNonAbsoluteBackendURL(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Mcp-Session-Id", sessionID)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newTestClient(t).Do(req)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
@@ -561,7 +561,7 @@ func TestRoundTripStoresBackendURLOnInitialize(t *testing.T) {
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newTestClient(t).Do(req)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
@@ -595,7 +595,7 @@ func TestRoundTripStoresInitBodyOnInitialize(t *testing.T) {
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newTestClient(t).Do(req)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
@@ -652,7 +652,7 @@ func TestRoundTripReinitializesOnBackend404(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Mcp-Session-Id", clientSessionID)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newTestClient(t).Do(req)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
@@ -726,7 +726,7 @@ func TestRoundTripReinitializesPreservesNonUUIDBackendSessionID(t *testing.T) {
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Mcp-Session-Id", clientSessionID)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := newTestClient(t).Do(req)
 		require.NoError(t, err)
 		return resp
 	}
@@ -801,7 +801,7 @@ func TestRoundTripReinitializesAfterPriorReinit(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Mcp-Session-Id", clientSessionID)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newTestClient(t).Do(req)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
@@ -847,7 +847,7 @@ func TestRoundTripReinitializesOnDialError(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Mcp-Session-Id", clientSessionID)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newTestClient(t).Do(req)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
@@ -910,7 +910,7 @@ func TestRoundTripStripsSessionIDFromInitialize(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Mcp-Session-Id", clientSessionID)
 
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := newTestClient(t).Do(req)
 			require.NoError(t, err)
 			_ = resp.Body.Close()
 
@@ -969,4 +969,14 @@ func TestInitializeDoesNotConsultSuppliedSession(t *testing.T) {
 	require.True(t, exists, "backend_url should still be set")
 	assert.Equal(t, unreachableURL, backendURL,
 		"initialize must not mutate the owner session even when its pin is stale")
+}
+
+// newTestClient returns a client with its own transport. httptest.Server.Close
+// calls CloseIdleConnections on http.DefaultTransport, which breaks requests
+// that other parallel tests in this package have in flight on that transport.
+func newTestClient(t *testing.T) *http.Client {
+	t.Helper()
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
 }

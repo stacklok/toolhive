@@ -5,18 +5,24 @@ package streamable
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/jsonrpc2"
+
+	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
 // barrierMethod is a notification the tests send to the fake backend through
@@ -42,10 +48,10 @@ type eventsBackend struct {
 // behind it. A positive requestTimeout replaces the proxy's; it is set before
 // Start, so the test can still run in parallel, which t.Setenv on
 // proxyRequestTimeoutEnv would forbid.
-func startEventsBackend(t *testing.T, requestTimeout time.Duration) *eventsBackend {
+func startEventsBackend(t *testing.T, requestTimeout time.Duration, middlewares ...types.NamedMiddleware) *eventsBackend {
 	t.Helper()
 	port := pickFreePort(t)
-	proxy := NewHTTPProxy("127.0.0.1", port, nil, nil)
+	proxy := NewHTTPProxy("127.0.0.1", port, nil, middlewares)
 	if requestTimeout > 0 {
 		proxy.requestTimeout = requestTimeout
 	}
@@ -755,4 +761,79 @@ func TestEventsStream_RefusesOverlongStringID(t *testing.T) {
 			}
 		})
 	}
+}
+
+// syncBuffer is a bytes.Buffer safe for the auditor's writes and the test's reads.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestEventsStream_ClientLeftBeforeFirstFrameAuditsFailure pins that an
+// events/stream whose client leaves before any frame is audited as a failure,
+// not a success (its 200 header is already sent), and gets no synthetic error.
+func TestEventsStream_ClientLeftBeforeFirstFrameAuditsFailure(t *testing.T) {
+	t.Parallel()
+	logs := &syncBuffer{}
+	auditor, err := audit.NewAuditorWithTransport(&audit.Config{}, "streamable-http",
+		audit.WithLogger(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.Level(-100)}))))
+	require.NoError(t, err)
+	b := startEventsBackend(t, 0, types.NamedMiddleware{Name: "audit", Function: auditor.Middleware})
+
+	ctx, cancelClient := context.WithCancel(t.Context())
+	t.Cleanup(cancelClient)
+	b.openSSE(ctx, t, rpcBody(`7`, "events/stream", `{"name":"clock-tick"}`))
+	_, ck := b.nextRequest(t)
+	cancelClient()
+	assert.Equal(t, ck, b.nextCancel(t).RequestID, "the stream is cancelled upstream")
+
+	require.Eventually(t, func() bool { return strings.Contains(logs.String(), `"outcome"`) },
+		5*time.Second, 10*time.Millisecond, "the stream's audit event")
+	assert.Contains(t, logs.String(), `"outcome":"failure"`)
+	assert.NotContains(t, logs.String(), `"outcome":"success"`)
+	assert.NotContains(t, logs.String(), "application_error")
+}
+
+// TestEventsStream_BigIntegerIDKeptExact pins that an id above 2^53 reaches
+// the client exact in every frame, read on the raw wire: decoding into
+// map[string]any would hide a rounding.
+func TestEventsStream_BigIntegerIDKeptExact(t *testing.T) {
+	t.Parallel()
+	const id = `9007199254740993`
+	b := startEventsBackend(t, 0)
+
+	resp, reader := postSSE(t.Context(), t, b.port, "", rpcBody(id, "events/stream", `{"name":"clock-tick"}`))
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	req, ck := b.nextRequest(t)
+	b.notify(t, "notifications/events/active", ck, nil)
+	final, err := jsonrpc2.NewResponse(req.ID, map[string]any{
+		"_meta": map[string]any{subscriptionIDMetaKey: ck},
+	}, nil)
+	require.NoError(t, err)
+	b.send(t, final)
+
+	body, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	var frames []string
+	for _, line := range strings.Split(string(body), "\n") {
+		if data, ok := strings.CutPrefix(line, "data:"); ok {
+			frames = append(frames, strings.TrimSpace(data))
+		}
+	}
+	require.Len(t, frames, 2, "body: %s", body)
+	assert.Contains(t, frames[0], `"`+subscriptionIDMetaKey+`":`+id)
+	assert.Contains(t, frames[1], `"id":`+id)
+	assert.Contains(t, frames[1], `"`+subscriptionIDMetaKey+`":`+id)
 }

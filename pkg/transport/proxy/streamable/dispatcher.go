@@ -227,9 +227,8 @@ func (p *HTTPProxy) routeResponseToWaiter(resp *jsonrpc2.Response) {
 		return
 	}
 
-	// A request that got its response must never be cancelled, and its stream
-	// takes no more notifications: retire the route, claiming the cancel first,
-	// on the goroutine that detects overflow (see claimCancel).
+	// An answered request is never cancelled and its stream takes no more
+	// notifications: retire the route, claiming the cancel (see claimCancel).
 	if s, ok := p.subStreams.take(sID); ok {
 		s.claimCancel(func() {})
 	}

@@ -13,8 +13,8 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 )
 
-// errSubscriptionStreamOverflow ends a stream whose client reads too slowly.
-var errSubscriptionStreamOverflow = errors.New("stream ended: client not reading fast enough; reconnect with the last cursor")
+// errSubscriptionStreamOverflow ends a stream that lost messages (slow client, dropped response).
+var errSubscriptionStreamOverflow = errors.New("stream ended: messages for it were dropped; reconnect with the last cursor")
 
 const (
 	// subscriptionIDMetaKey tags each stream notification with the request's id.
@@ -109,8 +109,7 @@ func newSubscriptionStreamRegistry() *subscriptionStreamRegistry {
 	return &subscriptionStreamRegistry{streams: make(map[string]*subscriptionStream)}
 }
 
-// registerHook returns a sendCorrelatedRequest hook that registers s before the
-// request is sent, and undoes it; nil for a nil s.
+// registerHook returns a hook registering s before the send (see sendCorrelatedRequest).
 func (r *subscriptionStreamRegistry) registerHook(s *subscriptionStream) func(ck string) func() {
 	if s == nil {
 		return nil
@@ -170,10 +169,19 @@ func (r *subscriptionStreamRegistry) offer(
 	return true
 }
 
-// routeSubscriptionNotification delivers m to the stream its tag names, with the
-// client's id restored there. One with no tag or no in-flight stream is dropped,
-// never fanned out. On overflow the request is cancelled here: the handler may
-// be blocked writing to a stalled client.
+// endStreamOfDroppedResponse ends the stream of a dropped final response: it has no timeout.
+func (p *HTTPProxy) endStreamOfDroppedResponse(msg jsonrpc2.Message) {
+	if resp, ok := msg.(*jsonrpc2.Response); ok {
+		ck, _ := resp.ID.Raw().(string)
+		if s, ok := p.subStreams.take(ck); ok {
+			s.claimCancel(func() {})
+			close(s.overflowed)
+		}
+	}
+}
+
+// routeSubscriptionNotification delivers m, its id restored, to the stream its tag
+// names, else drops it. On overflow it cancels: the handler may be stuck writing.
 func (p *HTTPProxy) routeSubscriptionNotification(m *jsonrpc2.Request) {
 	// Only the tag is rewritten; the rest stays raw JSON, so event data passes exact.
 	var params, meta map[string]json.RawMessage

@@ -991,12 +991,17 @@ did not fit and every later one are dropped as unmatched, and the routing side
 logs a warning and sends `notifications/cancelled` upstream at once, even if
 the handler is still blocked writing to the stalled client. The handler then
 writes the notifications already queued, a final `-32000` error event ("stream
-ended: client not reading fast enough"), and closes the client's response,
+ended: messages for it were dropped"), and closes the client's response,
 without sending a second cancellation. If the server answers right after the
 overflow, as it does once cancelled, the overflow error still ends the stream:
 the result does not hide the gap. The client reconnects with the last
 cursor it received and the server replays from there. An event type without
 replay support has no cursor, so what was dropped is lost.
+
+When the client disconnects from an SSE response before the final response,
+the handler aborts with `http.ErrAbortHandler`, as `httputil.ReverseProxy` does
+for a cut-off response, so audit records a failure; it writes no error event,
+since nobody reads it.
 
 **Cancellation on client abandonment.** When the proxy stops waiting for a
 request before its response arrives, it can send the backend
@@ -1031,9 +1036,10 @@ channel is full, for example during a large replay burst, the message is
 dropped with an error log before it reaches a stream's buffer, so the stream
 does not see the gap. This is the same channel, and the same drop, as for any
 other server message on stdio. When the dropped message is the final response
-of an `events/stream`, which has no `requestTimeout`, the proxy keeps the
-stream open until the client closes it, which a client that watches the
-server's heartbeat does when they stop.
+of an `events/stream`, which has no `requestTimeout` to end the wait, the proxy
+ends the stream as on overflow (`endStreamOfDroppedResponse`): the client gets
+the queued notifications and the same `-32000` error event, and reconnects with
+its last cursor. No cancellation is sent, since the server already answered.
 
 **Limit: a stalled writer.** The proxy sets no write deadline on SSE responses
 (they end through request contexts, see `WriteTimeout`). A client that keeps

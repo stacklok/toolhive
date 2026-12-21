@@ -400,6 +400,7 @@ func (p *HTTPProxy) ForwardResponseToClients(_ context.Context, msg jsonrpc2.Mes
 	case p.responseCh <- msg:
 		return nil
 	default:
+		p.endStreamOfDroppedResponse(msg)
 		return fmt.Errorf("failed to forward response to client")
 	}
 }
@@ -774,9 +775,8 @@ func (p *HTTPProxy) rejectUnservedInitialize(
 // which does). Any notifications/progress the backend later sends for this
 // request's original token will simply find no registered route in
 // dispatcher.go's routeProgress and be dropped, which is correct: this
-// non-streaming client could never have received them anyway.
-//
-// Every request here, events/stream included, is bounded by requestTimeout.
+// non-streaming client could never have received them anyway. Every request
+// here, events/stream included, is bounded by requestTimeout.
 func (p *HTTPProxy) handleSingleRequest(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -824,10 +824,9 @@ func (p *HTTPProxy) handleSingleRequest(
 // as its own SSE data: frame, and only returns once the final response (or a
 // context/shutdown signal) arrives.
 //
-// A subscription stream (see opensSubscriptionStream) gets its route before it
-// is sent, is exempt from requestTimeout, and ends if its buffer fills (see
-// offer). If the handler returns before the final response, the backend is
-// sent one notifications/cancelled (see abandonRequest).
+// A subscription stream (see opensSubscriptionStream) gets its route before the
+// send, has no requestTimeout, and ends if its buffer fills (see offer). A
+// handler returning early sends one notifications/cancelled (abandonRequest).
 func (p *HTTPProxy) handleSingleRequestSSE(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -885,17 +884,18 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 			p.finishSSERequest(w, flusher, msg, ck, req.ID, deliverCh, stream)
 			return
 		case <-stream.ended():
-			// Upstream is already cancelled. Write what was queued before the
-			// overflow, then why the stream ends, so the client resumes at its cursor.
+			// Already cancelled upstream: write the queue, then why it ends (client resumes).
 			if drainPendingSSEProgress(w, flusher, stream.messages()) {
 				writeSSEErrorEvent(w, flusher, req.ID, errSubscriptionStreamOverflow)
 			}
 			return
 		case <-ctx.Done():
 			abandon(cancelReasonFor(ctx.Err()))
-			if !errors.Is(ctx.Err(), context.Canceled) { // a client that left reads no error
-				writeSSEErrorEvent(w, flusher, req.ID, ctx.Err())
+			if errors.Is(ctx.Err(), context.Canceled) {
+				// The client left: abort like a cut-off response, so audit sees a failure.
+				panic(http.ErrAbortHandler)
 			}
+			writeSSEErrorEvent(w, flusher, req.ID, ctx.Err())
 			return
 		case <-p.shutdownCh:
 			// Matches the prior (pre-progress) behavior: proxy shutdown while a
@@ -908,9 +908,8 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 	}
 }
 
-// finishSSERequest ends a request's stream with its final response msg, after
-// the notifications queued before it. A stream that overflowed first ends with
-// the overflow error instead: the result does not hide the gap.
+// finishSSERequest writes the queued notifications, then msg, or the overflow
+// error if the stream overflowed first: the result does not hide the gap.
 func (p *HTTPProxy) finishSSERequest(
 	w http.ResponseWriter, flusher http.Flusher, msg jsonrpc2.Message, ck string, id jsonrpc2.ID,
 	deliverCh <-chan jsonrpc2.Message, stream *subscriptionStream,
@@ -985,12 +984,7 @@ func (p *HTTPProxy) writeSingleRequestSSEFinalResponse(
 ) {
 	finalMsg := msg
 	if r, ok := msg.(*jsonrpc2.Response); ok && r.ID.IsValid() {
-		restored, err := p.restoreResponseID(r, ck)
-		if err != nil {
-			slog.Error("failed to restore response id", "error", err)
-			return
-		}
-		finalMsg = restored
+		finalMsg = p.restoreResponseID(r, ck)
 	}
 
 	data, err := jsonrpc2.EncodeMessage(finalMsg)
@@ -1153,29 +1147,18 @@ func (p *HTTPProxy) setupProgressRouting(req *jsonrpc2.Request) (*jsonrpc2.Reque
 	return rewritten, deliver, func() { p.routing.dropProgressToken(key) }
 }
 
-func (p *HTTPProxy) restoreResponseID(resp *jsonrpc2.Response, ck string) (jsonrpc2.Message, error) {
+func (p *HTTPProxy) restoreResponseID(resp *jsonrpc2.Response, ck string) jsonrpc2.Message {
 	orig, ok := p.idRestore.Load(ck)
 	if !ok {
 		// No restore information; return as-is
-		return resp, nil
+		return resp
 	}
 	origID, _ := orig.(jsonrpc2.ID)
-
-	data, err := jsonrpc2.EncodeMessage(resp)
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, err
-	}
-	m["id"] = origID.Raw()
-	restoreResultSubscriptionID(m, ck, origID)
-	data2, err := json.Marshal(m)
-	if err != nil {
-		return nil, err
-	}
-	return jsonrpc2.DecodeMessage(data2)
+	// A copy, not a decode round trip, which rounds integers above 2^53.
+	restored := *resp
+	restored.ID = origID
+	restored.Result = restoreResultSubscriptionID(resp.Result, ck, origID)
+	return &restored
 }
 
 // sendCorrelatedRequest mints the composite-key waiter for req, rewrites its
@@ -1183,8 +1166,7 @@ func (p *HTTPProxy) restoreResponseID(resp *jsonrpc2.Response, ck string) (jsonr
 // channel and ck (needed to restore the original ID on the eventual response,
 // see restoreResponseID), plus a cleanup func the caller MUST call (typically
 // via defer) to release the waiter/idRestore entries once done waiting.
-// A non-nil beforeSend runs once ck is known, before the request is sent, so a
-// route keyed by ck exists before the backend answers; cleanup runs its undo.
+// A non-nil beforeSend runs before the send (a route keyed by ck); cleanup undoes it.
 //
 // This is split out from doRequest so callers that need to interleave OTHER
 // events (e.g. handleSingleRequestSSE's progress notifications) with the wait
@@ -1230,11 +1212,7 @@ func (p *HTTPProxy) doRequest(ctx context.Context, sessID string, req *jsonrpc2.
 	select {
 	case msg := <-waitCh:
 		if r, ok := msg.(*jsonrpc2.Response); ok && r.ID.IsValid() {
-			restored, err := p.restoreResponseID(r, ck)
-			if err != nil {
-				return nil, fmt.Errorf("restore id: %w", err)
-			}
-			return restored, nil
+			return p.restoreResponseID(r, ck), nil
 		}
 		return msg, nil
 	case <-ctx.Done():
@@ -1263,11 +1241,9 @@ func cancelReasonFor(err error) string {
 	return cancelReasonClientClosed
 }
 
-// abandonRequest sends notifications/cancelled for ck, as the proxy stopped
-// waiting before the response. Not sent if the response is already on waitCh,
-// for initialize (MCP forbids it), or when the client left a request that is
-// not a subscription stream: a disconnect is not a cancellation there, but a
-// push stream has no other way to end.
+// abandonRequest cancels ck upstream, as the proxy stopped waiting. Not sent if the
+// response is on waitCh, for initialize (MCP forbids it), or when the client left
+// a request other than a stream: a disconnect is not a cancellation (MCP).
 func (p *HTTPProxy) abandonRequest(method, ck string, waitCh <-chan jsonrpc2.Message, reason string) {
 	gone := reason == cancelReasonClientClosed || reason == cancelReasonWriteFailed
 	if method == string(sdkmcp.MethodInitialize) || len(waitCh) > 0 || (gone && !opensSubscriptionStream(method)) {
@@ -1288,13 +1264,19 @@ func (p *HTTPProxy) sendCancelled(ck, reason string) {
 	}
 }
 
-// restoreResultSubscriptionID restores the client's id in the result's tag, if ck.
-func restoreResultSubscriptionID(m map[string]any, ck string, origID jsonrpc2.ID) {
-	result, _ := m["result"].(map[string]any)
-	meta, _ := result["_meta"].(map[string]any)
-	if tag, _ := meta[subscriptionIDMetaKey].(string); tag != "" && tag == ck {
-		meta[subscriptionIDMetaKey] = origID.Raw()
+// restoreResultSubscriptionID returns result with the client's id in its tag, if the tag is ck.
+func restoreResultSubscriptionID(result json.RawMessage, ck string, origID jsonrpc2.ID) json.RawMessage {
+	var fields, meta map[string]json.RawMessage
+	var tag string
+	if json.Unmarshal(result, &fields) != nil || json.Unmarshal(fields["_meta"], &meta) != nil ||
+		json.Unmarshal(meta[subscriptionIDMetaKey], &tag) != nil || tag == "" || tag != ck {
+		return result
 	}
+	data, err := restoreSubscriptionID(fields, meta, origID)
+	if err != nil {
+		return result
+	}
+	return data
 }
 
 // ------------------------- Helpers: middleware, parsing, correlation -------------------------

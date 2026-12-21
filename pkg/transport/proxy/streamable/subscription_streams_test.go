@@ -608,8 +608,9 @@ type sseTestWriter struct {
 	release          chan struct{}
 	failAfterRelease bool
 
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	aborted bool // the handler panicked with http.ErrAbortHandler
 }
 
 func newSSETestWriter() *sseTestWriter {
@@ -670,6 +671,16 @@ func serveSSE(
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer func() {
+			if rec := recover(); rec != nil {
+				if rec != http.ErrAbortHandler { //nolint:errorlint // net/http compares the sentinel the same way
+					panic(rec)
+				}
+				w.mu.Lock()
+				w.aborted = true
+				w.mu.Unlock()
+			}
+		}()
 		p.handleSingleRequestSSE(ctx, w, "sess", req, false)
 	}()
 	sent, ok := recvUpstream(t, p).(*jsonrpc2.Request)
@@ -843,97 +854,49 @@ func TestHandleSingleRequestSSE_BackPressure(t *testing.T) {
 	}
 }
 
+// TestRestoreResultSubscriptionID pins that only a result tag equal to the
+// composite key is restored, and every other result passes byte for byte.
 func TestRestoreResultSubscriptionID(t *testing.T) {
 	t.Parallel()
 
 	const ck = "sess:token"
-	tagged := func(tag any) map[string]any {
-		return map[string]any{
-			"jsonrpc": "2.0",
-			"id":      ck,
-			"result": map[string]any{
-				"resultType": "complete",
-				"_meta":      map[string]any{subscriptionIDMetaKey: tag, "other": "kept"},
-			},
-		}
+	tagged := func(tag string) string {
+		return `{"resultType":"complete","_meta":{"` + subscriptionIDMetaKey + `":` + tag + `,"other":"kept"}}`
 	}
 
 	tests := []struct {
 		name string
 		ck   string
 		id   jsonrpc2.ID
-		in   func() map[string]any
-		want map[string]any
+		in   string
+		want string
 	}{
-		{
-			name: "composite key replaced with numeric id",
-			ck:   ck, id: jsonrpc2.Int64ID(7),
-			in:   func() map[string]any { return tagged(ck) },
-			want: tagged(int64(7)),
-		},
-		{
-			name: "composite key replaced with string id",
-			ck:   ck, id: jsonrpc2.StringID("abc"),
-			in:   func() map[string]any { return tagged(ck) },
-			want: tagged("abc"),
-		},
-		{
-			name: "other key untouched",
-			ck:   ck, id: jsonrpc2.Int64ID(7),
-			in:   func() map[string]any { return tagged("sess:other") },
-			want: tagged("sess:other"),
-		},
-		{
-			name: "non-string tag untouched",
-			ck:   ck, id: jsonrpc2.StringID("abc"),
-			in:   func() map[string]any { return tagged(float64(7)) },
-			want: tagged(float64(7)),
-		},
-		{
-			name: "empty tag untouched even for an empty key",
-			ck:   "", id: jsonrpc2.Int64ID(7),
-			in:   func() map[string]any { return tagged("") },
-			want: tagged(""),
-		},
-		{
-			name: "_meta not an object",
-			ck:   ck, id: jsonrpc2.Int64ID(7),
-			in:   func() map[string]any { return map[string]any{"result": map[string]any{"_meta": ck}} },
-			want: map[string]any{"result": map[string]any{"_meta": ck}},
-		},
-		{
-			name: "result without _meta",
-			ck:   ck, id: jsonrpc2.Int64ID(7),
-			in:   func() map[string]any { return map[string]any{"result": map[string]any{"ok": true}} },
-			want: map[string]any{"result": map[string]any{"ok": true}},
-		},
-		{
-			name: "result not an object",
-			ck:   ck, id: jsonrpc2.Int64ID(7),
-			in:   func() map[string]any { return map[string]any{"result": []any{ck}} },
-			want: map[string]any{"result": []any{ck}},
-		},
-		{
-			name: "null result",
-			ck:   ck, id: jsonrpc2.Int64ID(7),
-			in:   func() map[string]any { return map[string]any{"result": nil} },
-			want: map[string]any{"result": nil},
-		},
-		{
-			name: "error response",
-			ck:   ck, id: jsonrpc2.Int64ID(7),
-			in: func() map[string]any {
-				return map[string]any{"error": map[string]any{"code": float64(-32603), "message": "boom"}}
-			},
-			want: map[string]any{"error": map[string]any{"code": float64(-32603), "message": "boom"}},
-		},
+		{name: "composite key replaced with numeric id", ck: ck, id: jsonrpc2.Int64ID(7), in: tagged(`"` + ck + `"`), want: tagged(`7`)},
+		{name: "composite key replaced with string id", ck: ck, id: jsonrpc2.StringID("abc"), in: tagged(`"` + ck + `"`), want: tagged(`"abc"`)},
+		{name: "id above 2^53 kept exact", ck: ck, id: jsonrpc2.Int64ID(9007199254740993), in: tagged(`"` + ck + `"`), want: tagged(`9007199254740993`)},
+		{name: "other key untouched", ck: ck, id: jsonrpc2.Int64ID(7), in: tagged(`"sess:other"`), want: tagged(`"sess:other"`)},
+		{name: "numeric tag untouched", ck: ck, id: jsonrpc2.Int64ID(7), in: tagged(`7`), want: tagged(`7`)},
+		{name: "empty tag untouched even for an empty key", ck: "", id: jsonrpc2.Int64ID(7), in: tagged(`""`), want: tagged(`""`)},
+		{name: "_meta not an object", ck: ck, id: jsonrpc2.Int64ID(7), in: `{"_meta":"` + ck + `"}`, want: `{"_meta":"` + ck + `"}`},
+		{name: "result without _meta", ck: ck, id: jsonrpc2.Int64ID(7), in: `{"ok":true}`, want: `{"ok":true}`},
+		{name: "result not an object", ck: ck, id: jsonrpc2.Int64ID(7), in: `["` + ck + `"]`, want: `["` + ck + `"]`},
+		{name: "null result", ck: ck, id: jsonrpc2.Int64ID(7), in: `null`, want: `null`},
+		{name: "no result", ck: ck, id: jsonrpc2.Int64ID(7), in: ``, want: ``},
+		{name: "untagged big numbers kept exact", ck: ck, id: jsonrpc2.Int64ID(7), in: `{"n":9007199254740993}`, want: `{"n":9007199254740993}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			m := tt.in()
-			require.NotPanics(t, func() { restoreResultSubscriptionID(m, tt.ck, tt.id) })
-			assert.Equal(t, tt.want, m)
+			var got json.RawMessage
+			require.NotPanics(t, func() { got = restoreResultSubscriptionID(json.RawMessage(tt.in), tt.ck, tt.id) })
+			if tt.in == tt.want {
+				assert.Equal(t, tt.in, string(got), "an untouched result must pass byte for byte")
+				return
+			}
+			assert.JSONEq(t, tt.want, string(got))
+			// JSONEq decodes numbers as float64, so check the tag on the raw wire too.
+			tag := tt.want[strings.Index(tt.want, subscriptionIDMetaKey)-1 : strings.Index(tt.want, `,"other"`)]
+			assert.Contains(t, string(got), tag)
 		})
 	}
 }
@@ -1005,8 +968,7 @@ func TestRestoreResponseID_RestoresResultSubscriptionID(t *testing.T) {
 			}
 
 			var got jsonrpc2.Message
-			require.NotPanics(t, func() { got, err = p.restoreResponseID(resp, ck) })
-			require.NoError(t, err)
+			require.NotPanics(t, func() { got = p.restoreResponseID(resp, ck) })
 			restored, ok := got.(*jsonrpc2.Response)
 			require.True(t, ok, "expected a *jsonrpc2.Response, got %T", got)
 			assert.Equal(t, tt.id, restored.ID)
@@ -1132,16 +1094,18 @@ func TestHandleSingleRequestSSE_OverflowWinsOverFinalResponse(t *testing.T) {
 // TestHandleSingleRequestSSE_ClientLeftWritesNoErrorFrame pins that a request
 // whose client disconnected before any frame gets no synthetic -32000 Timeout
 // event (an audit middleware would record it as the stream's first frame, a
-// backend error), while a request that timed out still does.
+// backend error) and aborts with http.ErrAbortHandler instead, so it is not a
+// success either, while a request that timed out still gets the event.
 func TestHandleSingleRequestSSE_ClientLeftWritesNoErrorFrame(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		end        func(cancel context.CancelFunc)
-		wantFrames int
+		name        string
+		end         func(cancel context.CancelFunc)
+		wantFrames  int
+		wantAborted bool
 	}{
-		{name: "client disconnect", end: func(cancel context.CancelFunc) { cancel() }},
+		{name: "client disconnect", end: func(cancel context.CancelFunc) { cancel() }, wantAborted: true},
 		{name: "deadline exceeded", end: nil, wantFrames: 1},
 	}
 	for _, tt := range tests {
@@ -1160,6 +1124,40 @@ func TestHandleSingleRequestSSE_ClientLeftWritesNoErrorFrame(t *testing.T) {
 			}
 			waitClosed(t, done, "the handler to return")
 			assert.Len(t, w.frames(t), tt.wantFrames)
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			assert.Equal(t, tt.wantAborted, w.aborted)
 		})
 	}
+}
+
+// TestForwardResponseToClients_DroppedFinalResponseEndsStream pins that a
+// stream whose final response is dropped on a full response channel ends as
+// on overflow, instead of waiting with no timeout, and is not cancelled
+// upstream: the backend already answered.
+func TestForwardResponseToClients_DroppedFinalResponseEndsStream(t *testing.T) {
+	t.Parallel()
+	p := NewHTTPProxy("localhost", 0, nil, nil) // no dispatcher: responseCh stays full
+	t.Cleanup(func() { _ = p.Stop(context.Background()) })
+	w := newSSETestWriter()
+	close(w.release)
+
+	req := &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: methodEventsStream, Params: json.RawMessage(`{}`)}
+	done, sent := serveSSE(t.Context(), t, p, w, req)
+	for len(p.responseCh) < cap(p.responseCh) {
+		p.responseCh <- &jsonrpc2.Request{Method: "notifications/message"}
+	}
+	resp, err := jsonrpc2.NewResponse(sent.ID, map[string]any{}, nil)
+	require.NoError(t, err)
+
+	require.Error(t, p.ForwardResponseToClients(t.Context(), resp))
+	waitClosed(t, done, "the stream to end")
+	frames := w.frames(t)
+	require.Len(t, frames, 1)
+	errObj, ok := frames[0]["error"].(map[string]any)
+	require.True(t, ok, "frame: %v", frames[0])
+	assert.Equal(t, errSubscriptionStreamOverflow.Error(), errObj["message"])
+	assert.Empty(t, p.messageCh, "the backend answered: no cancel")
+	_, ok = p.subStreams.lookup(sent.ID.Raw().(string))
+	assert.False(t, ok, "the route is retired")
 }

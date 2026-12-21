@@ -975,9 +975,12 @@ mode writes the differences described in
   is the exception: it is recorded once, at the first complete SSE event with
   a non-empty `data:` payload, because the stream lasts until the client closes
   it. Headers, flushes, comments and priming events (an id with empty data) do
-  not count, and are not kept in memory, and an event split across writes is
-  read whole; one still incomplete after 512 bytes is recorded as it stands,
-  with the error detection reading the data received so far. A stream that ends
+  not count, and are not kept in memory: lines other than `data:`, such as
+  comments and `id:` or `event:` fields, are dropped as they arrive, however
+  long. Lines may end with CRLF, LF or a lone CR, and an event split across
+  writes is read whole; one whose data passes 512 bytes before it completes is
+  recorded as it stands, with the error detection reading the data received so
+  far. A stream that ends
   before its first event completes is recorded when it ends, with the error
   detection reading that event's data, not the SSE framing. By then authentication
   and authorization have decided, so the record carries the caller's identity

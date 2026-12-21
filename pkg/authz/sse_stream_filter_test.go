@@ -696,6 +696,11 @@ func TestListMethodForResultTellsEventsPollFromEventsList(t *testing.T) {
 			result:  `{"events":[{"name":"clock-tick"}],"next_cursor":"x","hasMore":true}`,
 			wantErr: true,
 		},
+		// Only an events result needs the check: others pass as before.
+		{name: "tool result with next_cursor", result: `{"content":[],"next_cursor":"abc"}`, want: ""},
+		{name: "tool result with next-cursor", result: `{"content":[],"next-cursor":"abc"}`, want: ""},
+		{name: "vendor result with NextCursor", result: `{"items":[],"NextCursor":"abc"}`, want: ""},
+		{name: "tools/list page with next_cursor", result: `{"tools":[],"next_cursor":"abc"}`, want: "tools/list"},
 	}
 
 	for _, tt := range tests {

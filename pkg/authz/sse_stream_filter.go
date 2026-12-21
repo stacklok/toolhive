@@ -731,9 +731,6 @@ func listMethodForResult(result json.RawMessage) (string, error) {
 				return "", errors.New("result carried a list member name that differs only in case")
 			}
 		}
-		if mcpparser.MemberNameAliases(member, "nextCursor") { // it would escape the check below
-			return "", errors.New("result carried a nextCursor member name that is an alias")
-		}
 		if m, ok := listMembers[member]; ok {
 			method = m
 			matches++
@@ -742,12 +739,19 @@ func listMethodForResult(result json.RawMessage) (string, error) {
 	if matches > 1 {
 		return "", errors.New("result carried more than one list member")
 	}
+	if method != "events/list" {
+		return method, nil
+	}
 	// An events/poll result has an events member too. It passes unfiltered, as on
 	// its own POST: its request was authorized with arguments this frame lacks.
 	// Its shape is the only sign, and the backend that shapes it is trusted not to
 	// give a list page poll members; a nextCursor is a list page's own.
-	if method == "events/list" && members["nextCursor"] == nil &&
-		(members["cursor"] != nil || members["hasMore"] != nil || members["nextPollMs"] != nil) {
+	for member := range members {
+		if mcpparser.MemberNameAliases(member, "nextCursor") { // it would escape the check
+			return "", errors.New("events result carried a nextCursor member name that is an alias")
+		}
+	}
+	if members["nextCursor"] == nil && (members["cursor"] != nil || members["hasMore"] != nil || members["nextPollMs"] != nil) {
 		return "", nil
 	}
 	return method, nil

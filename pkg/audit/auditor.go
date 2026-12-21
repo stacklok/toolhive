@@ -341,23 +341,20 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 		}
 
 		// An events/stream push stream lives until the client closes it, so it
-		// is recorded once, at the first event that carries data: the backend
-		// has answered by then, which headers alone do not show, as a proxy may
-		// commit them first. A JSON-RPC error there is the backend refusing the
-		// stream, so error detection reads that event's data, not the framing,
-		// also when the stream ends early. An event over errorDetectionBufferSize
-		// is recorded as it stands. It is keyed on the parsed method, not the
-		// Mcp-Method header. Any other answer, such as a denial, is recorded when
-		// it completes.
+		// is recorded once, at its first event with data: the backend has
+		// answered by then, which headers a proxy may commit first do not show.
+		// A JSON-RPC error there is the backend refusing the stream, so error
+		// detection reads that data, not the framing, also when the stream ends
+		// early or the data outgrows errorDetectionBufferSize. It is keyed on the
+		// parsed method, not Mcp-Method. Other answers are recorded on completion.
 		var first sseFirstEvent
 		rw.recordStreamOpen = func(chunk []byte) bool {
 			if mcpMethodFor(r) != methodEventsStream || !isEventStreamResponse(rw.Header()) {
 				rw.recordStreamOpen = nil
 				return false
 			}
-			done := first.feed(chunk)
+			data, done := first.feed(chunk)
 			if rw.errorDetectionBody != nil {
-				data := first.soFar()
 				rw.errorDetectionBody.Reset()
 				rw.errorDetectionBody.Write(data[:min(len(data), errorDetectionBufferSize)])
 			}
@@ -1171,38 +1168,46 @@ func isEventStreamResponse(header http.Header) bool {
 }
 
 // sseFirstEvent reads an SSE stream one write at a time, up to its first event
-// with data. It keeps only the unfinished line and that event's data: comments
-// and events with no data, such as a priming event, are dropped as they end.
+// with data. It keeps only that event's data and the unfinished line while it
+// may be a data field: other lines, such as comments, are dropped as they arrive.
 type sseFirstEvent struct {
 	line []byte // the unfinished line
+	skip bool   // the unfinished line is not a data field
+	cr   bool   // the last line ended with '\r'
 	data []byte // the data of the event being read, lines joined by '\n'
 }
 
-// feed reads chunk and reports whether the first event with data is complete,
-// or has grown, or has a line, past errorDetectionBufferSize: it is then read
-// as it stands.
-func (s *sseFirstEvent) feed(chunk []byte) bool {
-	s.line = append(s.line, chunk...)
-	for i := bytes.IndexByte(s.line, '\n'); i >= 0; i = bytes.IndexByte(s.line, '\n') {
-		line := bytes.TrimSuffix(s.line[:i], []byte("\r"))
-		s.line = s.line[i+1:]
-		if len(line) == 0 && len(s.data) > 0 {
-			s.line = nil // the next event is not part of this one
-			return true
+// feed reads chunk and returns the data read so far, the unfinished line's
+// included, and whether the first event with data is complete or that data has
+// grown past errorDetectionBufferSize: it is then read as it stands.
+func (s *sseFirstEvent) feed(chunk []byte) ([]byte, bool) {
+	for _, c := range chunk {
+		afterCR := s.cr
+		s.cr = c == '\r'
+		switch {
+		case c == '\n' && afterCR: // the rest of a "\r\n" line end
+		case c == '\r' || c == '\n':
+			if !s.skip && len(s.line) == 0 && len(s.data) > 0 {
+				return s.data, true
+			}
+			s.data = appendSSEData(s.data, s.line)
+			s.line, s.skip = nil, false
+		case !s.skip:
+			s.line = append(s.line, c)
+			if s.skip = !bytes.HasPrefix(s.line, sseDataField) && !bytes.HasPrefix(sseDataField, s.line); s.skip {
+				s.line = nil
+			}
 		}
-		s.data = appendSSEData(s.data, line)
 	}
-	return len(s.data) > errorDetectionBufferSize || len(s.line) > errorDetectionBufferSize
+	data := appendSSEData(slices.Clone(s.data), s.line)
+	return data, len(data) > errorDetectionBufferSize
 }
 
-// soFar returns the data read so far, the unfinished line's included.
-func (s *sseFirstEvent) soFar() []byte {
-	return appendSSEData(slices.Clone(s.data), s.line)
-}
+var sseDataField = []byte("data:")
 
 // appendSSEData appends the value of line to data if line is a data field.
 func appendSSEData(data, line []byte) []byte {
-	v, ok := bytes.CutPrefix(line, []byte("data:"))
+	v, ok := bytes.CutPrefix(line, sseDataField)
 	if v = bytes.TrimSpace(v); !ok || len(v) == 0 {
 		return data
 	}

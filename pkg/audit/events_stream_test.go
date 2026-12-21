@@ -254,6 +254,16 @@ func TestMiddlewareEventsStreamFirstFrameOutcome(t *testing.T) {
 			wantErrorMessage: "x",
 		},
 		{
+			// A line that is not a data field is dropped as it arrives, so even
+			// a long one does not record the stream before its event's data.
+			name:             "comment past the buffer split before its line end, then JSON-RPC error",
+			chunks:           []string{": " + strings.Repeat("x", errorDetectionBufferSize), "\n" + errorFrame},
+			recordAt:         1,
+			wantOutcome:      OutcomeApplicationError,
+			wantErrorCode:    -32025,
+			wantErrorMessage: "x",
+		},
+		{
 			name:             "priming event and JSON-RPC error in one chunk",
 			chunks:           []string{primingEvent + errorFrame},
 			wantOutcome:      OutcomeApplicationError,
@@ -399,6 +409,11 @@ func TestSSEFirstEvent(t *testing.T) {
 		{name: "keep-alive comments with no blank line are not kept", buf: strings.Repeat(": keep-alive\n", 100)},
 		{name: "a line past the buffer ends the wait", buf: "data: " + long, wantDone: true, wantData: long, cut: true},
 		{name: "data past the buffer ends the wait", buf: "data: " + long + "\n", wantDone: true, wantData: long, cut: true},
+		{name: "comment past the buffer, then JSON-RPC error", buf: ": " + long + "\ndata: " + errorData + "\n\n", wantDone: true, wantData: errorData},
+		{name: "comment past the buffer, still arriving", buf: "id: 1\n: " + long},
+		{name: "event and id fields past the buffer are not data", buf: "event: " + long + "\nid: " + long + "\n", wantData: ""},
+		{name: "data lines share one budget", buf: "data: " + long[:300] + "\ndata: " + long[:300], wantDone: true, wantData: long[:300] + "\n" + long[:300], cut: true},
+		{name: "standalone CR line endings", buf: "event: message\r: keep-alive\rdata: " + errorData + "\r\r", wantDone: true, wantData: errorData},
 	}
 
 	for _, tt := range tests {
@@ -408,19 +423,23 @@ func TestSSEFirstEvent(t *testing.T) {
 			// Byte by byte too: an event may arrive across any number of writes.
 			for _, chunks := range [][]string{{tt.buf}, strings.Split(tt.buf, "")} {
 				first = sseFirstEvent{}
+				var data []byte
 				done := false
 				for _, chunk := range chunks {
-					if done = first.feed([]byte(chunk)); done {
+					if data, done = first.feed([]byte(chunk)); done {
 						break
 					}
 				}
 				assert.Equal(t, tt.wantDone, done)
-				if got := string(first.soFar()); tt.cut {
-					assert.True(t, strings.HasPrefix(tt.wantData, got) && len(got) >= errorDetectionBufferSize-len("data: "), "got %q", got)
+				if got := string(data); tt.cut {
+					assert.True(t, strings.HasPrefix(tt.wantData, got) && len(got) > errorDetectionBufferSize, "got %q", got)
 				} else {
 					assert.Equal(t, tt.wantData, got)
 				}
 				assert.NotContains(t, string(first.line), "\n", "only the unfinished line is kept")
+				if first.skip {
+					assert.Empty(t, first.line, "a line that is not a data field is not kept")
+				}
 			}
 		})
 	}

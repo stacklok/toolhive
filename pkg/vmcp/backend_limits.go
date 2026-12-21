@@ -26,7 +26,7 @@ const backendSessionIDHeader = "Mcp-Session-Id"
 
 // CheckBackendSessionID returns an error when resp carries an Mcp-Session-Id
 // longer than MaxBackendSessionIDLength, after draining a bounded part of the
-// body and closing it, so the caller returns the error in place of resp. Every
+// body, if any, and closing it, so the caller returns the error in place of resp. Every
 // streamable-HTTP backend transport calls it on each response before the MCP
 // transport reads the header and records it as the session ID, so such a
 // backend fails its requests instead of having the ID kept and echoed.
@@ -36,8 +36,10 @@ func CheckBackendSessionID(workloadID string, resp *http.Response) error {
 	if n <= MaxBackendSessionIDLength {
 		return nil
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxBackendSessionIDLength))
-	_ = resp.Body.Close()
+	if resp.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxBackendSessionIDLength))
+		_ = resp.Body.Close()
+	}
 	return fmt.Errorf("backend %s sent an %s of %d bytes, limit is %d",
 		workloadID, backendSessionIDHeader, n, MaxBackendSessionIDLength)
 }

@@ -1035,23 +1035,30 @@ func (c *coreVMCP) advertisedToolsWith(
 // it. A sign-in tool is never hidden: its name is reserved, and a composite of
 // that name is withheld instead (withoutReservedNames). Each hidden tool is
 // logged at WARN once per process per tool name and backend. It returns tools
-// itself when nothing is hidden.
+// itself, without copying, when nothing is hidden; the copy is made at the
+// first hidden tool.
 func (c *coreVMCP) unshadowedTools(tools []vmcp.Tool) []vmcp.Tool {
 	if len(c.workflowDefs) == 0 {
 		return tools
 	}
-	out := make([]vmcp.Tool, 0, len(tools))
+	var out []vmcp.Tool
 	for i := range tools {
 		if _, shadowed := c.workflowDefs[tools[i].Name]; !shadowed || tools[i].SignIn != nil {
-			out = append(out, tools[i])
+			if out != nil {
+				out = append(out, tools[i])
+			}
 			continue
+		}
+		if out == nil {
+			out = make([]vmcp.Tool, i, len(tools)-1)
+			copy(out, tools[:i])
 		}
 		if _, seen := c.shadowWarned.LoadOrStore(tools[i].Name+"\x00"+tools[i].BackendID, struct{}{}); !seen {
 			slog.Warn("backend tool is hidden by the composite tool of the same name",
 				"tool", tools[i].Name, "backend", tools[i].BackendID)
 		}
 	}
-	if len(out) == len(tools) {
+	if out == nil {
 		return tools
 	}
 	return out

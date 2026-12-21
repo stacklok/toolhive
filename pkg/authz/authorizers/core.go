@@ -8,11 +8,12 @@ import (
 )
 
 // MCPFeature represents an MCP feature type.
-// In the MCP protocol, ToolHive authorizes tools, prompts, resources, and skills.
+// In the MCP protocol, ToolHive authorizes tools, prompts, resources, skills, and events.
 // - Tools: Allow models to call functions in external systems
 // - Prompts: Provide structured templates for interacting with language models
 // - Resources: Share data that provides context to language models
 // - Skills: Package reusable MCP capabilities
+// - Events: Event types a client can receive through the MCP Events extension
 type MCPFeature string
 
 const (
@@ -24,6 +25,8 @@ const (
 	MCPFeatureResource MCPFeature = "resource"
 	// MCPFeatureSkill represents the MCP skill feature.
 	MCPFeatureSkill MCPFeature = "skill"
+	// MCPFeatureEvent represents an event type of the MCP Events extension.
+	MCPFeatureEvent MCPFeature = "event"
 )
 
 // MCPOperation represents an operation on an MCP feature.
@@ -32,6 +35,7 @@ const (
 // - Get: Get a specific prompt
 // - Call: Call a specific tool
 // - Read: Read a specific resource
+// - Subscribe: Receive a specific event type (poll, stream, or webhook)
 type MCPOperation string
 
 const (
@@ -43,6 +47,9 @@ const (
 	MCPOperationCall MCPOperation = "call"
 	// MCPOperationRead represents a read operation.
 	MCPOperationRead MCPOperation = "read"
+	// MCPOperationSubscribe represents receiving an event type, whichever
+	// delivery mode the client uses.
+	MCPOperationSubscribe MCPOperation = "subscribe"
 )
 
 //go:generate go run go.uber.org/mock/mockgen -destination=mocks/mock_authorizer.go -package=mocks github.com/stacklok/toolhive/pkg/authz/authorizers Authorizer

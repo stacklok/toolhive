@@ -53,6 +53,10 @@ const (
 	// proxyChannelBufferSize is the buffer size for the messageCh and
 	// responseCh channels connecting the HTTP proxy to the container runner.
 	proxyChannelBufferSize = 100
+
+	// codeEventsForbidden is the JSON-RPC error code the MCP Events extension
+	// defines for a request the server refuses (Forbidden).
+	codeEventsForbidden int64 = -32024
 )
 
 // HTTPProxy implements a proxy for streamable HTTP transport.
@@ -696,6 +700,10 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 		p.rejectUnservedInitialize(w, req, sessID, setSessionHeader)
 		return
 	}
+	if isWebhookSubscriptionMethod(req.Method) {
+		rejectWebhookSubscription(w, req)
+		return
+	}
 
 	// If client accepts SSE, stream the response on an SSE stream for this request
 	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
@@ -705,6 +713,26 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 
 	// Request/response path with correlation (JSON response)
 	p.handleSingleRequest(ctx, w, sessID, req, setSessionHeader)
+}
+
+// isWebhookSubscriptionMethod reports whether method creates or removes an
+// MCP Events webhook subscription.
+func isWebhookSubscriptionMethod(method string) bool {
+	return method == "events/subscribe" || method == "events/unsubscribe"
+}
+
+// rejectWebhookSubscription refuses a webhook request with codeEventsForbidden
+// before the backend: a stdio server never sees the caller, so every caller
+// would share, and could remove, every other caller's subscriptions. Polling
+// and push streams are unaffected.
+func rejectWebhookSubscription(w http.ResponseWriter, req *jsonrpc2.Request) {
+	slog.Debug("refused an events webhook request on a stdio workload", "method", req.Method)
+	resp := &jsonrpc2.Response{ID: req.ID, Error: jsonrpc2.NewError(codeEventsForbidden,
+		"Forbidden: webhook delivery is not available on this workload because the MCP server "+
+			"cannot see the caller's identity")}
+	if err := writeJSONRPC(w, resp); err != nil {
+		slog.Debug("failed to write events webhook refusal", "error", err)
+	}
 }
 
 // rejectUnservedInitialize answers an initialize that

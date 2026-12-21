@@ -271,7 +271,12 @@ func NewHTTPProxy(
 // Start starts the HTTPProxy server.
 func (p *HTTPProxy) Start(_ context.Context) error {
 	mux := http.NewServeMux()
-	mux.Handle(StreamableHTTPEndpoint, p.applyMiddlewares(http.HandlerFunc(p.handleStreamableRequest)))
+	// The mark leaves Events webhook refusals to this proxy (refuseEventsWebhook),
+	// after authorization and session checks, also when strip-auth is installed.
+	chain := p.applyMiddlewares(http.HandlerFunc(p.handleStreamableRequest))
+	mux.Handle(StreamableHTTPEndpoint, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chain.ServeHTTP(w, r.WithContext(mcp.WithEventsWebhookRefusalByTransport(r.Context())))
+	}))
 
 	// Add health check endpoint (no middlewares)
 	if p.healthChecker != nil {

@@ -732,10 +732,12 @@ func validateCredentialStrippingMiddleware(
 	if stripAuthIndex < authIndex {
 		return fmt.Errorf("credential stripping requires strip-auth middleware after auth middleware")
 	}
-	if !slices.ContainsFunc(middlewares[stripAuthIndex+1:], func(m types.MiddlewareConfig) bool {
+	// The first parser must follow strip-auth: a later one reuses its parse and
+	// never sees the mark, so it would not refuse Events webhook requests.
+	if slices.IndexFunc(middlewares, func(m types.MiddlewareConfig) bool {
 		return m.Type == mcp.ParserMiddlewareType
-	}) {
-		return fmt.Errorf("credential stripping requires mcp-parser middleware after strip-auth middleware")
+	}) < stripAuthIndex {
+		return fmt.Errorf("credential stripping requires mcp-parser middleware after strip-auth middleware, and none before it")
 	}
 	return nil
 }

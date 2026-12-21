@@ -5,11 +5,13 @@ package streamable
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
 // TestWebhookSubscriptionRefusedOnStdio pins that a stdio workload refuses
@@ -241,4 +244,43 @@ func TestWebhookRefusalIsMarkedDenied(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWebhookRefusalBehindStripAuth pins that on a stdio workload that strips
+// client credentials, the parser leaves the webhook refusal to this proxy:
+// authorization still sees the request first, and a stale session still gets
+// its 404 instead of a refusal.
+func TestWebhookRefusalBehindStripAuth(t *testing.T) {
+	t.Parallel()
+
+	var authorized atomic.Int32
+	withhold := types.NamedMiddleware{Name: "strip-auth", Function: func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(mcp.WithCallerIdentityWithheld(r.Context())))
+		})
+	}}
+	parser := types.NamedMiddleware{Name: "mcp-parser", Function: mcp.ParsingMiddleware}
+	authz := types.NamedMiddleware{Name: "authz", Function: func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if mcp.GetParsedMCPRequest(r.Context()) != nil {
+				authorized.Add(1)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}}
+	port := pickFreePort(t)
+	p := NewHTTPProxy("127.0.0.1", port, nil, []types.NamedMiddleware{withhold, parser, authz})
+	require.NoError(t, p.Start(t.Context()))
+	t.Cleanup(func() { _ = p.Stop(context.Background()) })
+	waitForReady(t, fmt.Sprintf("127.0.0.1:%d", port))
+	body := `{"jsonrpc":"2.0","id":5,"method":"events/subscribe","params":{"name":"clock-tick",` +
+		`"delivery":{"mode":"webhook","url":"https://hook.example","secret":"s"}}}`
+
+	resp, data := postJSON(t, port, "no-such-session", body)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, "body: %s", data)
+
+	resp, data = postJSON(t, port, "", body)
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", data)
+	assert.Contains(t, string(data), `"code":-32024`)
+	assert.Equal(t, int32(2), authorized.Load(), "authorization must decide on both requests first")
 }

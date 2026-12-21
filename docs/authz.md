@@ -823,7 +823,8 @@ the JSON-RPC error `-32024` (Forbidden) without forwarding them:
 - a workload that strips client credentials before the backend (an embedded
   authorization server with no upstreams, or `disableUpstreamTokenInjection`). The
   refusal comes when the request is parsed, before authorization, since no caller
-  could be allowed;
+  could be allowed; on a `stdio` workload the proxy refuses it instead, after
+  authorization, as above;
 - a remote workload that replaces an authenticated caller's `Authorization` with one
   credential for every caller: header forwarding of a fixed `Authorization` value,
   or ToolHive's own token for the remote server (`--remote-auth`). Authorization

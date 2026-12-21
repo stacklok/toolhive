@@ -75,10 +75,10 @@ func WriteEventsWebhookRefusal(w http.ResponseWriter, id jsonrpc2.ID) error {
 // when the parse ParsingMiddleware stored for r is an events/subscribe or
 // events/unsubscribe. It is for middleware that runs after the parser. It
 // reports false, and writes nothing, when the request carries
-// WithEventsRefusalOnStream: the transport answers on the client's stream.
+// WithEventsWebhookRefusalByTransport: the transport refuses it itself.
 func RefuseParsedEventsWebhook(w http.ResponseWriter, r *http.Request) bool {
 	parsed := GetParsedMCPRequest(r.Context())
-	if parsed == nil || !IsEventsWebhookMethod(parsed.Method) || eventsRefusalOnStream(r.Context()) {
+	if parsed == nil || !IsEventsWebhookMethod(parsed.Method) || eventsWebhookRefusalByTransport(r.Context()) {
 		return false
 	}
 	slog.DebugContext(r.Context(), "refused an events webhook request: the server cannot see the caller",
@@ -106,21 +106,21 @@ func callerIdentityWithheld(ctx context.Context) bool {
 	return withheld
 }
 
-// eventsRefusalOnStreamKey is the context key set by WithEventsRefusalOnStream.
-type eventsRefusalOnStreamKey struct{}
+// eventsWebhookRefusalByTransportKey is the context key set by WithEventsWebhookRefusalByTransport.
+type eventsWebhookRefusalByTransportKey struct{}
 
-// WithEventsRefusalOnStream marks a request served by a transport that answers
-// every response on the client's event stream and refuses Events webhook
-// requests itself (the legacy SSE proxy). A client of that transport ignores
-// the body of the POST and waits on the stream, so ParsingMiddleware and
-// RefuseParsedEventsWebhook leave the refusal to the transport instead of
-// answering the POST, which would leave the client waiting until it times out.
-func WithEventsRefusalOnStream(ctx context.Context) context.Context {
-	return context.WithValue(ctx, eventsRefusalOnStreamKey{}, true)
+// WithEventsWebhookRefusalByTransport marks a request served by a transport
+// that refuses every Events webhook request itself: the stdio proxies, whose
+// server never sees the caller. ParsingMiddleware and RefuseParsedEventsWebhook
+// leave the refusal to it, so authorization and the proxy's session checks run
+// first on every stdio workload, and the legacy SSE proxy answers on the
+// client's stream, where its client reads every response.
+func WithEventsWebhookRefusalByTransport(ctx context.Context) context.Context {
+	return context.WithValue(ctx, eventsWebhookRefusalByTransportKey{}, true)
 }
 
-// eventsRefusalOnStream reports whether ctx carries WithEventsRefusalOnStream.
-func eventsRefusalOnStream(ctx context.Context) bool {
-	onStream, _ := ctx.Value(eventsRefusalOnStreamKey{}).(bool)
-	return onStream
+// eventsWebhookRefusalByTransport reports whether ctx carries WithEventsWebhookRefusalByTransport.
+func eventsWebhookRefusalByTransport(ctx context.Context) bool {
+	byTransport, _ := ctx.Value(eventsWebhookRefusalByTransportKey{}).(bool)
+	return byTransport
 }

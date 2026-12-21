@@ -4,6 +4,7 @@
 package httpsse
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -310,6 +311,7 @@ func TestEventsRefusalNotQueuedIsAnError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			p := NewHTTPSSEProxy("127.0.0.1", 0, false, nil, nil)
+			t.Cleanup(func() { _ = p.Stop(context.Background()) }) // ends the session cleanup goroutine
 			tt.prepare(p)
 
 			rec := httptest.NewRecorder()
@@ -342,6 +344,7 @@ func TestEventsRefusalIsMarkedDenied(t *testing.T) {
 		t.Run(tt.method, func(t *testing.T) {
 			t.Parallel()
 			p := NewHTTPSSEProxy("127.0.0.1", 0, false, nil, nil)
+			t.Cleanup(func() { _ = p.Stop(context.Background()) }) // ends the session cleanup goroutine
 			p.liveSSESessions.Store("sid", session.NewSSESession("sid"))
 			marker := &mcp.AuthzDenialMarker{}
 			ctx := mcp.WithAuthzDenialMarker(t.Context(), marker)

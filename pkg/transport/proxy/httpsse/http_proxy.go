@@ -313,7 +313,7 @@ func (p *HTTPSSEProxy) Start(_ context.Context) error {
 	// which reads every response from its stream.
 	chain := applyMiddlewares(mcpEndpoints, p.middlewares...)
 	mcpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		chain.ServeHTTP(w, r.WithContext(mcp.WithEventsRefusalOnStream(r.Context())))
+		chain.ServeHTTP(w, r.WithContext(mcp.WithEventsWebhookRefusalByTransport(r.Context())))
 	})
 	mux.Handle(ssecommon.HTTPSSEEndpoint, mcpHandler)
 	mux.Handle(ssecommon.HTTPMessagesEndpoint, mcpHandler)

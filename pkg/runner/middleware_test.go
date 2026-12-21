@@ -2194,6 +2194,16 @@ func TestValidateCredentialStrippingMiddleware(t *testing.T) {
 			wantErr: "mcp-parser middleware after strip-auth",
 		},
 		{
+			// The second parser reuses the first parse, which never saw the mark.
+			name:   "rejects a parser both before and after strip-auth",
+			config: disabledInjectionConfig,
+			configs: []types.MiddlewareConfig{
+				{Type: auth.MiddlewareType}, {Type: mcp.ParserMiddlewareType},
+				{Type: headerfwd.StripAuthMiddlewareName}, {Type: mcp.ParserMiddlewareType},
+			},
+			wantErr: "none before it",
+		},
+		{
 			name:    "requires auth",
 			config:  &RunConfig{EmbeddedAuthServerConfig: &authserver.RunConfig{}},
 			configs: []types.MiddlewareConfig{{Type: headerfwd.StripAuthMiddlewareName}},

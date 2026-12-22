@@ -4,6 +4,7 @@
 package skillsvc
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,12 +12,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive-core/httperr"
 	ociskills "github.com/stacklok/toolhive-core/oci/skills"
+	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
+	skillsmocks "github.com/stacklok/toolhive/pkg/skills/mocks"
 )
 
 // Upgrade must fail up front on an invalid project root or an unreadable
@@ -440,4 +444,54 @@ func TestUpgrade_PlainNameLocalBuildPicksUpRebuild(t *testing.T) {
 	assert.Equal(t, "my-skill", entry.Source)
 	assert.Empty(t, entry.ResolvedReference)
 	assert.Equal(t, v2.String(), entry.Digest)
+}
+
+// A lock-managed skill whose only client ToolHive no longer supports must fail
+// to upgrade instead of spreading to every detected client, and must still
+// uninstall cleanly, including its lock entry.
+//
+//nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel
+func TestUpgrade_OnlyClientNoLongerSupported(t *testing.T) {
+	gr, fx := newGitResolverMock(t)
+	fx.register("my-skill", gitSkill("my-skill"))
+
+	// The installer refuses to extract through symlinks such as macOS's /var.
+	clientsDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	retired := false
+	pr := skillsmocks.NewMockPathResolver(gomock.NewController(t))
+	pr.EXPECT().ListSkillSupportingClients().AnyTimes().Return([]string{"claude-code", "cursor"})
+	pr.EXPECT().GetSkillPath(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().
+		DoAndReturn(func(clientType, skillName string, _ skills.Scope, _ string) (string, error) {
+			if retired && clientType == "retired-client" {
+				return "", fmt.Errorf("%w: %s", client.ErrUnsupportedClientType, clientType)
+			}
+			return filepath.Join(clientsDir, clientType, skillName), nil
+		})
+	svc, projectRoot := newLockTestService(t, gr, WithPathResolver(pr))
+
+	ref, _ := gitRef("my-skill")
+	_, err = svc.Install(t.Context(), skills.InstallOptions{
+		Name: ref, Scope: skills.ScopeProject, ProjectRoot: projectRoot, Clients: []string{"retired-client"},
+	})
+	require.NoError(t, err)
+
+	retired = true
+	fx.register("my-skill", gitSkillVersion("my-skill"))
+
+	result, err := svc.(*service).Upgrade(t.Context(), skills.UpgradeOptions{ProjectRoot: projectRoot}) //nolint:forcetypeassert
+	require.NoError(t, err)
+	require.Len(t, result.Outcomes, 1)
+	assert.Equal(t, skills.UpgradeStatusFailed, result.Outcomes[0].Status)
+	assert.Contains(t, result.Outcomes[0].Error, `invalid client "retired-client"`)
+	assert.NoDirExists(t, filepath.Join(clientsDir, "claude-code"))
+	assert.NoDirExists(t, filepath.Join(clientsDir, "cursor"))
+
+	require.NoError(t, svc.Uninstall(t.Context(), skills.UninstallOptions{
+		Name: "my-skill", Scope: skills.ScopeProject, ProjectRoot: projectRoot,
+	}))
+	_, ok := readLockfile(t, projectRoot).Get("my-skill")
+	assert.False(t, ok, "uninstall must remove the lock entry")
+	_, err = svc.Info(t.Context(), skills.InfoOptions{Name: "my-skill", Scope: skills.ScopeProject, ProjectRoot: projectRoot})
+	require.Error(t, err, "uninstall must remove the DB record")
 }

@@ -5,9 +5,13 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,18 +23,71 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp"
 )
 
-// freePort asks the OS for an unused port and releases it, so a test can name a
-// port without hardcoding one that may already be in use on the machine.
-func freePort(t *testing.T) int {
+const (
+	// Non-ephemeral loopback port range below Linux's default
+	// ip_local_port_range (32768-60999) and macOS/Windows dynamic ports
+	// (49152-65535), so parallel tests calling net.Listen(":0") or
+	// httptest.NewServer cannot be assigned a port we just released.
+	minTestPort = 10000
+	maxTestPort = 32000
+)
+
+var (
+	initTestPortOffset sync.Once
+	nextTestPortOffset atomic.Uint32
+)
+
+func nextCandidatePort() int {
+	initTestPortOffset.Do(func() {
+		nextTestPortOffset.Store(rand.Uint32())
+	})
+	offset := nextTestPortOffset.Add(1) % uint32(maxTestPort-minTestPort)
+	return minTestPort + int(offset)
+}
+
+// reservePort binds an unused TCP+UDP port on 127.0.0.1 outside the OS
+// ephemeral port range and holds both sockets open until the returned release
+// function is called (or the test ends). Both TCP and UDP are checked because
+// networking.IsAvailable requires both to be free before diagnostics.Server
+// honours a configured port.
+//
+// Tests that need a port to stay occupied (for example, an MCP port that
+// diagnostics must not share) ignore the release function and let t.Cleanup
+// close it. Tests that pass the port to startDiagnostics call release right
+// before starting so nothing can claim the port during setup.
+func reservePort(t *testing.T) (int, func()) {
 	t.Helper()
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr, ok := listener.Addr().(*net.TCPAddr)
-	require.True(t, ok)
-	require.NoError(t, listener.Close())
+	const maxAttempts = 64
+	for range maxAttempts {
+		port := nextCandidatePort()
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
 
-	return addr.Port
+		tcpLn, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		udpConn, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			_ = tcpLn.Close()
+			continue
+		}
+
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				_ = udpConn.Close()
+				_ = tcpLn.Close()
+			})
+		}
+		t.Cleanup(release)
+		return port, release
+	}
+
+	require.FailNowf(t, "failed to reserve test port",
+		"could not bind an unused loopback TCP+UDP port in [%d, %d) after %d attempts",
+		minTestPort, maxTestPort, maxAttempts)
+	return 0, nil
 }
 
 // newMetricsProvider builds a telemetry provider that exposes a Prometheus
@@ -45,6 +102,11 @@ func newMetricsProvider(t *testing.T, port int) *telemetry.Provider {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, provider.PrometheusHandler(), "provider must expose a Prometheus handler")
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, provider.Shutdown(ctx))
+	})
 
 	return provider
 }
@@ -64,7 +126,7 @@ func stopDiagnosticsOnCleanup(t *testing.T, s *Server) {
 func TestStartDiagnosticsNoTelemetryProvider(t *testing.T) {
 	t.Parallel()
 
-	s := &Server{config: &Config{Host: "127.0.0.1", Port: freePort(t)}}
+	s := &Server{config: &Config{Host: "127.0.0.1"}}
 
 	require.NoError(t, s.startDiagnostics())
 	assert.Nil(t, s.diagnosticsServer)
@@ -76,8 +138,10 @@ func TestStartDiagnosticsNoTelemetryProvider(t *testing.T) {
 func TestStartDiagnosticsUsesSeparatePort(t *testing.T) {
 	t.Parallel()
 
-	mcpPort := freePort(t)
-	metricsPort := freePort(t)
+	// Keep the MCP port bound for the lifetime of the test so neither the
+	// metrics port reservation nor diagnostics.Server's fallback can reuse it.
+	mcpPort, _ := reservePort(t)
+	metricsPort, releaseMetricsPort := reservePort(t)
 
 	s := &Server{config: &Config{
 		Host:              "127.0.0.1",
@@ -85,6 +149,7 @@ func TestStartDiagnosticsUsesSeparatePort(t *testing.T) {
 		TelemetryProvider: newMetricsProvider(t, metricsPort),
 	}}
 
+	releaseMetricsPort()
 	require.NoError(t, s.startDiagnostics())
 	stopDiagnosticsOnCleanup(t, s)
 
@@ -115,13 +180,15 @@ func TestStartDiagnosticsUsesSeparatePort(t *testing.T) {
 func TestStartDiagnosticsHonoursConfiguredPort(t *testing.T) {
 	t.Parallel()
 
-	metricsPort := freePort(t)
+	mcpPort, _ := reservePort(t)
+	metricsPort, releaseMetricsPort := reservePort(t)
 	s := &Server{config: &Config{
 		Host:              "127.0.0.1",
-		Port:              freePort(t),
+		Port:              mcpPort,
 		TelemetryProvider: newMetricsProvider(t, metricsPort),
 	}}
 
+	releaseMetricsPort()
 	require.NoError(t, s.startDiagnostics())
 	stopDiagnosticsOnCleanup(t, s)
 
@@ -134,11 +201,12 @@ func TestStartDiagnosticsHonoursConfiguredPort(t *testing.T) {
 func TestStartDiagnosticsDefaultsHost(t *testing.T) {
 	t.Parallel()
 
+	metricsPort, releaseMetricsPort := reservePort(t)
 	s := &Server{config: &Config{
-		Port:              freePort(t),
-		TelemetryProvider: newMetricsProvider(t, freePort(t)),
+		TelemetryProvider: newMetricsProvider(t, metricsPort),
 	}}
 
+	releaseMetricsPort()
 	require.NoError(t, s.startDiagnostics())
 	stopDiagnosticsOnCleanup(t, s)
 
@@ -149,12 +217,15 @@ func TestStartDiagnosticsDefaultsHost(t *testing.T) {
 func TestStopDiagnosticsIsIdempotent(t *testing.T) {
 	t.Parallel()
 
+	metricsPort, releaseMetricsPort := reservePort(t)
 	s := &Server{config: &Config{
 		Host:              "127.0.0.1",
-		Port:              freePort(t),
-		TelemetryProvider: newMetricsProvider(t, freePort(t)),
+		TelemetryProvider: newMetricsProvider(t, metricsPort),
 	}}
+
+	releaseMetricsPort()
 	require.NoError(t, s.startDiagnostics())
+	stopDiagnosticsOnCleanup(t, s)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -179,14 +250,14 @@ func TestStartFailsBeforeMCPListenerWhenDiagnosticsFails(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	provider := newMetricsProvider(t, freePort(t))
+	metricsPort, releaseMetricsPort := reservePort(t)
+	provider := newMetricsProvider(t, metricsPort)
 
 	srv, err := Serve(ctx, &stubVMCP{}, &ServerConfig{
 		// Cannot be resolved as a listen address, so diagnostics.Server.bind fails
 		// all its retries quickly rather than needing a real occupied port, which
 		// would be racy to arrange deterministically.
 		Host:                 "invalid-host-that-cannot-be-resolved.invalid",
-		Port:                 freePort(t),
 		SessionTTL:           defaultSessionTTL,
 		SessionManagerConfig: testMinimalSessionManagerConfig(),
 		BackendRegistry:      vmcp.NewImmutableRegistry([]vmcp.Backend{}),
@@ -195,6 +266,7 @@ func TestStartFailsBeforeMCPListenerWhenDiagnosticsFails(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop(context.Background()) })
 
+	releaseMetricsPort()
 	err = srv.Start(ctx)
 	require.Error(t, err)
 

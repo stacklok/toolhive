@@ -1345,7 +1345,8 @@ const docTemplate = `{
                     "factory",
                     "copilot-cli",
                     "qoder",
-                    "pi"
+                    "pi",
+                    "t3-code"
                 ],
                 "type": "string",
                 "x-enum-varnames": [
@@ -1374,7 +1375,8 @@ const docTemplate = `{
                     "Factory",
                     "CopilotCli",
                     "Qoder",
-                    "Pi"
+                    "Pi",
+                    "T3Code"
                 ]
             },
             "github_com_stacklok_toolhive_pkg_client.ClientAppStatus": {
@@ -6342,7 +6344,7 @@ const docTemplate = `{
                 "properties": {
                     "perUser": {
                         "$ref": "#/components/schemas/types.RateLimitBucket",
-                        "description": "PerUser is a token bucket applied independently to each authenticated user\nat the server level. Requires authentication to be enabled.\nEach unique userID creates Redis keys that expire after 2x refillPeriod.\nMemory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.\n+optional"
+                        "description": "PerUser is a token bucket applied independently to each authenticated user\nat the server level. Requires authentication to be enabled.\nEach unique userID creates Redis keys that expire after 2x refillPeriod.\nMemory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys,\nplus one more key per user when the server's MCP Events requests are limited.\n+optional"
                     },
                     "shared": {
                         "$ref": "#/components/schemas/types.RateLimitBucket",

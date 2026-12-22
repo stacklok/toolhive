@@ -323,6 +323,8 @@ func (s ClientClientApp) Validate() error {
 		return nil
 	case "pi":
 		return nil
+	case "t3-code":
+		return nil
 	default:
 		return errors.Errorf("invalid value: %v", s)
 	}

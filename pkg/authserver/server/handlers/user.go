@@ -134,11 +134,24 @@ func (r *UserResolver) ResolveUser(
 	providerID string,
 	providerSubject string,
 ) (*storage.User, error) {
+	user, _, err := r.resolveOrCreateUser(ctx, providerID, providerSubject)
+	return user, err
+}
+
+// resolveOrCreateUser is ResolveUser that also reports whether this call
+// created the user, for the handlers that audit user creation. created is
+// false when the call adopted a user that a concurrent sign-in of the same
+// identity created first.
+func (r *UserResolver) resolveOrCreateUser(
+	ctx context.Context,
+	providerID string,
+	providerSubject string,
+) (user *storage.User, created bool, err error) {
 	if providerID == "" {
-		return nil, errors.New("provider ID cannot be empty")
+		return nil, false, errors.New("provider ID cannot be empty")
 	}
 	if providerSubject == "" {
-		return nil, errors.New("provider subject cannot be empty")
+		return nil, false, errors.New("provider subject cannot be empty")
 	}
 	return r.resolveUser(ctx, providerID, providerSubject, 0)
 }
@@ -222,23 +235,25 @@ func (r *UserResolver) lookupLinkedUser(
 	}
 }
 
+// resolveUser is ResolveUser after its argument checks. created reports
+// whether the returned user is one this call created.
 func (r *UserResolver) resolveUser(
 	ctx context.Context,
 	providerID string,
 	providerSubject string,
 	attempt int,
-) (*storage.User, error) {
+) (user *storage.User, created bool, err error) {
 	binding, hasBinding := r.bindings[providerID]
 
 	// Try to find existing identity link
 	identity, err := r.storage.GetProviderIdentity(ctx, providerID, providerSubject)
 	if err != nil {
 		if !errors.Is(err, storage.ErrNotFound) {
-			return nil, fmt.Errorf("failed to lookup provider identity: %w", err)
+			return nil, false, fmt.Errorf("failed to lookup provider identity: %w", err)
 		}
 		// No existing identity — create new user and link, if this provider may.
 		if r.createOnlyFor != "" && providerID != r.createOnlyFor {
-			return nil, fmt.Errorf("%w: %q (users are created through %q)",
+			return nil, false, fmt.Errorf("%w: %q (users are created through %q)",
 				ErrUpstreamCannotCreateUsers, providerID, r.createOnlyFor)
 		}
 		return r.createUserWithIdentity(ctx, providerID, providerSubject, binding, hasBinding)
@@ -249,13 +264,13 @@ func (r *UserResolver) resolveUser(
 			// Load the user first so an orphaned link is never stamped.
 			user, lost, stampErr := r.loadAndStamp(ctx, identity, binding, hasBinding)
 			if stampErr != nil {
-				return nil, stampErr
+				return nil, false, stampErr
 			}
 			if !lost {
-				return user, nil
+				return user, false, nil
 			}
 			if attempt > 0 {
-				return nil, errStampRaceLost
+				return nil, false, errStampRaceLost
 			}
 			return r.resolveUser(ctx, providerID, providerSubject, attempt+1)
 		}
@@ -263,22 +278,22 @@ func (r *UserResolver) resolveUser(
 		// A mismatching binding counts as not found: create a new user and
 		// atomically replace the row, leaving the old user untouched.
 		if r.createOnlyFor != "" && providerID != r.createOnlyFor {
-			return nil, fmt.Errorf("%w: %q", ErrIdentityBindingMismatch, providerID)
+			return nil, false, fmt.Errorf("%w: %q", ErrIdentityBindingMismatch, providerID)
 		}
 		if r.swapper == nil {
 			// Refuse instead of adopting the old row's user: adopting would
 			// hand the old account to a different person.
-			return nil, fmt.Errorf("%w: %q (storage cannot replace the link)", ErrIdentityBindingMismatch, providerID)
+			return nil, false, fmt.Errorf("%w: %q (storage cannot replace the link)", ErrIdentityBindingMismatch, providerID)
 		}
 		return r.replaceMismatchedIdentity(ctx, identity, binding)
 	}
 
 	// Found existing matching identity, get the user
-	user, err := r.storage.GetUser(ctx, identity.UserID)
+	user, err = r.storage.GetUser(ctx, identity.UserID)
 	if err != nil {
-		return nil, fmt.Errorf("identity exists but user not found: %w", err)
+		return nil, false, fmt.Errorf("identity exists but user not found: %w", err)
 	}
-	return user, nil
+	return user, false, nil
 }
 
 // UpdateLastAuthenticated updates the last authentication timestamp for a provider identity.
@@ -415,13 +430,15 @@ func (r *UserResolver) stampUnstampedIdentity(
 
 // createUserWithIdentity creates a new user and links the provider identity.
 // This is called when no existing identity is found for the provider subject.
+// created is false when a concurrent sign-in linked the identity first and its
+// user was adopted.
 func (r *UserResolver) createUserWithIdentity(
 	ctx context.Context,
 	providerID string,
 	providerSubject string,
 	binding identityBinding,
 	hasBinding bool,
-) (*storage.User, error) {
+) (_ *storage.User, created bool, _ error) {
 	now := time.Now()
 
 	user := &storage.User{
@@ -431,7 +448,7 @@ func (r *UserResolver) createUserWithIdentity(
 	}
 
 	if err := r.storage.CreateUser(ctx, user); err != nil {
-		return nil, fmt.Errorf("failed to create user: %w", err)
+		return nil, false, fmt.Errorf("failed to create user: %w", err)
 	}
 
 	identity := &storage.ProviderIdentity{
@@ -453,16 +470,17 @@ func (r *UserResolver) createUserWithIdentity(
 		"provider_id", providerID,
 	)
 
-	return user, nil
+	return user, true, nil
 }
 
 // replaceMismatchedIdentity creates a new user and atomically replaces a
 // mismatching provider identity row, leaving the previous user untouched.
+// created is as for createUserWithIdentity.
 func (r *UserResolver) replaceMismatchedIdentity(
 	ctx context.Context,
 	existing *storage.ProviderIdentity,
 	binding identityBinding,
-) (*storage.User, error) {
+) (_ *storage.User, created bool, _ error) {
 	now := time.Now()
 
 	user := &storage.User{
@@ -472,7 +490,7 @@ func (r *UserResolver) replaceMismatchedIdentity(
 	}
 
 	if err := r.storage.CreateUser(ctx, user); err != nil {
-		return nil, fmt.Errorf("failed to create user: %w", err)
+		return nil, false, fmt.Errorf("failed to create user: %w", err)
 	}
 
 	replacement := &storage.ProviderIdentity{
@@ -500,7 +518,7 @@ func (r *UserResolver) replaceMismatchedIdentity(
 		"subject_claim", binding.subjectClaim,
 	)
 
-	return user, nil
+	return user, true, nil
 }
 
 // resolveLinkFailure settles a failed CreateProviderIdentity or
@@ -521,7 +539,8 @@ func (r *UserResolver) replaceMismatchedIdentity(
 // (ErrAlreadyExists or ErrProviderIdentityChanged), and return an error. A
 // failed read deletes nothing and returns the error: a write whose
 // reply timed out can still commit after the read. An unlinked candidate row is
-// harmless; deleting the owner is not.
+// harmless; deleting the owner is not. created reports that the candidate is the
+// owner.
 func (r *UserResolver) resolveLinkFailure(
 	ctx context.Context,
 	candidate *storage.User,
@@ -530,25 +549,25 @@ func (r *UserResolver) resolveLinkFailure(
 	binding identityBinding,
 	hasBinding bool,
 	linkErr error,
-) (*storage.User, error) {
+) (_ *storage.User, created bool, _ error) {
 	identity, err := r.storage.GetProviderIdentity(ctx, providerID, providerSubject)
 	switch {
 	case err == nil && identity.UserID == candidate.ID:
-		return candidate, nil
+		return candidate, true, nil
 	case err == nil && identityAcceptable(identity, binding, hasBinding):
 		r.rollbackUser(ctx, candidate.ID)
 		user, adoptErr := r.adoptLinkedUser(ctx, identity, binding, hasBinding)
 		if adoptErr != nil {
-			return nil, fmt.Errorf("failed to adopt the winner of the identity link race: %w", adoptErr)
+			return nil, false, fmt.Errorf("failed to adopt the winner of the identity link race: %w", adoptErr)
 		}
-		return user, nil
+		return user, false, nil
 	case err == nil:
 		// Stored row still carries a mismatching binding; never adopt its user.
 		// Roll back candidate only when linkErr confirms our write did not commit.
 		if errors.Is(linkErr, storage.ErrAlreadyExists) || errors.Is(linkErr, storage.ErrProviderIdentityChanged) {
 			r.rollbackUser(ctx, candidate.ID)
 		}
-		return nil, fmt.Errorf("failed to link provider identity: %w", linkErr)
+		return nil, false, fmt.Errorf("failed to link provider identity: %w", linkErr)
 	case errors.Is(err, storage.ErrNotFound):
 		// The row is gone. These two errors prove our own write did not land,
 		// so the candidate is unlinked. Any other error leaves that unknown, and
@@ -556,9 +575,9 @@ func (r *UserResolver) resolveLinkFailure(
 		if errors.Is(linkErr, storage.ErrAlreadyExists) || errors.Is(linkErr, storage.ErrProviderIdentityChanged) {
 			r.rollbackUser(ctx, candidate.ID)
 		}
-		return nil, fmt.Errorf("failed to link provider identity: %w", linkErr)
+		return nil, false, fmt.Errorf("failed to link provider identity: %w", linkErr)
 	default:
-		return nil, fmt.Errorf("failed to link provider identity: %w (re-reading the link also failed: %w)", linkErr, err)
+		return nil, false, fmt.Errorf("failed to link provider identity: %w (re-reading the link also failed: %w)", linkErr, err)
 	}
 }
 

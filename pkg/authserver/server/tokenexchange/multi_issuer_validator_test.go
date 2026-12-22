@@ -2625,6 +2625,138 @@ func TestNewMultiIssuerTokenValidator_AudienceShapeWarning(t *testing.T) {
 	}
 }
 
+// TestNewMultiIssuerTokenValidator_GrantOnlyIssuerWarnings pins that startup
+// RFC 8693 warnings (no allowed actors / audience shape) are suppressed for
+// JWT-bearer / WAG-only issuers (ExpectedAudience == ""), while WAG-specific
+// warnings (single_tenant_issuer with claim bindings) and RFC 8693 warnings for
+// delegation issuers still fire.
+//
+//nolint:paralleltest // mutates the package-global slog.Default()
+func TestNewMultiIssuerTokenValidator_GrantOnlyIssuerWarnings(t *testing.T) {
+	const (
+		actorWarn        = "no allowed actors or actor matcher configured"
+		audienceWarn     = "does not look like a resource identifier"
+		singleTenantWarn = "single_tenant_issuer with claim bindings"
+	)
+
+	tests := []struct {
+		name             string
+		issuers          []TrustedIssuer
+		wantActorWarn    bool
+		wantAudienceWarn bool
+		wantSingleTenant bool
+	}{
+		{
+			name: "plain JWT-bearer-only issuer emits neither RFC 8693 warning",
+			issuers: []TrustedIssuer{{
+				IssuerURL: testExternalIssuer,
+				JWTBearerGrant: &JWTBearerGrantPolicy{
+					MaxAssertionAge: "1h",
+					SubjectBindings: []JWTBearerSubjectBinding{
+						{Subject: "agent", AllowedResources: []string{"https://api.example.com/resource"}},
+					},
+				},
+			}},
+		},
+		{
+			name: "WAG-only issuer with tenant claim emits no startup warnings",
+			issuers: []TrustedIssuer{{
+				IssuerURL: testExternalIssuer,
+				JWTBearerGrant: &JWTBearerGrantPolicy{
+					MaxAssertionAge:        "5m",
+					AcceptedAssertionTypes: []JWTBearerAssertionType{JWTBearerAssertionTypeWAG},
+					TenantClaim:            &JWTBearerClaimMatch{Name: "tenant", Value: "acme"},
+					SubjectBindings: []JWTBearerSubjectBinding{
+						{
+							Claim:            &JWTBearerClaimMatch{Name: "roles", Value: "db"},
+							AllowedResources: []string{"https://api.example.com/resource"},
+						},
+					},
+				},
+			}},
+		},
+		{
+			name: "WAG-only issuer with single_tenant_issuer and claim bindings emits only single-tenant warning",
+			issuers: []TrustedIssuer{{
+				IssuerURL: testExternalIssuer,
+				JWTBearerGrant: &JWTBearerGrantPolicy{
+					MaxAssertionAge:        "5m",
+					AcceptedAssertionTypes: []JWTBearerAssertionType{JWTBearerAssertionTypeWAG},
+					SingleTenantIssuer:     true,
+					SubjectBindings: []JWTBearerSubjectBinding{
+						{
+							Claim:            &JWTBearerClaimMatch{Name: "roles", Value: "db"},
+							AllowedResources: []string{"https://api.example.com/resource"},
+						},
+					},
+				},
+			}},
+			wantSingleTenant: true,
+		},
+		{
+			name: "RFC 8693 issuer with empty actors and bare audience still emits both warnings",
+			issuers: []TrustedIssuer{{
+				IssuerURL:              testExternalIssuer,
+				ExpectedAudience:       "bare-client-id",
+				AllowedDelegateClients: []string{anyDelegateClient},
+			}},
+			wantActorWarn:    true,
+			wantAudienceWarn: true,
+		},
+		{
+			name: "dual-use issuer still emits RFC 8693 warnings",
+			issuers: []TrustedIssuer{{
+				IssuerURL:              testExternalIssuer,
+				ExpectedAudience:       "bare-client-id",
+				AllowedDelegateClients: []string{anyDelegateClient},
+				JWTBearerGrant: &JWTBearerGrantPolicy{
+					MaxAssertionAge: "1h",
+					SubjectBindings: []JWTBearerSubjectBinding{
+						{Subject: "agent", AllowedResources: []string{"https://api.example.com/resource"}},
+					},
+				},
+			}},
+			wantActorWarn:    true,
+			wantAudienceWarn: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			selfJWKS := newTestJWKS(t)
+			selfValidator, err := NewSelfIssuedTokenValidator(selfJWKS.publicJWKS(), testIssuer, []string{testIssuer})
+			require.NoError(t, err)
+
+			var buf syncBuffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			v, err := NewMultiIssuerTokenValidator(selfValidator, testIssuer, tt.issuers, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = v.Close() })
+			require.NotNil(t, v)
+
+			logged := buf.String()
+			if tt.wantActorWarn {
+				assert.Contains(t, logged, actorWarn)
+			} else {
+				assert.NotContains(t, logged, actorWarn)
+			}
+			if tt.wantAudienceWarn {
+				assert.Contains(t, logged, audienceWarn)
+			} else {
+				assert.NotContains(t, logged, audienceWarn)
+			}
+			if tt.wantSingleTenant {
+				assert.Contains(t, logged, singleTenantWarn)
+			} else {
+				assert.NotContains(t, logged, singleTenantWarn)
+			}
+		})
+	}
+}
+
 //nolint:paralleltest // mutates the package-global slog.Default()
 func TestMultiIssuerTokenValidator_ActorMatcherEvaluationFailure(t *testing.T) {
 	selfJWKS := newTestJWKS(t)

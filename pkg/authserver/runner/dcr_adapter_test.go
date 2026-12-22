@@ -608,6 +608,9 @@ func TestNewDCRRequest(t *testing.T) {
 			assert.Equal(t, tc.wantDiscoveryURL, req.DiscoveryURL)
 			assert.Equal(t, tc.wantRegistration, req.RegistrationEndpoint)
 			assert.Equal(t, tc.wantAllowPrivateIPs, req.AllowPrivateIPs)
+			// Every request the auth server builds opts in to the forward
+			// proxy: its endpoints are operator-configured.
+			assert.True(t, req.ProxyFromEnvironment)
 			assert.Equal(t, tc.wantCAFilePath, req.CAFilePath)
 			assert.Equal(t, tc.wantRotationKey, req.RotationKey)
 			assert.Equal(t, tc.wantRegistrationProbe, req.RegistrationProbe)

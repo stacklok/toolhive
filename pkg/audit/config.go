@@ -210,6 +210,8 @@ func (c *Config) Validate() error {
 		EventTypeMCPInitialize:       true,
 		EventTypeMCPToolCall:         true,
 		EventTypeMCPToolsList:        true,
+		EventTypeMCPEventSubscribe:   true,
+		EventTypeMCPEventsList:       true,
 		EventTypeMCPResourceRead:     true,
 		EventTypeMCPResourcesList:    true,
 		EventTypeMCPPromptGet:        true,
@@ -233,6 +235,11 @@ func (c *Config) Validate() error {
 		EventTypeHTTPRequest: true,
 		// Written by the OBO middleware and strategy under the same filter.
 		EventTypeOBOTokenExchange: true,
+	}
+	// Written by the embedded auth server's AuthServerAuditor, which the
+	// runner and the vMCP build from the same config as the MCP auditor.
+	for _, eventType := range authServerEventTypes {
+		validEventTypes[eventType] = true
 	}
 
 	for _, eventType := range c.EventTypes {

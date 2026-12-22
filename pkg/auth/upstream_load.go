@@ -83,9 +83,10 @@ func (*UpstreamReauthRequiredError) Is(target error) bool {
 // on the same AdmissionPolicy value and the same VerifiedToken given to
 // Identity. identity must be the non-nil value Identity returned, with only
 // PlatformUserID changed; AdmissionRoute is read as is. A caller without a
-// reader skips this function, and then the SessionlessGrant that Identity set
-// stands. The function changes identity in place, so call it before the
-// identity is placed in a context that other code can reach. The tsid is read
+// reader skips this function; Identity never sets SessionlessGrant for a token
+// with a usable tsid, so the grant it set is already final. The function
+// changes identity in place, so call it before the identity is placed in a
+// context that other code can reach. The tsid is read
 // from t.Claims, the raw verified claims, because Identity.Claims has it
 // stripped. A nil reader makes the function do nothing and return nil, whatever
 // identity is.
@@ -145,11 +146,13 @@ func (*UpstreamReauthRequiredError) Is(target error) bool {
 // the providers with an ID token. Both maps are non-nil after a load that found
 // credentials.
 //
-// With a reader and a matching token and identity, SessionlessGrant is final
-// when the function returns, even on load errors: it is cleared if
+// With a reader and a matching, non-direct token and identity, SessionlessGrant
+// is final when the function returns, even on load errors: it is cleared if
 // UpstreamTokens is already filled or the token has a usable tsid, whether or
-// not the load runs. A caller that loads credentials another way must do this
-// itself.
+// not the load runs. Identity already withholds it for a usable tsid; the
+// clearing here covers a filled UpstreamTokens and a caller-built identity. A
+// caller that loads credentials another way must clear it when it fills
+// UpstreamTokens.
 //
 // Out of scope: the delegated route, whose credentials strategies read per
 // request (a delegated token has no tsid, so nothing is loaded), and loading by

@@ -152,49 +152,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # GO-2026-6810 (GHSA-mgcc-cww5-fp2q), GO-2026-6811 (GHSA-4w3g-jfj2-cw2q),
-          # GO-2026-6812 (GHSA-vvm8-gf78-28g4), and GO-2026-6813 (GHSA-6mp9-8xrw-74r4):
-          # all four affect github.com/go-jose/go-jose/v3 (v3.0.5), which has no
-          # patched release planned; fixes landed in go-jose/v4 (v4.1.5 / v4.1.6).
-          #
-          # ToolHive uses github.com/go-jose/go-jose/v4 (>= v4.1.9) everywhere
-          # directly. go-jose/v3 stays in go.mod solely because
-          # github.com/ory/fosite@v0.49.0 (the latest tagged release) exposes
-          # go-jose/v3 types in its public interfaces and parses tokens with it
-          # internally (github.com/ory/x@v0.0.729 also requires v3 in its go.mod,
-          # though ToolHive only imports ory/x/errorsx).
-          #
-          # Each defect is mitigated or unreachable on every ToolHive path:
-          #   - GO-2026-6810 (unbounded RSA JWK validation): ToolHive parses all
-          #     JWKs with go-jose/v4 (pkg/oauthproto/jwks.go) and copies fields
-          #     into go-jose/v3 (pkg/authserver/internal/fositejose). Remote JWKS
-          #     fetching is disabled by unsupportedJWKSFetcher
-          #     (pkg/authserver/server/provider.go). Embedded jwk headers on
-          #     inbound JWTs are rejected before fosite by fositejose.IsUnsafeJWS.
-          #   - GO-2026-6811 (CBC-HMAC JWE decryption panic in go-jose/v3/cipher):
-          #     package-level finding only (zero symbol traces); neither ToolHive
-          #     nor any reachable fosite path decrypts JWEs with go-jose/v3.
-          #   - GO-2026-6812 (stack exhaustion on deeply nested JSON in
-          #     go-jose/v3/json): every untrusted JWT that can reach fosite —
-          #     client_assertion on /oauth/token and /oauth/device_authorization
-          #     (newUnsafeJWSGuardClientAuthenticationStrategy) and OIDC request
-          #     objects on /oauth/authorize (rejectUnsafeRequestObject) — is
-          #     checked first by fositejose.IsUnsafeJWS using stdlib encoding/json
-          #     (which caps nesting at 10,000 levels, far below go-jose v3's stack
-          #     overflow depth). request_uri is never fetched, and
-          #     TestFositeJWTParsingInventory pins every route and fosite handler
-          #     so new unguarded entry points fail tests. Outbound signing
-          #     (atJWTAccessTokenSigner.Generate -> fosite/token/jwt.DefaultSigner)
-          #     only encodes server-constructed flat claim maps.
-          #   - GO-2026-6813: combined advisory for the exact same JSON-nesting
-          #     (GO-2026-6812) and CBC-HMAC decryption (GO-2026-6811) defects.
-          #
-          # REMOVAL TRIGGER: upgrade github.com/ory/fosite past v0.49.0 once a
-          # release migrates to github.com/go-jose/go-jose/v4 (tracked in
-          # ory/fosite#797 and ory/fosite#892) and github.com/ory/x drops
-          # go-jose/v3 (or replace fosite), remove the go-jose/v3 conversions
-          # and dependency from go.mod, then drop all four entries.
-          IGNORED_VULNS="GO-2026-6810 GO-2026-6811 GO-2026-6812 GO-2026-6813"
+          # Add space-separated GO-YYYY-NNNN IDs here only when an advisory has a
+          # documented mitigation and removal trigger.
+          IGNORED_VULNS=""
 
           # Show the raw output for debugging
           # A scan that produced nothing is a failed scan, not a clean one.

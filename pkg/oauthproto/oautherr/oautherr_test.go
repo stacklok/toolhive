@@ -85,6 +85,14 @@ func TestIsRejectedRefreshGrant(t *testing.T) {
 		{"invalid_grant is the credential verdict", retrieveErr(http.StatusBadRequest, "invalid_grant"), true},
 		{"wrapped invalid_grant is still found",
 			fmt.Errorf("refresh failed: %w", retrieveErr(http.StatusBadRequest, "invalid_grant")), true},
+		// Slack answers a rejected refresh with HTTP 200 and its own code.
+		{"Slack invalid_refresh_token on 200 is the credential verdict",
+			retrieveErr(http.StatusOK, "invalid_refresh_token"), true},
+		{"Slack internal_error on 200 is an outage, not a verdict",
+			retrieveErr(http.StatusOK, "internal_error"), false},
+		// GitHub does the same with its own code.
+		{"GitHub bad_refresh_token on 200 is the credential verdict",
+			retrieveErr(http.StatusOK, "bad_refresh_token"), true},
 
 		// Permanent, but a verdict on the client rather than the credential:
 		// a fresh login reproduces these unchanged.
@@ -93,9 +101,11 @@ func TestIsRejectedRefreshGrant(t *testing.T) {
 		{"invalid_scope indicts the request", retrieveErr(http.StatusBadRequest, "invalid_scope"), false},
 
 		// Shapes the transient classifier already excuses stay excused, even
-		// when the body claims invalid_grant.
+		// when the body claims a rejected grant.
 		{"429 is transient regardless of body", retrieveErr(http.StatusTooManyRequests, "invalid_grant"), false},
 		{"5xx is transient regardless of body", retrieveErr(http.StatusBadGateway, "invalid_grant"), false},
+		{"5xx excuses invalid_refresh_token too",
+			retrieveErr(http.StatusServiceUnavailable, "invalid_refresh_token"), false},
 		{"nil response carries no signal", &oauth2.RetrieveError{ErrorCode: "invalid_grant"}, false},
 
 		// The 'error' field is arbitrary server-chosen text; only the exact

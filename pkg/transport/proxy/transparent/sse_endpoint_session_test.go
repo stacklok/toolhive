@@ -50,8 +50,12 @@ func sseEndpointFlow(t *testing.T, endpointData string, mw ...types.NamedMiddlew
 	t.Cleanup(func() { _ = p.Stop(context.Background()) })
 	time.Sleep(150 * time.Millisecond)
 	base := "http://" + p.listener.Addr().String()
+	// Dedicated transport so httptest.Server.Close in parallel tests calling
+	// CloseIdleConnections on http.DefaultTransport cannot break requests here.
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
 
-	resp, err := http.Get(base + "/sse") //nolint:gosec // test-only URL
+	resp, err := client.Get(base + "/sse")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = resp.Body.Close() })
 
@@ -67,9 +71,10 @@ func sseEndpointFlow(t *testing.T, endpointData string, mw ...types.NamedMiddlew
 		return "", 0, posts.Load()
 	}
 
-	r2, err := http.Post(base+endpoint, "application/json", //nolint:gosec // test-only URL
+	r2, err := client.Post(base+endpoint, "application/json",
 		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}`))
 	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, r2.Body)
 	_ = r2.Body.Close()
 	return endpoint, r2.StatusCode, posts.Load()
 }
@@ -144,7 +149,13 @@ func TestSSEInitializePreservesOwnedEndpointSession(t *testing.T) {
 				require.NoError(t, proxy.Stop(ctx))
 			})
 			base := "http://" + proxy.listener.Addr().String()
-			client := &http.Client{Timeout: 5 * time.Second}
+			// Dedicated transport so httptest.Server.Close in parallel tests calling
+			// CloseIdleConnections on http.DefaultTransport cannot break requests here.
+			client := &http.Client{
+				Timeout:   5 * time.Second,
+				Transport: &http.Transport{},
+			}
+			t.Cleanup(client.CloseIdleConnections)
 			get, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/custom-stream", nil)
 			require.NoError(t, err)
 			get.Header.Set("Authorization", "owner")

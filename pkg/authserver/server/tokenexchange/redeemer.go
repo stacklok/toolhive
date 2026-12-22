@@ -12,11 +12,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 )
@@ -27,8 +28,8 @@ import (
 // from both handlers at request time.
 type redeemer struct {
 	consumer storage.AssertionJWTConsumer
-	config   *fosite.Config
-	helper   *oauth2.HandleHelper
+	config   *oauth2.Config
+	helper   *hoauth2.HandleHelper
 
 	// detailsWarned records the (key, reason) pairs whose
 	// authorization_details refusal was already logged at Warn. The key is
@@ -95,11 +96,27 @@ type redemption struct {
 	// scopes are granted on the issued token. Only WAG redemption sets them;
 	// nil grants none, as for plain JWT-bearer and ID-JAG redemptions.
 	scopes []string
+	// lifetimeCap, when non-zero, bounds the issued token's lifetime in place
+	// of the assertion's exp. Only WAG redemption sets it. This is a deliberate
+	// deviation from draft-carleton-workload-authz-grant section 5 and RFC 7521
+	// section 4.1, which say the token SHOULD NOT outlive the assertion by a
+	// significant period: some WAG issuers sign assertions valid for well under
+	// a minute (one signs them for 45 seconds or less) and expect a token that
+	// lasts across an agent's tool calls, so the token lives for the shorter of
+	// the base lifespan and the cap, not until the assertion's exp. Expired
+	// assertions are still refused and the replay entry still expires at the
+	// assertion's exp.
+	lifetimeCap time.Duration
 }
 
 // delegatedAccessMarkerCap is the longest lifetime of a token that carries the
 // delegated-access marker.
 const delegatedAccessMarkerCap = 5 * time.Minute
+
+// wagAccessTokenLifetime is the longest lifetime of a token issued for a WAG.
+// It matches delegatedAccessMarkerCap and the 300 s expires_in WAG issuers
+// expect; it stays a fixed value until an operator asks for a setting.
+const wagAccessTokenLifetime = 5 * time.Minute
 
 // newRedeemer builds the redeemer from validated dependencies. Callers run
 // deps.validate first, so it cannot fail.
@@ -107,7 +124,7 @@ func newRedeemer(deps issuanceDeps) *redeemer {
 	return &redeemer{
 		consumer: deps.consumer,
 		config:   deps.config,
-		helper: &oauth2.HandleHelper{
+		helper: &hoauth2.HandleHelper{
 			AccessTokenStrategy: deps.strategy,
 			AccessTokenStorage:  deps.tokenStorage,
 			Config:              deps.config,
@@ -118,7 +135,7 @@ func newRedeemer(deps issuanceDeps) *redeemer {
 // complete finishes a redemption whose front half accepted the assertion: it
 // consumes the assertion, bounds the token lifetime, and installs the session
 // and granted audience on req.
-func (r *redeemer) complete(ctx context.Context, req fosite.AccessRequester, d redemption) error {
+func (r *redeemer) complete(ctx context.Context, req oauth2.AccessRequester, d redemption) error {
 	// Consume before issuing. This intentionally fails closed: if issuance fails
 	// after this point, the assertion remains consumed rather than becoming
 	// replayable.
@@ -132,17 +149,26 @@ func (r *redeemer) complete(ctx context.Context, req fosite.AccessRequester, d r
 	clientID := d.syntheticClientID
 	if clientID != "" {
 		// Callers set syntheticClientID for a grant that skips client
-		// authentication (CanSkipClientAuth), where fosite never populates the
+		// authentication (CanSkipClientAuth), where the provider never populates the
 		// request's client. Attach a synthetic one so every storage backend's
 		// marshal path (which calls GetClient unconditionally) has a real,
 		// non-nil client to serialize.
-		accessRequest, ok := req.(*fosite.AccessRequest)
+		accessRequest, ok := req.(*oauth2.AccessRequest)
 		if !ok {
-			return errorsx.WithStack(fosite.ErrServerError.WithHint("The JWT-bearer grant requires a *fosite.AccessRequest."))
+			return errorsx.WithStack(oauth2.ErrServerError.WithHint("The JWT-bearer grant requires a *oauth2.AccessRequest."))
 		}
-		// Always replace any resolved caller client. Fosite accepts a supplied
+		// Always replace any resolved caller client. The provider accepts a supplied
 		// public client_id without a secret; retaining it could renew a DCR client
-		// registration TTL after a clientless grant succeeds.
+		// registration TTL after a clientless grant succeeds. Record the client
+		// the provider authenticated first, so the token endpoint's audit can
+		// still name it. Only a confidential client proved its identity (the
+		// provider verified its secret or client assertion); a public client
+		// was merely looked up by the id the caller supplied, so record none.
+		authenticatedID := ""
+		if c := accessRequest.Client; c != nil && !c.IsPublic() {
+			authenticatedID = c.GetID()
+		}
+		server.RecordReplacedClient(ctx, authenticatedID)
 		accessRequest.Client = storage.NewSyntheticClient(clientID)
 	} else {
 		clientID = req.GetClient().GetID()
@@ -158,7 +184,7 @@ func (r *redeemer) complete(ctx context.Context, req fosite.AccessRequester, d r
 // populate issues an access token bounded by the session expiry complete set.
 // Each handler gates on its own CanHandleTokenEndpointRequest before calling
 // it.
-func (r *redeemer) populate(ctx context.Context, req fosite.AccessRequester, resp fosite.AccessResponder) error {
+func (r *redeemer) populate(ctx context.Context, req oauth2.AccessRequester, resp oauth2.AccessResponder) error {
 	if err := issueBoundedAccessToken(ctx, r.helper, r.config.GetAccessTokenLifespan(ctx), req, resp,
 		func() error { return invalidAssertion("The JWT bearer assertion has expired.") }); err != nil {
 		return err
@@ -174,26 +200,28 @@ func (r *redeemer) consumeAssertion(
 	ctx context.Context, purpose, issuer, replayKey string, expiry time.Time,
 ) error {
 	if err := r.consumer.ConsumeAssertionJWT(ctx, purpose, issuer, replayKey, expiry); err != nil {
-		if errors.Is(err, fosite.ErrJTIKnown) {
+		if errors.Is(err, oauth2.ErrJTIKnown) {
 			return invalidAssertion("The JWT bearer assertion has already been used.")
 		}
 		// A non-ErrJTIKnown failure here is a storage/operational problem (e.g. a
 		// replay-store outage), not evidence the caller sent a bad assertion —
 		// it must not be indistinguishable from a genuine invalid_grant.
-		return errorsx.WithStack(fosite.ErrServerError.WithHint("The JWT bearer assertion could not be consumed.").
+		return errorsx.WithStack(oauth2.ErrServerError.WithHint("The JWT bearer assertion could not be consumed.").
 			WithWrap(err).WithDebug(err.Error()))
 	}
 	return nil
 }
 
-// assertionBoundedExpiry returns the issued token's expiry. The base is the
-// redeeming client's own lifespan when it has one, else the configured
-// access-token lifespan. The expiry is the earliest of now plus the base, the
-// assertion's own exp, and, for a token that carries the delegated-access
-// marker, now plus delegatedAccessMarkerCap. Every bound is taken from one
-// reading of the clock and the assertion's exp is used as is, so a token
-// derived from an assertion never outlives it, not even by the time between
-// this call and building the session.
+// assertionBoundedExpiry returns the issued token's expiry, and refuses an
+// already-expired assertion. The base is the redeeming client's own lifespan
+// when it has one, else the configured access-token lifespan. The expiry is the
+// earliest of now plus the base and the assertion's own exp, so the token does
+// not outlive its assertion. When d.lifetimeCap is set (WAG redemptions only),
+// now plus the cap takes the place of the assertion's exp. For a token
+// that carries the delegated-access marker, the expiry is also capped at now
+// plus delegatedAccessMarkerCap. Every bound is taken from one reading of the
+// clock and the assertion's exp is used as is, so a token bounded by it does not
+// outlive it, not even by the time between this call and building the session.
 func (r *redeemer) assertionBoundedExpiry(ctx context.Context, d redemption) (time.Time, error) {
 	now := time.Now().UTC()
 	if !d.claims.Expiry.After(now) {
@@ -204,7 +232,11 @@ func (r *redeemer) assertionBoundedExpiry(ctx context.Context, d redemption) (ti
 		base = r.config.GetAccessTokenLifespan(ctx)
 	}
 	expiresAt := now.Add(base)
-	if d.claims.Expiry.Before(expiresAt) {
+	if d.lifetimeCap > 0 {
+		if capped := now.Add(d.lifetimeCap); capped.Before(expiresAt) {
+			expiresAt = capped
+		}
+	} else if d.claims.Expiry.Before(expiresAt) {
 		expiresAt = d.claims.Expiry.UTC()
 	}
 	// Last, so the cap wins over every earlier bound.
@@ -261,6 +293,6 @@ func newRedemptionSession(d redemption, clientID string, expiresAt time.Time) *s
 		issuedSession.JWTClaims.Extra[claimnames.DelegatedAccessKey] = true
 	}
 	setRedemptionDetails(issuedSession, d.authorizationDetails)
-	issuedSession.SetExpiresAt(fosite.AccessToken, expiresAt)
+	issuedSession.SetExpiresAt(oauth2.AccessToken, expiresAt)
 	return issuedSession
 }

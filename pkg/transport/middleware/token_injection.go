@@ -27,6 +27,10 @@ func CreateTokenInjectionMiddleware(tokenSource oauth2.TokenSource) types.Middle
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if tokenSource != nil {
+				// The token is ToolHive's own, the same for every caller.
+				if refuseSharedCredentialWebhook(w, r) {
+					return
+				}
 				token, err := tokenSource.Token()
 				if err != nil {
 					slog.Warn("unable to retrieve OAuth token", "error", err)

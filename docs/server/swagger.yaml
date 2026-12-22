@@ -1748,6 +1748,7 @@ components:
       - copilot-cli
       - qoder
       - pi
+      - t3-code
       type: string
       x-enum-varnames:
       - RooCode
@@ -1776,6 +1777,7 @@ components:
       - CopilotCli
       - Qoder
       - Pi
+      - T3Code
     github_com_stacklok_toolhive_pkg_client.ClientAppStatus:
       properties:
         client_type:
@@ -6415,7 +6417,8 @@ components:
             PerUser is a token bucket applied independently to each authenticated user
             at the server level. Requires authentication to be enabled.
             Each unique userID creates Redis keys that expire after 2x refillPeriod.
-            Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.
+            Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys,
+            plus one more key per user when the server's MCP Events requests are limited.
             +optional
         shared:
           $ref: '#/components/schemas/types.RateLimitBucket'

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Stacklok, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-package fositejose
+package oauth2jose
 
 import (
 	"crypto/ecdsa"
@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	josev3 "github.com/go-jose/go-jose/v3"
+	providerjose "authelia.com/provider/jose"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,8 +42,7 @@ func compactJWSWithPayload(header, payload string) string {
 
 // nestedJSON returns a JSON object whose total nesting depth is depth: the
 // object itself plus depth-1 arrays inside it. encoding/json accepts at most
-// 10000 levels. It stays far below the depth that overflows go-jose v3's
-// decoder, so a test never crashes if the guard lets it through.
+// 10000 levels.
 func nestedJSON(depth int) string {
 	return `{"sub":"c1","x":` + strings.Repeat("[", depth-1) + strings.Repeat("]", depth-1) + `}`
 }
@@ -63,7 +62,7 @@ func fullKey(t *testing.T) jose.JSONWebKey {
 	require.NoError(t, err)
 	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "fositejose-test"},
+		Subject:      pkix.Name{CommonName: "oauth2jose-test"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 	}, &x509.Certificate{}, &priv.PublicKey, priv)
@@ -102,10 +101,10 @@ func TestKeyConversions(t *testing.T) {
 		got  any
 		want any
 	}{
-		{name: "nil key", got: ToFositeKey(nil), want: (*josev3.JSONWebKey)(nil)},
-		{name: "nil set", got: ToFositeKeySet(nil), want: (*josev3.JSONWebKeySet)(nil)},
-		{name: "nil fosite set", got: FromFositeKeySet(nil), want: (*jose.JSONWebKeySet)(nil)},
-		{name: "round trip keeps every field", got: FromFositeKeySet(ToFositeKeySet(original)), want: original},
+		{name: "nil key", got: ToProviderKey(nil), want: (*providerjose.JSONWebKey)(nil)},
+		{name: "nil set", got: ToProviderKeySet(nil), want: (*providerjose.JSONWebKeySet)(nil)},
+		{name: "nil provider set", got: FromProviderKeySet(nil), want: (*jose.JSONWebKeySet)(nil)},
+		{name: "round trip keeps every field", got: FromProviderKeySet(ToProviderKeySet(original)), want: original},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

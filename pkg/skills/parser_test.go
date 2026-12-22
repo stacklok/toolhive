@@ -296,6 +296,52 @@ func TestParseSkillMD_FrontmatterSizeLimit(t *testing.T) {
 	})
 }
 
+func TestParseSkillMD_AliasExpansionLimit(t *testing.T) {
+	t.Parallel()
+
+	big := strings.Repeat("a", 30000)
+	refs := "[" + strings.TrimSuffix(strings.Repeat("*a, ", 600), ", ") + "]"
+
+	tests := []struct {
+		name        string
+		frontmatter string
+		wantTools   []string
+		wantErr     bool
+	}{
+		{
+			// The merge key makes the decoder build every top-level key as a
+			// Go value. The nested key is a sequence of aliases, which it
+			// reports in an "invalid map key" error. Unbounded, this input
+			// made an 18MB error string.
+			name: "aliases to a large anchor in a nested key",
+			frontmatter: "name: x\ndescription: d\nx: &a " + big +
+				"\n<<: {}\n? {? {? " + refs + " : v} : v}\n: v",
+			wantErr: true,
+		},
+		{
+			name:        "aliases within the limit",
+			frontmatter: "name: x\ndescription: d\nx: &t Read\nallowed-tools: [*t, *t, Glob]",
+			wantTools:   []string{"Read", "Read", "Glob"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			result, err := ParseSkillMD([]byte("---\n" + tt.frontmatter + "\n---\nbody\n"))
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrInvalidFrontmatter)
+				assert.Contains(t, err.Error(), "aliases expanded")
+				assert.Less(t, len(err.Error()), 1024)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantTools, []string(result.AllowedTools))
+		})
+	}
+}
+
 func TestParseSkillMD_DependencyLimit(t *testing.T) {
 	t.Parallel()
 
@@ -479,4 +525,16 @@ func TestParseSkillMD_RequiresMode(t *testing.T) {
 			assert.Equal(t, tt.want, result.RequiresMode)
 		})
 	}
+}
+
+func TestParseSkillMD_UTF8BOM(t *testing.T) {
+	t.Parallel()
+
+	content := "\ufeff---\nname: my-skill\ndescription: A skill\n---\n# Body\n"
+
+	result, err := ParseSkillMD([]byte(content))
+	require.NoError(t, err)
+	assert.Equal(t, "my-skill", result.Name)
+	assert.Equal(t, "# Body", string(result.Body))
+	assert.Equal(t, 5, result.bodyLine)
 }

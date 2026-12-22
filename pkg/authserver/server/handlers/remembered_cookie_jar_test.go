@@ -57,8 +57,8 @@ func TestIndependentRememberedConsentCookieJar(t *testing.T) {
 				bases = [2]string{a.URL, b.URL}
 			}
 			// Both servers intentionally advertise the same issuer but use independent browser bases.
-			first.config.AccessTokenIssuer = "https://issuer.example"
-			second.config.AccessTokenIssuer = first.config.AccessTokenIssuer
+			first.config.Issuer = "https://issuer.example"
+			second.config.Issuer = first.config.Issuer
 			first.config.AuthorizationEndpointBaseURL = bases[0]
 			second.config.AuthorizationEndpointBaseURL = bases[1]
 			jar, err := cookiejar.New(nil)
@@ -74,7 +74,7 @@ func TestIndependentRememberedConsentCookieJar(t *testing.T) {
 				resp, err := client.Get(item.base + "/oauth/authorize?" + url.Values{
 					"client_id": {testAuthClientID}, "redirect_uri": {testAuthRedirectURI},
 					"response_type": {"code"}, "state": {"browser-state"},
-					"code_challenge": {"challenge123"}, "code_challenge_method": {"S256"},
+					"code_challenge": {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"}, "code_challenge_method": {"S256"},
 					"scope": {"openid"}, "resource": {"https://api.example.com"},
 				}.Encode())
 				require.NoError(t, err)
@@ -127,7 +127,7 @@ func TestIndependentRememberedConsentCookieJar(t *testing.T) {
 				own, other *http.Cookie
 			}{{first, bases[0], a, b}, {second, bases[1], b, a}} {
 				query := url.Values{"client_id": {testAuthClientID}, "redirect_uri": {testAuthRedirectURI},
-					"response_type": {"code"}, "state": {"browser-state"}, "code_challenge": {"challenge123"},
+					"response_type": {"code"}, "state": {"browser-state"}, "code_challenge": {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 					"code_challenge_method": {"S256"}, "scope": {"openid"}, "resource": {"https://api.example.com"}}.Encode()
 				resp, err := client.Get(item.base + "/oauth/authorize?" + query)
 				require.NoError(t, err)

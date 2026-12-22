@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -63,7 +63,7 @@ func TestTerminalTokenRefusedAsIDJAGActorToken(t *testing.T) {
 				validator.EXPECT().ValidateActor(gomock.Any(), gomock.Any()).Times(0)
 			}
 			h, req := tokenexchange.ActorTokenIDJAGRequestForTest(t, validator, tt.opts)
-			resp := fosite.NewAccessResponse()
+			resp := oauth2.NewAccessResponse()
 
 			require.NoError(t, h.HandleTokenEndpointRequest(t.Context(), req))
 			err := h.PopulateTokenEndpointResponse(t.Context(), req, resp)

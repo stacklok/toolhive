@@ -17,6 +17,8 @@ import (
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 )
 
 const testIssuer = "https://auth.example.com"
@@ -505,7 +507,7 @@ func TestRejectAuthorizationGrantType(t *testing.T) {
 	b64 := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
 	token := b64(`{"alg":"ES256","typ":123}`) + "." + b64(`{"iss":"x"}`) + "." + b64("bogus-signature")
 
-	parsed, err := jwt.ParseSigned(token, allowedSignatureAlgorithms)
+	parsed, err := jwt.ParseSigned(token, server.SignedJWTAlgorithms())
 	require.NoError(t, err)
 	require.NoError(t, rejectAuthorizationGrantType(parsed))
 }

@@ -327,7 +327,7 @@ func (rfw *ResponseFilteringWriter) Flush() {
 }
 
 // applyResponseCachePolicy prevents a caller-specific tools, prompts,
-// resources, or resource-template view from being reused across authorization
+// resources, resource-template, or events view from being reused across authorization
 // contexts by an HTTP cache. It applies to every filtered list, including a
 // list result that carries no caching hints of its own. FlushAndFilter calls it
 // for every filtered method before any path commits the head, whatever the
@@ -335,7 +335,8 @@ func (rfw *ResponseFilteringWriter) Flush() {
 // delete it.
 func (rfw *ResponseFilteringWriter) applyResponseCachePolicy() {
 	switch responseFilterForMethod(rfw.method) {
-	case responseFilterTools, responseFilterPrompts, responseFilterResources, responseFilterResourceTemplates:
+	case responseFilterTools, responseFilterPrompts, responseFilterResources, responseFilterResourceTemplates,
+		responseFilterEvents:
 		rfw.ResponseWriter.Header().Set("Cache-Control", "private, no-store")
 	case responseFilterNone, responseFilterSkills, responseFilterFindTool:
 		// These filters set no private caching hints in the result.
@@ -769,6 +770,7 @@ const (
 	responseFilterResources
 	responseFilterResourceTemplates
 	responseFilterSkills
+	responseFilterEvents
 	responseFilterFindTool
 )
 
@@ -791,6 +793,7 @@ var listKinds = []listKind{
 	{member: "resources", method: string(mcp.MethodResourcesList), kind: responseFilterResources},
 	{member: "resourceTemplates", method: string(mcp.MethodResourcesTemplatesList), kind: responseFilterResourceTemplates},
 	{member: "skills", method: "skills/list", kind: responseFilterSkills},
+	{member: "events", method: "events/list", kind: responseFilterEvents},
 }
 
 func responseFilterForMethod(method string) responseFilterKind {
@@ -1039,6 +1042,8 @@ func (rfw *ResponseFilteringWriter) filterListResponse(response *jsonrpc2.Respon
 		return rfw.filterResourceTemplatesResponse(response)
 	case responseFilterSkills:
 		return rfw.filterSkillsResponse(response)
+	case responseFilterEvents:
+		return rfw.filterEventsResponse(response)
 	case responseFilterFindTool:
 		return rfw.filterFindToolResponse(response)
 	case responseFilterNone:
@@ -1570,6 +1575,43 @@ func (rfw *ResponseFilteringWriter) filterSkillsResponse(response *jsonrpc2.Resp
 		return nil, fmt.Errorf("encoding filtered skills list result: %w", err)
 	}
 	return &jsonrpc2.Response{ID: response.ID, Result: json.RawMessage(filteredResult)}, nil
+}
+
+// filterEventsResponse filters events/list entries by subscribe_event
+// authorization. Like the other lists, permitted entries keep their raw
+// descriptors and every other result member is preserved.
+func (rfw *ResponseFilteringWriter) filterEventsResponse(response *jsonrpc2.Response) (*jsonrpc2.Response, error) {
+	members, rawEvents, err := decodeFilterableListResult(response.Result, "events", "name")
+	if err != nil {
+		return nil, fmt.Errorf("validating events list response: %w", err)
+	}
+
+	permitted := make([]json.RawMessage, 0, len(rawEvents))
+	for _, raw := range rawEvents {
+		var event struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(raw, &event); err != nil {
+			return nil, fmt.Errorf("decoding event entry: %w", err)
+		}
+		// An empty name is never authorized: a policy that does not name the
+		// event could otherwise permit it.
+		if event.Name == "" {
+			continue
+		}
+		authorized, err := rfw.authorizer.AuthorizeWithJWTClaims(
+			rfw.request.Context(), authorizers.MCPFeatureEvent, authorizers.MCPOperationSubscribe, event.Name, nil,
+		)
+		if err != nil {
+			slog.Warn("authorization check failed for event, skipping", "event", event.Name, "error", err)
+			continue
+		}
+		if authorized {
+			permitted = append(permitted, raw)
+		}
+	}
+
+	return filteredListResponse(response.ID, members, "events", permitted)
 }
 
 // errorResponseBody logs the full filtering error server-side and encodes a

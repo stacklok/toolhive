@@ -280,7 +280,8 @@ func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
 
 	// OAuth discovery configuration
 	cmd.Flags().StringVar(&config.ResourceURL, "resource-url", "",
-		"Explicit resource URL for OAuth discovery endpoint (RFC 9728)")
+		"Explicit resource URL for OAuth discovery endpoint (RFC 9728); also enables sending the remote server URL as the "+
+			"OAuth resource indicator (RFC 8707)")
 
 	// OpenTelemetry flags updated per origin/main
 	cmd.Flags().StringVar(&config.OtelEndpoint, "otel-endpoint", "",

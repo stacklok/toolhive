@@ -19,6 +19,13 @@ var frontmatterDelimiter = []byte("---")
 // This prevents YAML parsing attacks (e.g., billion laughs).
 const MaxFrontmatterSize = 64 * 1024 // 64KB
 
+// maxFrontmatterExpandedSize bounds the weight (see yamlutil.CheckExpandedSize)
+// of the frontmatter with its YAML aliases expanded. Frontmatter without
+// aliases weighs about its own size, so this leaves room for anchors while
+// stopping a 64KB document of aliases to one large anchored value from
+// decoding into hundreds of megabytes.
+const maxFrontmatterExpandedSize = 4 * MaxFrontmatterSize
+
 // MaxDependencies is the maximum number of dependencies allowed per skill.
 // This prevents resource exhaustion from malicious or misconfigured skills.
 const MaxDependencies = 100
@@ -58,8 +65,10 @@ func ParseSkillMD(content []byte) (*ParseResult, error) {
 // Returns the parsed frontmatter, the remaining body content, and the 1-based
 // line of content on which the body starts.
 func extractFrontmatter(content []byte) (*SkillFrontmatter, []byte, int, error) {
-	original := content
-	content = bytes.TrimSpace(content)
+	// Some Windows editors save files with a UTF-8 byte order mark, which
+	// TrimSpace does not remove.
+	original := bytes.TrimPrefix(content, []byte("\ufeff"))
+	content = bytes.TrimSpace(original)
 
 	if !bytes.HasPrefix(content, frontmatterDelimiter) {
 		return nil, nil, 0, ErrInvalidFrontmatter
@@ -90,6 +99,12 @@ func extractFrontmatter(content []byte) (*SkillFrontmatter, []byte, int, error) 
 	frontmatterBytes := rest[:endIdx]
 	body := rest[endIdx+len(frontmatterDelimiter):]
 	body = bytes.TrimPrefix(body, []byte("\n"))
+
+	// yaml's alias checks count nodes, not bytes, so bound the expanded size
+	// before decoding into Go values.
+	if err := yamlutil.CheckExpandedSize(frontmatterBytes, maxFrontmatterExpandedSize); err != nil {
+		return nil, nil, 0, fmt.Errorf("%w: %v", ErrInvalidFrontmatter, err)
+	}
 
 	// yamlutil.Unmarshal rejects duplicate keys in linear time before
 	// decoding; yaml.Unmarshal's own check is quadratic on repeated keys.

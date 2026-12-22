@@ -29,7 +29,7 @@ func TestNewSPIFFEClient(t *testing.T) {
 	resources[0] = "changed"
 
 	assert.Equal(t, "spiffe-client", client.GetID())
-	assert.Nil(t, client.GetHashedSecret())
+	assert.Nil(t, client.GetClientSecret())
 	assert.Nil(t, client.GetRedirectURIs())
 	assert.Nil(t, client.GetResponseTypes())
 	assert.False(t, client.IsPublic())

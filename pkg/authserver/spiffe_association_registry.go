@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 )
@@ -163,11 +163,11 @@ func (c spiffeStaticClient) IdentityFingerprint() string { return c.identityFing
 // staticClients returns the registry's clients as the storage overlay needs
 // them, each carrying its association identity for durable placeholder
 // reconciliation.
-func (r *SPIFFEAssociationRegistry) staticClients() map[string]fosite.Client {
+func (r *SPIFFEAssociationRegistry) staticClients() map[string]oauth2.Client {
 	if r == nil {
 		return nil
 	}
-	clients := make(map[string]fosite.Client, len(r.clients))
+	clients := make(map[string]oauth2.Client, len(r.clients))
 	for clientID, client := range r.clients {
 		clients[clientID] = client
 	}

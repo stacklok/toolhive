@@ -11,8 +11,8 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
@@ -117,7 +117,7 @@ const reasonDetailsTooLarge = "details_too_large"
 // they must be decide-only.
 func grantIDJAGDetails(
 	ctx context.Context, pending *authorizationdetails.Pending, d *idJAGDecision,
-	client fosite.Client, grant *storage.ExchangeGrant,
+	client oauth2.Client, grant *storage.ExchangeGrant,
 ) (json.RawMessage, error) {
 	if pending == nil {
 		return nil, nil
@@ -153,7 +153,7 @@ func grantIDJAGDetails(
 			return nil, refuse(ctx, d.log.With("code", string(typed.Code), "hook_reason", typed.Reason),
 				rejectHookRejected, errorsx.WithStack(exactReason(string(typed.Code), typed.Reason)))
 		}
-		return nil, refuse(ctx, d.log, rejectHookFailed, errorsx.WithStack(fosite.ErrServerError.WithDescription(
+		return nil, refuse(ctx, d.log, rejectHookFailed, errorsx.WithStack(oauth2.ErrServerError.WithDescription(
 			"The authorization_details could not be processed.")))
 	}
 	if subset.Entries == nil {

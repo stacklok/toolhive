@@ -62,17 +62,17 @@ operator:
         key: ca.crt
 
   # -- Container image for the operator.
-  image: ghcr.io/stacklok/toolhive/operator:v0.80.0
+  image: ghcr.io/stacklok/toolhive/operator:v0.81.0
   # -- Image pull policy for the operator container and image-discovery
   # containers.
   imagePullPolicy: IfNotPresent
 
   # -- Container image for ToolHive proxy runners created by the operator.
-  toolhiveRunnerImage: ghcr.io/stacklok/toolhive/proxyrunner:v0.80.0
+  toolhiveRunnerImage: ghcr.io/stacklok/toolhive/proxyrunner:v0.81.0
 
   # -- Container image for Virtual MCP Server (vMCP) deployments created by the
   # operator.
-  vmcpImage: ghcr.io/stacklok/toolhive/vmcp:v0.80.0
+  vmcpImage: ghcr.io/stacklok/toolhive/vmcp:v0.81.0
 
   # -- Image discovery settings for manifest scanners used to mirror images into
   # air-gapped environments.
@@ -98,7 +98,8 @@ operator:
   # anonymous usage metrics, or `TOOLHIVE_USAGE_METRICS_ENABLED` to `"false"`
   # to disable usage metrics only. The operator passes either setting to every
   # MCPServer, MCPRemoteProxy and VirtualMCPServer it deploys; changing it rolls
-  # out those workloads once.
+  # out those workloads once. Both are also turned off, for the operator and its
+  # workloads, when the operator runs in a kind cluster or sees a CI variable.
   env: []
 
   # -- Ports declared on the operator container. The default `metrics` and

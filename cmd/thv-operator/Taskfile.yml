@@ -155,6 +155,7 @@ tasks:
         --set operator.vmcpImage={{.VMCP_IMAGE}} \
         --set operator.features.experimental={{.ENABLE_EXPERIMENTAL_FEATURES}} \
         --set registryAPI.image={{.REGISTRY_API_IMAGE}} \
+        --set-json 'operator.env=[{"name":"TOOLHIVE_SKIP_UPDATE_CHECK","value":"true"}]' \
         --namespace toolhive-system \
         --create-namespace \
         --kubeconfig kconfig.yaml \

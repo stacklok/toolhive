@@ -1320,7 +1320,6 @@ const docTemplate = `{
             },
             "github_com_stacklok_toolhive_pkg_client.ClientApp": {
                 "enum": [
-                    "roo-code",
                     "cline",
                     "cursor",
                     "vscode-insider",
@@ -1350,7 +1349,6 @@ const docTemplate = `{
                 ],
                 "type": "string",
                 "x-enum-varnames": [
-                    "RooCode",
                     "Cline",
                     "Cursor",
                     "VSCodeInsider",

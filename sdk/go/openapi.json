@@ -1323,7 +1323,6 @@
       },
       "ClientClientApp": {
         "enum": [
-          "roo-code",
           "cline",
           "cursor",
           "vscode-insider",
@@ -1353,7 +1352,6 @@
         ],
         "type": "string",
         "x-enum-varnames": [
-          "RooCode",
           "Cline",
           "Cursor",
           "VSCodeInsider",

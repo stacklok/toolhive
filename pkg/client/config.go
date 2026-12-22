@@ -45,8 +45,6 @@ type ClientApp string
 type LLMClientApp string
 
 const (
-	// RooCode represents the Roo Code extension for VS Code.
-	RooCode ClientApp = "roo-code"
 	// Cline represents the Cline extension for VS Code.
 	Cline ClientApp = "cline"
 	// Cursor represents the Cursor editor.
@@ -371,40 +369,6 @@ var (
 )
 
 var supportedClientIntegrations = []clientAppConfig{
-	{
-		ClientType:  RooCode,
-		Description: "VS Code Roo Code extension",
-		Deprecated:  true,
-		DeprecationMessage: "The Roo Code VS Code extension has been discontinued (last release May 15, 2026)\n" +
-			"and its repository has been archived. Support for this client will be removed in a\n" +
-			"future ToolHive release. The Roo Code team recommends migrating to Cline:\n" +
-			"  thv client register cline",
-		SettingsFile: "mcp_settings.json",
-		RelPath: []string{
-			"Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings",
-		},
-		PlatformPrefix: map[Platform][]string{
-			PlatformLinux:   {".config"},
-			PlatformDarwin:  {"Library", "Application Support"},
-			PlatformWindows: {"AppData", "Roaming"},
-		},
-		MCPServersPathPrefix: "/mcpServers",
-		Extension:            JSON,
-		SupportedTransportTypesMap: map[types.TransportType]string{
-			types.TransportTypeStdio:          "streamable-http",
-			types.TransportTypeSSE:            "sse",
-			types.TransportTypeStreamableHTTP: "streamable-http",
-		},
-		IsTransportTypeFieldSupported: true,
-		MCPServersUrlLabelMap: map[types.TransportType]string{
-			types.TransportTypeStdio:          defaultURLFieldName,
-			types.TransportTypeSSE:            defaultURLFieldName,
-			types.TransportTypeStreamableHTTP: defaultURLFieldName,
-		},
-		SupportsSkills:    true,
-		SkillsGlobalPath:  []string{".roo", skillsDirName},
-		SkillsProjectPath: []string{".roo", skillsDirName},
-	},
 	{
 		ClientType:   Cline,
 		Description:  "VS Code Cline extension",

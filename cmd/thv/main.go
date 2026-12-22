@@ -77,6 +77,10 @@ func main() {
 		// Renames bare system keys (BEARER_TOKEN_, REGISTRY_OAUTH_, etc.) to __thv_<scope>_ namespace
 		migration.CheckAndPerformSecretScopeMigration()
 
+		// Check and perform Roo Code client migration if needed
+		// Removes registrations of the no longer supported roo-code client from groups and config
+		migration.CheckAndPerformRooCodeClientMigration()
+
 		// Ensure the default group exists on fresh installs so that commands
 		// which default to --group default (e.g. run, list) work without the
 		// user having to create the group manually.

@@ -65,6 +65,8 @@ func formatDays(d time.Duration) string {
 }
 
 // maxConsentTextRunes caps the client name and upstream label shown on the consent page.
+// The operator CRD limits UpstreamProviderConfig.DisplayName to the same length; keep
+// both in sync.
 const maxConsentTextRunes = 80
 
 var consentPageTemplate = template.Must(template.New("consent").Parse(`<!DOCTYPE html>

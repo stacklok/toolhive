@@ -58,7 +58,8 @@ jobs:
           permission-pull-requests: write
 
       - name: Take the next step
-        uses: stacklok/.github/renovate/approve@61bf1f1a648c1d30ebd5351261819eccd487b6a7 # main
+        # Pinned to a commit of the main branch of stacklok/.github, which has no release tags.
+        uses: stacklok/.github/renovate/approve@61bf1f1a648c1d30ebd5351261819eccd487b6a7
         with:
           token: ${{ steps.app-token.outputs.token }}
           # Checks that run on every PR.

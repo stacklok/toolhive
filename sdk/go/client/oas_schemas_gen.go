@@ -22267,6 +22267,16 @@ type TelemetryConfig struct {
 	// available one and logs the resolved address. Do not route this port publicly.
 	// +optional.
 	PrometheusPort OptInt `json:"prometheusPort"`
+	// SampleUnsampledParents controls how a request is sampled when its incoming
+	// trace context (the traceparent header or the MCP params._meta field) marks
+	// its parent as not sampled. When false, such a request follows its parent
+	// and records no span at any SamplingRate. When true, it is sampled at
+	// SamplingRate, like a request without trace context. A parent marked as
+	// sampled is followed either way.
+	// Only used when TracingEnabled is true.
+	// +kubebuilder:default=false
+	// +optional.
+	SampleUnsampledParents OptBool `json:"sampleUnsampledParents"`
 	// SamplingRate is the trace sampling rate (0.0-1.0) as a string.
 	// Only used when TracingEnabled is true.
 	// Example: "0.05" for 5% sampling.
@@ -22345,6 +22355,11 @@ func (s *TelemetryConfig) GetPrometheusPort() OptInt {
 	return s.PrometheusPort
 }
 
+// GetSampleUnsampledParents returns the value of SampleUnsampledParents.
+func (s *TelemetryConfig) GetSampleUnsampledParents() OptBool {
+	return s.SampleUnsampledParents
+}
+
 // GetSamplingRate returns the value of SamplingRate.
 func (s *TelemetryConfig) GetSamplingRate() OptString {
 	return s.SamplingRate
@@ -22418,6 +22433,11 @@ func (s *TelemetryConfig) SetMetricsOnTransportPort(val OptBool) {
 // SetPrometheusPort sets the value of PrometheusPort.
 func (s *TelemetryConfig) SetPrometheusPort(val OptInt) {
 	s.PrometheusPort = val
+}
+
+// SetSampleUnsampledParents sets the value of SampleUnsampledParents.
+func (s *TelemetryConfig) SetSampleUnsampledParents(val OptBool) {
+	s.SampleUnsampledParents = val
 }
 
 // SetSamplingRate sets the value of SamplingRate.

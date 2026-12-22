@@ -102,6 +102,7 @@ maintaining the modular architecture of ToolHive's middleware system.
 | `--otel-tracing-enabled` | bool | `true` | Enable distributed tracing (requires endpoint) |
 | `--otel-metrics-enabled` | bool | `true` | Enable OTLP metrics export (requires endpoint) |
 | `--otel-sampling-rate` | float | `0.1` | Trace sampling rate (0.0–1.0). The CLI default is `0.1` (10%); the Kubernetes CRD default is `0.05` (5%). Config file values override the CLI default when the flag is not explicitly set. |
+| `--otel-sample-unsampled-parents` | bool | `false` | Sample a request whose incoming trace context is marked as not sampled at the sampling rate instead of recording no span for it (see [Sampling and Incoming Trace Context](#sampling-and-incoming-trace-context)) |
 | `--otel-service-name` | string | `"toolhive-mcp-proxy"` | Service name for telemetry resource |
 | `--otel-headers` | string[] | `nil` | OTLP authentication headers (`key=value` format) |
 | `--otel-insecure` | bool | `false` | Use HTTP instead of HTTPS for the OTLP endpoint |
@@ -812,6 +813,27 @@ ToolHive supports W3C Trace Context propagation through two mechanisms:
 
 **Priority**: When both are present, `_meta` trace context takes precedence
 over HTTP headers, since `_meta` is the MCP-specified propagation mechanism.
+
+### Sampling and Incoming Trace Context
+
+By default, a request that carries trace context from either source follows its
+sampling decision. A request whose `traceparent` has the sampled flag set always
+records a span, whatever `samplingRate` says. A request whose `traceparent`
+marks its parent as not sampled (trace flags `00`) records no span at any
+`samplingRate`, `1.0` included, although the request metrics still count it. A
+request without trace context is sampled at `samplingRate`.
+
+Some clients send their own trace context marked as not sampled, so none of
+their requests appear in your traces. To sample such a request at `samplingRate`
+instead, set `sampleUnsampledParents: true` under `openTelemetry.tracing` in the
+`MCPTelemetryConfig` a workload's `telemetryConfigRef` names, in the `telemetry`
+section of a standalone vMCP configuration file, or pass
+`--otel-sample-unsampled-parents` to `thv run`. A parent marked as sampled is
+still followed. The span keeps the incoming trace ID and parent span ID, so a
+tracing backend shows it under a parent span that was never exported. Because
+the span is sampled, the trace context ToolHive passes on to the backend carries
+the sampled flag (`01`) for such a request instead of `00`, so a backend whose
+tracer follows its parent records the request too.
 
 ### How It Works
 

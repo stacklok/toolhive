@@ -39,6 +39,7 @@ func NormalizeMCPTelemetryConfig(
 
 		if otel.Tracing != nil {
 			config.TracingEnabled = otel.Tracing.Enabled
+			config.SampleUnsampledParents = otel.Tracing.SampleUnsampledParents
 			if otel.Tracing.SamplingRate != "" {
 				if rate, err := strconv.ParseFloat(otel.Tracing.SamplingRate, 64); err == nil {
 					config.SetSamplingRateFromFloat(clampSamplingRate(rate))

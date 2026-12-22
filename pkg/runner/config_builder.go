@@ -700,6 +700,24 @@ func WithMetricsOnTransportPort(v *bool) RunConfigBuilderOption {
 	}
 }
 
+// WithSampleUnsampledParents records whether a request whose incoming trace
+// context marks its parent as not sampled is sampled at the configured rate;
+// see telemetry.Config.SampleUnsampledParents.
+//
+// Must be applied after the telemetry configuration; it is a no-op when telemetry is
+// disabled, since there is no config to record it on. The proxy started by thv run
+// builds its provider from the telemetry middleware parameters, so the CLI also sets
+// the value on the config it passes to WithMiddlewareFromFlags.
+func WithSampleUnsampledParents(v bool) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if b.config.TelemetryConfig == nil {
+			return nil
+		}
+		b.config.TelemetryConfig.SampleUnsampledParents = v
+		return nil
+	}
+}
+
 // WithTelemetryConfig sets the telemetry configuration
 func WithTelemetryConfig(config *telemetry.Config) RunConfigBuilderOption {
 	return func(b *runConfigBuilder) error {

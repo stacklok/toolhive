@@ -126,6 +126,9 @@ spec:
                       enabled:
                         default: false
                         type: boolean
+                      sampleUnsampledParents:
+                        default: false
+                        type: boolean
                       samplingRate:
                         default: "0.05"
                         pattern: ^(0(\.\d+)?|1(\.0+)?)$
@@ -373,6 +376,15 @@ spec:
                       enabled:
                         default: false
                         description: Enabled controls whether OTLP tracing is sent
+                        type: boolean
+                      sampleUnsampledParents:
+                        default: false
+                        description: |-
+                          SampleUnsampledParents controls how a request is sampled when its incoming
+                          trace context marks its parent as not sampled. When false, such a request
+                          follows its parent and records no span at any SamplingRate. When true, it
+                          is sampled at SamplingRate, like a request without trace context. A parent
+                          marked as sampled is followed either way.
                         type: boolean
                       samplingRate:
                         default: "0.05"

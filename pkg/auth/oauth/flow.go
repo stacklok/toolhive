@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -44,6 +45,22 @@ type Config struct {
 
 	// TokenURL is the token endpoint URL
 	TokenURL string
+
+	// Issuer is the issuer identifier of the authorization server that AuthURL
+	// and TokenURL belong to. The callback refuses an authorization response
+	// whose RFC 9207 iss parameter names any other issuer, before the code and
+	// the PKCE verifier are sent to TokenURL. This is the client's mix-up
+	// defense (RFC 9700 section 4.4): state passes through whichever
+	// authorization server the flow starts at, so it cannot tell that server's
+	// response from one it obtained from another server with this flow's
+	// parameters. Empty disables the check.
+	Issuer string
+
+	// RequireIssParameter refuses an authorization response that carries no
+	// iss parameter. Set it when the metadata of Issuer advertises
+	// authorization_response_iss_parameter_supported (RFC 9207 section 3).
+	// It has no effect when Issuer is empty.
+	RequireIssParameter bool
 
 	// Scopes are the OAuth scopes to request
 	Scopes []string
@@ -90,6 +107,8 @@ type Flow struct {
 	oauth2Config *oauth2.Config
 	server       *http.Server
 	port         int
+	openBrowser  func(string) error
+	output       io.Writer
 
 	// PKCE parameters
 	codeVerifier  string
@@ -180,6 +199,8 @@ func NewFlow(config *Config) (*Flow, error) {
 		config:       config,
 		oauth2Config: oauth2Config,
 		port:         port,
+		openBrowser:  browser.OpenURL,
+		output:       os.Stderr,
 		httpClient:   httpClient,
 	}
 
@@ -259,6 +280,11 @@ func (f *Flow) listenAddr() string {
 
 // Start starts the OAuth authentication flow
 func (f *Flow) Start(ctx context.Context, skipBrowser bool) (*TokenResult, error) {
+	authURL := f.buildAuthURL()
+	if err := validateBrowserURL(authURL); err != nil {
+		return nil, err
+	}
+
 	// Create channels for communication
 	tokenChan := make(chan *oauth2.Token, 1)
 	errorChan := make(chan error, 1)
@@ -295,21 +321,18 @@ func (f *Flow) Start(ctx context.Context, skipBrowser bool) (*TokenResult, error
 		}
 	}()
 
-	// Build authorization URL
-	authURL := f.buildAuthURL()
-
-	// Open browser or display URL
+	// Open browser or display URL. Output is best effort, as with stderr.
 	if !skipBrowser {
-		fmt.Fprintf(os.Stderr, "Opening browser: %s\n", authURL)
-		if err := browser.OpenURL(authURL); err != nil {
+		_, _ = fmt.Fprintf(f.output, "Opening browser: %s\n", authURL)
+		if err := f.openBrowser(authURL); err != nil {
 			slog.Warn("Failed to open browser", "error", err)
-			fmt.Fprintf(os.Stderr, "Please manually open this URL in your browser: %s\n", authURL)
+			_, _ = fmt.Fprintf(f.output, "Please manually open this URL in your browser: %s\n", authURL)
 		}
 	} else {
-		fmt.Fprintf(os.Stderr, "Please open this URL in your browser: %s\n", authURL)
+		_, _ = fmt.Fprintf(f.output, "Please open this URL in your browser: %s\n", authURL)
 	}
 
-	fmt.Fprintln(os.Stderr, "Waiting for OAuth callback")
+	_, _ = fmt.Fprintln(f.output, "Waiting for OAuth callback")
 
 	// Set up signal handling for graceful shutdown
 	sigChan := make(chan os.Signal, 1)
@@ -327,6 +350,15 @@ func (f *Flow) Start(ctx context.Context, skipBrowser bool) (*TokenResult, error
 	case sig := <-sigChan:
 		return nil, fmt.Errorf("OAuth flow interrupted by signal: %v", sig)
 	}
+}
+
+// validateBrowserURL checks the authorization link before opening or printing
+// it. The HTTPS policy belongs to endpoint validation, which honors opt-outs.
+func validateBrowserURL(rawURL string) error {
+	if _, err := networking.ParseHTTPURL(rawURL); err != nil {
+		return fmt.Errorf("invalid authorization URL: %w", err)
+	}
+	return nil
 }
 
 // buildAuthURL builds the authorization URL with appropriate parameters
@@ -377,6 +409,20 @@ func (f *Flow) handleCallback(tokenChan chan<- *oauth2.Token, errorChan chan<- e
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Parse query parameters
 		query := r.URL.Query()
+
+		// Check which authorization server answered (RFC 9207 section 2.4)
+		// before acting on the response, error responses included: a code
+		// another server issued must never reach this flow's token endpoint.
+		// The WARN is the operator-visible signal and names the cause; the
+		// flow fails with the generic error, so the cause is reported once.
+		if err := f.validateResponseIssuer(query); err != nil {
+			slog.Warn("Refusing OAuth authorization response that was not issued by the authorization server "+
+				"this flow was started with; its code is not redeemed",
+				"expected_issuer", f.config.Issuer, "error", err)
+			f.writeErrorPage(w, errUnexpectedAuthorizationServer)
+			errorChan <- errUnexpectedAuthorizationServer
+			return
+		}
 
 		// Check for error
 		if errParam := query.Get("error"); errParam != "" {
@@ -432,6 +478,43 @@ func (f *Flow) handleCallback(tokenChan chan<- *oauth2.Token, errorChan chan<- e
 		// Send token
 		tokenChan <- token
 	}
+}
+
+// errUnexpectedAuthorizationServer is what the browser is shown, and what the
+// flow fails with, when an authorization response fails
+// validateResponseIssuer. The cause goes to the WARN log only.
+var errUnexpectedAuthorizationServer = errors.New(
+	"the authorization response came from a different authorization server than the one ToolHive started the sign-in with")
+
+// validateResponseIssuer checks the iss parameter of an authorization response
+// against the issuer this flow was started with (RFC 9207 section 2.4). A
+// missing iss is accepted unless the issuer advertised that it always sends
+// one, because a client cannot tell responses apart from servers that do not.
+// Issuers are compared with oauthproto.IssuersEqual, which is exact apart from
+// the trailing slash of an origin-only issuer.
+func (f *Flow) validateResponseIssuer(query url.Values) error {
+	if f.config.Issuer == "" {
+		return nil
+	}
+	values, present := query["iss"]
+	if !present {
+		if f.config.RequireIssParameter {
+			return fmt.Errorf("authorization response is missing the iss parameter that %q advertises (RFC 9207)",
+				f.config.Issuer)
+		}
+		return nil
+	}
+	if len(values) != 1 {
+		return fmt.Errorf("authorization response carries %d iss parameters, expected one from %q",
+			len(values), f.config.Issuer)
+	}
+	if !oauthproto.IssuersEqual(f.config.Issuer, values[0]) {
+		// The received value is attacker-controlled and unbounded, and this
+		// error is logged before state is checked, so it is left out.
+		return fmt.Errorf("authorization response names another issuer than %q (RFC 9207 mix-up defense)",
+			f.config.Issuer)
+	}
+	return nil
 }
 
 // setSecurityHeaders sets common security headers for all responses

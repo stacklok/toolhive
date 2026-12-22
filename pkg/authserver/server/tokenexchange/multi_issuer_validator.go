@@ -145,6 +145,10 @@ type JWTBearerSubjectBinding struct {
 	Subject          string               `json:"subject,omitempty" yaml:"subject,omitempty"`
 	Claim            *JWTBearerClaimMatch `json:"claim,omitempty" yaml:"claim,omitempty"`
 	AllowedResources []string             `json:"allowed_resources" yaml:"allowed_resources"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes []string `json:"scopes,omitempty" yaml:"scopes,omitempty"`
 }
 
 // Clone returns a deep copy of the binding.
@@ -154,6 +158,7 @@ func (b JWTBearerSubjectBinding) Clone() JWTBearerSubjectBinding {
 		b.Claim = &claim
 	}
 	b.AllowedResources = slices.Clone(b.AllowedResources)
+	b.Scopes = slices.Clone(b.Scopes)
 	return b
 }
 
@@ -579,27 +584,32 @@ func NewMultiIssuerTokenValidator(
 		if err := validateTrustedIssuer(ti, selfIssuer, issuers, allowedAudiences); err != nil {
 			return nil, err
 		}
-		if len(ti.AllowedActors) == 0 && ti.ActorMatcher == "" {
-			message := func() string {
-				if ti.AllowMayAct {
+		// RFC 8693 delegation startup warnings apply only when the issuer has a
+		// delegation policy (ExpectedAudience != ""); grant-only issuers
+		// (JWT-bearer / ID-JAG / WAG) legitimately leave ExpectedAudience empty.
+		if ti.ExpectedAudience != "" {
+			if len(ti.AllowedActors) == 0 && ti.ActorMatcher == "" {
+				message := func() string {
+					if ti.AllowMayAct {
+						return "Trusted issuer has no allowed actors or actor matcher configured; " +
+							"only may_act-bearing subject tokens from it will be accepted"
+					}
 					return "Trusted issuer has no allowed actors or actor matcher configured; " +
-						"only may_act-bearing subject tokens from it will be accepted"
-				}
-				return "Trusted issuer has no allowed actors or actor matcher configured; " +
-					"no subject tokens from it will be accepted"
-			}()
-			slog.Warn(message, "issuer", ti.IssuerURL)
+						"no subject tokens from it will be accepted"
+				}()
+				slog.Warn(message, "issuer", ti.IssuerURL)
+			}
+			if !looksLikeResourceIdentifier(ti.ExpectedAudience) {
+				slog.Warn("Trusted issuer's expected_audience does not look like a resource identifier "+
+					"(no URI scheme, e.g. \"https://\" or \"api://\"); it may actually be a client ID. "+
+					"rejectIDTokenClaims only catches an ID token that carries at_hash/c_hash, which OIDC "+
+					"does not require, so this issuer's audience check may not distinguish an ID token "+
+					"from an access token",
+					"issuer", ti.IssuerURL, "expected_audience", ti.ExpectedAudience,
+				)
+			}
 		}
 		warnSingleTenantClaimBindings(ti)
-		if !looksLikeResourceIdentifier(ti.ExpectedAudience) {
-			slog.Warn("Trusted issuer's expected_audience does not look like a resource identifier "+
-				"(no URI scheme, e.g. \"https://\" or \"api://\"); it may actually be a client ID. "+
-				"rejectIDTokenClaims only catches an ID token that carries at_hash/c_hash, which OIDC "+
-				"does not require, so this issuer's audience check may not distinguish an ID token "+
-				"from an access token",
-				"issuer", ti.IssuerURL, "expected_audience", ti.ExpectedAudience,
-			)
-		}
 
 		issuerConfig, err := newExternalIssuerConfig(ctx, ti)
 		if err != nil {
@@ -705,14 +715,22 @@ func newExternalIssuerConfig(ctx context.Context, ti TrustedIssuer) (*externalIs
 	// defeating the point of splitting the two flags per issuer.
 	//
 	// Keep-alive connections are disabled: this client dials jwks_uri, a host taken
-	// from an untrusted discovery document, only on the fixed
-	// jwksRefreshInterval schedule plus occasional on-demand refreshes —
-	// no hot path here to trade the per-dial SSRF check away for.
+	// from a discovery document, only on the fixed jwksRefreshInterval
+	// schedule plus occasional on-demand refreshes — no hot path here to
+	// trade the per-dial SSRF check away for.
+	//
+	// The trusted issuer is operator-configured, so the client honors
+	// HTTP(S)_PROXY / NO_PROXY. Accepted trade-off: when a proxy applies, a
+	// jwks_uri hostname is not resolved locally, so the per-dial private-IP
+	// check does not see it and only the proxy's egress policy stands between
+	// it and an internal address. IP literals and loopback names are still
+	// refused before they reach the proxy.
 	builder := networking.NewHttpClientBuilder().
 		WithInsecureAllowHTTP(ti.InsecureAllowHTTP).
 		WithPrivateIPs(ti.AllowPrivateIPs).
 		WithTimeout(httpTimeout).
-		WithDisableKeepAlives(true)
+		WithDisableKeepAlives(true).
+		WithProxyFromEnvironment(true)
 	if ti.CAFilePath != "" {
 		builder = builder.WithSystemRootsPlusCABundle(ti.CAFilePath)
 	}
@@ -887,7 +905,7 @@ var errIssuerKeysUnavailable = errors.New("issuer signing keys unavailable")
 func (v *MultiIssuerTokenValidator) verifyExternalSignature(
 	ctx context.Context, rawToken string, issuerConfig *externalIssuerConfig,
 ) (*jwt.JSONWebToken, verifiedClaims, error) {
-	parsedToken, err := jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
+	parsedToken, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return nil, verifiedClaims{}, fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}
@@ -1007,9 +1025,10 @@ func (v *MultiIssuerTokenValidator) validateExternalToken(
 	claims.AllowedDelegateClients = issuerConfig.AllowedDelegateClients
 
 	// A may_act claim is authoritative and enforced by checkDelegationConsent
-	// against the authenticated client — validateMayActShape above has
-	// already confirmed its own "iss" (if any) names this server, so
-	// may_act.sub is in ToolHive's own client namespace. AllowedActors and
+	// against the resolved actor — validateMayActShape above has already
+	// confirmed its own "iss" (if any) names this server, so may_act.sub is in
+	// ToolHive's own actor namespace: a client ID, or the verified SPIFFE ID of
+	// a SPIFFE client. AllowedActors and
 	// ActorMatcher below are skipped entirely when MayAct is set. Otherwise,
 	// either the resolved external actor claim or the matcher evaluated against
 	// the complete signature-verified JWT claims authorizes delegation. Neither
@@ -1036,9 +1055,10 @@ func (v *MultiIssuerTokenValidator) validateExternalToken(
 // selfIssuer (not issuerConfig.IssuerURL) is the correct comparison for
 // may_act's optional "iss" once shape validation runs: that member
 // identifies the namespace of may_act.sub, always compared against a
-// ToolHive client ID regardless of which issuer validated the surrounding
-// token. requireIss is true here — unlike the self-issued path, the external
-// path cannot leave "iss" optional; see validateMayActShape's doc comment.
+// ToolHive actor (a client ID, or a SPIFFE client's verified SPIFFE ID)
+// regardless of which issuer validated the surrounding token. requireIss is
+// true here — unlike the self-issued path, the external path cannot leave "iss"
+// optional; see validateMayActShape's doc comment.
 func checkMayActAllowed(extraClaims map[string]any, selfIssuer string, issuerConfig *externalIssuerConfig) error {
 	rawMayAct, ok := extraClaims["may_act"]
 	if ok && rawMayAct != nil && !issuerConfig.AllowMayAct {
@@ -1321,7 +1341,7 @@ func (*MultiIssuerTokenValidator) refreshOnUnknownKid(ctx context.Context, issue
 
 // peekIssuer parses a JWT without signature verification to extract the "iss" claim.
 func peekIssuer(rawToken string) (string, error) {
-	token, err := jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
+	token, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return "", fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}
@@ -1653,6 +1673,28 @@ func validateJWTBearerTenantClaim(ti TrustedIssuer, claim *JWTBearerClaimMatch) 
 	return nil
 }
 
+// validateWAGOnlyBindingFeatures refuses claim bindings and binding scopes
+// unless accepted_assertion_types is exactly [wag]. Only the WAG branch
+// evaluates them, so an explicit [wag] keeps them from being read as
+// configuration for another form.
+func validateWAGOnlyBindingFeatures(ti TrustedIssuer) error {
+	policy := ti.JWTBearerGrant
+	if slices.Equal(policy.AcceptedAssertionTypes, []JWTBearerAssertionType{JWTBearerAssertionTypeWAG}) {
+		return nil
+	}
+	if slices.ContainsFunc(policy.SubjectBindings, func(b JWTBearerSubjectBinding) bool { return b.Claim != nil }) {
+		return fmt.Errorf(
+			"issuer_url %q: jwt_bearer_grant.subject_bindings with a claim require accepted_assertion_types [wag]",
+			ti.IssuerURL)
+	}
+	if slices.ContainsFunc(policy.SubjectBindings, func(b JWTBearerSubjectBinding) bool { return len(b.Scopes) > 0 }) {
+		return fmt.Errorf(
+			"issuer_url %q: jwt_bearer_grant.subject_bindings with scopes require accepted_assertion_types [wag]",
+			ti.IssuerURL)
+	}
+	return nil
+}
+
 // validateJWTBearerAssertionTypes checks accepted_assertion_types and the rules
 // that depend on it: claim bindings and the issuer-audience rule.
 func validateJWTBearerAssertionTypes(ti TrustedIssuer, selfIssuer string, allowedAudiences []string) error {
@@ -1666,13 +1708,8 @@ func validateJWTBearerAssertionTypes(ti TrustedIssuer, selfIssuer string, allowe
 				ti.IssuerURL, assertionType)
 		}
 	}
-	// Only the WAG branch evaluates claim bindings; requiring an explicit [wag]
-	// keeps a claim binding from being read as configuration for another form.
-	wagOnly := slices.Equal(policy.AcceptedAssertionTypes, []JWTBearerAssertionType{JWTBearerAssertionTypeWAG})
-	if !wagOnly && slices.ContainsFunc(policy.SubjectBindings, func(b JWTBearerSubjectBinding) bool { return b.Claim != nil }) {
-		return fmt.Errorf(
-			"issuer_url %q: jwt_bearer_grant.subject_bindings with a claim require accepted_assertion_types [wag]",
-			ti.IssuerURL)
+	if err := validateWAGOnlyBindingFeatures(ti); err != nil {
+		return err
 	}
 	// ValidateJWTBearerAssertion replaces the caller's default audiences with
 	// AcceptedAudiences for every form. With [jwt_bearer, wag] and a list that

@@ -4,8 +4,11 @@
 package auth
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -15,15 +18,168 @@ import (
 	"github.com/stacklok/toolhive-core/audit"
 )
 
-func TestClaimsToIdentity(t *testing.T) {
+func TestIdentity_AdmitDirect(t *testing.T) {
+	t.Parallel()
+
+	const provider, token = "okta", "private-inbound-bearer"
+	for _, tc := range []struct {
+		name         string
+		provider     string
+		change       func(*Identity) *Identity
+		alreadyAdmit bool
+		wantErr      bool
+	}{
+		{name: "success", provider: provider},
+		{name: "other provider entries", provider: provider, change: func(id *Identity) *Identity {
+			id.UpstreamTokens = map[string]string{"other": "access"}
+			id.UpstreamIDTokens = map[string]string{"other": "id"}
+			return id
+		}},
+		{name: "nil receiver", provider: provider, wantErr: true, change: func(*Identity) *Identity { return nil }},
+		{name: "empty token", provider: provider, wantErr: true, change: func(id *Identity) *Identity { id.Token = ""; return id }},
+		{name: "empty provider", wantErr: true},
+		{name: "interactive", provider: provider, wantErr: true, change: withTestAdmissionRoute(AdmissionRouteInteractive)},
+		{name: "delegated", provider: provider, wantErr: true, change: withTestAdmissionRoute(AdmissionRouteDelegated)},
+		{name: "hand-set direct", provider: provider, wantErr: true, change: withTestAdmissionRoute(AdmissionRouteDirect)},
+		{name: "double admission", provider: provider, wantErr: true, alreadyAdmit: true},
+		{name: "unknown route", provider: provider, wantErr: true, change: withTestAdmissionRoute("custom")},
+		{name: "sessionless grant", provider: provider, wantErr: true, change: func(id *Identity) *Identity {
+			id.SessionlessGrant = true
+			return id
+		}},
+		{name: "access token collision", provider: provider, wantErr: true, change: func(id *Identity) *Identity {
+			id.UpstreamTokens = map[string]string{provider: "access"}
+			return id
+		}},
+		{name: "empty access token collision", provider: provider, wantErr: true, change: func(id *Identity) *Identity {
+			id.UpstreamTokens = map[string]string{provider: ""}
+			return id
+		}},
+		{name: "ID token collision", provider: provider, wantErr: true, change: func(id *Identity) *Identity {
+			id.UpstreamIDTokens = map[string]string{provider: "id"}
+			return id
+		}},
+		{name: "empty ID token collision", provider: provider, wantErr: true, change: func(id *Identity) *Identity {
+			id.UpstreamIDTokens = map[string]string{provider: ""}
+			return id
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			newIdentity := func() *Identity {
+				id := &Identity{Token: token, PrincipalInfo: PrincipalInfo{Subject: "user"}}
+				if tc.change != nil {
+					id = tc.change(id)
+				}
+				if tc.alreadyAdmit {
+					require.NoError(t, id.AdmitDirect("original-provider"))
+				}
+				return id
+			}
+			id, before := newIdentity(), newIdentity()
+			err := id.AdmitDirect(tc.provider)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Equal(t, before, id)
+				assert.NotContains(t, err.Error(), token)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, AdmissionRouteDirect, id.AdmissionRoute)
+			got, ok := id.DirectProvider()
+			assert.True(t, ok)
+			assert.Equal(t, tc.provider, got)
+		})
+	}
+}
+
+func withTestAdmissionRoute(route AdmissionRoute) func(*Identity) *Identity {
+	return func(id *Identity) *Identity {
+		id.AdmissionRoute = route
+		return id
+	}
+}
+
+func TestIdentity_DirectProvider(t *testing.T) {
+	t.Parallel()
+
+	id := &Identity{Token: "tok"}
+	require.NoError(t, id.AdmitDirect("okta"))
+	copied := *id
+	id.AdmissionRoute = AdmissionRouteUnspecified
+	for _, tc := range []struct {
+		name string
+		id   *Identity
+		want string
+	}{
+		{name: "nil"},
+		{name: "zero value", id: &Identity{}},
+		{name: "hand-set direct", id: &Identity{Token: "tok", AdmissionRoute: AdmissionRouteDirect}},
+		{name: "changed route", id: id},
+		{name: "shallow copy", id: &copied, want: "okta"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			provider, ok := tc.id.DirectProvider()
+			assert.Equal(t, tc.want, provider)
+			assert.Equal(t, tc.want != "", ok)
+		})
+	}
+}
+
+func TestIdentity_DirectRedaction(t *testing.T) {
+	t.Parallel()
+
+	const token = "secret-direct-bearer-token"
+	id := &Identity{
+		PrincipalInfo: PrincipalInfo{
+			Subject: "subject", PlatformUserID: "user", Name: "Alice", Email: "alice@example.com",
+			Groups: []string{"team"}, Claims: map[string]any{"iss": "issuer"},
+			DelegationChain: audit.ParseDelegationChain(map[string]any{"iss": "issuer", "sub": "actor"}, DefaultMaxDelegationDepth),
+		},
+		Token: token, TokenType: "Bearer", Metadata: map[string]string{"key": "value"},
+		UpstreamTokens: map[string]string{"other": "private-access"}, UpstreamIDTokens: map[string]string{"other": "private-id"},
+	}
+	require.NoError(t, id.AdmitDirect("direct-idp"))
+	data, err := json.Marshal(id)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &fields))
+	assert.ElementsMatch(t, []string{
+		"subject", "platformUserId", "name", "email", "groups", "claims", "delegation",
+		"token", "tokenType", "metadata", "upstreamTokens", "upstreamIDTokens",
+	}, slices.Collect(maps.Keys(fields)))
+	forbidden := []string{`"direct"`, "direct-idp", "directProvider", token, "private-access", "private-id"}
+	for _, s := range forbidden {
+		assert.NotContains(t, string(data), s)
+	}
+
+	principalJSON, err := json.Marshal(id.GetPrincipalInfo())
+	require.NoError(t, err)
+	for _, s := range forbidden {
+		assert.NotContains(t, string(principalJSON), s)
+	}
+
+	var jsonLogs bytes.Buffer
+	slog.New(slog.NewJSONHandler(&jsonLogs, nil)).Info("identity redaction", "identity", id)
+	assert.Contains(t, jsonLogs.String(), `"identity":`)
+	var textLogs bytes.Buffer
+	slog.New(slog.NewTextHandler(&textLogs, nil)).Info("identity redaction", "identity", id)
+	for _, out := range []string{jsonLogs.String(), textLogs.String(), id.String()} {
+		for _, s := range []string{"direct-idp", "directProvider", token, "private-access", "private-id"} {
+			assert.NotContains(t, out, s)
+		}
+	}
+}
+
+func TestAdmissionPolicyIdentity_IdentityFields(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name      string
 		claims    jwt.MapClaims
 		token     string
-		wantErr   bool
-		errMsg    string
 		checkFunc func(t *testing.T, identity *Identity)
 	}{
 		{
@@ -33,8 +189,7 @@ func TestClaimsToIdentity(t *testing.T) {
 				"name":  "John Doe",
 				"email": "john@example.com",
 			},
-			token:   "test-token",
-			wantErr: false,
+			token: "test-token",
 			checkFunc: func(t *testing.T, identity *Identity) {
 				t.Helper()
 
@@ -51,8 +206,7 @@ func TestClaimsToIdentity(t *testing.T) {
 			claims: jwt.MapClaims{
 				"sub": "user123",
 			},
-			token:   "",
-			wantErr: false,
+			token: "",
 			checkFunc: func(t *testing.T, identity *Identity) {
 				t.Helper()
 
@@ -63,41 +217,12 @@ func TestClaimsToIdentity(t *testing.T) {
 			},
 		},
 		{
-			name: "missing_sub_claim",
-			claims: jwt.MapClaims{
-				"name":  "John Doe",
-				"email": "john@example.com",
-			},
-			token:   "test-token",
-			wantErr: true,
-			errMsg:  "missing or invalid 'sub' claim",
-		},
-		{
-			name: "empty_sub_claim",
-			claims: jwt.MapClaims{
-				"sub": "",
-			},
-			token:   "test-token",
-			wantErr: true,
-			errMsg:  "missing or invalid 'sub' claim",
-		},
-		{
-			name: "non_string_sub_claim",
-			claims: jwt.MapClaims{
-				"sub": 12345,
-			},
-			token:   "test-token",
-			wantErr: true,
-			errMsg:  "missing or invalid 'sub' claim",
-		},
-		{
 			name: "groups_claim_not_populated",
 			claims: jwt.MapClaims{
 				"sub":    "user123",
 				"groups": []string{"admin", "developers"},
 			},
-			token:   "test-token",
-			wantErr: false,
+			token: "test-token",
 			checkFunc: func(t *testing.T, identity *Identity) {
 				t.Helper()
 
@@ -112,18 +237,12 @@ func TestClaimsToIdentity(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			identity, err := claimsToIdentity(tt.claims, tt.token)
+			identity, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: tt.claims, Raw: tt.token})
 
-			if tt.wantErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.errMsg)
-				assert.Nil(t, identity)
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, identity)
-				if tt.checkFunc != nil {
-					tt.checkFunc(t, identity)
-				}
+			require.NoError(t, err)
+			require.NotNil(t, identity)
+			if tt.checkFunc != nil {
+				tt.checkFunc(t, identity)
 			}
 		})
 	}

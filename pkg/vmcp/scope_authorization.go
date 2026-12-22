@@ -13,6 +13,7 @@ import (
 )
 
 // OAuthScopeSet contains distinct RFC 6749 scope tokens.
+// +gendoc
 // +kubebuilder:validation:MinItems=1
 // +kubebuilder:validation:MaxItems=256
 // +listType=set
@@ -22,6 +23,7 @@ type OAuthScopeSet []string
 // ScopeAuthorizationConfig adds incoming-token scope requirements to direct tool
 // calls. Names are the final advertised names. Cedar authorization still applies;
 // missing scopes do not remove otherwise permitted tools from discovery.
+// +gendoc
 type ScopeAuthorizationConfig struct {
 	// ClaimName selects the validated incoming claim, defaulting to scope.
 	// +optional

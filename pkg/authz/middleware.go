@@ -56,6 +56,15 @@ var MCPMethodToFeatureOperation = map[string]featureOperation{
 	"skills/get":  {Feature: authorizers.MCPFeatureSkill, Operation: authorizers.MCPOperationGet},
 	"skills/list": {Feature: authorizers.MCPFeatureSkill, Operation: authorizers.MCPOperationList},
 
+	// Events extension. Every delivery mode, and unsubscribing, asks for the
+	// same subscribe decision on the event named by params.name. The list
+	// response is filtered by that decision.
+	"events/poll":        {Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationSubscribe},
+	"events/stream":      {Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationSubscribe},
+	"events/subscribe":   {Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationSubscribe},
+	"events/unsubscribe": {Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationSubscribe},
+	"events/list":        {Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationList},
+
 	// Discovery and capability methods - always allowed
 	"features/list": {Feature: "", Operation: authorizers.MCPOperationList}, // Capability discovery
 	"roots/list":    {Feature: "", Operation: ""},                           // Root directory discovery
@@ -131,7 +140,8 @@ func shouldSkipSubsequentAuthorization(method string) bool {
 
 // missingTargetID reports whether a request that identifies its target by
 // params.name or params.uri (tools/call, prompts/get, resources/read,
-// resources/subscribe, resources/unsubscribe, skills/get) lacks a valid one.
+// resources/subscribe, resources/unsubscribe, skills/get, and the events
+// methods other than events/list) lacks a valid one.
 // The parser yields an empty resource ID for an absent, empty or non-string
 // value.
 func missingTargetID(featureOp featureOperation, resourceID string) bool {
@@ -159,10 +169,11 @@ func resourceURIError(featureOp featureOperation, resourceID string) error {
 // targetedOperations are the feature/operations whose authorization target is
 // params.name or params.uri.
 var targetedOperations = map[featureOperation]struct{}{
-	{Feature: authorizers.MCPFeatureTool, Operation: authorizers.MCPOperationCall}:     {},
-	{Feature: authorizers.MCPFeaturePrompt, Operation: authorizers.MCPOperationGet}:    {},
-	{Feature: authorizers.MCPFeatureResource, Operation: authorizers.MCPOperationRead}: {},
-	{Feature: authorizers.MCPFeatureSkill, Operation: authorizers.MCPOperationGet}:     {},
+	{Feature: authorizers.MCPFeatureTool, Operation: authorizers.MCPOperationCall}:       {},
+	{Feature: authorizers.MCPFeaturePrompt, Operation: authorizers.MCPOperationGet}:      {},
+	{Feature: authorizers.MCPFeatureResource, Operation: authorizers.MCPOperationRead}:   {},
+	{Feature: authorizers.MCPFeatureSkill, Operation: authorizers.MCPOperationGet}:       {},
+	{Feature: authorizers.MCPFeatureEvent, Operation: authorizers.MCPOperationSubscribe}: {},
 }
 
 // handleUnauthorized handles unauthorized requests. The client always sees the fixed
@@ -171,7 +182,18 @@ var targetedOperations = map[featureOperation]struct{}{
 // Cedar's evaluation context can embed decoded JWT claim values (see the claim-keys-
 // only rule in authorizers/cedar/core.go), so err must not be surfaced to the client,
 // nor copied into additional log lines or fields beyond the single Warn below.
-func handleUnauthorized(w http.ResponseWriter, msgID interface{}, err error) {
+//
+// It marks r's mcp.AuthzDenialMarker, when an audit middleware wrapping this one
+// injected it, with mcp.DenialReasonPolicyDenied, so the audit records the 403 as
+// a refusal made here rather than an answer from the backend.
+func handleUnauthorized(w http.ResponseWriter, r *http.Request, msgID interface{}, err error) {
+	writeDenial(w, r, msgID, err, mcp.DenialReasonPolicyDenied)
+}
+
+// writeDenial answers r with handleUnauthorized's 403 after marking it denied
+// with reason, before anything is written: audit may record on the first byte.
+func writeDenial(w http.ResponseWriter, r *http.Request, msgID interface{}, err error, reason string) {
+	mcp.MarkDenied(r.Context(), reason)
 	if err != nil {
 		slog.Warn("authorization denied", "error", err)
 	}
@@ -200,16 +222,38 @@ func rejectInvalidMCPRequest(w http.ResponseWriter) {
 	http.Error(w, "Invalid or malformed MCP request", http.StatusBadRequest)
 }
 
+// rejectInexactNumber refuses a request whose arguments hold a number a
+// float64 round trip changes, with the -32600 Invalid Request and HTTP 400 the
+// parser answers an ambiguous member with. The number is caller-chosen and is
+// not logged; the warning names the cause so an operator can tell a client to
+// send such values as JSON strings.
+func rejectInexactNumber(w http.ResponseWriter, r *http.Request, parsedRequest *mcp.ParsedMCPRequest) {
+	slog.WarnContext(r.Context(), "rejected invalid MCP JSON-RPC message",
+		"reason", "inexact_number", "method", parsedRequest.Method)
+	if marker, ok := mcp.AuthzDenialMarkerFromContext(r.Context()); ok {
+		marker.Denied = true
+	}
+	id, err := mcp.ConvertToJSONRPC2ID(parsedRequest.ID)
+	if err != nil {
+		id = jsonrpc2.ID{}
+	}
+	_ = mcp.WriteJSONRPCError(w, http.StatusBadRequest, &jsonrpc2.Response{
+		ID:    id,
+		Error: jsonrpc2.NewError(mcp.CodeInvalidRequest, "Invalid Request"),
+	})
+}
+
 // Middleware creates an HTTP middleware that authorizes MCP requests.
 // This middleware extracts the MCP message from the request, determines the feature,
 // operation, and resource ID, and authorizes the request using the configured authorizer.
 //
 // For protected list operations (tools/list, prompts/list, resources/list,
-// resources/templates/list, and skills/list), the middleware allows the request to
-// proceed only when a response filter is registered, then filters out items that
-// the user is not authorized to access based on the corresponding call/get/read
-// policies. In particular, skills/list entries are filtered individually by
-// get_skill authorization.
+// resources/templates/list, skills/list, and events/list), the middleware allows
+// the request to proceed only when a response filter is registered, then filters
+// out items that the user is not authorized to access based on the corresponding
+// call/get/read/subscribe policies. In particular, skills/list entries are
+// filtered individually by get_skill authorization, and events/list entries by
+// subscribe_event authorization.
 //
 // Tool annotations are learned per MCP session: the caller's session binding
 // plus the Mcp-Session-Id header or the legacy SSE session query parameter.
@@ -282,9 +326,10 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 			// explicitly added to MCPMethodToFeatureOperation to be allowed.
 			// This is expected traffic (e.g. a newer-spec client), not an
 			// operational failure, so it's Debug rather than the Warn
-			// handleUnauthorized logs for an actual authorizer error.
+			// handleUnauthorized logs for an actual authorizer error. The
+			// audit records it as unsupported_method, not as a policy decision.
 			slog.Debug("MCP method denied by default", "method", parsedRequest.Method)
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			writeDenial(w, r, parsedRequest.ID, nil, mcp.DenialReasonUnsupportedMethod)
 			return
 		}
 
@@ -300,7 +345,7 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 		// (e.g. a permit that does not name the tool, beside a forbid that does).
 		if missingTargetID(featureOp, parsedRequest.ResourceID) {
 			slog.Warn("denied MCP request without a valid target name or URI", "method", parsedRequest.Method)
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 
@@ -310,7 +355,7 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 		if err := resourceURIError(featureOp, parsedRequest.ResourceID); err != nil {
 			slog.Warn("denied MCP request with a resource URI not in canonical form",
 				"method", parsedRequest.Method, "rule", authorizers.ResourceURIRule(err))
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 
@@ -330,8 +375,8 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 		// For non-list, non-tool operations, perform authorization using parsed data.
 		// These carry no tool annotations.
 		authorizeAndServe(w, r, a,
-			featureOp.Feature, featureOp.Operation,
-			parsedRequest.ID, parsedRequest.ResourceID, parsedRequest.Arguments, next)
+			parsedRequest, featureOp.Feature, featureOp.Operation,
+			parsedRequest.ResourceID, parsedRequest.Arguments, next)
 	})
 }
 
@@ -354,7 +399,7 @@ func authorizeListAndServe(
 	if featureOp.Feature != "" && !requiresResponseFiltering(parsedRequest.Method) {
 		slog.Error("protected MCP list method has no response filter; denying request",
 			"method", parsedRequest.Method)
-		handleUnauthorized(w, parsedRequest.ID, nil)
+		handleUnauthorized(w, r, parsedRequest.ID, nil)
 		return
 	}
 
@@ -494,13 +539,13 @@ func authorizeDerivedAndServe(
 			logArgs = append(logArgs, "rule", rule)
 		}
 		slog.Warn("MCP request denied: no resolvable authorization target", logArgs...)
-		handleUnauthorized(w, parsedRequest.ID, nil)
+		handleUnauthorized(w, r, parsedRequest.ID, nil)
 		return
 	}
 
 	authorized, err := authorizeChecks(r.Context(), a, checks, MaxDerivedAuthzBudget)
 	if err != nil || !authorized {
-		handleUnauthorized(w, parsedRequest.ID, err)
+		handleUnauthorized(w, r, parsedRequest.ID, err)
 		return
 	}
 
@@ -512,20 +557,31 @@ func authorizeDerivedAndServe(
 // for tools/call before calling it. It handles both the unauthorized response and
 // the successful serve path, so callers do not need to do either after calling
 // this.
+//
+// args, taken from params.arguments, are the only request numbers an authorizer
+// reads, and it reads each as a float64 while the backend parses the original
+// bytes. A number a float64 round trip changes (an integer above 2^53, say)
+// would be authorized as one value and executed as another, so a request whose
+// arguments hold one is refused before the authorizer runs. Requests that hand
+// the authorizer no arguments are not scanned.
 func authorizeAndServe(
 	w http.ResponseWriter,
 	r *http.Request,
 	a authorizers.Authorizer,
+	parsedRequest *mcp.ParsedMCPRequest,
 	feature authorizers.MCPFeature,
 	operation authorizers.MCPOperation,
-	msgID interface{},
 	resourceID string,
 	args map[string]interface{},
 	next http.Handler,
 ) {
+	if args != nil && mcp.ArgumentsHaveInexactNumber(parsedRequest.Params) {
+		rejectInexactNumber(w, r, parsedRequest)
+		return
+	}
 	authorized, err := a.AuthorizeWithJWTClaims(r.Context(), feature, operation, resourceID, args)
 	if err != nil || !authorized {
-		handleUnauthorized(w, msgID, err)
+		handleUnauthorized(w, r, parsedRequest.ID, err)
 		return
 	}
 	next.ServeHTTP(w, r)
@@ -568,14 +624,14 @@ func handleToolsCall(
 			// legitimate invocation is lost.
 			slog.Warn("denying pass-through tool call with undecodable arguments",
 				"tool", parsedRequest.ResourceID, "error", err)
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 		if input.ToolName != "" {
 			// call_tool: authorize the real backend tool name, with its annotations.
 			authorizeAndServe(w, withToolCallAnnotations(r, annotations, input.ToolName), a,
-				featureOp.Feature, featureOp.Operation,
-				parsedRequest.ID, input.ToolName, input.Parameters, next)
+				parsedRequest, featureOp.Feature, featureOp.Operation,
+				input.ToolName, input.Parameters, next)
 			return
 		}
 		// find_tool: allow through but filter the tools list in the response so
@@ -596,8 +652,8 @@ func handleToolsCall(
 
 	// Normal tool: inject annotations and authorize.
 	authorizeAndServe(w, withToolCallAnnotations(r, annotations, parsedRequest.ResourceID), a,
-		featureOp.Feature, featureOp.Operation,
-		parsedRequest.ID, parsedRequest.ResourceID, parsedRequest.Arguments, next)
+		parsedRequest, featureOp.Feature, featureOp.Operation,
+		parsedRequest.ResourceID, parsedRequest.Arguments, next)
 }
 
 // Factory middleware type constant

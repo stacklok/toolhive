@@ -33,6 +33,10 @@ import (
 // #nosec G101 -- This is an environment variable name, not a hardcoded credential
 const RedisPasswordEnvVar = "THV_SESSION_REDIS_PASSWORD"
 
+// DefaultSessionKeyPrefix is the Redis key prefix of vMCP session records
+// when SessionStorageConfig.KeyPrefix is empty.
+const DefaultSessionKeyPrefix = "thv:vmcp:session:"
+
 // Transport type constants for static backend configuration.
 // These define the allowed network transport protocols for vMCP backends in static mode.
 const (
@@ -242,6 +246,51 @@ type IncomingAuthConfig struct {
 
 	// Authz contains authorization configuration (optional).
 	Authz *AuthzConfig `json:"authz,omitempty" yaml:"authz,omitempty"`
+
+	// ScopeAuthorization requires incoming OAuth scopes for selected advertised tools.
+	// Omitted leaves scope authorization disabled. Requires OIDC authentication.
+	// +optional
+	ScopeAuthorization *ScopeAuthorizationConfig `json:"scopeAuthorization,omitempty" yaml:"scopeAuthorization,omitempty"`
+}
+
+// ScopeAuthorizationConfig combines the incoming scope policy and refusal encoding.
+// +kubebuilder:object:generate=true
+// +gendoc
+type ScopeAuthorizationConfig struct {
+	vmcp.ScopeAuthorizationConfig `json:",omitempty" yaml:",inline"`
+
+	// ResponseMode is http (default HTTP 403), tool-result, or auto.
+	// Auto uses tool results only for exact configured client name/version pairs.
+	// +kubebuilder:validation:Enum=http;tool-result;auto
+	// +optional
+	ResponseMode string `json:"responseMode,omitempty" yaml:"responseMode,omitempty"`
+
+	// ToolResultClients lists client releases verified to support tool-result challenges.
+	// Unknown or missing client information falls back to HTTP 403 in auto mode.
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=map
+	// +listMapKey=name
+	// +listMapKey=version
+	// +optional
+	ToolResultClients []ScopeClientProfile `json:"toolResultClients,omitempty" yaml:"toolResultClients,omitempty"`
+}
+
+// ScopeClientProfile selects refusal encoding only; it never grants authorization.
+// +kubebuilder:object:generate=true
+// +gendoc
+type ScopeClientProfile struct {
+	// Name is the exact clientInfo.name value of a verified client release.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`[^\s\x0b\x85\p{Z}]`
+	// +required
+	Name string `json:"name" yaml:"name"`
+	// Version is the exact clientInfo.version value of a verified client release.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`[^\s\x0b\x85\p{Z}]`
+	// +required
+	Version string `json:"version" yaml:"version"`
 }
 
 // OIDCConfig configures OpenID Connect authentication.
@@ -278,7 +327,7 @@ type OIDCConfig struct {
 
 	// Resource is the OAuth 2.0 resource indicator (RFC 8707).
 	// Used in WWW-Authenticate header and OAuth discovery metadata (RFC 9728).
-	// If not specified, defaults to Audience.
+	// ScopeAuthorization requires an explicit canonical HTTP(S) gateway URL here.
 	Resource string `json:"resource,omitempty" yaml:"resource,omitempty"`
 
 	// JWKSURL is the explicit JWKS endpoint URL.
@@ -458,20 +507,28 @@ type OutgoingAuthConfig struct {
 	// Default is the default auth strategy for backends without explicit config.
 	Default *authtypes.BackendAuthStrategy `json:"default,omitempty" yaml:"default,omitempty"`
 
-	// Backends contains per-backend auth configuration.
+	// Backends contains per-backend auth configuration. An entry overrides the
+	// auth a backend's workload references in every source mode. With source
+	// "discovered", an entry of type "discovered" instead keeps the workload's own
+	// auth, and the backend is unauthenticated when the workload references none.
 	Backends map[string]*authtypes.BackendAuthStrategy `json:"backends,omitempty" yaml:"backends,omitempty"`
 }
 
 // ResolveForBackend returns the auth strategy for a given backend ID.
 // It checks for backend-specific config first, then falls back to default.
 // Returns nil if no authentication is configured.
+//
+// A backend entry of type authtypes.StrategyTypeDiscovered is a marker, not a
+// strategy, so it is never returned: ApplyToBackend resolves it against the
+// backend's discovered auth instead.
 func (c *OutgoingAuthConfig) ResolveForBackend(backendID string) *authtypes.BackendAuthStrategy {
 	if c == nil {
 		return nil
 	}
 
 	// Check for backend-specific configuration
-	if strategy, exists := c.Backends[backendID]; exists && strategy != nil {
+	if strategy, exists := c.Backends[backendID]; exists && strategy != nil &&
+		strategy.Type != authtypes.StrategyTypeDiscovered {
 		return strategy
 	}
 
@@ -490,9 +547,16 @@ func (c *OutgoingAuthConfig) ResolveForBackend(backendID string) *authtypes.Back
 // backend watcher's reconciler (pkg/vmcp/k8s), so both paths resolve auth identically.
 //
 // Auth resolution logic:
-//   - "discovered" mode: keep discovered auth if the backend has any, otherwise fall
-//     back to config-based auth via ResolveForBackend (backend-specific entry, then
-//     Default, then no auth)
+//   - "discovered" mode, in order:
+//     1. an explicit Backends[backendName] entry wins over any discovered auth, so
+//     an administrator can narrow or replace the credential a workload references;
+//     the discovered AuthConfigRef is cleared because it no longer describes the
+//     auth in use
+//     2. otherwise the backend keeps the auth discovered from its workload, if any;
+//     a Backends entry of type "discovered" asks for exactly this
+//     3. a "discovered" entry on a workload that references no auth leaves the
+//     backend unauthenticated rather than inheriting Default
+//     4. otherwise Default applies, then no auth
 //   - "inline" mode (or ""): always use config-based auth, ignore discovered auth
 //   - unknown mode: default to config-based auth for safety
 //
@@ -502,33 +566,53 @@ func (c *OutgoingAuthConfig) ApplyToBackend(backend *vmcp.Backend, backendName s
 		return
 	}
 
-	// Determine if we should use discovered auth or config-based auth
-	var useDiscoveredAuth bool
 	switch c.Source {
 	case "discovered":
-		// In discovered mode, use auth discovered from MCPServer (if any exists)
-		// If no auth is discovered, fall back to config-based auth via ResolveForBackend
-		// which will use backend-specific config, then Default, then no auth
-		useDiscoveredAuth = backend.AuthConfig != nil
+		c.applyDiscoveredToBackend(backend, backendName)
 	case "inline", "":
 		// For inline mode or empty source, always use config-based auth
 		// Ignore any discovered auth from backends
-		useDiscoveredAuth = false
+		c.applyConfiguredToBackend(backend, backendName)
 	default:
 		// Unknown source mode - default to config-based auth for safety
 		slog.Warn("unknown auth source mode, defaulting to config-based auth", "source", c.Source)
-		useDiscoveredAuth = false
+		c.applyConfiguredToBackend(backend, backendName)
 	}
+}
 
-	if useDiscoveredAuth {
-		// Keep the auth discovered from MCPServer (already populated in backend)
-		slog.Debug("backend using discovered auth strategy", "backend", backendName, "strategy", backend.AuthConfig.Type)
-	} else {
-		// Use auth from config (inline mode)
-		if authConfig := c.ResolveForBackend(backendName); authConfig != nil {
-			backend.AuthConfig = authConfig
-			slog.Debug("backend configured with auth strategy from config", "backend", backendName, "strategy", authConfig.Type)
-		}
+// applyDiscoveredToBackend implements the "discovered" branch of ApplyToBackend.
+func (c *OutgoingAuthConfig) applyDiscoveredToBackend(backend *vmcp.Backend, backendName string) {
+	entry, hasEntry := c.Backends[backendName]
+	hasEntry = hasEntry && entry != nil
+	defersToWorkload := hasEntry && entry.Type == authtypes.StrategyTypeDiscovered
+
+	switch {
+	case hasEntry && !defersToWorkload:
+		backend.AuthConfig = entry
+		backend.AuthConfigRef = ""
+		slog.Debug("backend using per-backend auth strategy from config",
+			"backend", backendName, "strategy", entry.Type)
+	case backend.AuthConfig != nil:
+		slog.Debug("backend using discovered auth strategy",
+			"backend", backendName, "strategy", backend.AuthConfig.Type)
+	case defersToWorkload:
+		backend.AuthConfig = &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeUnauthenticated}
+		slog.Debug("backend defers to workload auth but its workload references none",
+			"backend", backendName)
+	default:
+		c.applyConfiguredToBackend(backend, backendName)
+	}
+}
+
+// applyConfiguredToBackend sets the backend's auth from config (the backend
+// entry, then Default). It leaves the backend untouched when neither is set.
+// Replacing the auth also clears AuthConfigRef, which names the workload's
+// MCPExternalAuthConfig and would otherwise misreport the auth in use.
+func (c *OutgoingAuthConfig) applyConfiguredToBackend(backend *vmcp.Backend, backendName string) {
+	if authConfig := c.ResolveForBackend(backendName); authConfig != nil {
+		backend.AuthConfig = authConfig
+		backend.AuthConfigRef = ""
+		slog.Debug("backend configured with auth strategy from config", "backend", backendName, "strategy", authConfig.Type)
 	}
 }
 

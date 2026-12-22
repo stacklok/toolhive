@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -685,7 +685,7 @@ func TestParseExchangeGrantDetails(t *testing.T) {
 			}
 			require.Error(t, err)
 			if tc.wantFosite {
-				var rfc *fosite.RFC6749Error
+				var rfc *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &rfc)
 				assert.Equal(t, tc.wantCode, rfc.ErrorField)
 				assert.Equal(t, tc.wantDesc, rfc.DescriptionField)

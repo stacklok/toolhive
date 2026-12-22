@@ -22,6 +22,10 @@ import (
 type registryResolveResult struct {
 	OCIRef *oci.Reference
 	GitURL string // raw git:// URL for installFromGit
+	// Name is the catalog entry's skill name, lowercased the way local skill
+	// names are. A git install checks SKILL.md against it rather than against
+	// the repository name, which a catalog entry is free to differ from.
+	Name string
 	// Provenance is the expected signer identity the catalog entry declares
 	// for this skill, if any (RFC THV-0080 follow-up #6310). nil when the
 	// entry declares none.
@@ -235,7 +239,7 @@ func resolveRegistryPackages(name string, sk regtypes.Skill) (*registryResolveRe
 					http.StatusUnprocessableEntity,
 				)
 			}
-			return &registryResolveResult{OCIRef: &ref, Provenance: sk.Provenance}, nil
+			return &registryResolveResult{OCIRef: &ref, Name: strings.ToLower(sk.Name), Provenance: sk.Provenance}, nil
 		}
 	}
 
@@ -253,7 +257,7 @@ func resolveRegistryPackages(name string, sk regtypes.Skill) (*registryResolveRe
 			if pkg.Subfolder != "" {
 				gitURL += "#" + pkg.Subfolder
 			}
-			return &registryResolveResult{GitURL: gitURL, Provenance: sk.Provenance}, nil
+			return &registryResolveResult{GitURL: gitURL, Name: strings.ToLower(sk.Name), Provenance: sk.Provenance}, nil
 		}
 	}
 

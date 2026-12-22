@@ -796,7 +796,7 @@ func TestCLIWorkloadDiscoverer(t *testing.T) {
 func TestBackendDiscoverer_applyAuthConfigToBackend(t *testing.T) {
 	t.Parallel()
 
-	t.Run("discovered mode with discovered auth", func(t *testing.T) {
+	t.Run("discovered mode backend entry wins over discovered auth", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		t.Cleanup(ctrl.Finish)
@@ -836,9 +836,9 @@ func TestBackendDiscoverer_applyAuthConfigToBackend(t *testing.T) {
 
 		discoverer.applyAuthConfigToBackend(backend, "backend1")
 
-		// In discovered mode, discovered auth should be preserved
-		assert.Equal(t, "token_exchange", backend.AuthConfig.Type)
-		assert.Equal(t, "https://auth.example.com/token", backend.AuthConfig.TokenExchange.TokenURL)
+		// In discovered mode, an explicit backends entry overrides discovered auth
+		assert.Equal(t, "header_injection", backend.AuthConfig.Type)
+		assert.Equal(t, "config-token", backend.AuthConfig.HeaderInjection.HeaderValue)
 	})
 
 	t.Run("discovered mode without discovered auth falls back to config", func(t *testing.T) {

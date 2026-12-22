@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/vmcp"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
@@ -109,6 +110,20 @@ func TestOutgoingAuthConfig_ResolveForBackend(t *testing.T) {
 			description: "Should fall back to default when backend strategy is nil",
 		},
 		{
+			name: "discovered marker is never returned as a strategy",
+			config: &OutgoingAuthConfig{
+				Default: &authtypes.BackendAuthStrategy{
+					Type: "unauthenticated",
+				},
+				Backends: map[string]*authtypes.BackendAuthStrategy{
+					"backend1": {Type: authtypes.StrategyTypeDiscovered},
+				},
+			},
+			backendID:   "backend1",
+			wantType:    "unauthenticated",
+			description: "A discovered marker defers resolution and falls back to default",
+		},
+		{
 			name: "returns nil when only default is nil",
 			config: &OutgoingAuthConfig{
 				Default:  nil,
@@ -163,6 +178,132 @@ func TestOutgoingAuthConfig_ResolveForBackend(t *testing.T) {
 				assert.NotNil(t, got, "Expected non-nil strategy: %s", tt.description)
 				assert.Equal(t, tt.wantType, got.Type, "Type mismatch: %s", tt.description)
 			}
+		})
+	}
+}
+
+func TestOutgoingAuthConfig_ApplyToBackend(t *testing.T) {
+	t.Parallel()
+
+	workloadAuth := func() *authtypes.BackendAuthStrategy {
+		return &authtypes.BackendAuthStrategy{
+			Type:          authtypes.StrategyTypeTokenExchange,
+			TokenExchange: &authtypes.TokenExchangeConfig{TokenURL: "https://idp.example.com/token"},
+		}
+	}
+	override := &authtypes.BackendAuthStrategy{
+		Type:            authtypes.StrategyTypeHeaderInjection,
+		HeaderInjection: &authtypes.HeaderInjectionConfig{HeaderName: "X-Scoped", HeaderValue: "narrow"},
+	}
+	defaultAuth := &authtypes.BackendAuthStrategy{
+		Type:            authtypes.StrategyTypeHeaderInjection,
+		HeaderInjection: &authtypes.HeaderInjectionConfig{HeaderName: "X-Default", HeaderValue: "broad"},
+	}
+	marker := &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeDiscovered}
+
+	tests := []struct {
+		name         string
+		config       *OutgoingAuthConfig
+		withWorkload bool
+		wantAuth     *authtypes.BackendAuthStrategy
+		wantRef      string
+	}{
+		{
+			name:         "nil config leaves discovered auth",
+			config:       nil,
+			withWorkload: true,
+			wantAuth:     workloadAuth(),
+			wantRef:      "workload-auth",
+		},
+		{
+			name: "discovered: backend entry overrides workload auth",
+			config: &OutgoingAuthConfig{
+				Source: "discovered", Default: defaultAuth,
+				Backends: map[string]*authtypes.BackendAuthStrategy{"b1": override},
+			},
+			withWorkload: true,
+			wantAuth:     override,
+			wantRef:      "",
+		},
+		{
+			name: "discovered: discovered entry keeps workload auth",
+			config: &OutgoingAuthConfig{
+				Source: "discovered", Default: defaultAuth,
+				Backends: map[string]*authtypes.BackendAuthStrategy{"b1": marker},
+			},
+			withWorkload: true,
+			wantAuth:     workloadAuth(),
+			wantRef:      "workload-auth",
+		},
+		{
+			name: "discovered: no entry keeps workload auth over default",
+			config: &OutgoingAuthConfig{
+				Source: "discovered", Default: defaultAuth,
+				Backends: map[string]*authtypes.BackendAuthStrategy{"other": override},
+			},
+			withWorkload: true,
+			wantAuth:     workloadAuth(),
+			wantRef:      "workload-auth",
+		},
+		{
+			name: "discovered: backend entry applies to workload without auth",
+			config: &OutgoingAuthConfig{
+				Source: "discovered", Default: defaultAuth,
+				Backends: map[string]*authtypes.BackendAuthStrategy{"b1": override},
+			},
+			wantAuth: override,
+		},
+		{
+			name: "discovered: discovered entry without workload auth is unauthenticated, not default",
+			config: &OutgoingAuthConfig{
+				Source: "discovered", Default: defaultAuth,
+				Backends: map[string]*authtypes.BackendAuthStrategy{"b1": marker},
+			},
+			wantAuth: &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeUnauthenticated},
+		},
+		{
+			name:     "discovered: no entry and no workload auth falls back to default",
+			config:   &OutgoingAuthConfig{Source: "discovered", Default: defaultAuth},
+			wantAuth: defaultAuth,
+		},
+		{
+			name:     "discovered: nothing configured leaves backend without auth",
+			config:   &OutgoingAuthConfig{Source: "discovered"},
+			wantAuth: nil,
+		},
+		{
+			name: "inline: backend entry replaces workload auth",
+			config: &OutgoingAuthConfig{
+				Source:   "inline",
+				Backends: map[string]*authtypes.BackendAuthStrategy{"b1": override},
+			},
+			withWorkload: true,
+			wantAuth:     override,
+			wantRef:      "",
+		},
+		{
+			name:         "unknown source uses config",
+			config:       &OutgoingAuthConfig{Source: "bogus", Default: defaultAuth},
+			withWorkload: true,
+			wantAuth:     defaultAuth,
+			wantRef:      "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			backend := &vmcp.Backend{ID: "b1", Name: "b1"}
+			if tt.withWorkload {
+				backend.AuthConfig = workloadAuth()
+				backend.AuthConfigRef = "workload-auth"
+			}
+
+			tt.config.ApplyToBackend(backend, "b1")
+
+			assert.Equal(t, tt.wantAuth, backend.AuthConfig)
+			assert.Equal(t, tt.wantRef, backend.AuthConfigRef)
 		})
 	}
 }

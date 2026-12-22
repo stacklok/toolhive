@@ -15,20 +15,9 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 
-	"github.com/stacklok/toolhive/pkg/oauthproto"
+	corejose "github.com/stacklok/toolhive-core/jose"
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 )
-
-// allowedSignatureAlgorithms lists the signing algorithms accepted during JWT verification.
-// This restricts which algorithms the validator will accept, preventing algorithm
-// confusion attacks where an attacker might try to use a weaker algorithm.
-var allowedSignatureAlgorithms = []jose.SignatureAlgorithm{
-	jose.ES256,
-	jose.ES384,
-	jose.RS256,
-	jose.RS384,
-	jose.RS512,
-	jose.EdDSA,
-}
 
 // ValidatedClaims holds the verified claims extracted from a subject token.
 // All fields are populated from a successfully validated JWT that was issued
@@ -182,7 +171,7 @@ func NewSelfIssuedTokenValidator(
 //
 // Returns the validated claims on success, or a descriptive error on failure.
 func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) (*ValidatedClaims, error) {
-	parsedToken, err := jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
+	parsedToken, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return nil, fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}
@@ -253,7 +242,7 @@ func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) 
 // is enough to trust the token's claims to refuse it, never to accept it, which
 // is why it is separate from Validate.
 func (v *SelfIssuedTokenValidator) signedByThisServer(rawToken string) (*ValidatedClaims, error) {
-	parsedToken, err := jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
+	parsedToken, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return nil, fmt.Errorf("token is not a valid JWT: %w", err)
 	}
@@ -293,7 +282,7 @@ func rejectAuthorizationGrantType(token *jwt.JSONWebToken) error {
 		return errors.New("token must contain exactly one JOSE signature")
 	}
 	typ, _ := token.Headers[0].ExtraHeaders[jose.HeaderType].(string)
-	if oauthproto.IsAuthorizationGrantJWT(typ) {
+	if corejose.IsAuthorizationGrant(typ) {
 		return errors.New("token is an authorization grant (ID-JAG or WAG), which is not accepted in place of an access token")
 	}
 	return nil
@@ -526,9 +515,10 @@ func assignClaim(vc *ValidatedClaims, key string, val any) {
 // selfIssuer is this authorization server's own issuer identifier. When
 // may_act carries an "iss" member, RFC 8693 §4.4 uses it together with "sub"
 // to identify the actor's namespace; this server only ever grants delegation
-// to its own clients (checkDelegationConsent compares may_act.sub against a
-// ToolHive client ID), so an "iss" naming any other issuer would mean sub is
-// being read out of the wrong namespace. Requiring iss == selfIssuer when
+// to its own actors (checkDelegationConsent compares may_act.sub against the
+// resolved actor: a ToolHive client ID, or the verified SPIFFE ID of a SPIFFE
+// client), so an "iss" naming any other issuer would mean
+// sub is being read out of the wrong namespace. Requiring iss == selfIssuer when
 // present — same fail-closed treatment as a malformed sub — prevents that
 // namespace confusion.
 //

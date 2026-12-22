@@ -83,11 +83,27 @@ func canonicalAuthority(rawURL string) string {
 // discovery fetches derived from untrusted server input may also be allowed to
 // reach internal addresses for that deployment.
 //
-// IP literals and "localhost" are classified without DNS. Hostnames are resolved
-// and reported private if ANY resolved address is private. Unparsable input or
-// resolution failure returns false (treat as public — the SSRF guard then stays
-// engaged, failing secure).
+// Addresses are classified with IsInternalIP, not IsPrivateIP. IP literals and
+// "localhost" are classified without DNS. Hostnames are resolved
+// and reported private only if EVERY resolved address is private: the owner of
+// the name controls its DNS answers, so a public server must not be able to
+// claim the exception by publishing one private record next to its public ones.
+// Unparsable input, resolution failure, or an empty answer returns false (treat
+// as public — the SSRF guard then stays engaged, failing secure).
+//
+// A hostname answer can still change between this lookup and a later
+// connection. Callers that also connect to the target should veto the result
+// when that connection reached a public address.
 func TargetIsPrivate(ctx context.Context, rawURL string) bool {
+	return targetIsPrivate(ctx, rawURL, net.DefaultResolver.LookupIPAddr)
+}
+
+// targetIsPrivate implements TargetIsPrivate with an injectable resolver.
+func targetIsPrivate(
+	ctx context.Context,
+	rawURL string,
+	lookup func(ctx context.Context, host string) ([]net.IPAddr, error),
+) bool {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return false
@@ -100,24 +116,28 @@ func TargetIsPrivate(ctx context.Context, rawURL string) bool {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return IsPrivateIP(ip)
+		return IsInternalIP(ip)
 	}
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
+	addrs, err := lookup(ctx, host)
+	if err != nil || len(addrs) == 0 {
 		return false
 	}
 	for _, a := range addrs {
-		if IsPrivateIP(a.IP) {
-			return true
+		if !IsInternalIP(a.IP) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 const (
 	// ErrPrivateIpAddress is the error returned when the provided URL redirects to a private IP address
 	ErrPrivateIpAddress = "the provided URL redirects to a private IP address, which is not allowed"
 )
+
+// errPrivateIPAddress is the error AddressReferencesPrivateIp returns for a
+// private address, so a dialer can tell a guard refusal from other dial errors.
+var errPrivateIPAddress = errors.New(ErrPrivateIpAddress)
 
 // low32EmbeddingPrefixes are the IPv6 prefixes whose addresses carry a full
 // IPv4 address in the low 32 bits. An address inside one of these reaches that
@@ -137,6 +157,12 @@ const (
 // suffix bytes and misclassify an internal target as public, so that remainder
 // is blocked wholesale via privateIPBlocks to avoid a false-negative bypass.
 var low32EmbeddingPrefixes []*net.IPNet
+
+// undecodableEmbeddingBlocks are the privateIPBlocks entries whose addresses
+// carry an IPv4 address that cannot be decoded (Teredo, and NAT64 local-use
+// outside its /96 sub-prefix). Blocking a dial to them is the safe answer, but
+// they may stand for any public IPv4, so IsInternalIP does not count them.
+var undecodableEmbeddingBlocks []*net.IPNet
 
 // sixToFourPrefix is the 6to4 prefix 2002::/16 (RFC 3056, deprecated by
 // RFC 7526). A 6to4 address embeds a full IPv4 address in bits 16-47
@@ -167,6 +193,14 @@ func embeddedIPv4(ip net.IP) net.IP {
 }
 
 func init() {
+	// Non-globally-reachable blocks from the IANA special-purpose registries,
+	// plus multicast and deprecated site-local, which IANA lists elsewhere:
+	// https://www.iana.org/assignments/iana-ipv4-special-registry
+	// https://www.iana.org/assignments/iana-ipv6-special-registry
+	//
+	// 2001::/23 is blocked whole: the children IANA marks globally reachable
+	// (anycast services, AMT, AS112, HIP identifiers) are not public web
+	// hosts, so one entry replaces a list of exceptions.
 	for _, cidr := range []string{
 		"0.0.0.0/8",       // RFC1122 "this host" (incl. 0.0.0.0 unspecified)
 		"127.0.0.0/8",     // IPv4 loopback
@@ -184,6 +218,24 @@ func init() {
 		"224.0.0.0/4",     // IPv4 multicast
 		"240.0.0.0/4",     // RFC1112 reserved (Class E), incl. 255.255.255.255 broadcast
 		"ff00::/8",        // IPv6 multicast
+		"192.0.0.0/24",    // RFC6890 IETF protocol assignments (incl. PCP/TURN anycast)
+		"192.88.99.0/24",  // RFC7526 deprecated 6to4 relay anycast
+		"198.18.0.0/15",   // RFC2544 benchmarking
+		"100::/64",        // RFC6666 discard-only
+		"100:0:0:1::/64",  // RFC9780 dummy IPv6 prefix
+		"2001::/23",       // RFC2928 IETF protocol assignments (whole block, see above)
+		"2001:db8::/32",   // RFC3849 documentation
+		"3fff::/20",       // RFC9637 documentation
+		"5f00::/16",       // RFC9602 segment routing (SRv6) SIDs
+		"fec0::/10",       // RFC3879 deprecated site-local
+	} {
+		_, block, err := net.ParseCIDR(cidr)
+		if err != nil {
+			panic(fmt.Errorf("parse error on %q: %w", cidr, err))
+		}
+		privateIPBlocks = append(privateIPBlocks, block)
+	}
+	for _, cidr := range []string{
 		// NAT64 local-use range (RFC 8215). The 64:ff9b:1::/96 subset is decoded
 		// to its embedded IPv4 below; this catch-all blocks the remaining
 		// non-/96 embeddings, which cannot be decoded from the address alone.
@@ -199,6 +251,7 @@ func init() {
 			panic(fmt.Errorf("parse error on %q: %w", cidr, err))
 		}
 		privateIPBlocks = append(privateIPBlocks, block)
+		undecodableEmbeddingBlocks = append(undecodableEmbeddingBlocks, block)
 	}
 	for _, cidr := range []string{
 		"64:ff9b::/96",    // NAT64 well-known prefix, /96 embedding (RFC 6052)
@@ -254,6 +307,23 @@ func IsPrivateIP(ip net.IP) bool {
 	return false
 }
 
+// IsInternalIP reports whether ip is an internal address for the purpose of
+// trusting a target, rather than refusing to dial it. It is IsPrivateIP minus
+// the addresses IsPrivateIP counts as private only because their embedded IPv4
+// cannot be decoded (see undecodableEmbeddingBlocks): a Teredo or non-/96
+// NAT64 local-use address may reach a public host, so it must not mark a
+// target as internal.
+func IsInternalIP(ip net.IP) bool {
+	if embeddedIPv4(ip) == nil {
+		for _, block := range undecodableEmbeddingBlocks {
+			if block.Contains(ip) {
+				return false
+			}
+		}
+	}
+	return IsPrivateIP(ip)
+}
+
 // AddressReferencesPrivateIp returns an error if the "host:port" address does
 // not name a public IP. It is meant for a dialer's Control hook, which receives
 // the resolved IP literal, so a host that is not an IP literal is rejected
@@ -272,7 +342,7 @@ func AddressReferencesPrivateIp(address string) error {
 		return fmt.Errorf("refusing to dial %q: not an IP address", host)
 	}
 	if IsPrivateIP(net.IP(addr.AsSlice())) {
-		return errors.New(ErrPrivateIpAddress)
+		return errPrivateIPAddress
 	}
 
 	return nil
@@ -291,22 +361,44 @@ func ValidateEndpointURLWithInsecure(endpoint string, insecureAllowHTTP bool) er
 	return validateEndpointURLWithSkip(endpoint, skipValidation || insecureAllowHTTP)
 }
 
-// validateEndpointURLWithSkip validates that an endpoint URL is secure, with an option to skip validation
+// validateEndpointURLWithSkip requires an absolute HTTP or HTTPS URL with a
+// hostname. HTTPS is mandatory except for plain HTTP on a loopback host, which
+// is useful for local development. skipValidation is the explicit development
+// opt-out and bypasses this check entirely; callers that still need structural
+// checks apply them after this returns.
 func validateEndpointURLWithSkip(endpoint string, skipValidation bool) error {
 	if skipValidation {
 		return nil // Skip validation
 	}
-	u, err := url.Parse(endpoint)
+	u, err := ParseHTTPURL(endpoint)
 	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+		return fmt.Errorf("endpoint must use HTTPS (or HTTP for localhost): %w", err)
 	}
-
-	// Ensure HTTPS for security (except localhost for development)
-	if u.Scheme != HttpsScheme && !IsLocalhost(u.Host) {
-		return fmt.Errorf("endpoint must use HTTPS: %s", endpoint)
+	if u.Scheme == HttpsScheme || IsLocalhost(u.Host) {
+		return nil
 	}
+	return errors.New("endpoint must use HTTPS (or HTTP for localhost)")
+}
 
-	return nil
+// ErrURLHostRequired reports a URL that has no hostname. Callers that phrase
+// their own host errors, such as the token-endpoint validators, match it with
+// errors.Is so the message stays attributable to the field they validate.
+var ErrURLHostRequired = errors.New("URL must include a hostname")
+
+// ParseHTTPURL parses an absolute HTTP or HTTPS URL with a hostname.
+// Errors omit the input URL because it may contain sensitive parameters.
+func ParseHTTPURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, errors.New("invalid URL")
+	}
+	if u.Scheme != HttpScheme && u.Scheme != HttpsScheme {
+		return nil, errors.New("URL must use HTTP or HTTPS")
+	}
+	if u.Hostname() == "" {
+		return nil, ErrURLHostRequired
+	}
+	return u, nil
 }
 
 // ValidateHTTPSURL checks that rawURL is a valid URL using the https scheme.
@@ -397,6 +489,11 @@ func IsNumericHost(host string) bool {
 // It accepts the hostname "localhost" (case-insensitive), any 127.x.x.x
 // address, and the IPv6 loopback ::1. Both plain-host and host:port forms are
 // accepted. Hostnames other than "localhost" are NOT resolved.
+//
+// IPv4-mapped IPv6 literals such as ::ffff:127.0.0.1 are not accepted, nor are
+// literals with an IPv6 zone. Go's net.IP reports the mapped form as loopback,
+// but a browser treats it as a host of its own, and no client needs it to reach
+// a loopback listener.
 func IsLoopbackHost(host string) bool {
 	h, _, err := net.SplitHostPort(host)
 	if err != nil {
@@ -410,8 +507,8 @@ func IsLoopbackHost(host string) bool {
 	if strings.EqualFold(h, "localhost") {
 		return true
 	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Zone() == "" && !addr.Is4In6() && addr.IsLoopback()
 }
 
 // Network isolation log messages. Network isolation is only functional in bridge

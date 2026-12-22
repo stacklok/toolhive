@@ -13,10 +13,9 @@ import (
 	"strings"
 	"text/template"
 
-	"github.com/xeipuuv/gojsonschema"
-
 	thvjson "github.com/stacklok/toolhive/pkg/json"
 	"github.com/stacklok/toolhive/pkg/templates"
+	"github.com/stacklok/toolhive/pkg/vmcp"
 )
 
 // Constants for workflow step types
@@ -424,6 +423,15 @@ func ValidateStepTemplates(pathPrefix string, index int, step *WorkflowStepConfi
 		if err != nil {
 			return fmt.Errorf("%s[%d].schema: failed to marshal: %w", pathPrefix, index, err)
 		}
+		// An elicitation schema must be in the MCP elicitation subset, which the
+		// runtime also enforces before sending it. Check that first, so a schema
+		// outside it, such as one with a cyclic $ref, never reaches the JSON
+		// Schema library. Other step types ignore the field at runtime.
+		if step.Type == WorkflowStepTypeElicitation {
+			if err := vmcp.ValidateElicitationSchema(json.RawMessage(schemaBytes)); err != nil {
+				return fmt.Errorf("%s[%d].schema: %w", pathPrefix, index, err)
+			}
+		}
 		if err := ValidateJSONSchema(schemaBytes); err != nil {
 			return fmt.Errorf("%s[%d].schema: invalid JSON Schema: %w", pathPrefix, index, err)
 		}
@@ -737,10 +745,16 @@ func ValidateTemplate(tmpl string) error {
 	return nil
 }
 
-// ValidateJSONSchema validates that bytes contain a valid JSON Schema.
+// ValidateJSONSchema validates that bytes contain a valid JSON Schema of at
+// most maxJSONSchemaSize bytes. It compiles the schema without loading any
+// other document and without validating anything against it; see
+// compileLocalSchema.
 func ValidateJSONSchema(schemaBytes []byte) error {
 	if len(schemaBytes) == 0 {
 		return nil
+	}
+	if len(schemaBytes) > maxJSONSchemaSize {
+		return fmt.Errorf("schema is too large: %d bytes (max %d)", len(schemaBytes), maxJSONSchemaSize)
 	}
 
 	var schemaDoc interface{}
@@ -748,15 +762,7 @@ func ValidateJSONSchema(schemaBytes []byte) error {
 		return fmt.Errorf("failed to parse JSON: %w", err)
 	}
 
-	schemaLoader := gojsonschema.NewBytesLoader(schemaBytes)
-	documentLoader := gojsonschema.NewStringLoader("{}")
-
-	_, err := gojsonschema.Validate(schemaLoader, documentLoader)
-	if err != nil {
-		return fmt.Errorf("invalid JSON Schema: %w", err)
-	}
-
-	return nil
+	return compileLocalSchema(schemaBytes)
 }
 
 // IsValidToolReference validates tool reference format.

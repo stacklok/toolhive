@@ -1959,7 +1959,7 @@ func TestAuthorizeAndServe(t *testing.T) {
 			require.NoError(t, err)
 			rr := httptest.NewRecorder()
 
-			authorizeAndServe(rr, req, stub, featureOp.Feature, featureOp.Operation, 1, "weather", nil, next)
+			authorizeAndServe(rr, req, stub, &mcpparser.ParsedMCPRequest{ID: 1}, featureOp.Feature, featureOp.Operation, "weather", nil, next)
 
 			assert.Equal(t, tc.expectHandlerHit, handlerCalled)
 			assert.Equal(t, tc.expectStatus, rr.Code)

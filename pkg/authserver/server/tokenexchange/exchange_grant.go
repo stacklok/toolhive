@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -287,8 +287,8 @@ func invalidExchangeGrant(reason string) error {
 }
 
 // missingExchangeGrantDetailsError refuses an absent or empty parameter.
-func missingExchangeGrantDetailsError() *fosite.RFC6749Error {
-	return &fosite.RFC6749Error{
+func missingExchangeGrantDetailsError() *oauth2.RFC6749Error {
+	return &oauth2.RFC6749Error{
 		ErrorField:       string(authorizationdetails.CodeInvalidRequest),
 		DescriptionField: "The authorization_details parameter is required.",
 		CodeField:        http.StatusBadRequest,

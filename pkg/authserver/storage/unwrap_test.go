@@ -6,7 +6,7 @@ package storage
 import (
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,7 +43,7 @@ func TestProviderIdentitySwapperFor_PeelsOnlyKnownDecorators(t *testing.T) {
 	spiffe := func(t *testing.T, inner Storage) Storage {
 		t.Helper()
 		s, err := NewSPIFFEStorageDecorator(t.Context(), inner,
-			map[string]fosite.Client{"spiffe-client": &fosite.DefaultClient{ID: "spiffe-client"}})
+			map[string]oauth2.Client{"spiffe-client": &oauth2.DefaultClient{ID: "spiffe-client"}})
 		require.NoError(t, err)
 		return s
 	}

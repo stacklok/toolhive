@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -125,7 +125,7 @@ func TestDCRStorageAdapter_MissIdentities(t *testing.T) {
 		{"wrapped storage sentinel", fmt.Errorf("storage miss: %w", storage.ErrNotFound)},
 		{
 			"fosite error wrapping the sentinel",
-			fosite.ErrNotFound.WithHint("missing DCR row").WithWrap(storage.ErrNotFound),
+			oauth2.ErrNotFound.WithHint("missing DCR row").WithWrap(storage.ErrNotFound),
 		},
 	}
 	for _, tt := range tests {

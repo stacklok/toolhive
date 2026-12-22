@@ -6,6 +6,7 @@ package script
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -88,7 +89,10 @@ func (e *executor) buildGlobals(ctx context.Context) starlark.StringDict {
 
 // buildResult converts a core.ExecuteResult into an mcp.CallToolResult.
 func buildResult(execResult *core.ExecuteResult) (*mcp.CallToolResult, error) {
-	goVal, err := conversions.StarlarkToGo(execResult.Value)
+	goVal, err := conversions.StarlarkResultToGo(execResult.Value)
+	if errors.Is(err, conversions.ErrResultTooLarge) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, fmt.Errorf("script result: %w", err)
 	}

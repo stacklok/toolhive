@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -22,16 +22,16 @@ import (
 
 // hmacStrategy accepts any token that does not start with "bad" and takes the
 // part after the last dot as the signature.
-type hmacStrategy struct{ oauth2.RefreshTokenStrategy }
+type hmacStrategy struct{ hoauth2.RefreshTokenStrategy }
 
-func (hmacStrategy) ValidateRefreshToken(_ context.Context, _ fosite.Requester, token string) error {
+func (hmacStrategy) ValidateRefreshToken(_ context.Context, _ oauth2.Requester, token string) error {
 	if strings.HasPrefix(token, "bad") {
 		return errors.New("invalid HMAC")
 	}
 	return nil
 }
 
-func (hmacStrategy) GenerateRefreshToken(context.Context, fosite.Requester) (string, string, error) {
+func (hmacStrategy) GenerateRefreshToken(context.Context, oauth2.Requester) (string, string, error) {
 	return "token.child", "child-sig", nil
 }
 
@@ -68,7 +68,7 @@ func deriveHandler(t *testing.T, store storage.ExchangeGrantStorage) *RefreshTok
 	return h
 }
 
-func deriveRequest(token, childType string) *fosite.AccessRequest {
+func deriveRequest(token, childType string) *oauth2.AccessRequest {
 	req := refreshRequestForTest(brokerClientForTest())
 	req.Form.Set("subject_token", token)
 	req.Form.Set("subject_token_type", oauthproto.TokenTypeRefreshToken)
@@ -89,9 +89,9 @@ func TestDeriveChecksHMACBeforeAnyLookup(t *testing.T) {
 	assert.Zero(t, store.reads, "a token with a bad HMAC causes no store call")
 }
 
-func unwrapOAuth(t *testing.T, err error) *fosite.RFC6749Error {
+func unwrapOAuth(t *testing.T, err error) *oauth2.RFC6749Error {
 	t.Helper()
-	var oauthErr *fosite.RFC6749Error
+	var oauthErr *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &oauthErr)
 	return oauthErr
 }
@@ -164,7 +164,7 @@ func TestDeriveCheckOrder(t *testing.T) {
 			req := deriveRequest(tt.token, idJAG)
 			for _, err := range []error{
 				h.HandleTokenEndpointRequest(t.Context(), req),
-				h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse()),
+				h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse()),
 			} {
 				requireOAuthError(t, err, tt.code, "")
 				assert.Equal(t, tt.want, unwrapOAuth(t, err).GetDescription())
@@ -177,7 +177,7 @@ func TestDeriveCheckOrder(t *testing.T) {
 		store := &fakeGrantStoreWithRecords{recordStore: recordStore{grants: records}}
 		h := deriveHandler(t, store)
 		req := deriveRequest("x.ok", idJAG)
-		resp := fosite.NewAccessResponse()
+		resp := oauth2.NewAccessResponse()
 		require.NoError(t, h.HandleTokenEndpointRequest(t.Context(), req))
 		require.NoError(t, h.PopulateTokenEndpointResponse(t.Context(), req, resp))
 		require.Len(t, store.created, 1)
@@ -201,7 +201,7 @@ func TestDeriveCheckOrder(t *testing.T) {
 		revoked := store.grants["ok"]
 		revoked.RevokedAt = now
 		store.grants["ok"] = revoked
-		err := h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse())
+		err := h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse())
 		requireOAuthError(t, err, "invalid_request", "revoked")
 		assert.Empty(t, store.created)
 	})
@@ -332,7 +332,7 @@ func TestDeriveChildTypeNotConfiguredFallback(t *testing.T) {
 	req := deriveRequest("x.ok", oauthproto.TokenTypeIDJAG)
 	requireOAuthError(t, h.HandleTokenEndpointRequest(t.Context(), req),
 		"invalid_authorization_details", "token_type_not_permitted")
-	requireOAuthError(t, h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse()),
+	requireOAuthError(t, h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse()),
 		"invalid_authorization_details", "token_type_not_permitted")
 }
 
@@ -351,7 +351,7 @@ func TestDeriveNeedsRefreshTokenStillAllowed(t *testing.T) {
 		oauthproto.TokenTypeIDJAG: 12 * time.Hour,
 	}}
 	req := deriveRequest("x.ok", oauthproto.TokenTypeIDJAG)
-	var oauthErr *fosite.RFC6749Error
+	var oauthErr *oauth2.RFC6749Error
 	err := h.HandleTokenEndpointRequest(t.Context(), req)
 	require.ErrorAs(t, err, &oauthErr)
 	assert.Equal(t, "invalid_request", oauthErr.ErrorField)

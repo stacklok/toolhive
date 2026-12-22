@@ -16,17 +16,20 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/spiffetest"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -51,29 +54,29 @@ func newTestHandler(t *testing.T, tj *testJWKS, delegationLifespan time.Duration
 		delegationLifespan: delegationLifespan,
 		allowedAudiences:   []string{testIssuer},
 		config: &mockConfig{
-			scopeStrategy:    fosite.ExactScopeStrategy,
-			audienceStrategy: fosite.DefaultAudienceMatchingStrategy,
+			scopeStrategy:    oauth2.ExactScopeStrategy,
+			audienceStrategy: oauth2.PrefixResourceStrategy,
 		},
 	}
 }
 
-// newAccessRequest builds a fosite.AccessRequest for token exchange tests.
-func newAccessRequest(t *testing.T, client fosite.Client, formValues url.Values) *fosite.AccessRequest {
+// newAccessRequest builds a oauth2.AccessRequest for token exchange tests.
+func newAccessRequest(t *testing.T, client oauth2.Client, formValues url.Values) *oauth2.AccessRequest {
 	t.Helper()
 
-	req := fosite.NewAccessRequest(&session.Session{})
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeTokenExchange}
+	req := oauth2.NewAccessRequest(&session.Session{})
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeTokenExchange}
 	req.Client = client
 	req.Form = formValues
 	return req
 }
 
 // defaultClient returns a confidential client configured for token exchange.
-func defaultClient() *fosite.DefaultClient {
-	return &fosite.DefaultClient{
+func defaultClient() *oauth2.DefaultClient {
+	return &oauth2.DefaultClient{
 		ID:         testAgentClientID,
-		GrantTypes: fosite.Arguments{oauthproto.GrantTypeTokenExchange},
-		Scopes:     fosite.Arguments{"openid", "profile"},
+		GrantTypes: oauth2.Arguments{oauthproto.GrantTypeTokenExchange},
+		Scopes:     oauth2.Arguments{"openid", "profile"},
 		Audience:   []string{testIssuer},
 		Public:     false,
 	}
@@ -115,9 +118,8 @@ func nestedActChain(depth int) map[string]any {
 }
 
 // signActorToken creates a self-issued JWT suitable for use as an actor_token.
-// The sub claim is set to the given subject (the asserted actor identity),
-// and the "client_id" claim is set to testAgentClientID (the authenticated
-// client the token is bound to).
+// The sub claim is set to the given subject, and the "client_id" claim is set
+// to testAgentClientID (the authenticated client the token is bound to).
 func signActorToken(t *testing.T, tj *testJWKS, subject string) string {
 	t.Helper()
 	return signActorTokenForClient(t, tj, subject, testAgentClientID)
@@ -151,7 +153,7 @@ func TestTokenExchangeHandler_IDJAGActorToken(t *testing.T) {
 		typ     string
 		wantErr bool
 	}{
-		{name: "ID-JAG actor rejected", typ: oauthproto.JWTTypeIDJAG, wantErr: true},
+		{name: "ID-JAG actor rejected", typ: jose.JWTTypeIDJAG, wantErr: true},
 		{name: "ordinary actor accepted", typ: "JWT"},
 	}
 	for _, tt := range tests {
@@ -171,8 +173,8 @@ func TestTokenExchangeHandler_IDJAGActorToken(t *testing.T) {
 
 			err := h.HandleTokenEndpointRequest(context.Background(), req)
 			if tt.wantErr {
-				require.ErrorIs(t, err, fosite.ErrInvalidRequest)
-				var rfcErr *fosite.RFC6749Error
+				require.ErrorIs(t, err, oauth2.ErrInvalidRequest)
+				var rfcErr *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &rfcErr)
 				assert.Contains(t, rfcErr.Reason(), "actor token is invalid")
 				return
@@ -193,15 +195,15 @@ func TestTokenExchangeHandler_CanHandleTokenEndpointRequest(t *testing.T) {
 
 	t.Run("matches token exchange grant type", func(t *testing.T) {
 		t.Parallel()
-		req := fosite.NewAccessRequest(&session.Session{})
-		req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeTokenExchange}
+		req := oauth2.NewAccessRequest(&session.Session{})
+		req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeTokenExchange}
 		assert.True(t, h.CanHandleTokenEndpointRequest(context.Background(), req))
 	})
 
 	t.Run("rejects other grant types", func(t *testing.T) {
 		t.Parallel()
-		req := fosite.NewAccessRequest(&session.Session{})
-		req.GrantTypes = fosite.Arguments{"client_credentials"}
+		req := oauth2.NewAccessRequest(&session.Session{})
+		req.GrantTypes = oauth2.Arguments{"client_credentials"}
 		assert.False(t, h.CanHandleTokenEndpointRequest(context.Background(), req))
 	})
 }
@@ -214,16 +216,16 @@ func TestTokenExchangeHandler_CanSkipClientAuth(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		grantTypes fosite.Arguments
+		grantTypes oauth2.Arguments
 		want       bool
 	}{
-		{name: "token exchange requires authentication", grantTypes: fosite.Arguments{oauthproto.GrantTypeTokenExchange}},
-		{name: "other grants require authentication", grantTypes: fosite.Arguments{oauthproto.GrantTypeJWTBearer}},
+		{name: "token exchange requires authentication", grantTypes: oauth2.Arguments{oauthproto.GrantTypeTokenExchange}},
+		{name: "other grants require authentication", grantTypes: oauth2.Arguments{oauthproto.GrantTypeJWTBearer}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			req := fosite.NewAccessRequest(&session.Session{})
+			req := oauth2.NewAccessRequest(&session.Session{})
 			req.GrantTypes = tt.grantTypes
 			assert.Equal(t, tt.want, h.CanSkipClientAuth(context.Background(), req))
 		})
@@ -238,14 +240,14 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 	tests := []struct {
 		name         string
 		ctx          func(t *testing.T) context.Context
-		client       func() *fosite.DefaultClient
+		client       func() *oauth2.DefaultClient
 		form         func(t *testing.T) url.Values
-		grantTypes   fosite.Arguments // Override grant type; nil means oauthproto.GrantTypeTokenExchange
+		grantTypes   oauth2.Arguments // Override grant type; nil means oauthproto.GrantTypeTokenExchange
 		lifespan     time.Duration
 		wantErr      bool
-		wantFositeIs *fosite.RFC6749Error // Check errors.Is against this fosite sentinel
+		wantErrIs    *oauth2.RFC6749Error // Check errors.Is against this OAuth2 error sentinel
 		hintContains string               // Check the fosite error's Reason/Hint field
-		check        func(t *testing.T, req *fosite.AccessRequest)
+		check        func(t *testing.T, req *oauth2.AccessRequest)
 	}{
 		{
 			name:     "valid exchange sets act claim and session",
@@ -253,7 +255,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			client:   defaultClient,
 			form:     func(t *testing.T) url.Values { t.Helper(); return defaultFormValues(t, tj) },
 			lifespan: 15 * time.Minute,
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 
 				sess, ok := req.GetSession().(*session.Session)
@@ -274,7 +276,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				assert.Equal(t, "test@example.com", sess.JWTClaims.Extra["email"])
 
 				// Verify expiry was set on the session.
-				expiry := sess.GetExpiresAt(fosite.AccessToken)
+				expiry := sess.GetExpiresAt(oauth2.AccessToken)
 				assert.False(t, expiry.IsZero(), "access token expiry should be set")
 			},
 		},
@@ -290,7 +292,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "subject_token",
 		},
 		{
@@ -307,7 +309,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "subject_token_type",
 		},
 		{
@@ -327,23 +329,23 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "subject_token_type",
 		},
 		{
 			name:         "public client rejected",
 			ctx:          func(_ *testing.T) context.Context { return context.Background() },
-			client:       func() *fosite.DefaultClient { c := defaultClient(); c.Public = true; return c },
+			client:       func() *oauth2.DefaultClient { c := defaultClient(); c.Public = true; return c },
 			form:         func(t *testing.T) url.Values { t.Helper(); return defaultFormValues(t, tj) },
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidGrant,
+			wantErrIs:    oauth2.ErrInvalidGrant,
 			hintContains: "public",
 		},
 		{
 			name: "subject token client_id mismatch",
 			ctx:  func(_ *testing.T) context.Context { return context.Background() },
-			client: func() *fosite.DefaultClient {
+			client: func() *oauth2.DefaultClient {
 				c := defaultClient()
 				c.ID = "different-client"
 				return c
@@ -351,111 +353,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			form:         func(t *testing.T) url.Values { t.Helper(); return defaultFormValues(t, tj) },
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidGrant,
-			hintContains: "different client",
-		},
-		{
-			name:     "valid exchange with actor_token",
-			ctx:      func(_ *testing.T) context.Context { return context.Background() },
-			client:   defaultClient,
-			lifespan: 15 * time.Minute,
-			form: func(t *testing.T) url.Values {
-				t.Helper()
-				f := defaultFormValues(t, tj)
-				f.Set("actor_token", signActorToken(t, tj, testAgentClientID))
-				f.Set("actor_token_type", oauthproto.TokenTypeJWT)
-				return f
-			},
-			check: func(t *testing.T, req *fosite.AccessRequest) {
-				t.Helper()
-
-				sess, ok := req.GetSession().(*session.Session)
-				require.True(t, ok, "session should be *session.Session")
-
-				// Verify subject is the user from the subject token.
-				assert.Equal(t, "user-123", sess.JWTClaims.Subject)
-
-				// Verify the act claim uses the actor token's sub.
-				actClaim, exists := sess.JWTClaims.Extra["act"]
-				require.True(t, exists, "act claim must be present")
-				actMap, ok := actClaim.(map[string]interface{})
-				require.True(t, ok, "act claim must be a map")
-				assert.Equal(t, testAgentClientID, actMap["sub"])
-			},
-		},
-		{
-			name:     "actor_token asserts a distinct actor identity",
-			ctx:      func(_ *testing.T) context.Context { return context.Background() },
-			client:   defaultClient,
-			lifespan: 15 * time.Minute,
-			form: func(t *testing.T) url.Values {
-				t.Helper()
-				// The subject token's client_id claim matches the
-				// authenticated client (testAgentClientID) — the normal
-				// binding case, unaffected by actor_token. actor_token
-				// separately asserts a distinct actor ("other-agent"); that
-				// identity flows into act.sub only, never into client-binding
-				// checks or the issued token's own client_id (see the
-				// "cannot bypass" test below for the case that used to be
-				// confused with this one).
-				f := defaultFormValues(t, tj)
-				f.Set("actor_token", signActorToken(t, tj, "other-agent"))
-				f.Set("actor_token_type", oauthproto.TokenTypeJWT)
-				return f
-			},
-			check: func(t *testing.T, req *fosite.AccessRequest) {
-				t.Helper()
-
-				sess, ok := req.GetSession().(*session.Session)
-				require.True(t, ok, "session should be *session.Session")
-
-				actClaim, exists := sess.JWTClaims.Extra["act"]
-				require.True(t, exists, "act claim must be present")
-				actMap, ok := actClaim.(map[string]interface{})
-				require.True(t, ok, "act claim must be a map")
-				assert.Equal(t, "other-agent", actMap["sub"])
-
-				// The issued token's client_id (RFC 9068) must identify the
-				// authenticated client, not the asserted actor.
-				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
-			},
-		},
-		{
-			// Regression guard for the exact bug the actor_token/client_id
-			// binding split fixes: previously, checkDelegationConsent's
-			// client_id fallback compared the subject token's client_id
-			// against the *asserted actor* (actorSub), not the authenticated
-			// client. That let a client authenticated as testAgentClientID
-			// exchange a subject token issued to ANY other client, simply by
-			// presenting an actor_token whose sub happened to equal that
-			// subject token's client_id — a complete bypass of "the subject
-			// token was issued to a different client". All four identities
-			// here are distinct on purpose: authenticated client
-			// (testAgentClientID), actor_token's client_id claim
-			// (testAgentClientID, so the actor_token binding itself passes),
-			// actor_token's sub ("other-agent"), and the subject token's own
-			// client_id claim ("other-agent", chosen to equal the actor sub —
-			// exactly the value that used to unlock the bypass).
-			name:     "actor_token cannot bypass subject-token client_id binding",
-			ctx:      func(_ *testing.T) context.Context { return context.Background() },
-			client:   defaultClient,
-			lifespan: 15 * time.Minute,
-			form: func(t *testing.T) url.Values {
-				t.Helper()
-				extra := validExtraClaims()
-				extra["client_id"] = "other-agent"
-				subjectToken := tj.signToken(t, validClaims(), extra)
-				f := url.Values{
-					"grant_type":         {oauthproto.GrantTypeTokenExchange},
-					"subject_token":      {subjectToken},
-					"subject_token_type": {oauthproto.TokenTypeAccessToken},
-				}
-				f.Set("actor_token", signActorToken(t, tj, "other-agent"))
-				f.Set("actor_token_type", oauthproto.TokenTypeJWT)
-				return f
-			},
-			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidGrant,
+			wantErrIs:    oauth2.ErrInvalidGrant,
 			hintContains: "different client",
 		},
 		{
@@ -468,13 +366,13 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				f := defaultFormValues(t, tj)
 				// The actor_token's client_id claim names a different client
 				// than the one authenticating this request, so the binding
-				// check must reject it regardless of the asserted actor sub.
+				// check must reject it before the actor token's sub is read.
 				f.Set("actor_token", signActorTokenForClient(t, tj, "some-actor", "a-different-client"))
 				f.Set("actor_token_type", oauthproto.TokenTypeJWT)
 				return f
 			},
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "does not match the authenticated client identity",
 		},
 		{
@@ -490,7 +388,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				return f
 			},
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "actor token is invalid",
 		},
 		{
@@ -505,7 +403,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "actor_token_type",
 		},
 		{
@@ -520,7 +418,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "actor_token_type",
 		},
 		{
@@ -536,7 +434,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "access_token",
 		},
 		{
@@ -554,7 +452,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "subject_token_type",
 		},
 		{
@@ -570,7 +468,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "subject token is invalid",
 		},
 		{
@@ -585,7 +483,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "requested_token_type",
 		},
 		{
@@ -605,13 +503,13 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				}
 			},
 			lifespan: 15 * time.Minute, // Handler's max is 15 min, but subject expires in 5.
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 
 				sess, ok := req.GetSession().(*session.Session)
 				require.True(t, ok)
 
-				expiry := sess.GetExpiresAt(fosite.AccessToken)
+				expiry := sess.GetExpiresAt(oauth2.AccessToken)
 				// The delegated token should expire within ~5 minutes, not 15.
 				remaining := time.Until(expiry)
 				assert.Less(t, remaining, 6*time.Minute,
@@ -621,21 +519,21 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 		},
 		{
-			name:         "wrong grant type returns ErrUnknownRequest",
-			ctx:          func(_ *testing.T) context.Context { return context.Background() },
-			client:       defaultClient,
-			form:         func(t *testing.T) url.Values { t.Helper(); return defaultFormValues(t, tj) },
-			grantTypes:   fosite.Arguments{"client_credentials"},
-			lifespan:     15 * time.Minute,
-			wantErr:      true,
-			wantFositeIs: fosite.ErrUnknownRequest,
+			name:       "wrong grant type returns ErrUnknownRequest",
+			ctx:        func(_ *testing.T) context.Context { return context.Background() },
+			client:     defaultClient,
+			form:       func(t *testing.T) url.Values { t.Helper(); return defaultFormValues(t, tj) },
+			grantTypes: oauth2.Arguments{"client_credentials"},
+			lifespan:   15 * time.Minute,
+			wantErr:    true,
+			wantErrIs:  oauth2.ErrUnknownRequest,
 		},
 		{
 			name: "requested scope not allowed by client",
 			ctx:  func(_ *testing.T) context.Context { return context.Background() },
-			client: func() *fosite.DefaultClient {
+			client: func() *oauth2.DefaultClient {
 				c := defaultClient()
-				c.Scopes = fosite.Arguments{"openid"} // No "admin" scope.
+				c.Scopes = oauth2.Arguments{"openid"} // No "admin" scope.
 				return c
 			},
 			form: func(t *testing.T) url.Values {
@@ -646,15 +544,15 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidScope,
+			wantErrIs:    oauth2.ErrInvalidScope,
 			hintContains: "scope",
 		},
 		{
 			name: "scope escalation blocked by subject token",
 			ctx:  func(_ *testing.T) context.Context { return context.Background() },
-			client: func() *fosite.DefaultClient {
+			client: func() *oauth2.DefaultClient {
 				c := defaultClient()
-				c.Scopes = fosite.Arguments{"openid", "profile", "admin"}
+				c.Scopes = oauth2.Arguments{"openid", "profile", "admin"}
 				return c
 			},
 			form: func(t *testing.T) url.Values {
@@ -674,7 +572,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidScope,
+			wantErrIs:    oauth2.ErrInvalidScope,
 			hintContains: "subject token",
 		},
 		{
@@ -693,7 +591,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				}
 			},
 			lifespan: 15 * time.Minute,
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 				sess, ok := req.GetSession().(*session.Session)
 				require.True(t, ok, "session should be *session.Session")
@@ -722,7 +620,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidGrant,
+			wantErrIs:    oauth2.ErrInvalidGrant,
 			hintContains: "does not authorize",
 		},
 		{
@@ -742,7 +640,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				}
 			},
 			lifespan: 15 * time.Minute,
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 				sess, ok := req.GetSession().(*session.Session)
 				require.True(t, ok, "session should be *session.Session")
@@ -773,7 +671,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidGrant,
+			wantErrIs:    oauth2.ErrInvalidGrant,
 			hintContains: "no verifiable client binding",
 		},
 		{
@@ -792,7 +690,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				}
 			},
 			lifespan: 15 * time.Minute,
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 				sess, ok := req.GetSession().(*session.Session)
 				require.True(t, ok, "session should be *session.Session")
@@ -825,7 +723,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				})
 			},
 			lifespan: 15 * time.Minute,
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 				sess, ok := req.GetSession().(*session.Session)
 				require.True(t, ok, "session should be *session.Session")
@@ -843,7 +741,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 		{
 			name: "requested audience not allowed by client",
 			ctx:  func(_ *testing.T) context.Context { return context.Background() },
-			client: func() *fosite.DefaultClient {
+			client: func() *oauth2.DefaultClient {
 				c := defaultClient()
 				c.Audience = []string{"https://allowed.example.com"}
 				return c
@@ -856,7 +754,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: server.ErrInvalidTarget,
+			wantErrIs:    server.ErrInvalidTarget,
 			hintContains: "not permitted to request audience",
 		},
 		{
@@ -865,7 +763,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			// must be rejected: delegation cannot broaden the resource boundary.
 			name: "audience escalation blocked by subject token",
 			ctx:  func(_ *testing.T) context.Context { return context.Background() },
-			client: func() *fosite.DefaultClient {
+			client: func() *oauth2.DefaultClient {
 				c := defaultClient()
 				c.Audience = []string{testIssuer, "https://other.example.com"}
 				return c
@@ -878,7 +776,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: server.ErrInvalidTarget,
+			wantErrIs:    server.ErrInvalidTarget,
 			hintContains: "not covered by the subject token",
 		},
 		{
@@ -886,7 +784,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			// is within the delegated boundary and must succeed.
 			name: "audience within subject token granted",
 			ctx:  func(_ *testing.T) context.Context { return context.Background() },
-			client: func() *fosite.DefaultClient {
+			client: func() *oauth2.DefaultClient {
 				c := defaultClient()
 				c.Audience = []string{testIssuer, "https://other.example.com"}
 				return c
@@ -905,7 +803,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				return f
 			},
 			lifespan: 15 * time.Minute,
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 				assert.Contains(t, req.GetGrantedAudience(), "https://other.example.com",
 					"audience covered by the subject token should be granted")
@@ -922,7 +820,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				return f
 			},
 			lifespan: 15 * time.Minute,
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 				audiences := req.GetGrantedAudience()
 				assert.Contains(t, audiences, testIssuer,
@@ -978,7 +876,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			// per-client audience strategy must still reject the resource param.
 			name: "resource not permitted for this client rejected",
 			ctx:  func(_ *testing.T) context.Context { return context.Background() },
-			client: func() *fosite.DefaultClient {
+			client: func() *oauth2.DefaultClient {
 				c := defaultClient()
 				c.Audience = []string{"https://other.example.com"}
 				return c
@@ -991,21 +889,21 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: server.ErrInvalidTarget,
+			wantErrIs:    server.ErrInvalidTarget,
 			hintContains: "not permitted",
 		},
 		{
 			name: "confidential client without token-exchange grant type rejected",
 			ctx:  func(_ *testing.T) context.Context { return context.Background() },
-			client: func() *fosite.DefaultClient {
+			client: func() *oauth2.DefaultClient {
 				c := defaultClient()
-				c.GrantTypes = fosite.Arguments{"client_credentials"}
+				c.GrantTypes = oauth2.Arguments{"client_credentials"}
 				return c
 			},
 			form:         func(t *testing.T) url.Values { t.Helper(); return defaultFormValues(t, tj) },
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrUnauthorizedClient,
+			wantErrIs:    oauth2.ErrUnauthorizedClient,
 			hintContains: "not allowed to use authorization grant",
 		},
 		{
@@ -1025,7 +923,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "too deep",
 		},
 		{
@@ -1044,7 +942,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				}
 			},
 			lifespan: 15 * time.Minute,
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 				sess, ok := req.GetSession().(*session.Session)
 				require.True(t, ok, "session should be *session.Session")
@@ -1084,7 +982,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "too large",
 		},
 		{
@@ -1100,7 +998,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "act_not_object",
 		},
 		{
@@ -1113,7 +1011,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "nested_act_not_object",
 		},
 		{
@@ -1128,7 +1026,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "sub_not_string",
 		},
 		{
@@ -1145,7 +1043,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "iss_not_string",
 		},
 		{
@@ -1162,7 +1060,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				return actFormValues(t, tj, map[string]any{"sub": "agent-0", "act": nil})
 			},
 			lifespan: 15 * time.Minute,
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 				sess, ok := req.GetSession().(*session.Session)
 				require.True(t, ok, "session should be *session.Session")
@@ -1187,9 +1085,9 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			},
 			lifespan:     15 * time.Minute,
 			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidRequest,
+			wantErrIs:    oauth2.ErrInvalidRequest,
 			hintContains: "empty actor",
-			check: func(t *testing.T, req *fosite.AccessRequest) {
+			check: func(t *testing.T, req *oauth2.AccessRequest) {
 				t.Helper()
 				sess, ok := req.GetSession().(*session.Session)
 				require.True(t, ok, "session should be *session.Session")
@@ -1219,24 +1117,24 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 
 			// Set requested scopes from the form if present.
 			if scopeStr := form.Get("scope"); scopeStr != "" {
-				req.SetRequestedScopes(fosite.Arguments{scopeStr})
+				req.SetRequestedScopes(oauth2.Arguments{scopeStr})
 			}
 
 			// Set requested audience from the form if present.
 			if audStr := form.Get("audience"); audStr != "" {
-				req.SetRequestedAudience(fosite.Arguments{audStr})
+				req.SetRequestedAudience(oauth2.Arguments{audStr})
 			}
 
 			err := h.HandleTokenEndpointRequest(ctx, req)
 
 			if tt.wantErr {
 				require.Error(t, err)
-				if tt.wantFositeIs != nil {
-					assert.True(t, errors.Is(err, tt.wantFositeIs),
-						"expected error to match %v, got: %v", tt.wantFositeIs.ErrorField, err)
+				if tt.wantErrIs != nil {
+					assert.True(t, errors.Is(err, tt.wantErrIs),
+						"expected error to match %v, got: %v", tt.wantErrIs.ErrorField, err)
 				}
 				if tt.hintContains != "" {
-					var rfcErr *fosite.RFC6749Error
+					var rfcErr *oauth2.RFC6749Error
 					require.True(t, errors.As(err, &rfcErr), "expected fosite RFC6749Error")
 					assert.Contains(t, rfcErr.Reason(), tt.hintContains,
 						"fosite error hint should contain %q", tt.hintContains)
@@ -1295,7 +1193,7 @@ func TestTokenExchangeHandler_AuthorizationDetails(t *testing.T) {
 		clientAudience    []string
 		hookEmpty         bool
 		hookErr           error
-		wantError         *fosite.RFC6749Error
+		wantError         *oauth2.RFC6749Error
 		wantOAuthError    string
 		wantStatus        int
 		wantDescription   string
@@ -1385,19 +1283,19 @@ func TestTokenExchangeHandler_AuthorizationDetails(t *testing.T) {
 			name:           "hooks are not called when the subject token is invalid",
 			details:        []string{`[` + oneEntry + `]`},
 			invalidSubject: true,
-			wantError:      fosite.ErrInvalidRequest,
+			wantError:      oauth2.ErrInvalidRequest,
 		},
 		{
 			name:      "hooks are not called when consent fails",
 			details:   []string{`[` + oneEntry + `]`},
 			clientID:  "different-client",
-			wantError: fosite.ErrInvalidGrant,
+			wantError: oauth2.ErrInvalidGrant,
 		},
 		{
 			name:           "hooks are not called when the scope is not allowed",
 			details:        []string{`[` + oneEntry + `]`},
 			requestedScope: "admin",
-			wantError:      fosite.ErrInvalidScope,
+			wantError:      oauth2.ErrInvalidScope,
 		},
 		{
 			name:              "hooks are not called when the audience escapes the subject token",
@@ -1410,19 +1308,19 @@ func TestTokenExchangeHandler_AuthorizationDetails(t *testing.T) {
 			name:         "public client check precedes details parsing",
 			details:      []string{`[{`},
 			publicClient: true,
-			wantError:    fosite.ErrInvalidGrant,
+			wantError:    oauth2.ErrInvalidGrant,
 		},
 		{
 			name:              "client grant check precedes details parsing",
 			details:           []string{`[{`},
 			unregisteredGrant: true,
-			wantError:         fosite.ErrUnauthorizedClient,
+			wantError:         oauth2.ErrUnauthorizedClient,
 		},
 		{
 			name:       "other grants do not parse authorization details",
 			details:    []string{`[{`},
 			otherGrant: true,
-			wantError:  fosite.ErrUnknownRequest,
+			wantError:  oauth2.ErrUnknownRequest,
 		},
 	}
 
@@ -1474,20 +1372,20 @@ func TestTokenExchangeHandler_AuthorizationDetails(t *testing.T) {
 			}
 			req := newAccessRequest(t, client, form)
 			if tt.otherGrant {
-				req.GrantTypes = fosite.Arguments{"client_credentials"}
+				req.GrantTypes = oauth2.Arguments{"client_credentials"}
 			}
 			if tt.requestedScope != "" {
-				req.SetRequestedScopes(fosite.Arguments{tt.requestedScope})
+				req.SetRequestedScopes(oauth2.Arguments{tt.requestedScope})
 			}
 			if tt.requestedAudience != "" {
-				req.SetRequestedAudience(fosite.Arguments{tt.requestedAudience})
+				req.SetRequestedAudience(oauth2.Arguments{tt.requestedAudience})
 			}
 
 			err := h.HandleTokenEndpointRequest(context.Background(), req)
 			switch {
 			case tt.wantOAuthError != "":
 				require.Error(t, err)
-				var rfcErr *fosite.RFC6749Error
+				var rfcErr *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &rfcErr)
 				assert.Equal(t, tt.wantOAuthError, rfcErr.ErrorField)
 				assert.Equal(t, tt.wantDescription, rfcErr.DescriptionField)
@@ -1530,7 +1428,7 @@ func TestTokenExchangeHandler_AuthorizationDetailsHookErrorTextNotLogged(t *test
 
 	err := h.HandleTokenEndpointRequest(context.Background(), req)
 
-	var rfcErr *fosite.RFC6749Error
+	var rfcErr *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &rfcErr)
 	assert.Equal(t, "server_error", rfcErr.ErrorField)
 	assert.Contains(t, buf.String(), "authorization_details rejected", "the rejection is still logged")
@@ -1567,9 +1465,9 @@ func TestTokenExchangeHandler_AuthorizationDetailsRequest(t *testing.T) {
 			wantClaims: map[string]any{"sub": "user-123", "tsid": "session-xyz", "email": "test@example.com"},
 		},
 		{
-			name:             "actor token names a distinct actor",
-			actorSubject:     "other-agent",
-			wantActor:        "other-agent",
+			name:             "actor token names the caller",
+			actorSubject:     testAgentClientID,
+			wantActor:        testAgentClientID,
 			wantActorPresent: true,
 			wantSubject: authorizationdetails.Subject{
 				Issuer: testIssuer, Subject: "user-123", ClientID: testAgentClientID,
@@ -1661,7 +1559,7 @@ func TestTokenExchangeHandler_AuthorizationDetailsRequest(t *testing.T) {
 			if tt.requestedTokenType != "" {
 				form.Set("requested_token_type", tt.requestedTokenType)
 			}
-			var client fosite.Client = defaultClient()
+			var client oauth2.Client = defaultClient()
 			if tt.spiffeID != "" {
 				client = spiffetest.AuthenticatedClient(t,
 					spiffetest.WithID(testAgentClientID), spiffetest.WithSPIFFEID(tt.spiffeID),
@@ -1669,7 +1567,7 @@ func TestTokenExchangeHandler_AuthorizationDetailsRequest(t *testing.T) {
 			}
 			req := newAccessRequest(t, client, form)
 			if tt.requestedScope != "" {
-				req.SetRequestedScopes(fosite.Arguments{tt.requestedScope})
+				req.SetRequestedScopes(oauth2.Arguments{tt.requestedScope})
 			}
 
 			require.NoError(t, h.HandleTokenEndpointRequest(context.Background(), req))
@@ -1826,8 +1724,8 @@ func TestTokenExchangeHandler_DelegateClientDepthCap(t *testing.T) {
 
 		err := h.HandleTokenEndpointRequest(context.Background(), req)
 		require.Error(t, err)
-		assert.True(t, errors.Is(err, fosite.ErrInvalidRequest))
-		var rfcErr *fosite.RFC6749Error
+		assert.True(t, errors.Is(err, oauth2.ErrInvalidRequest))
+		var rfcErr *oauth2.RFC6749Error
 		require.True(t, errors.As(err, &rfcErr), "expected fosite RFC6749Error")
 		assert.Contains(t, rfcErr.Reason(), "too deep")
 	})
@@ -1841,7 +1739,7 @@ func TestTokenExchangeHandler_DefaultAudience(t *testing.T) {
 	tests := []struct {
 		name             string
 		allowedAudiences []string
-		client           func() *fosite.DefaultClient // defaults to defaultClient if nil
+		client           func() *oauth2.DefaultClient // defaults to defaultClient if nil
 		wantErr          bool
 		hintContains     string // defaults to "unambiguous default audience" if empty
 		wantAudience     string
@@ -1867,7 +1765,7 @@ func TestTokenExchangeHandler_DefaultAudience(t *testing.T) {
 			// reject rather than silently granting an unregistered audience.
 			name:             "default audience not permitted for this client rejected",
 			allowedAudiences: []string{testIssuer},
-			client: func() *fosite.DefaultClient {
+			client: func() *oauth2.DefaultClient {
 				c := defaultClient()
 				c.Audience = []string{"https://other.example.com"}
 				return c
@@ -1897,7 +1795,7 @@ func TestTokenExchangeHandler_DefaultAudience(t *testing.T) {
 
 			if tt.wantErr {
 				require.Error(t, err)
-				var rfcErr *fosite.RFC6749Error
+				var rfcErr *oauth2.RFC6749Error
 				require.True(t, errors.As(err, &rfcErr), "expected fosite RFC6749Error")
 				hintContains := tt.hintContains
 				if hintContains == "" {
@@ -1990,12 +1888,12 @@ func TestTokenExchangeHandler_AudienceRefusalErrorCode(t *testing.T) {
 			}
 			req := newAccessRequest(t, client, form)
 			if len(tt.requestedAud) > 0 {
-				req.SetRequestedAudience(fosite.Arguments(tt.requestedAud))
+				req.SetRequestedAudience(oauth2.Arguments(tt.requestedAud))
 			}
 
 			err := h.HandleTokenEndpointRequest(context.Background(), req)
 			require.Error(t, err)
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
 			assert.Equal(t, tt.wantCode, rfcErr.ErrorField)
 			assert.Equal(t, http.StatusBadRequest, rfcErr.CodeField)
@@ -2213,19 +2111,19 @@ func TestCheckDelegationConsent(t *testing.T) {
 			errContains:        "different client",
 		},
 		{
-			// The clientID/actorSub split: may_act.sub binds to the asserted
-			// actor (actorSub), not the authenticated client (clientID) —
-			// this is may_act's whole purpose, letting a client authenticate
-			// as itself while acting as a distinct actor.
+			// The clientID/actorSub split: may_act.sub binds to the acting
+			// party (actorSub, a SPIFFE client's workload), not the
+			// authenticated client (clientID).
 			name:     "may_act matching actorSub, differing from clientID, accepted",
 			claims:   &ValidatedClaims{MayAct: &MayActClaim{Sub: "distinct-actor"}},
 			clientID: "the-authenticated-client",
 			actorSub: "distinct-actor",
+			spiffeID: "distinct-actor",
 		},
 		{
 			// The clientID/actorSub split, external-issuer path:
 			// AllowedDelegateClients binds to the authenticated client
-			// (clientID), not the asserted actor — an actor identity that
+			// (clientID), not the acting party — an actor identity that
 			// happens to collide with an allowlisted client must not grant
 			// access on its own.
 			name: "ExternalActor set, actorSub in AllowedDelegateClients but clientID is not rejected",
@@ -2242,11 +2140,7 @@ func TestCheckDelegationConsent(t *testing.T) {
 		{
 			// The clientID/actorSub split, client_id-binding fallback: the
 			// subject token's client_id must match the authenticated client
-			// (clientID), not the asserted actor (actorSub) — this is the
-			// exact bypass TestTokenExchangeHandler_HandleTokenEndpointRequest's
-			// "actor_token cannot bypass subject-token client_id binding"
-			// covers end-to-end; this pins the same invariant at the
-			// checkDelegationConsent unit level.
+			// (clientID), not the acting party (actorSub).
 			name:        "client_id matching actorSub but not clientID rejected",
 			claims:      &ValidatedClaims{ClientID: "distinct-actor"},
 			clientID:    "the-authenticated-client",
@@ -2364,7 +2258,7 @@ func TestCheckDelegationConsent(t *testing.T) {
 			err := checkDelegationConsent(tt.claims, clientID, actorSub, tt.spiffeID, tt.configuredDelegate)
 			if tt.wantErr {
 				require.Error(t, err)
-				var rfcErr *fosite.RFC6749Error
+				var rfcErr *oauth2.RFC6749Error
 				require.True(t, errors.As(err, &rfcErr), "expected fosite RFC6749Error")
 				assert.Contains(t, rfcErr.Reason(), tt.errContains)
 				return
@@ -2384,8 +2278,8 @@ func newTestHandlerWithValidator(validator SubjectTokenValidator) *Handler {
 		delegationLifespan: 15 * time.Minute,
 		allowedAudiences:   []string{testIssuer},
 		config: &mockConfig{
-			scopeStrategy:    fosite.ExactScopeStrategy,
-			audienceStrategy: fosite.DefaultAudienceMatchingStrategy,
+			scopeStrategy:    oauth2.ExactScopeStrategy,
+			audienceStrategy: oauth2.PrefixResourceStrategy,
 		},
 	}
 }
@@ -2411,7 +2305,7 @@ func TestTokenExchangeHandler_ActorMatcherDelegationConsent(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		client  fosite.Client
+		client  oauth2.Client
 		wantErr bool
 	}{
 		{
@@ -2420,7 +2314,7 @@ func TestTokenExchangeHandler_ActorMatcherDelegationConsent(t *testing.T) {
 		},
 		{
 			name: "client absent from AllowedDelegateClients is rejected",
-			client: func() fosite.Client {
+			client: func() oauth2.Client {
 				client := defaultClient()
 				client.ID = "different-toolhive-client"
 				return client
@@ -2441,7 +2335,7 @@ func TestTokenExchangeHandler_ActorMatcherDelegationConsent(t *testing.T) {
 			err := handler.HandleTokenEndpointRequest(context.Background(), req)
 			if tt.wantErr {
 				require.Error(t, err)
-				var rfcErr *fosite.RFC6749Error
+				var rfcErr *oauth2.RFC6749Error
 				require.True(t, errors.As(err, &rfcErr), "expected fosite RFC6749Error")
 				assert.Contains(t, rfcErr.Reason(), "not authorized to exchange subject tokens")
 				return
@@ -2489,7 +2383,7 @@ func TestTokenExchangeHandler_ActChainProvenance(t *testing.T) {
 		return externalJWKS.signToken(t, claims, extra)
 	}
 
-	requestWith := func(t *testing.T, h *Handler, token string) (*fosite.AccessRequest, error) {
+	requestWith := func(t *testing.T, h *Handler, token string) (*oauth2.AccessRequest, error) {
 		t.Helper()
 		form := url.Values{
 			"grant_type":         {oauthproto.GrantTypeTokenExchange},
@@ -2648,8 +2542,8 @@ func TestTokenExchangeHandler_ActChainProvenance(t *testing.T) {
 
 		_, err := requestWith(t, h, externalToken(t, nestedActChain(9)))
 		require.Error(t, err)
-		assert.True(t, errors.Is(err, fosite.ErrInvalidRequest))
-		var rfcErr *fosite.RFC6749Error
+		assert.True(t, errors.Is(err, oauth2.ErrInvalidRequest))
+		var rfcErr *oauth2.RFC6749Error
 		require.True(t, errors.As(err, &rfcErr), "expected fosite RFC6749Error")
 		assert.Contains(t, rfcErr.Reason(), "too deep")
 	})
@@ -2660,7 +2554,7 @@ func TestTokenExchangeHandler_ActChainProvenance(t *testing.T) {
 	// validates it via the self-issued path, not the external-issuer path.
 	// It carries forward exactly the claims a real re-exchange would see on
 	// the wire — client_id, the nested act chain, and external_issuer.
-	reExchange := func(t *testing.T, h *Handler, sess *session.Session) (*fosite.AccessRequest, error) {
+	reExchange := func(t *testing.T, h *Handler, sess *session.Session) (*oauth2.AccessRequest, error) {
 		t.Helper()
 		extra := map[string]any{"client_id": testAgentClientID}
 		if act, ok := sess.JWTClaims.Extra["act"]; ok {
@@ -2793,12 +2687,12 @@ func TestBuildActClaim_ExternalIssuerIsNeverNestedAsAPhantomActor(t *testing.T) 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			act, externalIssuer, err := buildActClaim(tt.claims, testIssuer, testAgentClientID)
+			act, err := buildActClaim(tt.claims, testIssuer, testAgentClientID)
 			require.NoError(t, err)
 
-			// The external issuer is always reported via the return value,
+			// The external issuer is always reported via externalOrigin,
 			// regardless of whether an actor was also resolved.
-			assert.Equal(t, testExternalIssuer, externalIssuer)
+			assert.Equal(t, testExternalIssuer, externalOrigin(tt.claims))
 
 			if !tt.wantNestedActor {
 				if prior, ok := tt.claims.Extra["act"]; ok {
@@ -2817,13 +2711,13 @@ func TestBuildActClaim_ExternalIssuerIsNeverNestedAsAPhantomActor(t *testing.T) 
 	}
 }
 
-// TestBuildActClaim_ExternalIssuerCarriesForwardOnReExchange covers the fix
+// TestExternalOrigin_CarriesForwardOnReExchange covers the fix
 // for the provenance-loss bug: a self-issued subject token being re-exchanged
 // validates via SelfIssuedTokenValidator, which never sets
 // ValidatedClaims.ExternalIssuer, so without reading back the subject
 // token's own "external_issuer" claim, a second exchange would silently drop
 // the fact that an earlier hop involved an external issuer.
-func TestBuildActClaim_ExternalIssuerCarriesForwardOnReExchange(t *testing.T) {
+func TestExternalOrigin_CarriesForwardOnReExchange(t *testing.T) {
 	t.Parallel()
 
 	const freshIssuer = "https://fresh-external-issuer.example.com"
@@ -2866,9 +2760,7 @@ func TestBuildActClaim_ExternalIssuerCarriesForwardOnReExchange(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			_, externalIssuer, err := buildActClaim(tt.claims, testIssuer, testAgentClientID)
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, externalIssuer)
+			assert.Equal(t, tt.want, externalOrigin(tt.claims))
 		})
 	}
 }
@@ -2884,16 +2776,16 @@ func TestChainToAct_EmptyIdentityHop(t *testing.T) {
 
 // mockConfig implements the tokenExchangeConfig interface for testing.
 type mockConfig struct {
-	scopeStrategy    fosite.ScopeStrategy
-	audienceStrategy fosite.AudienceMatchingStrategy
+	scopeStrategy    oauth2.ScopeStrategy
+	audienceStrategy oauth2.AudienceStrategy
 	accessLifespan   time.Duration
 }
 
-func (m *mockConfig) GetScopeStrategy(_ context.Context) fosite.ScopeStrategy {
+func (m *mockConfig) GetScopeStrategy(_ context.Context) oauth2.ScopeStrategy {
 	return m.scopeStrategy
 }
 
-func (m *mockConfig) GetAudienceStrategy(_ context.Context) fosite.AudienceMatchingStrategy {
+func (m *mockConfig) GetAudienceStrategy(_ context.Context) oauth2.AudienceStrategy {
 	return m.audienceStrategy
 }
 
@@ -2904,7 +2796,7 @@ func (m *mockConfig) GetAccessTokenLifespan(_ context.Context) time.Duration {
 	return 15 * time.Minute
 }
 
-// mockAccessTokenStrategy is a minimal oauth2.AccessTokenStrategy that issues
+// mockAccessTokenStrategy is a minimal hoauth2.AccessTokenStrategy that issues
 // deterministic opaque tokens without any JWT signing machinery.
 type mockAccessTokenStrategy struct {
 	generateErr error
@@ -2914,26 +2806,30 @@ func (*mockAccessTokenStrategy) AccessTokenSignature(_ context.Context, token st
 	return "sig-" + token
 }
 
-func (m *mockAccessTokenStrategy) GenerateAccessToken(_ context.Context, _ fosite.Requester) (string, string, error) {
+func (m *mockAccessTokenStrategy) GenerateAccessToken(_ context.Context, _ oauth2.Requester) (string, string, error) {
 	if m.generateErr != nil {
 		return "", "", m.generateErr
 	}
 	return "test-access-token", "test-signature", nil
 }
 
-func (*mockAccessTokenStrategy) ValidateAccessToken(_ context.Context, _ fosite.Requester, _ string) error {
+func (*mockAccessTokenStrategy) IsOpaqueAccessToken(_ context.Context, _ string) bool {
+	return false
+}
+
+func (*mockAccessTokenStrategy) ValidateAccessToken(_ context.Context, _ oauth2.Requester, _ string) error {
 	return nil
 }
 
-// mockAccessTokenStorage is a minimal oauth2.AccessTokenStorage that records
+// mockAccessTokenStorage is a minimal hoauth2.AccessTokenStorage that records
 // the persisted session signature and never fails.
 type mockAccessTokenStorage struct {
 	createdSig  string
 	createErr   error
-	createdReqs []fosite.Requester
+	createdReqs []oauth2.Requester
 }
 
-func (m *mockAccessTokenStorage) CreateAccessTokenSession(_ context.Context, signature string, req fosite.Requester) error {
+func (m *mockAccessTokenStorage) CreateAccessTokenSession(_ context.Context, signature string, req oauth2.Requester) error {
 	if m.createErr != nil {
 		return m.createErr
 	}
@@ -2942,15 +2838,15 @@ func (m *mockAccessTokenStorage) CreateAccessTokenSession(_ context.Context, sig
 	return nil
 }
 
-func (*mockAccessTokenStorage) GetAccessTokenSession(_ context.Context, _ string, _ fosite.Session) (fosite.Requester, error) {
-	return nil, fosite.ErrNotFound
+func (*mockAccessTokenStorage) GetAccessTokenSession(_ context.Context, _ string, _ oauth2.Session) (oauth2.Requester, error) {
+	return nil, oauth2.ErrNotFound
 }
 
 func (*mockAccessTokenStorage) DeleteAccessTokenSession(_ context.Context, _ string) error {
 	return nil
 }
 
-// mockHandleHelperConfig implements oauth2.HandleHelperConfigProvider, providing
+// mockHandleHelperConfig implements hoauth2.HandleHelperConfigProvider, providing
 // both access and refresh token lifespans required by HandleHelper.
 type mockHandleHelperConfig struct {
 	accessLifespan  time.Duration
@@ -2971,7 +2867,7 @@ func (m *mockHandleHelperConfig) GetRefreshTokenLifespan(_ context.Context) time
 	return 30 * 24 * time.Hour
 }
 
-// newTestHandlerWithHelper builds a Handler wired with a real oauth2.HandleHelper
+// newTestHandlerWithHelper builds a Handler wired with a real hoauth2.HandleHelper
 // backed by mock strategy/storage, enabling PopulateTokenEndpointResponse tests.
 // The delegation lifespan is fixed at 15 minutes; only accessLifespan varies
 // across callers.
@@ -2985,13 +2881,13 @@ func newTestHandlerWithHelper(t *testing.T, tj *testJWKS, accessLifespan time.Du
 	require.NoError(t, err)
 
 	cfg := &mockConfig{
-		scopeStrategy:    fosite.ExactScopeStrategy,
-		audienceStrategy: fosite.DefaultAudienceMatchingStrategy,
+		scopeStrategy:    oauth2.ExactScopeStrategy,
+		audienceStrategy: oauth2.PrefixResourceStrategy,
 		accessLifespan:   accessLifespan,
 	}
 
 	return &Handler{
-		HandleHelper: &oauth2.HandleHelper{
+		HandleHelper: &hoauth2.HandleHelper{
 			AccessTokenStrategy: strategy,
 			AccessTokenStorage:  storage,
 			Config: &mockHandleHelperConfig{
@@ -3020,13 +2916,13 @@ func TestTokenExchangeHandler_PopulateTokenEndpointResponse(t *testing.T) {
 
 		req := newAccessRequest(t, defaultClient(), defaultFormValues(t, tj))
 		// Override grant type so CanHandleTokenEndpointRequest returns false.
-		req.GrantTypes = fosite.Arguments{"client_credentials"}
+		req.GrantTypes = oauth2.Arguments{"client_credentials"}
 
-		responder := fosite.NewAccessResponse()
+		responder := oauth2.NewAccessResponse()
 		err := h.PopulateTokenEndpointResponse(context.Background(), req, responder)
 
 		require.Error(t, err)
-		assert.True(t, errors.Is(err, fosite.ErrUnknownRequest),
+		assert.True(t, errors.Is(err, oauth2.ErrUnknownRequest),
 			"expected ErrUnknownRequest, got: %v", err)
 		// No token should have been issued on this error path.
 		assert.Empty(t, responder.GetAccessToken())
@@ -3045,16 +2941,16 @@ func TestTokenExchangeHandler_PopulateTokenEndpointResponse(t *testing.T) {
 
 		// Client is allowed client_credentials only, not token-exchange.
 		client := defaultClient()
-		client.GrantTypes = fosite.Arguments{"client_credentials"}
+		client.GrantTypes = oauth2.Arguments{"client_credentials"}
 		req := newAccessRequest(t, client, defaultFormValues(t, tj))
 		req.GetRequestForm().Set("authorization_details", `[{"type":"read"}]`)
 		req.SetSession(&session.Session{})
 
-		responder := fosite.NewAccessResponse()
+		responder := oauth2.NewAccessResponse()
 		err := h.PopulateTokenEndpointResponse(context.Background(), req, responder)
 
 		require.Error(t, err)
-		assert.True(t, errors.Is(err, fosite.ErrUnauthorizedClient),
+		assert.True(t, errors.Is(err, oauth2.ErrUnauthorizedClient),
 			"expected ErrUnauthorizedClient, got: %v", err)
 		// No token should have been issued.
 		assert.Empty(t, responder.GetAccessToken())
@@ -3074,7 +2970,7 @@ func TestTokenExchangeHandler_PopulateTokenEndpointResponse(t *testing.T) {
 		req := newAccessRequest(t, defaultClient(), defaultFormValues(t, tj))
 		require.NoError(t, h.HandleTokenEndpointRequest(context.Background(), req))
 
-		responder := fosite.NewAccessResponse()
+		responder := oauth2.NewAccessResponse()
 		require.NoError(t, h.PopulateTokenEndpointResponse(context.Background(), req, responder))
 
 		// RFC 8693 Section 2.2.1: response MUST include issued_token_type.
@@ -3148,7 +3044,7 @@ func TestTokenExchangeHandler_PopulateTokenEndpointResponse(t *testing.T) {
 				require.NoError(t, h.HandleTokenEndpointRequest(context.Background(), req))
 				assert.Equal(t, tt.wantCalls, callbackCount)
 
-				responder := fosite.NewAccessResponse()
+				responder := oauth2.NewAccessResponse()
 				require.NoError(t, h.PopulateTokenEndpointResponse(context.Background(), req, responder))
 				assert.Equal(t, tt.wantCalls, callbackCount, "response population must not rerun hooks")
 				require.Len(t, storage.createdReqs, 1)
@@ -3196,7 +3092,7 @@ func TestTokenExchangeHandler_PopulateTokenEndpointResponse(t *testing.T) {
 		req := newAccessRequest(t, defaultClient(), form)
 		require.NoError(t, h.HandleTokenEndpointRequest(context.Background(), req))
 
-		responder := fosite.NewAccessResponse()
+		responder := oauth2.NewAccessResponse()
 		require.NoError(t, h.PopulateTokenEndpointResponse(context.Background(), req, responder))
 
 		// getExpiresIn in HandleHelper computes expires_in from the session's
@@ -3240,7 +3136,7 @@ func TestTokenExchangeHandler_PopulateTokenEndpointResponse(t *testing.T) {
 		req.GetRequestForm().Set("authorization_details", `[{"type":"read"}]`)
 		require.NoError(t, h.HandleTokenEndpointRequest(context.Background(), req))
 
-		responder := fosite.NewAccessResponse()
+		responder := oauth2.NewAccessResponse()
 		err := h.PopulateTokenEndpointResponse(context.Background(), req, responder)
 
 		require.Error(t, err)
@@ -3269,15 +3165,15 @@ func TestTokenExchangeHandler_PopulateTokenEndpointResponse(t *testing.T) {
 		// HandleTokenEndpointRequest) elapses before PopulateTokenEndpointResponse runs.
 		sess, ok := req.GetSession().(*session.Session)
 		require.True(t, ok)
-		sess.SetExpiresAt(fosite.AccessToken, time.Now().Add(-time.Second))
+		sess.SetExpiresAt(oauth2.AccessToken, time.Now().Add(-time.Second))
 
-		responder := fosite.NewAccessResponse()
+		responder := oauth2.NewAccessResponse()
 		err := h.PopulateTokenEndpointResponse(context.Background(), req, responder)
 
 		require.Error(t, err)
-		assert.True(t, errors.Is(err, fosite.ErrInvalidGrant),
+		assert.True(t, errors.Is(err, oauth2.ErrInvalidGrant),
 			"expected ErrInvalidGrant, got: %v", err)
-		var rfcErr *fosite.RFC6749Error
+		var rfcErr *oauth2.RFC6749Error
 		require.ErrorAs(t, err, &rfcErr)
 		assert.Equal(t, "The delegated token's bound lifetime has already elapsed.", rfcErr.HintField)
 		assert.Empty(t, responder.GetAccessToken())
@@ -3301,7 +3197,7 @@ func TestTokenExchangeHandler_PopulateTokenEndpointResponse(t *testing.T) {
 		req.GetRequestForm().Set("authorization_details", `[{"type":"read"}]`)
 		require.NoError(t, h.HandleTokenEndpointRequest(context.Background(), req))
 
-		responder := fosite.NewAccessResponse()
+		responder := oauth2.NewAccessResponse()
 		err := h.PopulateTokenEndpointResponse(context.Background(), req, responder)
 
 		require.Error(t, err)
@@ -3433,8 +3329,8 @@ func TestHandleTokenEndpointRequest_SPIFFESubjectTokenOwnership(t *testing.T) {
 			err := h.HandleTokenEndpointRequest(context.Background(), req)
 
 			if tt.wantErr {
-				require.ErrorIs(t, err, fosite.ErrInvalidGrant)
-				assert.Contains(t, fosite.ErrorToRFC6749Error(err).HintField, "different workload")
+				require.ErrorIs(t, err, oauth2.ErrInvalidGrant)
+				assert.Contains(t, oauth2.ErrorToRFC6749Error(err).HintField, "different workload")
 				return
 			}
 			require.NoError(t, err)
@@ -3454,7 +3350,7 @@ func (*signingAccessTokenStrategy) AccessTokenSignature(_ context.Context, token
 	return "sig-" + token
 }
 
-func (s *signingAccessTokenStrategy) GenerateAccessToken(_ context.Context, req fosite.Requester) (string, string, error) {
+func (s *signingAccessTokenStrategy) GenerateAccessToken(_ context.Context, req oauth2.Requester) (string, string, error) {
 	sess, ok := req.GetSession().(*session.Session)
 	require.True(s.t, ok, "session must be a *session.Session")
 	claims := validClaims()
@@ -3463,7 +3359,11 @@ func (s *signingAccessTokenStrategy) GenerateAccessToken(_ context.Context, req 
 	return token, "sig-" + token, nil
 }
 
-func (*signingAccessTokenStrategy) ValidateAccessToken(_ context.Context, _ fosite.Requester, _ string) error {
+func (*signingAccessTokenStrategy) IsOpaqueAccessToken(_ context.Context, _ string) bool {
+	return false
+}
+
+func (*signingAccessTokenStrategy) ValidateAccessToken(_ context.Context, _ oauth2.Requester, _ string) error {
 	return nil
 }
 
@@ -3496,7 +3396,7 @@ func TestHandleTokenEndpointRequest_SPIFFEBindingSurvivesReExchange(t *testing.T
 		if err := h.HandleTokenEndpointRequest(context.Background(), req); err != nil {
 			return "", nil, err
 		}
-		responder := fosite.NewAccessResponse()
+		responder := oauth2.NewAccessResponse()
 		if err := h.PopulateTokenEndpointResponse(context.Background(), req, responder); err != nil {
 			return "", nil, err
 		}
@@ -3506,8 +3406,8 @@ func TestHandleTokenEndpointRequest_SPIFFEBindingSurvivesReExchange(t *testing.T
 	}
 	requireDifferentWorkload := func(t *testing.T, err error) {
 		t.Helper()
-		require.ErrorIs(t, err, fosite.ErrInvalidGrant)
-		assert.Contains(t, fosite.ErrorToRFC6749Error(err).HintField, "different workload")
+		require.ErrorIs(t, err, oauth2.ErrInvalidGrant)
+		assert.Contains(t, oauth2.ErrorToRFC6749Error(err).HintField, "different workload")
 	}
 
 	// The user's token delegated to workload A through an actor token.
@@ -3544,25 +3444,6 @@ func TestHandleTokenEndpointRequest_SPIFFEBindingSurvivesReExchange(t *testing.T
 	requireDifferentWorkload(t, err)
 }
 
-// TestHandleTokenEndpointRequest_NonSPIFFEActorWithoutActorToken proves a client
-// that is not a SPIFFE client is still its own actor when it sends no
-// actor_token.
-func TestHandleTokenEndpointRequest_NonSPIFFEActorWithoutActorToken(t *testing.T) {
-	t.Parallel()
-
-	tj := newTestJWKS(t)
-	h := newTestHandler(t, tj, time.Hour)
-	req := newAccessRequest(t, defaultClient(), defaultFormValues(t, tj))
-
-	require.NoError(t, h.HandleTokenEndpointRequest(context.Background(), req))
-
-	sess, ok := req.GetSession().(*session.Session)
-	require.True(t, ok, "session must be a *session.Session")
-	act, ok := sess.JWTClaims.Extra["act"].(map[string]any)
-	require.True(t, ok, "act claim must be a map")
-	assert.Equal(t, testAgentClientID, act["sub"])
-}
-
 // TestHandleTokenEndpointRequest_SPIFFEActorToken proves an authenticated SPIFFE
 // caller can only present an actor_token whose subject is its own SPIFFE ID, so
 // a sibling workload cannot borrow another workload's identity as act.sub or to
@@ -3589,12 +3470,12 @@ func TestHandleTokenEndpointRequest_SPIFFEActorToken(t *testing.T) {
 		},
 		{
 			name: "caller presents a sibling's client_credentials token", caller: workloadB,
-			actorSubject: workloadA, wantErr: fosite.ErrInvalidRequest,
+			actorSubject: workloadA, wantErr: oauth2.ErrInvalidRequest,
 			wantHint: "does not match the authenticated workload",
 		},
 		{
 			name: "sibling cannot satisfy a may_act naming the other workload", caller: workloadB,
-			actorSubject: workloadA, mayAct: workloadA, wantErr: fosite.ErrInvalidRequest,
+			actorSubject: workloadA, mayAct: workloadA, wantErr: oauth2.ErrInvalidRequest,
 			wantHint: "does not match the authenticated workload",
 		},
 		{
@@ -3603,7 +3484,7 @@ func TestHandleTokenEndpointRequest_SPIFFEActorToken(t *testing.T) {
 		},
 		{
 			name: "caller cannot assert a distinct actor", caller: workloadA,
-			actorSubject: "other-agent", wantErr: fosite.ErrInvalidRequest,
+			actorSubject: "other-agent", wantErr: oauth2.ErrInvalidRequest,
 			wantHint: "does not match the authenticated workload",
 		},
 	}
@@ -3638,7 +3519,7 @@ func TestHandleTokenEndpointRequest_SPIFFEActorToken(t *testing.T) {
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
-				assert.Contains(t, fosite.ErrorToRFC6749Error(err).HintField, tt.wantHint)
+				assert.Contains(t, oauth2.ErrorToRFC6749Error(err).HintField, tt.wantHint)
 				return
 			}
 			require.NoError(t, err)
@@ -3651,6 +3532,88 @@ func TestHandleTokenEndpointRequest_SPIFFEActorToken(t *testing.T) {
 	}
 }
 
+// TestHandleTokenEndpointRequest_NonSPIFFEActorIdentity proves a client that is
+// not a SPIFFE client always acts as its own client ID: an actor_token may only
+// name that client ID, and a client whose ID is in the SPIFFE ID namespace is
+// refused whether or not it sends an actor_token. Without the subject check, a
+// delegate client that obtained a token with sub = A by exchange could present
+// it as an actor_token and act as A.
+func TestHandleTokenEndpointRequest_NonSPIFFEActorIdentity(t *testing.T) {
+	t.Parallel()
+
+	const workloadA = "spiffe://example.org/ns/default/agent-a"
+	tests := []struct {
+		name         string
+		clientID     string
+		actorSubject string
+		wantErr      error
+		wantHint     string
+	}{
+		{name: "no actor token", clientID: testAgentClientID},
+		{name: "actor token subject is the client ID", clientID: testAgentClientID, actorSubject: testAgentClientID},
+		{
+			name: "actor token subject is another identity", clientID: testAgentClientID,
+			actorSubject: "workload-a", wantErr: oauth2.ErrInvalidRequest,
+			wantHint: "does not match the authenticated client",
+		},
+		{
+			name: "actor token subject is a SPIFFE ID", clientID: testAgentClientID,
+			actorSubject: workloadA, wantErr: oauth2.ErrInvalidRequest,
+			wantHint: "does not match the authenticated client",
+		},
+		{
+			name: "SPIFFE-prefixed client ID without actor token", clientID: workloadA,
+			wantErr: oauth2.ErrUnauthorizedClient, wantHint: "reserved for SPIFFE IDs",
+		},
+		{
+			name: "upper-case SPIFFE-prefixed client ID without actor token", clientID: "SPIFFE:x",
+			wantErr: oauth2.ErrUnauthorizedClient, wantHint: "reserved for SPIFFE IDs",
+		},
+		{
+			name: "SPIFFE-prefixed client ID with an actor token naming itself", clientID: workloadA,
+			actorSubject: workloadA, wantErr: oauth2.ErrUnauthorizedClient, wantHint: "reserved for SPIFFE IDs",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tj := newTestJWKS(t)
+			h := newTestHandler(t, tj, time.Hour)
+			// may_act names the identity the actor token asserts (or the client
+			// itself), so consent never decides the outcome.
+			mayAct := tt.clientID
+			if tt.actorSubject != "" {
+				mayAct = tt.actorSubject
+			}
+			extra := validExtraClaims()
+			extra["may_act"] = map[string]any{"sub": mayAct}
+			form := defaultFormValues(t, tj)
+			form.Set("subject_token", tj.signToken(t, validClaims(), extra))
+			if tt.actorSubject != "" {
+				form.Set("actor_token", signActorTokenForClient(t, tj, tt.actorSubject, tt.clientID))
+				form.Set("actor_token_type", oauthproto.TokenTypeJWT)
+			}
+			client := defaultClient()
+			client.ID = tt.clientID
+			req := newAccessRequest(t, client, form)
+
+			err := h.HandleTokenEndpointRequest(context.Background(), req)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Contains(t, oauth2.ErrorToRFC6749Error(err).HintField, tt.wantHint)
+				return
+			}
+			require.NoError(t, err)
+			sess, ok := req.GetSession().(*session.Session)
+			require.True(t, ok, "session must be a *session.Session")
+			assert.Equal(t, map[string]any{"iss": testIssuer, "sub": tt.clientID}, sess.JWTClaims.Extra["act"])
+			assert.Equal(t, tt.clientID, sess.JWTClaims.Extra["client_id"])
+		})
+	}
+}
+
 // TestGrantAndBoundAudiences_DelegateClientKeepsGenericPath proves a
 // non-SPIFFE client may still send audience= and still gets the default
 // audience when it sends no target.
@@ -3659,9 +3622,9 @@ func TestGrantAndBoundAudiences_DelegateClientKeepsGenericPath(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		requested fosite.Arguments
+		requested oauth2.Arguments
 	}{
-		{name: "audience parameter is granted", requested: fosite.Arguments{testIssuer}},
+		{name: "audience parameter is granted", requested: oauth2.Arguments{testIssuer}},
 		{name: "no target gets the default audience"},
 	}
 	for _, tt := range tests {
@@ -3671,7 +3634,7 @@ func TestGrantAndBoundAudiences_DelegateClientKeepsGenericPath(t *testing.T) {
 			tj := newTestJWKS(t)
 			h := newTestHandler(t, tj, time.Hour)
 			h.allowedAudiences = []string{testIssuer}
-			client := &fosite.DefaultClient{ID: "delegate", Audience: []string{testIssuer}}
+			client := &oauth2.DefaultClient{ID: "delegate", Audience: []string{testIssuer}}
 			req := newAccessRequest(t, client, url.Values{})
 			req.SetRequestedAudience(tt.requested)
 
@@ -3685,7 +3648,7 @@ func TestGrantAndBoundAudiences_DelegateClientKeepsGenericPath(t *testing.T) {
 // resourceListClient is a plain client that is not a SPIFFE client but carries a
 // resource list.
 type resourceListClient struct {
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 	resources []string
 }
 
@@ -3703,7 +3666,7 @@ func TestGrantAndBoundAudiences_ResourceListClientGetsSingleResourceRule(t *test
 	h := newTestHandler(t, tj, time.Hour)
 	h.allowedAudiences = []string{testIssuer, subPath}
 	client := resourceListClient{
-		DefaultClient: &fosite.DefaultClient{ID: "scoped"},
+		DefaultClient: &oauth2.DefaultClient{ID: "scoped"},
 		resources:     []string{testIssuer},
 	}
 	req := newAccessRequest(t, client, url.Values{"resource": {subPath}})
@@ -3725,7 +3688,7 @@ func TestGrantAndBoundAudiences_DelegateClientGrantsSubPathResource(t *testing.T
 	tj := newTestJWKS(t)
 	h := newTestHandler(t, tj, time.Hour)
 	h.allowedAudiences = []string{testIssuer, subPath}
-	client := &fosite.DefaultClient{ID: "delegate", Audience: []string{testIssuer}}
+	client := &oauth2.DefaultClient{ID: "delegate", Audience: []string{testIssuer}}
 	req := newAccessRequest(t, client, url.Values{"resource": {subPath}})
 
 	require.NoError(t, h.grantAndBoundAudiences(
@@ -3758,7 +3721,7 @@ func TestIssueBoundedAccessTokenBuildsElapsedErrorOnlyWhenElapsed(t *testing.T) 
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			helper := &oauth2.HandleHelper{
+			helper := &hoauth2.HandleHelper{
 				AccessTokenStrategy: &mockAccessTokenStrategy{},
 				AccessTokenStorage:  &mockAccessTokenStorage{},
 			}
@@ -3767,9 +3730,9 @@ func TestIssueBoundedAccessTokenBuildsElapsedErrorOnlyWhenElapsed(t *testing.T) 
 			// &session.Session{} has a nil one and panics on SetExpiresAt.
 			sess := session.New("", "", "", session.UserClaims{})
 			if !tt.sessionExpiry.IsZero() {
-				sess.SetExpiresAt(fosite.AccessToken, tt.sessionExpiry)
+				sess.SetExpiresAt(oauth2.AccessToken, tt.sessionExpiry)
 			}
-			req := fosite.NewAccessRequest(sess)
+			req := oauth2.NewAccessRequest(sess)
 
 			calls := 0
 			elapsed := func() error {
@@ -3778,7 +3741,7 @@ func TestIssueBoundedAccessTokenBuildsElapsedErrorOnlyWhenElapsed(t *testing.T) 
 			}
 
 			err := issueBoundedAccessToken(
-				context.Background(), helper, 15*time.Minute, req, fosite.NewAccessResponse(), elapsed)
+				context.Background(), helper, 15*time.Minute, req, oauth2.NewAccessResponse(), elapsed)
 
 			assert.Equal(t, tt.wantCalls, calls)
 			if tt.wantErrElapsed {
@@ -3821,4 +3784,279 @@ func TestTokenExchangeHandler_AuthorizationDetailsShapeLogs(t *testing.T) {
 	before := logs.String()
 	require.NoError(t, run(false, []string{"[{"}))
 	assert.NotContains(t, strings.TrimPrefix(logs.String(), before), "authorization_details rejected")
+}
+
+// TestHandleTokenEndpointRequest_SPIFFEActor covers how a SPIFFE client's
+// verified SPIFFE ID becomes the actor.
+func TestHandleTokenEndpointRequest_SPIFFEActor(t *testing.T) {
+	t.Parallel()
+
+	const spiffeID = "spiffe://example.org/ns/default/agent"
+	tj := newTestJWKS(t)
+	newForm := func(t *testing.T, claims jwt.Claims, extra map[string]any) url.Values {
+		t.Helper()
+		return url.Values{
+			"grant_type":         {oauthproto.GrantTypeTokenExchange},
+			"subject_token":      {tj.signToken(t, claims, extra)},
+			"subject_token_type": {oauthproto.TokenTypeAccessToken},
+			"resource":           {testIssuer},
+		}
+	}
+	mayActExtra := func(sub string) map[string]any {
+		extra := validExtraClaims()
+		extra["may_act"] = map[string]any{"sub": sub}
+		return extra
+	}
+
+	tests := []struct {
+		name    string
+		form    func(t *testing.T) url.Values
+		wantErr error
+		wantHas string
+		check   func(t *testing.T, sess *session.Session)
+	}{
+		{
+			name: "may_act naming the SPIFFE ID records it as act.sub and keeps the client ID",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				return newForm(t, validClaims(), mayActExtra(spiffeID))
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{"iss": testIssuer, "sub": spiffeID}, sess.JWTClaims.Extra["act"])
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+				assert.Equal(t, "user-123", sess.JWTClaims.Subject)
+			},
+		},
+		{
+			name: "may_act naming only the client ID is accepted and act.sub is still the SPIFFE ID",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				return newForm(t, validClaims(), mayActExtra(testAgentClientID))
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{"iss": testIssuer, "sub": spiffeID}, sess.JWTClaims.Extra["act"])
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+			},
+		},
+		{
+			name: "may_act naming a sibling workload is rejected",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				return newForm(t, validClaims(), mayActExtra("spiffe://example.org/ns/default/agent-a"))
+			},
+			wantErr: oauth2.ErrInvalidGrant,
+			wantHas: "does not authorize this client",
+		},
+		{
+			name: "self-exchange adds no act hop and keeps the no-upstream-session marker",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				extra := validExtraClaims()
+				extra[claimnames.NoUpstreamSessionKey] = true
+				return newForm(t, claims, extra)
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.NotContains(t, sess.JWTClaims.Extra, "act")
+				assert.Equal(t, true, sess.JWTClaims.Extra[claimnames.NoUpstreamSessionKey])
+				assert.Equal(t, spiffeID, sess.JWTClaims.Subject)
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+			},
+		},
+		{
+			name: "self-exchange with a self-naming actor_token still adds no act hop",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				extra := validExtraClaims()
+				extra[claimnames.NoUpstreamSessionKey] = true
+				form := newForm(t, claims, extra)
+				form.Set("actor_token", tj.signToken(t, claims, extra))
+				form.Set("actor_token_type", oauthproto.TokenTypeAccessToken)
+				return form
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.NotContains(t, sess.JWTClaims.Extra, "act")
+				assert.Equal(t, true, sess.JWTClaims.Extra[claimnames.NoUpstreamSessionKey])
+				assert.Equal(t, spiffeID, sess.JWTClaims.Subject)
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+			},
+		},
+		{
+			name: "exchanging an unmarked token whose subject is the caller adds an act hop and no marker",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				return newForm(t, claims, validExtraClaims())
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{"iss": testIssuer, "sub": spiffeID}, sess.JWTClaims.Extra["act"])
+				assert.NotContains(t, sess.JWTClaims.Extra, claimnames.NoUpstreamSessionKey)
+			},
+		},
+		{
+			name: "re-exchanging its own delegated token appends a hop",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				extra := validExtraClaims()
+				extra["act"] = map[string]any{"iss": testIssuer, "sub": spiffeID}
+				return newForm(t, validClaims(), extra)
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{
+					"iss": testIssuer, "sub": spiffeID,
+					"act": map[string]any{"iss": testIssuer, "sub": spiffeID},
+				}, sess.JWTClaims.Extra["act"])
+			},
+		},
+		{
+			name: "a self-issued token with the caller as subject and an act chain gets a hop",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				extra := validExtraClaims()
+				extra[claimnames.NoUpstreamSessionKey] = true
+				extra["act"] = map[string]any{"iss": testIssuer, "sub": "someone-else"}
+				return newForm(t, claims, extra)
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{
+					"iss": testIssuer, "sub": spiffeID,
+					"act": map[string]any{"iss": testIssuer, "sub": "someone-else"},
+				}, sess.JWTClaims.Extra["act"])
+				assert.NotContains(t, sess.JWTClaims.Extra, claimnames.NoUpstreamSessionKey,
+					"a token that gets a hop must not carry the subject token's marker")
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := spiffetest.AuthenticatedClient(t,
+				spiffetest.WithID(testAgentClientID), spiffetest.WithSPIFFEID(spiffeID),
+				spiffetest.WithResources(testIssuer))
+			req := newAccessRequest(t, client, tt.form(t))
+
+			err := newTestHandler(t, tj, time.Hour).HandleTokenEndpointRequest(context.Background(), req)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Contains(t, oauth2.ErrorToRFC6749Error(err).HintField, tt.wantHas)
+				return
+			}
+			require.NoError(t, err)
+			tt.check(t, req.GetSession().(*session.Session))
+		})
+	}
+}
+
+// TestIsSelfExchange covers each condition of isSelfExchange on its own.
+func TestIsSelfExchange(t *testing.T) {
+	t.Parallel()
+
+	const spiffeID = "spiffe://example.org/ns/default/agent"
+	spiffeClient := spiffetest.AuthenticatedClient(t,
+		spiffetest.WithID(testAgentClientID), spiffetest.WithSPIFFEID(spiffeID))
+	selfClaims := func(mutate func(*ValidatedClaims)) *ValidatedClaims {
+		claims := &ValidatedClaims{
+			Subject:  spiffeID,
+			ClientID: testAgentClientID,
+			Extra:    map[string]any{claimnames.NoUpstreamSessionKey: true},
+		}
+		if mutate != nil {
+			mutate(claims)
+		}
+		return claims
+	}
+
+	tests := []struct {
+		name   string
+		client oauth2.Client
+		actor  string
+		claims *ValidatedClaims
+		want   bool
+	}{
+		{name: "own marked client_credentials token", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(nil), want: true},
+		{name: "client that is not a SPIFFE client", client: defaultClient(), actor: spiffeID,
+			claims: selfClaims(nil)},
+		{name: "actor is not the SPIFFE ID", client: spiffeClient, actor: testAgentClientID,
+			claims: selfClaims(nil)},
+		{name: "subject token from an external issuer", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.ExternalIssuer = testExternalIssuer })},
+		{name: "subject is not the actor even with the marker", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Subject = "user-123" })},
+		{name: "subject token issued to another client ID", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.ClientID = "other-client" })},
+		{name: "subject token has a prior act chain", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) {
+				c.Extra["act"] = map[string]any{"iss": testIssuer, "sub": spiffeID}
+			})},
+		// A JSON-null act asserts no delegation, the same reading buildActClaim
+		// gives it, so it does not block a self-exchange.
+		{name: "JSON-null act counts as no act", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Extra["act"] = nil }), want: true},
+		{name: "marker missing", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { delete(c.Extra, claimnames.NoUpstreamSessionKey) })},
+		{name: "marker false", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Extra[claimnames.NoUpstreamSessionKey] = false })},
+		{name: "marker is the string true, not a boolean", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Extra[claimnames.NoUpstreamSessionKey] = "true" })},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, isSelfExchange(tt.claims, tt.client, tt.actor))
+		})
+	}
+}
+
+// TestHandleTokenEndpointRequest_LogsAuthenticationMethodForSPIFFEClients
+// proves the debug line names the authentication method only for SPIFFE clients.
+//
+//nolint:paralleltest // Mutates the process-global slog default; parallel execution could race unrelated log assertions.
+func TestHandleTokenEndpointRequest_LogsAuthenticationMethodForSPIFFEClients(t *testing.T) {
+	var logs bytes.Buffer
+	oldDefault := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(oldDefault) })
+
+	tj := newTestJWKS(t)
+	extra := validExtraClaims()
+	extra["may_act"] = map[string]any{"sub": "spiffe://example.org/workload/test"}
+	form := func() url.Values {
+		return url.Values{
+			"grant_type":         {oauthproto.GrantTypeTokenExchange},
+			"subject_token":      {tj.signToken(t, validClaims(), extra)},
+			"subject_token_type": {oauthproto.TokenTypeAccessToken},
+			"resource":           {testIssuer},
+		}
+	}
+
+	spiffeClient := spiffetest.AuthenticatedClient(t,
+		spiffetest.WithID(testAgentClientID), spiffetest.WithResources(testIssuer),
+		spiffetest.WithAuthMethod(spiffeauth.SPIFFEAuthenticationMethodX509))
+	require.NoError(t, newTestHandler(t, tj, time.Hour).HandleTokenEndpointRequest(
+		context.Background(), newAccessRequest(t, spiffeClient, form())))
+	assert.Equal(t, 1, strings.Count(logs.String(), "Token exchange request validated"))
+	assert.Contains(t, logs.String(), `"authentication_method":"spiffe_x509"`)
+
+	logs.Reset()
+	extra["may_act"] = map[string]any{"sub": testAgentClientID}
+	require.NoError(t, newTestHandler(t, tj, time.Hour).HandleTokenEndpointRequest(
+		context.Background(), newAccessRequest(t, defaultClient(), form())))
+	assert.Equal(t, 1, strings.Count(logs.String(), "Token exchange request validated"))
+	assert.NotContains(t, logs.String(), "authentication_method")
 }

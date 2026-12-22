@@ -52,6 +52,7 @@ type HTTPTransport struct {
 	authInfoHandler    http.Handler
 	prefixHandlers     map[string]http.Handler
 	stripConsentCookie bool
+	ingressToken       string // never log; see types.Config.IngressToken
 
 	// endpointPrefix is an explicit prefix to prepend to SSE endpoint URLs
 	endpointPrefix string
@@ -470,6 +471,9 @@ func (t *HTTPTransport) buildProxyOptions(remoteBasePath, remoteRawQuery string)
 	}
 	if t.stripConsentCookie {
 		opts = append(opts, transparent.WithStripConsentCookie())
+	}
+	if t.ingressToken != "" {
+		opts = append(opts, transparent.WithIngressToken(t.ingressToken))
 	}
 	return opts
 }

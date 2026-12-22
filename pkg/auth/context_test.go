@@ -120,19 +120,19 @@ func TestIdentityContext_Overwrite(t *testing.T) {
 	assert.Equal(t, "user2", retrieved.Subject)
 }
 
-// TestClaimsToIdentity_PopulatesPlatformUserID verifies that claimsToIdentity fills
+// TestAdmissionPolicyIdentity_PopulatesPlatformUserID verifies that AdmissionPolicy.Identity fills
 // PlatformUserID from the `sub` claim, giving storage layers that key on the canonical
 // platform user a single, documented place to read it.
-func TestClaimsToIdentity_PopulatesPlatformUserID(t *testing.T) {
+func TestAdmissionPolicyIdentity_PopulatesPlatformUserID(t *testing.T) {
 	t.Parallel()
-	id, err := claimsToIdentity(jwt.MapClaims{"sub": "user123"}, "tok")
+	id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: jwt.MapClaims{"sub": "user123"}, Raw: "tok"})
 	require.NoError(t, err)
 	assert.Equal(t, "user123", id.PlatformUserID)
 }
 
-// TestClaimsToIdentity_StripsInternalClaims verifies that internal claims are
+// TestAdmissionPolicyIdentity_StripsInternalClaims verifies that internal claims are
 // kept out of Identity.Claims while the caller's raw claims stay untouched.
-func TestClaimsToIdentity_StripsInternalClaims(t *testing.T) {
+func TestAdmissionPolicyIdentity_StripsInternalClaims(t *testing.T) {
 	t.Parallel()
 
 	for _, key := range []string{claimnames.TokenSessionIDKey, claimnames.DelegatedAccessKey} {
@@ -140,7 +140,7 @@ func TestClaimsToIdentity_StripsInternalClaims(t *testing.T) {
 			t.Parallel()
 			raw := jwt.MapClaims{"sub": "user123", "aud": "api", key: "value"}
 
-			id, err := claimsToIdentity(raw, "tok")
+			id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: raw, Raw: "tok"})
 			require.NoError(t, err)
 
 			assert.NotContains(t, id.Claims, key)
@@ -150,10 +150,10 @@ func TestClaimsToIdentity_StripsInternalClaims(t *testing.T) {
 	}
 }
 
-// TestClaimsToIdentity_ParsesActClaim verifies that an RFC 8693 "act" claim is
+// TestAdmissionPolicyIdentity_ParsesActClaim verifies that an RFC 8693 "act" claim is
 // parsed into the identity's delegation chain (outermost actor first), and
 // that tokens without an act claim carry an empty chain.
-func TestClaimsToIdentity_ParsesActClaim(t *testing.T) {
+func TestAdmissionPolicyIdentity_ParsesActClaim(t *testing.T) {
 	t.Parallel()
 
 	t.Run("nested act claim", func(t *testing.T) {
@@ -167,7 +167,7 @@ func TestClaimsToIdentity_ParsesActClaim(t *testing.T) {
 			},
 		}
 
-		id, err := claimsToIdentity(claims, "tok")
+		id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: claims, Raw: "tok"})
 		require.NoError(t, err)
 
 		require.NotNil(t, id.DelegationChain)
@@ -180,21 +180,21 @@ func TestClaimsToIdentity_ParsesActClaim(t *testing.T) {
 
 	t.Run("no act claim", func(t *testing.T) {
 		t.Parallel()
-		id, err := claimsToIdentity(jwt.MapClaims{"sub": "user123"}, "tok")
+		id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: jwt.MapClaims{"sub": "user123"}, Raw: "tok"})
 		require.NoError(t, err)
 		assert.Nil(t, id.DelegationChain)
 	})
 
 	t.Run("nil act claim", func(t *testing.T) {
 		t.Parallel()
-		id, err := claimsToIdentity(jwt.MapClaims{"sub": "user123", "act": nil}, "tok")
+		id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: jwt.MapClaims{"sub": "user123", "act": nil}, Raw: "tok"})
 		require.NoError(t, err)
 		assert.Nil(t, id.DelegationChain)
 	})
 
 	t.Run("non-map act claim is surfaced as malformed, not silently dropped", func(t *testing.T) {
 		t.Parallel()
-		id, err := claimsToIdentity(jwt.MapClaims{"sub": "user123", "act": "agent-1"}, "tok")
+		id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: jwt.MapClaims{"sub": "user123", "act": "agent-1"}, Raw: "tok"})
 		require.NoError(t, err)
 		require.NotNil(t, id.DelegationChain, "a malformed act must still produce a chain so the issue is visible")
 		assert.True(t, id.DelegationChain.Malformed)

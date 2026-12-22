@@ -61,6 +61,10 @@ type fakeBackend struct {
 	// of the default single "ok" text block.
 	toolCallResult map[string]any
 
+	// sessionID, when non-empty, is the Mcp-Session-Id assigned on initialize
+	// instead of "test-session".
+	sessionID string
+
 	// methodCalls counts how many times each method was invoked, so tests can
 	// assert that (e.g.) tools/list was reached after a recoverable
 	// resources/list failure.
@@ -194,7 +198,11 @@ func (f *fakeBackend) handle(w http.ResponseWriter, r *http.Request) {
 	switch msg.Method {
 	case string(mcp.MethodInitialize):
 		// Streamable-HTTP servers assign a session id during initialize.
-		w.Header().Set("Mcp-Session-Id", "test-session")
+		sessionID := "test-session"
+		if f.sessionID != "" {
+			sessionID = f.sessionID
+		}
+		w.Header().Set("Mcp-Session-Id", sessionID)
 		f.writeInitializeResult(w, msg.ID)
 	case string(mcp.MethodToolsList):
 		if f.listToolsErr != nil {

@@ -5,6 +5,7 @@ package networking
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 
@@ -102,6 +103,7 @@ func TestTargetIsPrivate(t *testing.T) {
 		{name: "loopback IPv4 literal", url: "http://127.0.0.1:8080", want: true},
 		{name: "localhost hostname", url: "http://localhost:9000", want: true},
 		{name: "public IPv4 literal", url: "https://8.8.8.8", want: false},
+		{name: "Teredo literal", url: "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]", want: false},
 		{name: "unparsable", url: "://nope", want: false},
 		{name: "empty host", url: "/just/a/path", want: false},
 	}
@@ -109,6 +111,75 @@ func TestTargetIsPrivate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, TargetIsPrivate(context.Background(), tt.url))
+		})
+	}
+}
+
+// TestTargetIsPrivate_Hostname pins that a hostname counts as private only when
+// every resolved address is private, so a public name cannot claim the
+// private-IP exception by publishing one private record among public ones.
+func TestTargetIsPrivate_Hostname(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		addrs []string
+		err   error
+		want  bool
+	}{
+		{name: "all private", addrs: []string{"10.0.0.5", "192.168.1.9"}, want: true},
+		{name: "public and private mixed", addrs: []string{"93.184.216.34", "10.0.0.1"}, want: false},
+		{name: "private then public", addrs: []string{"127.0.0.1", "93.184.216.34"}, want: false},
+		{name: "all public", addrs: []string{"93.184.216.34"}, want: false},
+		{name: "private and Teredo", addrs: []string{"10.0.0.1", "2001:0:4136:e378:8000:63bf:3fff:fdd2"}, want: false},
+		{name: "empty answer", want: false},
+		{name: "resolution failure", err: errors.New("no such host"), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			lookup := func(context.Context, string) ([]net.IPAddr, error) {
+				addrs := make([]net.IPAddr, 0, len(tt.addrs))
+				for _, a := range tt.addrs {
+					addrs = append(addrs, net.IPAddr{IP: net.ParseIP(a)})
+				}
+				return addrs, tt.err
+			}
+			assert.Equal(t, tt.want, targetIsPrivate(context.Background(), "https://mcp.example.com/mcp", lookup))
+		})
+	}
+}
+
+// TestIsInternalIP pins that the predicate used to trust a target as internal
+// excludes the addresses IsPrivateIP refuses only because their embedded IPv4
+// cannot be decoded, and agrees with IsPrivateIP everywhere else.
+func TestIsInternalIP(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		ip          string
+		wantPrivate bool
+		want        bool
+	}{
+		{name: "RFC 1918", ip: "10.0.0.1", wantPrivate: true, want: true},
+		{name: "loopback", ip: "::1", wantPrivate: true, want: true},
+		{name: "unique local", ip: "fd00::1", wantPrivate: true, want: true},
+		{name: "public IPv4", ip: "93.184.216.34", wantPrivate: false, want: false},
+		{name: "NAT64 well-known embedding a private IPv4", ip: "64:ff9b::a00:1", wantPrivate: true, want: true},
+		{name: "NAT64 local-use /96 embedding a private IPv4", ip: "64:ff9b:1::a00:1", wantPrivate: true, want: true},
+		{name: "NAT64 local-use /96 embedding a public IPv4", ip: "64:ff9b:1::5db8:d822", wantPrivate: false, want: false},
+		{name: "NAT64 local-use outside the /96", ip: "64:ff9b:1:5db8:d822::", wantPrivate: true, want: false},
+		{name: "Teredo", ip: "2001:0:4136:e378:8000:63bf:3fff:fdd2", wantPrivate: true, want: false},
+		{name: "6to4 embedding a private IPv4", ip: "2002:a00:1::", wantPrivate: true, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ip := net.ParseIP(tt.ip)
+			require.NotNil(t, ip)
+			assert.Equal(t, tt.wantPrivate, IsPrivateIP(ip), "IsPrivateIP")
+			assert.Equal(t, tt.want, IsInternalIP(ip), "IsInternalIP")
 		})
 	}
 }
@@ -415,7 +486,24 @@ func TestIsPrivateIP(t *testing.T) {
 		{"documentation TEST-NET-2", "198.51.100.1", true},
 		{"documentation TEST-NET-3", "203.0.113.1", true},
 		{"public IPv4", "8.8.8.8", false},
-		{"public IPv6", "2001:db8::1", false},
+		{"public IPv6", "2001:4860:4860::8888", false},
+
+		// IANA special-purpose ranges.
+		{"IETF protocol assignments", "192.0.0.1", true},
+		{"IETF protocol assignments PCP anycast", "192.0.0.9", true},
+		{"6to4 relay anycast", "192.88.99.1", true},
+		{"benchmarking IPv4", "198.18.0.1", true},
+		{"discard-only", "100::1", true},
+		{"dummy IPv6 prefix", "100:0:0:1::1", true},
+		{"IETF protocol assignments IPv6 PCP anycast", "2001:1::1", true},
+		{"IETF protocol assignments IPv6 benchmarking", "2001:2::1", true},
+		{"IETF protocol assignments IPv6 ORCHIDv2", "2001:20::1", true},
+		{"IETF protocol assignments IPv6 last address", "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff", true},
+		{"just outside IETF protocol assignments IPv6", "2001:200::1", false},
+		{"documentation IPv6 2001:db8::/32", "2001:db8::1", true},
+		{"documentation IPv6 3fff::/20", "3fff::1", true},
+		{"SRv6 SIDs", "5f00::1", true},
+		{"deprecated site-local", "fec0::1", true},
 
 		// Unspecified / "this host" / reserved ranges (defense-in-depth).
 		{"unspecified IPv4", "0.0.0.0", true},
@@ -693,6 +781,16 @@ func TestValidateEndpointURL(t *testing.T) {
 
 		// Invalid URLs (should error)
 		{
+			name:        "HTTPS without a host",
+			endpoint:    "https:///authorize",
+			expectError: true,
+		},
+		{
+			name:        "HTTPS with a port but no hostname",
+			endpoint:    "https://:443/authorize",
+			expectError: true,
+		},
+		{
 			name:        "invalid URL format",
 			endpoint:    "not-a-url",
 			expectError: true,
@@ -707,19 +805,48 @@ func TestValidateEndpointURL(t *testing.T) {
 			endpoint:    "ftp://example.com",
 			expectError: true,
 		},
+		{
+			name:        "javascript URL on loopback",
+			endpoint:    "javascript://localhost/",
+			expectError: true,
+		},
+		{
+			name:        "javascript URL with encoded newline on loopback",
+			endpoint:    "javascript://localhost/%0aalert(1)",
+			expectError: true,
+		},
+		{
+			name:        "data URL",
+			endpoint:    "data:text/html,<script>alert(1)</script>",
+			expectError: true,
+		},
+		{
+			name:        "file URL on loopback",
+			endpoint:    "file://localhost/unused",
+			expectError: true,
+		},
+		{
+			name:        "file URL with an absolute path",
+			endpoint:    "file://localhost/etc/passwd",
+			expectError: true,
+		},
+		{
+			name:        "non-HTTP scheme on localhost",
+			endpoint:    "ftp://localhost:21",
+			expectError: true,
+		},
 
-		// Skip validation cases (should not error)
+		// The development opt-out bypasses endpoint validation; structural
+		// checks for these inputs live with the callers that still need them.
 		{
 			name:           "HTTP URL with validation skipped",
 			endpoint:       "http://example.com",
 			skipValidation: true,
-			expectError:    false,
 		},
 		{
 			name:           "invalid URL with validation skipped",
 			endpoint:       "not-a-url",
 			skipValidation: true,
-			expectError:    false,
 		},
 	}
 
@@ -919,6 +1046,50 @@ func TestIsNumericHost(t *testing.T) {
 		t.Run(tt.host, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, IsNumericHost(tt.host))
+		})
+	}
+}
+
+func TestIsLoopbackHost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{host: "localhost", want: true},
+		{host: "LocalHost:8080", want: true},
+		{host: "127.0.0.1", want: true},
+		{host: "127.0.0.1:8080", want: true},
+		{host: "127.255.0.9:1", want: true},
+		{host: "::1", want: true},
+		{host: "[::1]", want: true},
+		{host: "[::1]:8080", want: true},
+		{host: "[0:0::1]:8080", want: true},
+
+		// IPv4-mapped IPv6 forms of 127.0.0.1 are not loopback hosts.
+		{host: "::ffff:127.0.0.1", want: false},
+		{host: "[::ffff:127.0.0.1]:8080", want: false},
+		{host: "[::ffff:7f00:1]", want: false},
+		// Zoned literals are not accepted either.
+		{host: "[::1%25lo0]:8080", want: false},
+		{host: "::1%lo0", want: false},
+
+		{host: "", want: false},
+		{host: "0.0.0.0:8080", want: false},
+		{host: "[::]:8080", want: false},
+		{host: "192.168.1.10:8080", want: false},
+		{host: "[fd00::1]:8080", want: false},
+		{host: "localhost.example.com", want: false},
+		{host: "127.0.0.1.example.com", want: false},
+		{host: "127.1", want: false},
+		{host: "0x7f000001", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.host, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, IsLoopbackHost(tc.host))
 		})
 	}
 }

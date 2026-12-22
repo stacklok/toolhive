@@ -1,9 +1,6 @@
 components:
     schemas:
         AuditConfig:
-            description: |-
-                DEPRECATED: Middleware configuration.
-                AuditConfig contains the audit logging configuration
             properties:
                 component:
                     description: |-
@@ -71,14 +68,13 @@ components:
                     description: |-
                         MaxDelegationDepth caps how many nested RFC 8693 "act" entries are
                         recorded in an audit event's delegation chain. Deeper chains are
-                        truncated (marked with truncated=true). Defaults to 10 when unset.
+                        truncated (marked with truncated=true). Defaults to 16 when unset.
                         +kubebuilder:validation:Minimum=1
-                        +kubebuilder:default=10
+                        +kubebuilder:default=16
                         +optional
                     type: integer
             type: object
         AuthAWSSTSConfig:
-            description: AWSStsConfig contains AWS STS token exchange configuration for accessing AWS services
             properties:
                 fallback_role_arn:
                     description: FallbackRoleArn is the IAM role ARN to assume when no role mapping matches.
@@ -144,9 +140,6 @@ components:
                     type: string
             type: object
         AuthTokenValidatorConfig:
-            description: |-
-                DEPRECATED: Middleware configuration.
-                OIDCConfig contains OIDC configuration
             properties:
                 allowPrivateIP:
                     description: AllowPrivateIP allows JWKS/OIDC endpoints on private IP addresses
@@ -204,10 +197,6 @@ components:
                     type: array
             type: object
         AuthUpstreamSwapConfig:
-            description: |-
-                UpstreamSwapConfig contains configuration for upstream token swap middleware.
-                When set along with EmbeddedAuthServerConfig, this middleware exchanges ToolHive JWTs
-                for upstream IdP tokens before forwarding requests to the MCP server.
             properties:
                 custom_header_name:
                     description: CustomHeaderName is the header name when HeaderStrategy is "custom".
@@ -222,10 +211,6 @@ components:
                     type: string
             type: object
         AuthenticationCIMDRunConfig:
-            description: |-
-                CIMD controls client_id metadata document support. When enabled, the
-                embedded authorization server accepts HTTPS URLs as client_id values
-                and resolves them via the CIMD protocol instead of requiring DCR.
             properties:
                 cache_fallback_ttl:
                     description: |-
@@ -245,12 +230,6 @@ components:
                     type: boolean
             type: object
         AuthenticationDCRUpstreamConfig:
-            description: |-
-                DCRConfig enables RFC 7591 Dynamic Client Registration against the
-                upstream authorization server. When set, the client credentials are
-                obtained at runtime rather than being pre-provisioned via ClientID /
-                ClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.
-                Mutually exclusive with ClientID.
             properties:
                 client_name:
                     description: |-
@@ -384,11 +363,6 @@ components:
                     type: string
             type: object
         AuthenticationDelegateClientExchangeRefreshTokens:
-            description: |-
-                ExchangeRefreshTokens enables refresh-token issuance through token
-                exchange for this client. Presence of the block enables it; a nil block
-                refuses both grant kinds. Valid only with restricted, and requires
-                SubjectTokenAudiences and offline_access or offline in scopes_supported.
             properties:
                 id_jag_max_lifetime:
                     description: |-
@@ -404,11 +378,6 @@ components:
                     type: string
             type: object
         AuthenticationDelegateClientIDJAG:
-            description: |-
-                IDJAG lists the authorization servers this client may ask for an
-                Identity Assertion JWT Authorization Grant (ID-JAG) for. Valid only with
-                restricted, with exchange_refresh_tokens.id_jag_max_lifetime set, and with
-                token exchange enabled.
             properties:
                 targets:
                     description: |-
@@ -547,16 +516,16 @@ components:
                     type: string
                 token_exchange:
                     $ref: '#/components/schemas/AuthenticationDelegateClientTokenExchange'
+                    description: |-
+                        TokenExchange is the client's token-exchange policy. Its
+                        SelfIssuedSubjectTokens field selects which self-issued subject tokens
+                        the client may exchange and is required whenever the block is present.
+                        The block may be omitted only by a secret-authenticated client whose
+                        GrantTypes is omitted or empty; such a client keeps the legacy rule (any)
+                        and may exchange any self-issued token. A client that sets GrantTypes or
+                        uses private_key_jwt must declare the block.
             type: object
         AuthenticationDelegateClientTokenExchange:
-            description: |-
-                TokenExchange is the client's token-exchange policy. Its
-                SelfIssuedSubjectTokens field selects which self-issued subject tokens
-                the client may exchange and is required whenever the block is present.
-                The block may be omitted only by a secret-authenticated client whose
-                GrantTypes is omitted or empty; such a client keeps the legacy rule (any)
-                and may exchange any self-issued token. A client that sets GrantTypes or
-                uses private_key_jwt must declare the block.
             properties:
                 allowed_source_clients:
                     description: |-
@@ -576,8 +545,18 @@ components:
                     uniqueItems: false
                 exchange_refresh_tokens:
                     $ref: '#/components/schemas/AuthenticationDelegateClientExchangeRefreshTokens'
+                    description: |-
+                        ExchangeRefreshTokens enables refresh-token issuance through token
+                        exchange for this client. Presence of the block enables it; a nil block
+                        refuses both grant kinds. Valid only with restricted, and requires
+                        SubjectTokenAudiences and offline_access or offline in scopes_supported.
                 id_jag:
                     $ref: '#/components/schemas/AuthenticationDelegateClientIDJAG'
+                    description: |-
+                        IDJAG lists the authorization servers this client may ask for an
+                        Identity Assertion JWT Authorization Grant (ID-JAG) for. Valid only with
+                        restricted, with exchange_refresh_tokens.id_jag_max_lifetime set, and with
+                        token exchange enabled.
                 self_issued_subject_tokens:
                     description: |-
                         SelfIssuedSubjectTokens is any or restricted, and is required. With
@@ -605,12 +584,6 @@ components:
                 - self_issued_subject_tokens
             type: object
         AuthenticationIdentityFromTokenRunConfig:
-            description: |-
-                IdentityFromToken extracts user identity (subject, name, email) directly from the
-                OAuth2 token-endpoint response body using gjson dot-notation paths. When set, the
-                embedded auth server skips the userinfo HTTP call entirely. Mirrors the CRD type
-                (cmd/thv-operator/api/v1beta1.IdentityFromTokenConfig) — the authoritative
-                trust-model and uniqueness documentation lives there.
             properties:
                 email_path:
                     description: EmailPath is the dot-notation path to the email address field.
@@ -625,13 +598,10 @@ components:
                     type: string
             type: object
         AuthenticationInboundGrantsRunConfig:
-            description: |-
-                InboundGrants declares canonical inbound grant configuration, including
-                SPIFFE client authentication, delegate clients, and issuer policy. A
-                non-nil value explicitly controls grant-family enablement.
             properties:
                 jwt_bearer:
                     $ref: '#/components/schemas/AuthenticationJWTBearerInboundGrantRunConfig'
+                    description: JWTBearer configures RFC 7523 issuer policies.
                 spiffe_client_auth:
                     description: |-
                         SPIFFEClientAuth associates SPIFFE principal patterns with explicit OAuth
@@ -642,9 +612,9 @@ components:
                     uniqueItems: false
                 token_exchange:
                     $ref: '#/components/schemas/AuthenticationTokenExchangeInboundGrantRunConfig'
+                    description: TokenExchange configures RFC 8693 inbound clients and issuer policies.
             type: object
         AuthenticationJWTBearerInboundGrantRunConfig:
-            description: JWTBearer configures RFC 7523 issuer policies.
             properties:
                 issuer_policies:
                     items:
@@ -681,11 +651,11 @@ components:
                     uniqueItems: false
                 tenant_claim:
                     $ref: '#/components/schemas/AuthenticationServerTokenExchangeJWTBearerClaimMatch'
+                    description: |-
+                        TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
+                        of the same names for the canonical config path.
             type: object
         AuthenticationOAuth2UpstreamRunConfig:
-            description: |-
-                OAuth2Config contains OAuth 2.0-specific configuration.
-                Required when Type is "oauth2", must be nil when Type is "oidc".
             properties:
                 additional_authorization_params:
                     additionalProperties:
@@ -739,15 +709,51 @@ components:
                     type: string
                 dcr_config:
                     $ref: '#/components/schemas/AuthenticationDCRUpstreamConfig'
+                    description: |-
+                        DCRConfig enables RFC 7591 Dynamic Client Registration against the
+                        upstream authorization server. When set, the client credentials are
+                        obtained at runtime rather than being pre-provisioned via ClientID /
+                        ClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.
+                        Mutually exclusive with ClientID.
                 identity_from_token:
                     $ref: '#/components/schemas/AuthenticationIdentityFromTokenRunConfig'
+                    description: |-
+                        IdentityFromToken extracts user identity (subject, name, email) directly from the
+                        OAuth2 token-endpoint response body using gjson dot-notation paths. When set, the
+                        embedded auth server skips the userinfo HTTP call entirely. Mirrors the CRD type
+                        (cmd/thv-operator/api/v1beta1.IdentityFromTokenConfig) — the authoritative
+                        trust-model and uniqueness documentation lives there.
                 insecure_allow_http:
                     description: |-
                         InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
-                        endpoint URLs for this upstream. Only for in-cluster development
-                        environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
-                        where TLS is not available. Never set this in production.
+                        endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+                        in-cluster development environments (e.g. an OAuth2 provider served over
+                        HTTP in a kind cluster) where TLS is not available. Never set this in
+                        production.
                     type: boolean
+                issuer:
+                    description: |-
+                        Issuer is the issuer identifier the upstream puts in the iss parameter
+                        of its authorization responses (RFC 9207). Optional. It must be exactly
+                        the value the upstream sends in iss, so no trailing slash unless the
+                        upstream sends one, and it must not have a query or fragment. There are
+                        two cases:
+                          - Set it only for an upstream that sends iss in every authorization
+                            response (GitHub, for one, does not): with two or more upstreams, a
+                            response without iss is then refused. With it, the upstream can
+                            share a callback route with other upstreams, because iss tells its
+                            responses apart (see RedirectURI).
+                          - An upstream that is a second client at the authorization server of
+                            an OIDC upstream (Google sign-in plus an OAuth 2.0 upstream for
+                            Google Drive) does not need it when both use the same token
+                            endpoint: its responses, which carry the OIDC upstream's issuer, are
+                            accepted because the code goes back to the server that issued it.
+                            With a different token endpoint, set it, or those responses are
+                            refused as the other upstream's.
+
+                        Upstreams with the same issuer are not told apart: a code is bound to
+                        the client it was issued to.
+                    type: string
                 omit_scope_on_refresh:
                     description: |-
                         OmitScopeOnRefresh stops the `scope` parameter from being sent on
@@ -760,8 +766,23 @@ components:
                         RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
                         For a DCR upstream (dcr_config set) an empty value is resolved to
                         `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
-                        specify it. Its hostname must match the browser-facing authorize URL
-                        (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+                        specify it. A path ending in `/oauth/callback/{segment}` points at that
+                        per-upstream callback route and any other path at `/oauth/callback`.
+                        With two or more upstreams, the route a response arrives on and its iss
+                        are how the callback tells which upstream answered. Give each upstream
+                        whose identity provider does not send iss (an OAuth 2.0 upstream without
+                        issuer, such as GitHub) its own route, `{base}/oauth/callback/{name}`:
+                        upstreams that share a route and send no iss cannot be told apart, and
+                        the server logs a warning at startup naming each such upstream and the
+                        URI to register. A later release will refuse those layouts and default
+                        every upstream after the first to its own route. Separate routes assume
+                        each identity provider accepts only the exact redirect URI registered
+                        with it: one that also accepts URIs that start with it, or paths below
+                        it (as GitHub does), can be made to answer on another upstream's route,
+                        which the callback can refuse only when that route's upstream promises
+                        iss. With two or more upstreams, validation rejects a per-upstream route
+                        followed by a slash, which is not served. Its hostname must match the browser-facing authorize URL
+                        (issuer, or authorization_endpoint_base_url when set): the callback is
                         bound to the browser that started the login by a host-only cookie, so a
                         different host rejects every browser login (Config.Validate warns).
                     type: string
@@ -789,13 +810,20 @@ components:
                     type: string
                 token_response_mapping:
                     $ref: '#/components/schemas/AuthenticationTokenResponseMappingRunConfig'
+                    description: |-
+                        TokenResponseMapping configures custom field extraction from non-standard token responses.
+                        When set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using
+                        the configured dot-notation paths.
                 userinfo:
                     $ref: '#/components/schemas/AuthenticationUserInfoRunConfig'
+                    description: |-
+                        UserInfo contains configuration for fetching user information.
+                        Optional: when nil, the upstream OAuth2 provider derives a deterministic
+                        subject by SHA-256-hashing the access token (with a "tk-" prefix) instead
+                        of calling a userinfo endpoint. OIDC providers always derive Subject from
+                        the ID token and are unaffected.
             type: object
         AuthenticationOIDCUpstreamRunConfig:
-            description: |-
-                OIDCConfig contains OIDC-specific configuration.
-                Required when Type is "oidc", must be nil when Type is "oauth2".
             properties:
                 additional_authorization_params:
                     additionalProperties:
@@ -839,6 +867,12 @@ components:
                     type: string
                 dcr_config:
                     $ref: '#/components/schemas/AuthenticationDCRUpstreamConfig'
+                    description: |-
+                        DCRConfig enables RFC 7591 Dynamic Client Registration against the
+                        upstream authorization server. When set, the client credentials are
+                        obtained at runtime rather than being pre-provisioned via ClientID /
+                        ClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.
+                        Mutually exclusive with ClientID.
                 insecure_allow_http:
                     description: |-
                         InsecureAllowHTTP permits a plain-HTTP issuer URL and HTTP discovery
@@ -863,8 +897,23 @@ components:
                         RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
                         For a DCR upstream (dcr_config set) an empty value is resolved to
                         `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
-                        specify it. Its hostname must match the browser-facing authorize URL
-                        (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+                        specify it. A path ending in `/oauth/callback/{segment}` points at that
+                        per-upstream callback route and any other path at `/oauth/callback`.
+                        With two or more upstreams, the route a response arrives on and its iss
+                        are how the callback tells which upstream answered. Give each upstream
+                        whose identity provider does not send iss (an OAuth 2.0 upstream without
+                        issuer, such as GitHub) its own route, `{base}/oauth/callback/{name}`:
+                        upstreams that share a route and send no iss cannot be told apart, and
+                        the server logs a warning at startup naming each such upstream and the
+                        URI to register. A later release will refuse those layouts and default
+                        every upstream after the first to its own route. Separate routes assume
+                        each identity provider accepts only the exact redirect URI registered
+                        with it: one that also accepts URIs that start with it, or paths below
+                        it (as GitHub does), can be made to answer on another upstream's route,
+                        which the callback can refuse only when that route's upstream promises
+                        iss. With two or more upstreams, validation rejects a per-upstream route
+                        followed by a slash, which is not served. Its hostname must match the browser-facing authorize URL
+                        (issuer, or authorization_endpoint_base_url when set): the callback is
                         bound to the browser that started the login by a host-only cookie, so a
                         different host rejects every browser login (Config.Validate warns).
                     type: string
@@ -887,18 +936,11 @@ components:
                     type: string
                 userinfo_override:
                     $ref: '#/components/schemas/AuthenticationUserInfoRunConfig'
+                    description: |-
+                        UserInfoOverride allows customizing UserInfo fetching behavior for OIDC providers.
+                        By default, the UserInfo endpoint is discovered automatically via OIDC discovery.
             type: object
         AuthenticationRegistrationRateLimitRunConfig:
-            description: |-
-                RegistrationRateLimit bounds the unauthenticated /oauth/register
-                endpoint. If omitted, defaults to 1 registration per second with a
-                burst of 5. The limiter is per process, so the effective rate is the
-                configured rate multiplied by the replica count. The cap on how many
-                registered clients may exist at once is Storage.MaxDCRClients; unused
-                clients live 24 hours, so a caller at the full rate keeps up to
-                rate x replicas x 86400 of them alive, which at the defaults exceeds the
-                default cap within about 2.8 hours. The operator sets it from the
-                embedded auth server's registrationRateLimit.
             properties:
                 burst:
                     description: |-
@@ -910,10 +952,6 @@ components:
                     type: number
             type: object
         AuthenticationRunConfig:
-            description: |-
-                EmbeddedAuthServerConfig contains configuration for the embedded OAuth2/OIDC authorization server.
-                When set, the proxy runner will start an embedded auth server that delegates to upstream IDPs.
-                This is the serializable RunConfig; secrets are referenced by file paths or env var names.
             properties:
                 allow_confidential_client_registration:
                     description: |-
@@ -980,6 +1018,10 @@ components:
                     uniqueItems: false
                 cimd:
                     $ref: '#/components/schemas/AuthenticationCIMDRunConfig'
+                    description: |-
+                        CIMD controls client_id metadata document support. When enabled, the
+                        embedded authorization server accepts HTTPS URLs as client_id values
+                        and resolves them via the CIMD protocol instead of requiring DCR.
                 delegate_clients:
                     description: |-
                         DelegateClients declares confidential OAuth clients to register at
@@ -1072,6 +1114,10 @@ components:
                     uniqueItems: false
                 inbound_grants:
                     $ref: '#/components/schemas/AuthenticationInboundGrantsRunConfig'
+                    description: |-
+                        InboundGrants declares canonical inbound grant configuration, including
+                        SPIFFE client authentication, delegate clients, and issuer policy. A
+                        non-nil value explicitly controls grant-family enablement.
                 insecure_allow_confidential_over_loopback_http:
                     description: |-
                         InsecureAllowConfidentialOverLoopbackHTTP opts in to confidential clients
@@ -1106,6 +1152,16 @@ components:
                     type: string
                 registration_rate_limit:
                     $ref: '#/components/schemas/AuthenticationRegistrationRateLimitRunConfig'
+                    description: |-
+                        RegistrationRateLimit bounds the unauthenticated /oauth/register
+                        endpoint. If omitted, defaults to 1 registration per second with a
+                        burst of 5. The limiter is per process, so the effective rate is the
+                        configured rate multiplied by the replica count. The cap on how many
+                        registered clients may exist at once is Storage.MaxDCRClients; unused
+                        clients live 24 hours, so a caller at the full rate keeps up to
+                        rate x replicas x 86400 of them alive, which at the defaults exceeds the
+                        default cap within about 2.8 hours. The operator sets it from the
+                        embedded auth server's registrationRateLimit.
                 schema_version:
                     description: SchemaVersion is the version of the RunConfig schema.
                     type: string
@@ -1119,6 +1175,9 @@ components:
                     uniqueItems: false
                 signing_key_config:
                     $ref: '#/components/schemas/AuthenticationSigningKeyRunConfig'
+                    description: |-
+                        SigningKeyConfig configures the signing key provider for JWT operations.
+                        If nil or empty, an ephemeral signing key will be auto-generated (development only).
                 spiffe_trust_domains:
                     description: |-
                         SPIFFETrustDomains declares SPIFFE trust roots. Each declaration must be
@@ -1129,10 +1188,19 @@ components:
                     uniqueItems: false
                 storage:
                     $ref: '#/components/schemas/StorageRunConfig'
+                    description: |-
+                        Storage configures the storage backend for the auth server.
+                        If nil, defaults to in-memory storage.
                 tls_listener:
                     $ref: '#/components/schemas/AuthenticationTLSListenerRunConfig'
+                    description: |-
+                        TLSListener serves the auth server routes over TLS on port 8443, in
+                        addition to the MCP port. Required for spiffe_x509 client authentication.
                 token_lifespans:
                     $ref: '#/components/schemas/AuthenticationTokenLifespanRunConfig'
+                    description: |-
+                        TokenLifespans configures the duration that various tokens are valid.
+                        If nil, defaults are applied (access: 1h, refresh: 7d, authCode: 10m).
                 trusted_issuers:
                     description: |-
                         TrustedIssuers lists external OIDC trust declarations.
@@ -1152,6 +1220,17 @@ components:
                     uniqueItems: false
                 upstream_filter:
                     $ref: '#/components/schemas/UpstreamfilterGroupBasedFilterConfig'
+                    description: |-
+                        UpstreamFilter configures an optional group-based filter that narrows the
+                        multi-upstream authorization chain per-request based on the first
+                        upstream's resolved identity. When nil, every request walks the full
+                        upstream chain in configured order (preserving behavior from before the
+                        filter hook existed).
+
+                        The filter is applied exactly once per authorization, on the first leg's
+                        callback. The mandatory first upstream (Upstreams[0]) is never filtered
+                        out. See pkg/authserver/upstreamfilter for the configuration schema and
+                        pkg/authserver/server/handlers for the runtime contract.
                 upstreams:
                     description: |-
                         Upstreams configures connections to upstream Identity Providers for
@@ -1179,10 +1258,6 @@ components:
                     type: string
             type: object
         AuthenticationSPIFFEBundleSourceRunConfig:
-            description: |-
-                BundleSource declares exactly one trust-bundle source and is validated for
-                shape here. Only the file source is loaded in this build; bundle_endpoint
-                and workload_api are rejected by Validate.
             properties:
                 endpoint:
                     $ref: '#/components/schemas/AuthenticationSPIFFEBundleEndpointSourceRunConfig'
@@ -1263,6 +1338,10 @@ components:
             properties:
                 bundle_source:
                     $ref: '#/components/schemas/AuthenticationSPIFFEBundleSourceRunConfig'
+                    description: |-
+                        BundleSource declares exactly one trust-bundle source and is validated for
+                        shape here. Only the file source is loaded in this build; bundle_endpoint
+                        and workload_api are rejected by Validate.
                 methods:
                     description: |-
                         Methods explicitly enables the supported credential types for this trust
@@ -1293,9 +1372,6 @@ components:
                 - JWTBearerAssertionTypeIDJAG
                 - JWTBearerAssertionTypeWAG
         AuthenticationServerTokenExchangeJWTBearerClaimMatch:
-            description: |-
-                TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
-                of the same names for the canonical config path.
             properties:
                 name:
                     type: string
@@ -1311,13 +1387,19 @@ components:
                     uniqueItems: false
                 claim:
                     $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
+                scopes:
+                    description: |-
+                        Scopes are the scopes this binding may grant for each of its
+                        AllowedResources. Only a policy whose accepted_assertion_types is
+                        exactly [wag] may set it. Every value must be in scopes_supported.
+                    items:
+                        type: string
+                    type: array
+                    uniqueItems: false
                 subject:
                     type: string
             type: object
         AuthenticationSigningKeyRunConfig:
-            description: |-
-                SigningKeyConfig configures the signing key provider for JWT operations.
-                If nil or empty, an ephemeral signing key will be auto-generated (development only).
             properties:
                 fallback_key_files:
                     description: |-
@@ -1341,9 +1423,6 @@ components:
                     type: string
             type: object
         AuthenticationTLSListenerRunConfig:
-            description: |-
-                TLSListener serves the auth server routes over TLS on port 8443, in
-                addition to the MCP port. Required for spiffe_x509 client authentication.
             properties:
                 cert_file:
                     type: string
@@ -1351,7 +1430,6 @@ components:
                     type: string
             type: object
         AuthenticationTokenExchangeInboundGrantRunConfig:
-            description: TokenExchange configures RFC 8693 inbound clients and issuer policies.
             properties:
                 delegate_clients:
                     items:
@@ -1396,9 +1474,6 @@ components:
                     type: string
             type: object
         AuthenticationTokenLifespanRunConfig:
-            description: |-
-                TokenLifespans configures the duration that various tokens are valid.
-                If nil, defaults are applied (access: 1h, refresh: 7d, authCode: 10m).
             properties:
                 access_token_lifespan:
                     description: |-
@@ -1417,22 +1492,32 @@ components:
                     type: string
             type: object
         AuthenticationTokenResponseMappingRunConfig:
-            description: |-
-                TokenResponseMapping configures custom field extraction from non-standard token responses.
-                When set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using
-                the configured dot-notation paths.
             properties:
                 access_token_path:
-                    description: AccessTokenPath is the dot-notation path to the access token (required).
+                    description: |-
+                        AccessTokenPath is the dot-notation path to the access token (required).
+                        Sign-in fails when the authorization code response has nothing at this path;
+                        a refresh response without it is read from its top-level access_token and
+                        refresh_token.
                     type: string
                 expires_in_path:
-                    description: ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+                    description: |-
+                        ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+                        "expires_in" next to the access token. When nothing is at the path, the
+                        top-level expires_in is used.
                     type: string
                 refresh_token_path:
-                    description: RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+                    description: |-
+                        RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+                        "refresh_token" next to the access token. When the access token is found
+                        at its path, a refresh token missing at this path is left unset rather
+                        than taken from the top level of the response.
                     type: string
                 scope_path:
-                    description: ScopePath is the dot-notation path to the scope. Defaults to "scope".
+                    description: |-
+                        ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+                        to the access token (for "authed_user.access_token", "authed_user.scope").
+                        When nothing is at the path, the top-level scope is used.
                     type: string
             type: object
         AuthenticationUpstreamRunConfig:
@@ -1453,8 +1538,14 @@ components:
                     type: string
                 oauth2_config:
                     $ref: '#/components/schemas/AuthenticationOAuth2UpstreamRunConfig'
+                    description: |-
+                        OAuth2Config contains OAuth 2.0-specific configuration.
+                        Required when Type is "oauth2", must be nil when Type is "oidc".
                 oidc_config:
                     $ref: '#/components/schemas/AuthenticationOIDCUpstreamRunConfig'
+                    description: |-
+                        OIDCConfig contains OIDC-specific configuration.
+                        Required when Type is "oidc", must be nil when Type is "oauth2".
                 required:
                     description: |-
                         Required controls whether this upstream must be reachable at startup.
@@ -1468,9 +1559,6 @@ components:
                     type: string
             type: object
         AuthenticationUserInfoFieldMappingRunConfig:
-            description: |-
-                FieldMapping contains custom field mapping configuration for non-standard providers.
-                If nil, standard OIDC field names are used ("sub", "name", "email").
             properties:
                 email_fields:
                     description: |-
@@ -1501,12 +1589,6 @@ components:
                     uniqueItems: false
             type: object
         AuthenticationUserInfoRunConfig:
-            description: |-
-                UserInfo contains configuration for fetching user information.
-                Optional: when nil, the upstream OAuth2 provider derives a deterministic
-                subject by SHA-256-hashing the access token (with a "tk-" prefix) instead
-                of calling a userinfo endpoint. OIDC providers always derive Subject from
-                the ID token and are unaffected.
             properties:
                 additional_headers:
                     additionalProperties:
@@ -1520,6 +1602,9 @@ components:
                     type: string
                 field_mapping:
                     $ref: '#/components/schemas/AuthenticationUserInfoFieldMappingRunConfig'
+                    description: |-
+                        FieldMapping contains custom field mapping configuration for non-standard providers.
+                        If nil, standard OIDC field names are used ("sub", "name", "email").
                 http_method:
                     description: |-
                         HTTPMethod is the HTTP method to use for the userinfo request.
@@ -1527,9 +1612,6 @@ components:
                     type: string
             type: object
         AuthorizationConfig:
-            description: |-
-                DEPRECATED: Middleware configuration.
-                AuthzConfig contains the authorization configuration
             properties:
                 type:
                     description: Type is the type of authorization configuration (e.g., "cedarv1").
@@ -1608,7 +1690,6 @@ components:
                     uniqueItems: false
             type: object
         ClientClientApp:
-            description: ClientType is the type of MCP client
             enum:
                 - roo-code
                 - cline
@@ -1636,6 +1717,7 @@ components:
                 - copilot-cli
                 - qoder
                 - pi
+                - t3-code
             type: string
             x-enum-varnames:
                 - RooCode
@@ -1664,10 +1746,12 @@ components:
                 - CopilotCli
                 - Qoder
                 - Pi
+                - T3Code
         ClientClientAppStatus:
             properties:
                 client_type:
                     $ref: '#/components/schemas/ClientClientApp'
+                    description: ClientType is the type of MCP client
                 installed:
                     description: Installed indicates whether the client is installed on the system
                     type: boolean
@@ -1785,6 +1869,7 @@ components:
                     uniqueItems: false
                 name:
                     $ref: '#/components/schemas/ClientClientApp'
+                    description: Name is the type of the client to register.
             required:
                 - name
             type: object
@@ -1798,6 +1883,7 @@ components:
                     uniqueItems: false
                 name:
                     $ref: '#/components/schemas/ClientClientApp'
+                    description: Name is the type of the client that was registered.
             type: object
         CreateGroupRequest:
             properties:
@@ -1818,11 +1904,15 @@ components:
             properties:
                 allow_docker_gateway:
                     description: |-
-                        Whether to permit outbound connections to Docker gateway addresses
-                        (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
+                        Whether to permit outbound connections to Docker or Podman gateway addresses
+                        (all daemon bridge gateways, host.docker.internal, gateway.docker.internal,
+                        and host.containers.internal), and to stop refusing the host's own interface
+                        addresses, which the permission profile then decides about. These are
                         blocked by default in the egress proxy even when network isolation is on.
-                        Only applicable to Docker deployments with network isolation enabled.
+                        Only applicable to Docker and Podman deployments with network isolation enabled.
                         Gateways are snapshotted at deployment; redeploy to include bridges created later.
+                        Also lets a profile that allows any host, and hosts matched by a wildcard
+                        allow_host entry, reach other containers on the runtime's bridge networks.
                     type: boolean
                 authz_config:
                     description: Authorization configuration
@@ -1843,6 +1933,9 @@ components:
                     type: string
                 header_forward:
                     $ref: '#/components/schemas/HeaderForwardConfig'
+                    description: |-
+                        HeaderForward configures headers to inject into requests to remote MCP servers.
+                        Use this to add custom headers like X-Tenant-ID or correlation IDs.
                 headers:
                     items:
                         $ref: '#/components/schemas/RegistryHeader'
@@ -1873,8 +1966,10 @@ components:
                     $ref: '#/components/schemas/RemoteOAuthConfig'
                 oidc:
                     $ref: '#/components/schemas/OidcOptions'
+                    description: OIDC configuration options
                 permission_profile:
                     $ref: '#/components/schemas/PermissionsProfile'
+                    description: Permission profile to apply
                 proxy_mode:
                     description: Proxy mode to use
                     type: string
@@ -1897,6 +1992,14 @@ components:
                     type: string
                 runtime_config:
                     $ref: '#/components/schemas/TemplatesRuntimeConfig'
+                    description: |-
+                        RuntimeConfig is accepted on create/update when image is a protocol
+                        URI such as go://, npx://, or uvx://. GET responses may include
+                        runtime_config for existing workloads; on update it may be sent back
+                        unchanged even with a built/non-protocol image, as long as it exactly
+                        matches the persisted config and the image and URL are unchanged - it
+                        is then preserved rather than applied to a rebuild. Any other
+                        runtime_config on a non-protocol image is rejected.
                 secrets:
                     description: Secret parameters to inject
                     items:
@@ -1978,6 +2081,9 @@ components:
             properties:
                 auth_config:
                     $ref: '#/components/schemas/RegistryOAuthPublicConfig'
+                    description: |-
+                        AuthConfig contains the non-secret OAuth configuration when auth is configured.
+                        Nil when auth_status is "none".
                 auth_status:
                     description: |-
                         AuthStatus is one of: "none", "configured", "authenticated".
@@ -1996,6 +2102,7 @@ components:
                     type: string
                 registry:
                     $ref: '#/components/schemas/RegistryRegistry'
+                    description: Full registry data
                 server_count:
                     description: Number of servers in the registry
                     type: integer
@@ -2004,6 +2111,7 @@ components:
                     type: string
                 type:
                     $ref: '#/components/schemas/RegistryType'
+                    description: Type of registry (file, url, or default)
                 version:
                     description: Version of the registry schema
                     type: string
@@ -2013,6 +2121,7 @@ components:
             properties:
                 capabilities:
                     $ref: '#/components/schemas/ProviderCapabilitiesResponse'
+                    description: Capabilities of the secrets provider
                 name:
                     description: Name of the secrets provider
                     type: string
@@ -2028,8 +2137,10 @@ components:
                     type: boolean
                 remote_server:
                     $ref: '#/components/schemas/RegistryRemoteServerMetadata'
+                    description: Remote server details (if it's a remote server)
                 server:
                     $ref: '#/components/schemas/RegistryImageMetadata'
+                    description: Container server details (if it's a container server)
             type: object
         GroupListResponse:
             properties:
@@ -2061,9 +2172,7 @@ components:
                     uniqueItems: false
             type: object
         HeaderForwardConfig:
-            description: |-
-                HeaderForward configures headers to inject into requests to remote MCP servers.
-                Use this to add custom headers like X-Tenant-ID or correlation IDs.
+            description: Configuration for injecting headers into requests to remote MCP servers
             properties:
                 add_headers_from_secret:
                     additionalProperties:
@@ -2082,7 +2191,6 @@ components:
                     type: object
             type: object
         IgnoreConfig:
-            description: IgnoreConfig contains configuration for ignore processing
             properties:
                 loadGlobal:
                     description: Whether to load global ignore patterns
@@ -2130,6 +2238,7 @@ components:
                     type: string
                 scope:
                     $ref: '#/components/schemas/PluginsScope'
+                    description: Scope for the installation
                 version:
                     description: Version to install (empty means latest)
                     type: string
@@ -2141,8 +2250,13 @@ components:
             properties:
                 plugin:
                     $ref: '#/components/schemas/PluginsInstalledPlugin'
+                    description: The installed plugin
                 provenance:
                     $ref: '#/components/schemas/PluginsProvenanceInfo'
+                    description: |-
+                        The signer identity trust-on-first-use pinned for this install, when
+                        the artifact was verified. Omitted for unsigned or non-lock-managed
+                        installs.
                 unsigned:
                     description: Whether the install was recorded as an explicit unsigned exception.
                     type: boolean
@@ -2166,7 +2280,9 @@ components:
                     type: array
                     uniqueItems: false
                 force:
-                    description: Force allows overwriting unmanaged skill directories
+                    description: |-
+                        Force allows overwriting unmanaged skill directories and replacing a
+                        skill installed from a different source
                     type: boolean
                 group:
                     description: Group is the group name to add the skill to after installation
@@ -2186,6 +2302,7 @@ components:
                     type: string
                 scope:
                     $ref: '#/components/schemas/SkillsScope'
+                    description: Scope for the installation
                 version:
                     description: Version to install (empty means latest)
                     type: string
@@ -2197,16 +2314,18 @@ components:
             properties:
                 provenance:
                     $ref: '#/components/schemas/SkillsProvenanceInfo'
+                    description: |-
+                        The signer identity trust-on-first-use pinned for this install, when
+                        the artifact was verified. Omitted for unsigned or non-lock-managed
+                        installs.
                 skill:
                     $ref: '#/components/schemas/SkillsInstalledSkill'
+                    description: The installed skill
                 unsigned:
                     description: Whether the install was recorded as an explicit unsigned exception.
                     type: boolean
             type: object
         InstructionsConfig:
-            description: |-
-                Instructions sets the instructions clients receive in the server's
-                initialize and server/discover results.
             properties:
                 mode:
                     description: |-
@@ -2293,6 +2412,7 @@ components:
                     type: string
                 type:
                     $ref: '#/components/schemas/ModelArgumentType'
+                    example: positional
                 value:
                     type: string
                 valueHint:
@@ -2307,7 +2427,6 @@ components:
             enum:
                 - positional
                 - named
-            example: positional
             type: string
             x-enum-varnames:
                 - ArgumentTypePositional
@@ -2443,6 +2562,7 @@ components:
                     type: string
                 transport:
                     $ref: '#/components/schemas/ModelTransport'
+                    description: Transport is required and specifies the transport protocol configuration
                 version:
                     description: Version is the package version (required for npm, pypi, nuget; optional for mcpb; not used by oci where version is in the identifier)
                     example: 1.0.2
@@ -2467,7 +2587,6 @@ components:
                     type: string
             type: object
         ModelTransport:
-            description: Transport is required and specifies the transport protocol configuration
             properties:
                 headers:
                     items:
@@ -2486,7 +2605,7 @@ components:
                     type: object
             type: object
         OidcOptions:
-            description: OIDC configuration options
+            description: OIDC configuration for workload authentication
             properties:
                 audience:
                     description: Expected audience
@@ -2514,7 +2633,6 @@ components:
                     uniqueItems: false
             type: object
         PaginationV01Metadata:
-            description: Metadata contains pagination information
             properties:
                 limit:
                     description: Limit is the maximum number of items per page
@@ -2527,7 +2645,6 @@ components:
                     type: integer
             type: object
         PermissionsInboundNetworkPermissions:
-            description: Inbound defines inbound network permissions
             properties:
                 allow_host:
                     description: AllowHost is a list of allowed hosts for inbound connections
@@ -2537,10 +2654,10 @@ components:
                     uniqueItems: false
             type: object
         PermissionsNetworkPermissions:
-            description: Network defines network permissions
             properties:
                 inbound:
                     $ref: '#/components/schemas/PermissionsInboundNetworkPermissions'
+                    description: Inbound defines inbound network permissions
                 mode:
                     description: |-
                         Mode specifies the network mode for the container (e.g., "host", "bridge", "none")
@@ -2548,9 +2665,9 @@ components:
                     type: string
                 outbound:
                     $ref: '#/components/schemas/PermissionsOutboundNetworkPermissions'
+                    description: Outbound defines outbound network permissions
             type: object
         PermissionsOutboundNetworkPermissions:
-            description: Outbound defines outbound network permissions
             properties:
                 allow_host:
                     description: AllowHost is a list of allowed hosts
@@ -2569,13 +2686,13 @@ components:
                     type: boolean
             type: object
         PermissionsProfile:
-            description: Permission profile to apply
             properties:
                 name:
                     description: Name is the name of the profile
                     type: string
                 network:
                     $ref: '#/components/schemas/PermissionsNetworkPermissions'
+                    description: Network defines network permissions
                 privileged:
                     description: |-
                         Privileged indicates whether the container should run in privileged mode
@@ -2631,9 +2748,6 @@ components:
         PluginsComponentInventory:
             additionalProperties:
                 type: integer
-            description: |-
-                Components is the inventory of component types declared by the plugin
-                (e.g. {"commands": 3, "skills": 2}). Extracted from the OCI artifact.
             type: object
         PluginsComponentType:
             enum:
@@ -2664,7 +2778,6 @@ components:
                     type: string
             type: object
         PluginsInstallStatus:
-            description: Status is the current installation status.
             enum:
                 - installed
                 - pending
@@ -2675,7 +2788,6 @@ components:
                 - InstallStatusPending
                 - InstallStatusFailed
         PluginsInstalledPlugin:
-            description: InstalledPlugin contains the full installation record.
             properties:
                 clients:
                     description: Clients is the list of client identifiers the plugin is installed for.
@@ -2685,6 +2797,9 @@ components:
                     uniqueItems: false
                 components:
                     $ref: '#/components/schemas/PluginsComponentInventory'
+                    description: |-
+                        Components is the inventory of component types declared by the plugin
+                        (e.g. {"commands": 3, "skills": 2}). Extracted from the OCI artifact.
                 dependencies:
                     description: Dependencies is the list of external plugin dependencies.
                     items:
@@ -2706,6 +2821,7 @@ components:
                     type: boolean
                 metadata:
                     $ref: '#/components/schemas/PluginsPluginMetadata'
+                    description: Metadata contains the plugin's metadata.
                 project_root:
                     description: ProjectRoot is the project root path for project-scoped plugins. Empty for user-scoped.
                     type: string
@@ -2714,11 +2830,13 @@ components:
                     type: string
                 scope:
                     $ref: '#/components/schemas/PluginsScope'
+                    description: Scope is the installation scope (user or project).
                 signature:
                     description: Signature is the optional signing signature for the plugin artifact.
                     type: string
                 status:
                     $ref: '#/components/schemas/PluginsInstallStatus'
+                    description: Status is the current installation status.
                 tag:
                     description: Tag is the OCI tag (e.g. v1.0.0).
                     type: string
@@ -2778,8 +2896,10 @@ components:
             properties:
                 installed_plugin:
                     $ref: '#/components/schemas/PluginsInstalledPlugin'
+                    description: InstalledPlugin contains the full installation record.
                 metadata:
                     $ref: '#/components/schemas/PluginsPluginMetadata'
+                    description: Metadata contains the plugin's metadata.
                 project_scope_degraded_clients:
                     description: |-
                         ProjectScopeDegradedClients lists the client types for which a
@@ -2795,6 +2915,9 @@ components:
                     uniqueItems: false
                 provenance:
                     $ref: '#/components/schemas/PluginsProvenanceInfo'
+                    description: |-
+                        Provenance is the signer identity the project's lock file records for
+                        this plugin, when project-scoped and lock-managed.
                 trust_unrecorded:
                     description: |-
                         TrustUnrecorded reports that the project's lock file has an entry for
@@ -2823,7 +2946,6 @@ components:
                     type: boolean
             type: object
         PluginsPluginMetadata:
-            description: Metadata contains the plugin's metadata.
             properties:
                 author:
                     description: Author is the plugin author or maintainer.
@@ -2848,9 +2970,6 @@ components:
                     type: string
             type: object
         PluginsProvenanceInfo:
-            description: |-
-                Provenance is the signer identity the project's lock file records
-                for this skill, when project-scoped and lock-managed.
             properties:
                 cert_issuer:
                     description: CertIssuer is the OIDC issuer that authenticated the signer.
@@ -2893,7 +3012,6 @@ components:
                     type: string
             type: object
         PluginsScope:
-            description: Scope for the installation
             enum:
                 - user
                 - project
@@ -2975,6 +3093,7 @@ components:
             properties:
                 metadata:
                     $ref: '#/components/schemas/PaginationV01Metadata'
+                    description: Metadata contains pagination information
                 plugins:
                     description: Plugins is the list of plugins on the current page
                     items:
@@ -3009,7 +3128,7 @@ components:
                     uniqueItems: false
             type: object
         ProviderCapabilitiesResponse:
-            description: Capabilities of the secrets provider
+            description: Capabilities of a secrets provider
             properties:
                 can_cleanup:
                     description: Whether the provider can cleanup all secrets
@@ -3082,9 +3201,6 @@ components:
                 - reference
             type: object
         RateLimitBucket:
-            description: |-
-                PerUser token bucket configuration for this tool.
-                +optional
             properties:
                 maxTokens:
                     description: |-
@@ -3097,11 +3213,16 @@ components:
                     type: integer
                 refillPeriod:
                     $ref: '#/components/schemas/V1Duration'
+                    description: |-
+                        RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
+                        The effective refill rate is maxTokens / refillPeriod tokens per second.
+                        Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        +kubebuilder:validation:Required
+                        +kubebuilder:validation:Type=string
+                        +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+                        +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="refillPeriod must be a positive duration"
             type: object
         RedisconfigTLSConfig:
-            description: |-
-                TLS enables TLS for session storage and rate limiting. An empty
-                configuration verifies the Redis server using system roots.
             properties:
                 caCertFile:
                     description: |-
@@ -3199,7 +3320,6 @@ components:
                     type: boolean
             type: object
         RegistryImageMetadata:
-            description: Container server details (if it's a container server)
             properties:
                 args:
                     description: |-
@@ -3234,6 +3354,7 @@ components:
                     type: string
                 metadata:
                     $ref: '#/components/schemas/RegistryMetadata'
+                    description: Metadata contains additional information about the server such as popularity metrics
                 name:
                     description: |-
                         Name is the identifier for the MCP server, used when referencing the server in commands
@@ -3247,8 +3368,10 @@ components:
                     type: string
                 permissions:
                     $ref: '#/components/schemas/PermissionsProfile'
+                    description: Permissions defines the security profile and access permissions for the server
                 provenance:
                     $ref: '#/components/schemas/RegistryProvenance'
+                    description: Provenance contains verification and signing metadata
                 proxy_port:
                     description: |-
                         ProxyPort is the port for the HTTP proxy to listen on (host port)
@@ -3298,6 +3421,9 @@ components:
             properties:
                 auth_config:
                     $ref: '#/components/schemas/RegistryOAuthPublicConfig'
+                    description: |-
+                        AuthConfig contains the non-secret OAuth configuration when auth is configured.
+                        Nil when auth_status is "none".
                 auth_status:
                     description: |-
                         AuthStatus is one of: "none", "configured", "authenticated".
@@ -3324,17 +3450,12 @@ components:
                     type: string
                 type:
                     $ref: '#/components/schemas/RegistryType'
+                    description: Type of registry (file, url, or default)
                 version:
                     description: Version of the registry schema
                     type: string
             type: object
         RegistryKubernetesMetadata:
-            description: |-
-                Kubernetes contains Kubernetes-specific metadata when the MCP server is deployed in a cluster.
-                This field is optional and only populated when:
-                - The server is served from ToolHive Registry Server
-                - The server was auto-discovered from a Kubernetes deployment
-                - The Kubernetes resource has the required registry annotations
             properties:
                 image:
                     description: Image is the container image used by the Kubernetes workload (applicable to MCPServer)
@@ -3366,10 +3487,15 @@ components:
                     uniqueItems: false
             type: object
         RegistryMetadata:
-            description: Metadata contains additional information about the server such as popularity metrics
             properties:
                 kubernetes:
                     $ref: '#/components/schemas/RegistryKubernetesMetadata'
+                    description: |-
+                        Kubernetes contains Kubernetes-specific metadata when the MCP server is deployed in a cluster.
+                        This field is optional and only populated when:
+                        - The server is served from ToolHive Registry Server
+                        - The server was auto-discovered from a Kubernetes deployment
+                        - The Kubernetes resource has the required registry annotations
                 last_updated:
                     description: LastUpdated is the timestamp when the server was last updated, in RFC3339 format
                     type: string
@@ -3378,9 +3504,6 @@ components:
                     type: integer
             type: object
         RegistryOAuthConfig:
-            description: |-
-                OAuthConfig provides OAuth/OIDC configuration for authentication to the remote server
-                Used with the thv proxy command's --remote-auth flags
             properties:
                 authorize_url:
                     description: |-
@@ -3430,9 +3553,6 @@ components:
                     type: boolean
             type: object
         RegistryOAuthPublicConfig:
-            description: |-
-                AuthConfig contains the non-secret OAuth configuration when auth is configured.
-                Nil when auth_status is "none".
             properties:
                 audience:
                     type: string
@@ -3488,8 +3608,12 @@ components:
                     uniqueItems: false
                 provenance:
                     $ref: '#/components/schemas/RegistryProvenance'
+                    description: |-
+                        Provenance contains the expected certificate identity and attestation
+                        constraints for the plugin artifact.
                 repository:
                     $ref: '#/components/schemas/RegistrySkillRepository'
+                    description: Repository is the source repository of the plugin.
                 status:
                     description: |-
                         Status is the status of the plugin.
@@ -3508,20 +3632,6 @@ components:
                     type: string
             type: object
         RegistryProvenance:
-            description: |-
-                Provenance is the expected signer identity for this skill, checked on
-                first install instead of trust-on-first-use. Absent means unconstrained
-                — most catalog entries won't have this for a while, and that must not
-                break installs; it's an opt-in tightening per entry, not a requirement.
-
-                Each field constrains independently, and an empty string leaves that
-                dimension unconstrained. Attestation is the exception: setting it at
-                all, even to an empty struct, requires the artifact to be attested, so
-                verification fails against a signature carrying no statement. Its own
-                PredicateType and Predicate then follow the usual rule and constrain
-                only when set. Predicate must be a JSON object; anything else can never
-                match, and Validate rejects it rather than letting it through as a
-                constraint that silently fails every artifact.
             properties:
                 attestation:
                     $ref: '#/components/schemas/RegistryVerifiedAttestation'
@@ -3539,7 +3649,6 @@ components:
                     type: string
             type: object
         RegistryRegistry:
-            description: Full registry data
             properties:
                 groups:
                     description: Groups is a slice of group definitions containing related MCP servers
@@ -3567,7 +3676,6 @@ components:
                     type: string
             type: object
         RegistryRemoteServerMetadata:
-            description: Remote server details (if it's a remote server)
             properties:
                 custom_metadata:
                     additionalProperties: {}
@@ -3594,6 +3702,7 @@ components:
                     uniqueItems: false
                 metadata:
                     $ref: '#/components/schemas/RegistryMetadata'
+                    description: Metadata contains additional information about the server such as popularity metrics
                 name:
                     description: |-
                         Name is the identifier for the MCP server, used when referencing the server in commands
@@ -3601,6 +3710,9 @@ components:
                     type: string
                 oauth_config:
                     $ref: '#/components/schemas/RegistryOAuthConfig'
+                    description: |-
+                        OAuthConfig provides OAuth/OIDC configuration for authentication to the remote server
+                        Used with the thv proxy command's --remote-auth flags
                 overview:
                     description: |-
                         Overview is a longer Markdown-formatted description for web display.
@@ -3704,8 +3816,23 @@ components:
                     uniqueItems: false
                 provenance:
                     $ref: '#/components/schemas/RegistryProvenance'
+                    description: |-
+                        Provenance is the expected signer identity for this skill, checked on
+                        first install instead of trust-on-first-use. Absent means unconstrained
+                        — most catalog entries won't have this for a while, and that must not
+                        break installs; it's an opt-in tightening per entry, not a requirement.
+
+                        Each field constrains independently, and an empty string leaves that
+                        dimension unconstrained. Attestation is the exception: setting it at
+                        all, even to an empty struct, requires the artifact to be attested, so
+                        verification fails against a signature carrying no statement. Its own
+                        PredicateType and Predicate then follow the usual rule and constrain
+                        only when set. Predicate must be a JSON object; anything else can never
+                        match, and Validate rejects it rather than letting it through as a
+                        constraint that silently fails every artifact.
                 repository:
                     $ref: '#/components/schemas/RegistrySkillRepository'
+                    description: Repository is the source repository of the skill.
                 status:
                     description: |-
                         Status is the status of the skill.
@@ -3768,7 +3895,6 @@ components:
                     type: string
             type: object
         RegistrySkillRepository:
-            description: Repository is the source repository of the skill.
             properties:
                 type:
                     description: Type is the type of the repository.
@@ -3778,7 +3904,6 @@ components:
                     type: string
             type: object
         RegistryType:
-            description: Type of registry (file, url, or default)
             enum:
                 - file
                 - url
@@ -3797,7 +3922,6 @@ components:
                     type: string
             type: object
         RemoteConfig:
-            description: RemoteAuthConfig contains OAuth configuration for remote MCP servers
             properties:
                 authorize_url:
                     type: string
@@ -3907,6 +4031,7 @@ components:
                     type: string
                 bearer_token:
                     $ref: '#/components/schemas/SecretsSecretParameter'
+                    description: Bearer token for authentication (alternative to OAuth)
                 callback_port:
                     description: Specific port for OAuth callback server
                     type: integer
@@ -3943,7 +4068,6 @@ components:
                     type: boolean
             type: object
         RunnerHeaderForwardConfig:
-            description: HeaderForward contains configuration for injecting headers into requests to remote servers.
             properties:
                 add_headers_from_secret:
                     additionalProperties:
@@ -3987,13 +4111,19 @@ components:
                     uniqueItems: false
                 allow_docker_gateway:
                     description: |-
-                        AllowDockerGateway permits outbound connections to Docker gateway addresses
-                        (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
-                        blocked by default in the egress proxy even when InsecureAllowAll is set.
-                        Only applicable to Docker deployments with network isolation enabled.
+                        AllowDockerGateway permits outbound connections to Docker or Podman gateway
+                        addresses (all daemon bridge gateways, host.docker.internal,
+                        gateway.docker.internal, and host.containers.internal), and stops refusing
+                        the host's own interface addresses, which the permission profile then
+                        decides about. These are blocked by default in the egress proxy even when
+                        InsecureAllowAll is set.
+                        Only applicable to Docker and Podman deployments with network isolation enabled.
                         Gateways are snapshotted at deployment; redeploy to include bridges created later.
                         Gateway access is port-independent: it ignores the permission profile's
                         allowed ports, so once enabled the gateway is reachable on any port.
+                        It also lets a profile that allows any host, and hosts matched by a
+                        wildcard allow_host entry, reach other containers on the runtime's bridge
+                        networks; loopback, link-local and cloud metadata addresses stay refused.
                     type: boolean
                 allowed_origins:
                     description: |-
@@ -4009,6 +4139,9 @@ components:
                     uniqueItems: false
                 audit_config:
                     $ref: '#/components/schemas/AuditConfig'
+                    description: |-
+                        DEPRECATED: Middleware configuration.
+                        AuditConfig contains the audit logging configuration
                 audit_config_path:
                     description: |-
                         DEPRECATED: Middleware configuration.
@@ -4016,6 +4149,9 @@ components:
                     type: string
                 authz_config:
                     $ref: '#/components/schemas/AuthorizationConfig'
+                    description: |-
+                        DEPRECATED: Middleware configuration.
+                        AuthzConfig contains the authorization configuration
                 authz_config_path:
                     description: |-
                         DEPRECATED: Middleware configuration.
@@ -4023,6 +4159,7 @@ components:
                     type: string
                 aws_sts_config:
                     $ref: '#/components/schemas/AuthAWSSTSConfig'
+                    description: AWSStsConfig contains AWS STS token exchange configuration for accessing AWS services
                 base_name:
                     description: BaseName is the base name used for the container (without prefixes)
                     type: string
@@ -4045,6 +4182,10 @@ components:
                     type: boolean
                 embedded_auth_server_config:
                     $ref: '#/components/schemas/AuthenticationRunConfig'
+                    description: |-
+                        EmbeddedAuthServerConfig contains configuration for the embedded OAuth2/OIDC authorization server.
+                        When set, the proxy runner will start an embedded auth server that delegates to upstream IDPs.
+                        This is the serializable RunConfig; secrets are referenced by file paths or env var names.
                 endpoint_prefix:
                     description: |-
                         EndpointPrefix is an explicit prefix to prepend to SSE endpoint URLs.
@@ -4065,16 +4206,21 @@ components:
                     type: string
                 header_forward:
                     $ref: '#/components/schemas/RunnerHeaderForwardConfig'
+                    description: HeaderForward contains configuration for injecting headers into requests to remote servers.
                 host:
                     description: Host is the host for the HTTP proxy
                     type: string
                 ignore_config:
                     $ref: '#/components/schemas/IgnoreConfig'
+                    description: IgnoreConfig contains configuration for ignore processing
                 image:
                     description: Image is the Docker image to run
                     type: string
                 instructions:
                     $ref: '#/components/schemas/InstructionsConfig'
+                    description: |-
+                        Instructions sets the instructions clients receive in the server's
+                        initialize and server/discover results.
                 isolate_network:
                     description: IsolateNetwork indicates whether to isolate the network for the container
                     type: boolean
@@ -4122,6 +4268,9 @@ components:
                     type: string
                 oidc_config:
                     $ref: '#/components/schemas/AuthTokenValidatorConfig'
+                    description: |-
+                        DEPRECATED: Middleware configuration.
+                        OIDCConfig contains OIDC configuration
                 permission_profile_name_or_path:
                     description: PermissionProfileNameOrPath is the name or path of the permission profile
                     type: string
@@ -4155,6 +4304,9 @@ components:
                     uniqueItems: false
                 rate_limit_config:
                     $ref: '#/components/schemas/V1beta1RateLimitConfig'
+                    description: |-
+                        RateLimitConfig contains the CRD rate limiting configuration.
+                        When set, rate limiting middleware is added to the proxy middleware chain.
                 rate_limit_namespace:
                     description: RateLimitNamespace is the Kubernetes namespace for Redis key derivation.
                     type: string
@@ -4182,13 +4334,21 @@ components:
                     type: string
                 remote_auth_config:
                     $ref: '#/components/schemas/RemoteConfig'
+                    description: RemoteAuthConfig contains OAuth configuration for remote MCP servers
                 remote_url:
                     description: RemoteURL is the URL of the remote MCP server (if running remotely)
                     type: string
                 runtime_config:
                     $ref: '#/components/schemas/TemplatesRuntimeConfig'
+                    description: |-
+                        RuntimeConfig allows overriding the default runtime configuration
+                        for this specific workload (base images and packages)
                 scaling_config:
                     $ref: '#/components/schemas/RunnerScalingConfig'
+                    description: |-
+                        ScalingConfig contains configuration for horizontal scaling of the proxy runner.
+                        Only applicable when running in Kubernetes with the ToolHive operator.
+                        When nil, no scaling configuration is applied (single-replica default behavior).
                 schema_version:
                     description: SchemaVersion is the version of the RunConfig schema
                     type: string
@@ -4232,6 +4392,9 @@ components:
                     type: integer
                 telemetry_config:
                     $ref: '#/components/schemas/TelemetryConfig'
+                    description: |-
+                        DEPRECATED: Middleware configuration.
+                        TelemetryConfig contains the OpenTelemetry configuration
                 thv_ca_bundle:
                     description: |-
                         DEPRECATED: No longer appears to be used.
@@ -4239,6 +4402,7 @@ components:
                     type: string
                 token_exchange_config:
                     $ref: '#/components/schemas/TokenExchangeConfig'
+                    description: TokenExchangeConfig contains token exchange configuration for external authentication
                 tools_filter:
                     description: |-
                         DEPRECATED: Middleware configuration.
@@ -4267,6 +4431,10 @@ components:
                     type: boolean
                 upstream_swap_config:
                     $ref: '#/components/schemas/AuthUpstreamSwapConfig'
+                    description: |-
+                        UpstreamSwapConfig contains configuration for upstream token swap middleware.
+                        When set along with EmbeddedAuthServerConfig, this middleware exchanges ToolHive JWTs
+                        for upstream IdP tokens before forwarding requests to the MCP server.
                 validating_webhooks:
                     description: ValidatingWebhooks contains the configuration for validating webhook middleware.
                     items:
@@ -4283,10 +4451,6 @@ components:
                     uniqueItems: false
             type: object
         RunnerScalingConfig:
-            description: |-
-                ScalingConfig contains configuration for horizontal scaling of the proxy runner.
-                Only applicable when running in Kubernetes with the ToolHive operator.
-                When nil, no scaling configuration is applied (single-replica default behavior).
             properties:
                 backend_replicas:
                     description: |-
@@ -4296,13 +4460,13 @@ components:
                     type: integer
                 session_redis:
                     $ref: '#/components/schemas/RunnerSessionRedisConfig'
+                    description: |-
+                        SessionRedis holds non-sensitive Redis connection parameters for distributed session storage.
+                        Populated only when MCPServer.spec.sessionStorage.provider == "redis".
+                        The Redis password is not included — it is injected as env var THV_SESSION_REDIS_PASSWORD.
+                        +optional
             type: object
         RunnerSessionRedisConfig:
-            description: |-
-                SessionRedis holds non-sensitive Redis connection parameters for distributed session storage.
-                Populated only when MCPServer.spec.sessionStorage.provider == "redis".
-                The Redis password is not included — it is injected as env var THV_SESSION_REDIS_PASSWORD.
-                +optional
             properties:
                 address:
                     description: Address is the Redis server address (host:port).
@@ -4311,10 +4475,20 @@ components:
                     description: DB is the Redis database number.
                     type: integer
                 key_prefix:
-                    description: KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.
+                    description: |-
+                        KeyPrefix is the Redis key prefix of this workload's MCP session records,
+                        used as-is. Workloads that set the same prefix share sessions. When empty,
+                        the proxy runner uses "thv:proxy:session:{workload:<namespace>:<name>}:",
+                        where namespace is the pod's namespace in Kubernetes and empty elsewhere,
+                        and fails to start if the name is empty or contains ':', '{' or '}', or,
+                        in Kubernetes, the pod namespace cannot be read. The operator always sets
+                        a prefix scoped to the MCPServer or MCPRemoteProxy.
                     type: string
                 tls:
                     $ref: '#/components/schemas/RedisconfigTLSConfig'
+                    description: |-
+                        TLS enables TLS for session storage and rate limiting. An empty
+                        configuration verifies the Redis server using system roots.
             type: object
         RunnerToolOverride:
             properties:
@@ -4336,7 +4510,6 @@ components:
                     type: string
             type: object
         SecretsSecretParameter:
-            description: Bearer token for authentication (alternative to OAuth)
             properties:
                 name:
                     type: string
@@ -4348,6 +4521,7 @@ components:
             properties:
                 metadata:
                     $ref: '#/components/schemas/PaginationV01Metadata'
+                    description: Metadata contains pagination information
                 servers:
                     description: Servers is the list of servers on the current page
                     items:
@@ -4408,7 +4582,6 @@ components:
                     type: string
             type: object
         SkillsFailureReason:
-            description: Reason is a typed failure reason when Status is UpgradeStatusFailed.
             enum:
                 - registry-unreachable
                 - digest-missing
@@ -4450,9 +4623,9 @@ components:
                     type: string
                 severity:
                     $ref: '#/components/schemas/SkillsSeverity'
+                    description: Severity is "error" or "warning".
             type: object
         SkillsInstallStatus:
-            description: Status is the current installation status.
             enum:
                 - installed
                 - pending
@@ -4463,7 +4636,6 @@ components:
                 - InstallStatusPending
                 - InstallStatusFailed
         SkillsInstalledSkill:
-            description: InstalledSkill contains the full installation record.
             properties:
                 clients:
                     description: |-
@@ -4493,6 +4665,7 @@ components:
                     type: boolean
                 metadata:
                     $ref: '#/components/schemas/SkillsSkillMetadata'
+                    description: Metadata contains the skill's metadata.
                 project_root:
                     description: ProjectRoot is the project root path for project-scoped skills. Empty for user-scoped.
                     type: string
@@ -4501,8 +4674,10 @@ components:
                     type: string
                 scope:
                     $ref: '#/components/schemas/SkillsScope'
+                    description: Scope is the installation scope (user or project).
                 status:
                     $ref: '#/components/schemas/SkillsInstallStatus'
+                    description: Status is the current installation status.
                 tag:
                     description: Tag is the OCI tag (e.g. v1.0.0).
                     type: string
@@ -4526,9 +4701,6 @@ components:
                     type: string
             type: object
         SkillsProvenanceInfo:
-            description: |-
-                Provenance is the signer identity the project's lock file records
-                for this skill, when project-scoped and lock-managed.
             properties:
                 cert_issuer:
                     description: CertIssuer is the OIDC issuer that authenticated the signer.
@@ -4571,7 +4743,6 @@ components:
                     type: string
             type: object
         SkillsScope:
-            description: Scope for the installation
             enum:
                 - user
                 - project
@@ -4580,7 +4751,6 @@ components:
                 - ScopeUser
                 - ScopeProject
         SkillsSeverity:
-            description: Severity is "error" or "warning".
             enum:
                 - error
                 - warning
@@ -4625,10 +4795,15 @@ components:
             properties:
                 installed_skill:
                     $ref: '#/components/schemas/SkillsInstalledSkill'
+                    description: InstalledSkill contains the full installation record.
                 metadata:
                     $ref: '#/components/schemas/SkillsSkillMetadata'
+                    description: Metadata contains the skill's metadata.
                 provenance:
                     $ref: '#/components/schemas/SkillsProvenanceInfo'
+                    description: |-
+                        Provenance is the signer identity the project's lock file records
+                        for this skill, when project-scoped and lock-managed.
                 unsigned:
                     description: |-
                         Unsigned reports that the lock file records an explicit unsigned
@@ -4636,7 +4811,6 @@ components:
                     type: boolean
             type: object
         SkillsSkillMetadata:
-            description: Metadata contains the skill's metadata.
             properties:
                 author:
                     description: Author is the skill author or maintainer.
@@ -4667,6 +4841,7 @@ components:
                     type: string
                 reason:
                     $ref: '#/components/schemas/SkillsFailureReason'
+                    description: Reason is a typed failure reason for CI and automation.
             type: object
         SkillsSyncResult:
             properties:
@@ -4754,8 +4929,10 @@ components:
                     type: string
                 reason:
                     $ref: '#/components/schemas/SkillsFailureReason'
+                    description: Reason is a typed failure reason when Status is UpgradeStatusFailed.
                 status:
                     $ref: '#/components/schemas/SkillsUpgradeStatus'
+                    description: Status is the outcome of the upgrade attempt.
                 trust_anchor_changed:
                     description: |-
                         TrustAnchorChanged reports that the operation selected a different
@@ -4772,7 +4949,6 @@ components:
                     uniqueItems: false
             type: object
         SkillsUpgradeStatus:
-            description: Status is the outcome of the upgrade attempt.
             enum:
                 - upgraded
                 - up-to-date
@@ -4795,6 +4971,7 @@ components:
             properties:
                 metadata:
                     $ref: '#/components/schemas/PaginationV01Metadata'
+                    description: Metadata contains pagination information
                 skills:
                     description: Skills is the list of skills on the current page
                     items:
@@ -4829,12 +5006,6 @@ components:
                     uniqueItems: false
             type: object
         StorageACLUserRunConfig:
-            description: |-
-                ACLUserConfig contains ACL user authentication configuration.
-                A nil value is a valid no-auth configuration: the store connects without
-                credentials. A populated block whose password resolves to empty is a
-                misconfiguration (mis-keyed or unsynced secret) and is rejected rather
-                than silently downgraded to an unauthenticated connection.
             properties:
                 password_env_var:
                     description: PasswordEnvVar is the environment variable containing the Redis password.
@@ -4844,10 +5015,15 @@ components:
                     type: string
             type: object
         StorageRedisRunConfig:
-            description: RedisConfig is the Redis-specific configuration when Type is "redis".
             properties:
                 acl_user_config:
                     $ref: '#/components/schemas/StorageACLUserRunConfig'
+                    description: |-
+                        ACLUserConfig contains ACL user authentication configuration.
+                        A nil value is a valid no-auth configuration: the store connects without
+                        credentials. A populated block whose password resolves to empty is a
+                        misconfiguration (mis-keyed or unsynced secret) and is rejected rather
+                        than silently downgraded to an unauthenticated connection.
                 addr:
                     description: |-
                         Addr is the Redis server address (host:port). Required for standalone and cluster modes.
@@ -4877,16 +5053,20 @@ components:
                     type: string
                 sentinel_config:
                     $ref: '#/components/schemas/StorageSentinelRunConfig'
+                    description: |-
+                        SentinelConfig contains Sentinel-specific configuration.
+                        Mutually exclusive with Addr.
                 sentinel_tls:
                     $ref: '#/components/schemas/StorageRedisTLSRunConfig'
+                    description: SentinelTLS configures TLS for Sentinel connections. Only applies when SentinelConfig is set.
                 tls:
                     $ref: '#/components/schemas/StorageRedisTLSRunConfig'
+                    description: TLS configures TLS for Redis/Valkey master or cluster node connections.
                 write_timeout:
                     description: WriteTimeout is the timeout for write operations (e.g., "3s").
                     type: string
             type: object
         StorageRedisTLSRunConfig:
-            description: SentinelTLS configures TLS for Sentinel connections. Only applies when SentinelConfig is set.
             properties:
                 ca_cert_file:
                     description: CACertFile is the path to a PEM-encoded CA certificate file.
@@ -4896,9 +5076,6 @@ components:
                     type: boolean
             type: object
         StorageRunConfig:
-            description: |-
-                Storage configures the storage backend for the auth server.
-                If nil, defaults to in-memory storage.
             properties:
                 max_dcr_clients:
                     description: |-
@@ -4918,14 +5095,12 @@ components:
                     type: integer
                 redis_config:
                     $ref: '#/components/schemas/StorageRedisRunConfig'
+                    description: RedisConfig is the Redis-specific configuration when Type is "redis".
                 type:
                     description: Type specifies the storage backend type. Defaults to "memory".
                     type: string
             type: object
         StorageSentinelRunConfig:
-            description: |-
-                SentinelConfig contains Sentinel-specific configuration.
-                Mutually exclusive with Addr.
             properties:
                 db:
                     description: 'DB is the Redis database number (default: 0).'
@@ -5008,9 +5183,6 @@ components:
                     type: string
             type: object
         TelemetryConfig:
-            description: |-
-                DEPRECATED: Middleware configuration.
-                TelemetryConfig contains the OpenTelemetry configuration
             properties:
                 caCertPath:
                     description: |-
@@ -5140,9 +5312,6 @@ components:
                     type: boolean
             type: object
         TemplatesRuntimeConfig:
-            description: |-
-                RuntimeConfig allows overriding the default runtime configuration
-                for this specific workload (base images and packages)
             properties:
                 additional_packages:
                     description: |-
@@ -5187,7 +5356,6 @@ components:
                     type: object
             type: object
         TokenExchangeConfig:
-            description: TokenExchangeConfig contains token exchange configuration for external authentication
             properties:
                 audience:
                     description: Audience is the target audience for the exchanged token
@@ -5223,12 +5391,6 @@ components:
                     type: string
             type: object
         TokenExchangeJWTBearerClaimMatch:
-            description: |-
-                TenantClaim names this server's tenant at a shared agent platform. A WAG
-                must carry it as a JSON string exactly equal to Value (case-sensitive, no
-                trimming; arrays and non-strings never match) before any binding is
-                evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
-                that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
             properties:
                 name:
                     type: string
@@ -5236,14 +5398,6 @@ components:
                     type: string
             type: object
         TokenExchangeJWTBearerGrantPolicy:
-            description: |-
-                JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
-                It accepts assertions from this issuer without client authentication and
-                limits their maximum age, subjects, and RFC 8707 resources. It is
-                independent from RFC 8693 delegation policy.
-
-                This legacy field is deprecated; configure RFC 7523 policy under
-                inbound_grants.jwt_bearer.issuer_policies.
             properties:
                 accepted_assertion_types:
                     description: |-
@@ -5305,6 +5459,12 @@ components:
                     uniqueItems: false
                 tenant_claim:
                     $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
+                    description: |-
+                        TenantClaim names this server's tenant at a shared agent platform. A WAG
+                        must carry it as a JSON string exactly equal to Value (case-sensitive, no
+                        trimming; arrays and non-strings never match) before any binding is
+                        evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
+                        that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
             type: object
         TokenExchangeJWTBearerSubjectBinding:
             properties:
@@ -5315,6 +5475,15 @@ components:
                     uniqueItems: false
                 claim:
                     $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
+                scopes:
+                    description: |-
+                        Scopes are the scopes this binding may grant for each of its
+                        AllowedResources. Only a policy whose accepted_assertion_types is
+                        exactly [wag] may set it. Every value must be in scopes_supported.
+                    items:
+                        type: string
+                    type: array
+                    uniqueItems: false
                 subject:
                     type: string
             type: object
@@ -5426,6 +5595,14 @@ components:
                     type: string
                 jwt_bearer_grant:
                     $ref: '#/components/schemas/TokenExchangeJWTBearerGrantPolicy'
+                    description: |-
+                        JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
+                        It accepts assertions from this issuer without client authentication and
+                        limits their maximum age, subjects, and RFC 8707 resources. It is
+                        independent from RFC 8693 delegation policy.
+
+                        This legacy field is deprecated; configure RFC 7523 policy under
+                        inbound_grants.jwt_bearer.issuer_policies.
                 name:
                     description: Name optionally identifies this trust declaration for canonical issuer_ref references.
                     type: string
@@ -5450,11 +5627,16 @@ components:
                     type: string
                 perUser:
                     $ref: '#/components/schemas/RateLimitBucket'
+                    description: |-
+                        PerUser token bucket configuration for this tool.
+                        +optional
                 shared:
                     $ref: '#/components/schemas/RateLimitBucket'
+                    description: |-
+                        Shared token bucket for this specific tool.
+                        +optional
             type: object
         UpdateRegistryAuthRequest:
-            description: OAuth authentication configuration (optional)
             properties:
                 audience:
                     description: OAuth audience (optional)
@@ -5483,6 +5665,7 @@ components:
                     type: string
                 auth:
                     $ref: '#/components/schemas/UpdateRegistryAuthRequest'
+                    description: OAuth authentication configuration (optional)
                 local_path:
                     description: Local registry file path
                     type: string
@@ -5502,11 +5685,15 @@ components:
             properties:
                 allow_docker_gateway:
                     description: |-
-                        Whether to permit outbound connections to Docker gateway addresses
-                        (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
+                        Whether to permit outbound connections to Docker or Podman gateway addresses
+                        (all daemon bridge gateways, host.docker.internal, gateway.docker.internal,
+                        and host.containers.internal), and to stop refusing the host's own interface
+                        addresses, which the permission profile then decides about. These are
                         blocked by default in the egress proxy even when network isolation is on.
-                        Only applicable to Docker deployments with network isolation enabled.
+                        Only applicable to Docker and Podman deployments with network isolation enabled.
                         Gateways are snapshotted at deployment; redeploy to include bridges created later.
+                        Also lets a profile that allows any host, and hosts matched by a wildcard
+                        allow_host entry, reach other containers on the runtime's bridge networks.
                     type: boolean
                 authz_config:
                     description: Authorization configuration
@@ -5527,6 +5714,9 @@ components:
                     type: string
                 header_forward:
                     $ref: '#/components/schemas/HeaderForwardConfig'
+                    description: |-
+                        HeaderForward configures headers to inject into requests to remote MCP servers.
+                        Use this to add custom headers like X-Tenant-ID or correlation IDs.
                 headers:
                     items:
                         $ref: '#/components/schemas/RegistryHeader'
@@ -5554,8 +5744,10 @@ components:
                     $ref: '#/components/schemas/RemoteOAuthConfig'
                 oidc:
                     $ref: '#/components/schemas/OidcOptions'
+                    description: OIDC configuration options
                 permission_profile:
                     $ref: '#/components/schemas/PermissionsProfile'
+                    description: Permission profile to apply
                 proxy_mode:
                     description: Proxy mode to use
                     type: string
@@ -5575,6 +5767,14 @@ components:
                     type: boolean
                 runtime_config:
                     $ref: '#/components/schemas/TemplatesRuntimeConfig'
+                    description: |-
+                        RuntimeConfig is accepted on create/update when image is a protocol
+                        URI such as go://, npx://, or uvx://. GET responses may include
+                        runtime_config for existing workloads; on update it may be sent back
+                        unchanged even with a built/non-protocol image, as long as it exactly
+                        matches the persisted config and the image and URL are unchanged - it
+                        is then preserved rather than applied to a rebuild. Any other
+                        runtime_config on a non-protocol image is rejected.
                 secrets:
                     description: Secret parameters to inject
                     items:
@@ -5648,6 +5848,9 @@ components:
             properties:
                 result:
                     $ref: '#/components/schemas/WorkloadsUpgradeCheckResult'
+                    description: |-
+                        Result is the upgrade-check outcome for the workload. It carries only
+                        metadata (status, image references, drift) and never secret values.
             type: object
         UpgradePluginsRequest:
             description: Request to re-resolve a project's lock entries and install newer content
@@ -5746,17 +5949,6 @@ components:
                     type: string
             type: object
         UpstreamfilterGroupBasedFilterConfig:
-            description: |-
-                UpstreamFilter configures an optional group-based filter that narrows the
-                multi-upstream authorization chain per-request based on the first
-                upstream's resolved identity. When nil, every request walks the full
-                upstream chain in configured order (preserving behavior from before the
-                filter hook existed).
-
-                The filter is applied exactly once per authorization, on the first leg's
-                callback. The mandatory first upstream (Upstreams[0]) is never filtered
-                out. See pkg/authserver/upstreamfilter for the configuration schema and
-                pkg/authserver/server/handlers for the runtime contract.
             properties:
                 claim:
                     description: |-
@@ -5883,24 +6075,23 @@ components:
                 io.modelcontextprotocol.registry/publisher-provided:
                     name: PublisherProvided
         V1Duration:
-            description: |-
-                RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
-                The effective refill rate is maxTokens / refillPeriod tokens per second.
-                Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
-                +kubebuilder:validation:Required
-                +kubebuilder:validation:Type=string
-                +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
-                +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="refillPeriod must be a positive duration"
             type: object
         V1beta1RateLimitConfig:
-            description: |-
-                RateLimitConfig contains the CRD rate limiting configuration.
-                When set, rate limiting middleware is added to the proxy middleware chain.
             properties:
                 perUser:
                     $ref: '#/components/schemas/RateLimitBucket'
+                    description: |-
+                        PerUser is a token bucket applied independently to each authenticated user
+                        at the server level. Requires authentication to be enabled.
+                        Each unique userID creates Redis keys that expire after 2x refillPeriod.
+                        Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys,
+                        plus one more key per user when the server's MCP Events requests are limited.
+                        +optional
                 shared:
                     $ref: '#/components/schemas/RateLimitBucket'
+                    description: |-
+                        Shared is a token bucket shared across all users for the entire server.
+                        +optional
                 tools:
                     description: |-
                         Tools defines per-tool rate limit overrides.
@@ -5941,6 +6132,7 @@ components:
             properties:
                 failure_policy:
                     $ref: '#/components/schemas/WebhookFailurePolicy'
+                    description: FailurePolicy determines behavior when the webhook call fails.
                 hmac_secret_ref:
                     description: HMACSecretRef is an optional reference to an HMAC secret for payload signing.
                     type: string
@@ -5952,12 +6144,12 @@ components:
                     type: integer
                 tls_config:
                     $ref: '#/components/schemas/WebhookTLSConfig'
+                    description: TLSConfig holds optional TLS configuration (CA bundles, client certs).
                 url:
                     description: URL is the HTTPS endpoint to call.
                     type: string
             type: object
         WebhookFailurePolicy:
-            description: FailurePolicy determines behavior when the webhook call fails.
             enum:
                 - fail
                 - ignore
@@ -5966,7 +6158,6 @@ components:
                 - FailurePolicyFail
                 - FailurePolicyIgnore
         WebhookTLSConfig:
-            description: TLSConfig holds optional TLS configuration (CA bundles, client certs).
             properties:
                 ca_bundle_path:
                     description: CABundlePath is the path to a CA certificate bundle for server verification.
@@ -6013,20 +6204,23 @@ components:
                     type: string
             type: object
         WorkloadsUpgradeCheckResult:
-            description: |-
-                Result is the upgrade-check outcome for the workload. It carries only
-                metadata (status, image references, drift) and never secret values.
             properties:
                 candidate_image:
                     description: CandidateImage is the image reference the registry currently reports.
                     type: string
                 config_drift:
                     $ref: '#/components/schemas/WorkloadsUpgradeConfigDrift'
+                    description: |-
+                        ConfigDrift describes posture differences (transport, permission profile)
+                        between the workload and the candidate registry entry.
                 current_image:
                     description: CurrentImage is the image reference the workload is currently running.
                     type: string
                 env_var_drift:
                     $ref: '#/components/schemas/WorkloadsUpgradeEnvVarDrift'
+                    description: |-
+                        EnvVarDrift describes environment variables the candidate registry entry
+                        declares that differ from the workload's current configuration.
                 reason:
                     description: Reason provides additional context, primarily for StatusUnknown.
                     type: string
@@ -6037,24 +6231,25 @@ components:
                     type: string
                 status:
                     $ref: '#/components/schemas/WorkloadsUpgradeUpgradeStatus'
+                    description: Status is the upgrade status for the workload.
                 workload_name:
                     description: WorkloadName is the name of the workload that was checked.
                     type: string
             type: object
         WorkloadsUpgradeConfigDrift:
-            description: |-
-                ConfigDrift describes posture differences (transport, permission profile)
-                between the workload and the candidate registry entry.
             properties:
                 permission_profile:
                     $ref: '#/components/schemas/WorkloadsUpgradeStringChange'
+                    description: |-
+                        PermissionProfile is set when the candidate's permission profile differs
+                        from the workload's current profile.
                 transport:
                     $ref: '#/components/schemas/WorkloadsUpgradeStringChange'
+                    description: |-
+                        Transport is set when the candidate's transport differs from the
+                        workload's current transport.
             type: object
         WorkloadsUpgradeEnvVarDrift:
-            description: |-
-                EnvVarDrift describes environment variables the candidate registry entry
-                declares that differ from the workload's current configuration.
             properties:
                 added:
                     description: |-
@@ -6097,9 +6292,6 @@ components:
                     type: boolean
             type: object
         WorkloadsUpgradeStringChange:
-            description: |-
-                PermissionProfile is set when the candidate's permission profile differs
-                from the workload's current profile.
             properties:
                 from:
                     type: string
@@ -6107,7 +6299,6 @@ components:
                     type: string
             type: object
         WorkloadsUpgradeUpgradeStatus:
-            description: Status is the upgrade status for the workload.
             enum:
                 - up-to-date
                 - upgrade-available
@@ -7670,7 +7861,13 @@ paths:
                         application/json:
                             schema:
                                 type: string
-                    description: Conflict
+                    description: Conflict (unmanaged directory, or skill installed from a different source)
+                "422":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Unprocessable Entity (invalid skill name or content)
                 "429":
                     content:
                         application/json:

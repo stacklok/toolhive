@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -27,7 +27,7 @@ const (
 func requireHint(t *testing.T, err error, want string) {
 	t.Helper()
 	require.Error(t, err)
-	var rfcErr *fosite.RFC6749Error
+	var rfcErr *oauth2.RFC6749Error
 	require.True(t, errors.As(err, &rfcErr), "expected fosite RFC6749Error")
 	assert.Contains(t, rfcErr.Reason(), want)
 }
@@ -226,9 +226,9 @@ func TestTokenExchangeHandler_SubjectTokenAudiences(t *testing.T) {
 			err := sourcePolicyHandler(t, tj, tt.policy).HandleTokenEndpointRequest(context.Background(), req)
 			if tt.wantErr {
 				requireHint(t, err, "not issued for one of this client's accepted audiences")
-				var rfcErr *fosite.RFC6749Error
+				var rfcErr *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &rfcErr)
-				assert.Equal(t, fosite.ErrInvalidGrant.ErrorField, rfcErr.ErrorField)
+				assert.Equal(t, oauth2.ErrInvalidGrant.ErrorField, rfcErr.ErrorField)
 				return
 			}
 			require.NoError(t, err)
@@ -272,7 +272,7 @@ func TestTokenExchangeHandler_InputAudienceNotObtainable(t *testing.T) {
 		},
 		{
 			name: "sole allowed audience as the default", soleDefault: true,
-			wantCode: fosite.ErrInvalidRequest.ErrorField,
+			wantCode: oauth2.ErrInvalidRequest.ErrorField,
 			wantHint: "The client is not permitted to request a token for the default audience",
 		},
 		{
@@ -318,7 +318,7 @@ func TestTokenExchangeHandler_InputAudienceNotObtainable(t *testing.T) {
 				assert.Contains(t, req.GetGrantedAudience(), testAPIAudience)
 				return
 			}
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
 			assert.Equal(t, tt.wantCode, rfcErr.ErrorField)
 			assert.Contains(t, rfcErr.Reason(), tt.wantHint)

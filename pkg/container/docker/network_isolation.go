@@ -4,14 +4,109 @@
 package docker
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"strconv"
+	"strings"
 
+	"github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/network"
+	mobyclient "github.com/moby/moby/client"
 
 	"github.com/stacklok/toolhive/pkg/container/runtime"
+	lb "github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/networking"
 )
+
+// networkSubnets returns the IPAM subnets of the named bridge network. The
+// egress proxy admits clients only from the workload's internal network, so
+// this fails when the network reports no subnet rather than leave the proxy
+// without that rule.
+func (c *Client) networkSubnets(ctx context.Context, name string) ([]netip.Prefix, error) {
+	api, err := c.bridgeNetworkAPI()
+	if err != nil {
+		return nil, err
+	}
+	inspected, err := api.NetworkInspect(ctx, name, mobyclient.NetworkInspectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("inspect network %s: %w", name, err)
+	}
+	if inspected.Network.Name != name {
+		return nil, fmt.Errorf("inspect network %s returned network %q", name, inspected.Network.Name)
+	}
+	var subnets []netip.Prefix
+	for _, config := range inspected.Network.IPAM.Config {
+		if !config.Subnet.IsValid() {
+			return nil, fmt.Errorf("network %s has an invalid subnet", name)
+		}
+		subnets = append(subnets, config.Subnet.Masked())
+	}
+	if len(subnets) == 0 {
+		return nil, fmt.Errorf("network %s has no subnet", name)
+	}
+	return subnets, nil
+}
+
+func (c *Client) bridgeNetworkAPI() (bridgeNetworkAPI, error) {
+	if c.bridgeAPI != nil {
+		return c.bridgeAPI, nil
+	}
+	if c.client == nil {
+		return nil, errors.New("docker client is unavailable")
+	}
+	return c.client, nil
+}
+
+// validateNetworkMode refuses network modes that would put a workload inside
+// another ToolHive container's network namespace or on a ToolHive network.
+// From there it could reach a workload's MCP container directly, without
+// passing its proxy runner: "container:<id>" can share the namespace of an
+// ingress sidecar, which sits on that workload's internal network, and naming
+// another workload's internal network joins it. Other custom modes, including
+// sharing the namespace of a container ToolHive does not manage, stay allowed.
+func (c *Client) validateNetworkMode(ctx context.Context, mode string) error {
+	if networking.IsBridgeMode(mode) || mode == "host" || mode == "none" {
+		return nil
+	}
+	refuse := func(reason string) error {
+		return fmt.Errorf("network mode %q is not allowed: it %s managed by ToolHive", mode, reason)
+	}
+	if target, ok := strings.CutPrefix(mode, "container:"); ok {
+		inspected, err := c.api.ContainerInspect(ctx, target, mobyclient.ContainerInspectOptions{})
+		switch {
+		case errdefs.IsNotFound(err):
+			return nil // the runtime reports the missing container itself
+		case err != nil:
+			return fmt.Errorf("inspect container %s named by network mode: %w", target, err)
+		case inspected.Container.Config != nil &&
+			inspected.Container.Config.Labels[lb.LabelToolHive] == lb.LabelToolHiveValue:
+			return refuse("shares the network namespace of a container")
+		}
+		return nil
+	}
+	if strings.HasPrefix(mode, "toolhive-") {
+		return refuse("names a network")
+	}
+	// The mode may also name a network by ID or by a name ToolHive labelled.
+	api, err := c.bridgeNetworkAPI()
+	if err != nil {
+		return err
+	}
+	inspected, err := api.NetworkInspect(ctx, mode, mobyclient.NetworkInspectOptions{})
+	switch {
+	case errdefs.IsNotFound(err):
+		return nil // not a network; the runtime validates the mode itself
+	case err != nil:
+		return fmt.Errorf("inspect network %s named by network mode: %w", mode, err)
+	case strings.HasPrefix(inspected.Network.Name, "toolhive-"),
+		inspected.Network.Labels[lb.LabelToolHive] == lb.LabelToolHiveValue:
+		return refuse("names a network")
+	}
+	return nil
+}
 
 // Bridge driver options that control whether the host holds an address on a
 // bridge network.

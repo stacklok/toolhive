@@ -408,6 +408,10 @@ type AuthorizationServerMetadata struct {
 	// ClientIDMetadataDocumentSupported indicates the server accepts HTTPS URLs as client_id
 	// values per draft-ietf-oauth-client-id-metadata-document.
 	ClientIDMetadataDocumentSupported bool `json:"client_id_metadata_document_supported,omitempty"`
+
+	// AuthorizationResponseIssParameterSupported indicates the server includes the iss
+	// parameter in every authorization response, success and error alike (RFC 9207 section 3).
+	AuthorizationResponseIssParameterSupported bool `json:"authorization_response_iss_parameter_supported,omitempty"`
 }
 
 // OIDCDiscoveryDocument represents the OpenID Connect Discovery 1.0 document.

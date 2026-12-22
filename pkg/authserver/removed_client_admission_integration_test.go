@@ -27,9 +27,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -144,6 +144,7 @@ var removedClientExemptRoutes = map[string]string{
 	"GET /.well-known/openid-configuration/*":       "discovery: no client",
 	"GET /oauth/device":                             "verification form: only renders the form, resolves no client",
 	"GET /oauth/connect":                            "connect entry point: stores a pending record with no client",
+	"GET /oauth/callback/{upstream}":                "same CallbackHandler as GET /oauth/callback, which the callback probe covers; this fixture's single upstream returns only there",
 }
 
 var removalProbes = []removalProbe{
@@ -396,7 +397,7 @@ func TestRemovedClientHandlerTypes(t *testing.T) {
 	t.Cleanup(func() { _ = stor.Close() })
 	built, err := authserver.BuildProviderForTest(t.Context(), cfg, stor)
 	require.NoError(t, err)
-	provider, ok := built.(*fosite.Fosite)
+	provider, ok := built.(*oauth2.Fosite)
 	require.True(t, ok)
 
 	const jwtBearerHandler = "*tokenexchange.JWTBearerHandler"
@@ -412,15 +413,15 @@ func TestRemovedClientHandlerTypes(t *testing.T) {
 		gotToken = append(gotToken, name)
 		skips := func(withCreds bool) bool {
 			return slices.ContainsFunc(grants, func(grant string) bool {
-				req := fosite.NewAccessRequest(nil)
+				req := oauth2.NewAccessRequest(nil)
 				req.Form = url.Values{"grant_type": {grant}, "assertion": {"a.b.c"}}
 				httpReq := httptest.NewRequest(http.MethodPost, "/oauth/token", nil)
 				if withCreds {
 					req.Form.Set("client_id", removedClientSurvivorID)
 					httpReq.SetBasicAuth(removedClientSurvivorID, removedClientSurvivorPwd)
 				}
-				req.GrantTypes = fosite.Arguments{grant}
-				return h.CanSkipClientAuth(context.WithValue(ctx, fosite.RequestContextKey, httpReq), req)
+				req.GrantTypes = oauth2.Arguments{grant}
+				return h.CanSkipClientAuth(context.WithValue(ctx, oauth2.RequestContextKey, httpReq), req)
 			})
 		}
 		assert.Equalf(t, name == jwtBearerHandler || name == idJAGHandler, skips(false),
@@ -466,7 +467,7 @@ func removedClientConfig(t *testing.T) (authserver.Config, storage.Storage) {
 		AllowedAudiences:  []string{delegateAudience},
 		DeviceFlowEnabled: true,
 		InsecureAllowConfidentialOverLoopbackHTTP: true,
-		RefreshGrantHandlers:                      []fosite.TokenEndpointHandler{struct{ fosite.TokenEndpointHandler }{}},
+		RefreshGrantHandlers:                      []oauth2.TokenEndpointHandler{struct{ oauth2.TokenEndpointHandler }{}},
 		TrustedIssuers: []tokenexchange.TrustedIssuer{{
 			IssuerURL: "https://external-issuer.example.com", ExpectedAudience: delegateAudience,
 			JWKSURL: "http://127.0.0.1:1/jwks", InsecureAllowHTTP: true, AllowPrivateIPs: true,
@@ -546,10 +547,8 @@ func (w *removedClientWorld) start(t *testing.T, fixtures []removedClientFixture
 		case kindDelegate:
 			delegates = append(delegates, f)
 		case kindEmbedder:
-			hashed, err := registration.SHA256Hasher.Hash(t.Context(), []byte(f.secret))
-			require.NoError(t, err)
-			err = w.base.RegisterClient(t.Context(), &fosite.DefaultClient{
-				ID: f.id, Secret: hashed, RedirectURIs: []string{removedClientRedirectURI},
+			err = w.base.RegisterClient(t.Context(), &oauth2.DefaultClient{
+				ID: f.id, ClientSecret: registration.NewSHA256ClientSecretFromPlaintext([]byte(f.secret)), RedirectURIs: []string{removedClientRedirectURI},
 				ResponseTypes: []string{"code"}, GrantTypes: []string{"authorization_code", "refresh_token"},
 				Scopes: []string{"scope-a"}, Audience: []string{delegateAudience},
 			})
@@ -605,8 +604,7 @@ func (w *removedClientWorld) start(t *testing.T, fixtures []removedClientFixture
 // in as raw JSON so the current writer cannot add the stamp.
 func (w *removedClientWorld) writeLegacyDelegateRow(t *testing.T, f removedClientFixture) {
 	t.Helper()
-	hashed, err := registration.SHA256Hasher.Hash(t.Context(), []byte(f.secret))
-	require.NoError(t, err)
+	hashed := registration.HashClientSecret([]byte(f.secret))
 	raw, err := json.Marshal(map[string]any{
 		"id": f.id, "secret": hashed, "redirect_uris": nil,
 		"grant_types":    []string{oauthproto.GrantTypeTokenExchange},

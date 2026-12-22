@@ -6,11 +6,9 @@ package auth
 
 import (
 	"context"
-	"errors"
 
 	"github.com/golang-jwt/jwt/v5"
 
-	"github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 )
@@ -186,63 +184,6 @@ func CanonicalUserFromContext(ctx context.Context) (string, bool) {
 	return "", false
 }
 
-// claimsToIdentity converts JWT claims to Identity struct.
-// It requires the 'sub' claim per OIDC Core 1.0 spec § 5.1.
-// The original token can be provided for passthrough scenarios.
-//
-// Note: The Groups field is intentionally NOT populated here.
-// Authorization logic MUST extract groups from the Claims map, as group claim
-// names vary by provider (e.g., "groups", "roles", "cognito:groups").
-func claimsToIdentity(claims jwt.MapClaims, token string) (*Identity, error) {
-	// Validate required 'sub' claim per OIDC Core 1.0 spec
-	sub, ok := claims["sub"].(string)
-	if !ok || sub == "" {
-		return nil, errors.New("missing or invalid 'sub' claim (required by OIDC Core 1.0 § 5.1)")
-	}
-
-	// Filter internal claims that should not be externalized (e.g., in
-	// webhook payloads or audit logs). The tsid is a session identifier
-	// used to look up upstream tokens in storage; exposing it widens the
-	// attack surface if a webhook receiver is compromised. The delegated-access
-	// marker is stripped the same way. A check that needs the marker (or the
-	// tsid) must read the raw validated jwt.MapClaims before this point, not
-	// Identity.Claims, which never contains them.
-	filteredClaims := filterInternalClaims(claims)
-
-	identity := &Identity{
-		PrincipalInfo: PrincipalInfo{
-			Subject:        sub,
-			PlatformUserID: sub,
-			Claims:         filteredClaims,
-		},
-		Token:     token,
-		TokenType: "Bearer",
-	}
-
-	// Extract optional standard claims
-	if name, ok := claims["name"].(string); ok {
-		identity.Name = name
-	}
-	if email, ok := claims["email"].(string); ok {
-		identity.Email = email
-	}
-
-	// Parse the RFC 8693 "act" claim (if present) into a delegation chain.
-	// This is primarily for audit: per RFC 8693 §4.1, an authorizer applying
-	// access control MUST consider only the current actor (chain.Chain[0]);
-	// any nested actors in chain.Chain[1:] are informational only.
-	// The parse cannot fail by design: a malformed act claim must never fail
-	// authentication, only be recorded (Malformed/MalformedReason on the chain).
-	if act, ok := claims["act"]; ok && act != nil {
-		chain := audit.ParseDelegationChain(act, DefaultMaxDelegationDepth)
-		if !chain.IsZero() {
-			identity.DelegationChain = chain
-		}
-	}
-
-	return identity, nil
-}
-
 // internalClaims are JWT claim keys used internally by the auth server
 // that must not be externalized in webhook payloads, audit logs, etc.
 // The token session ID is used to look up upstream tokens in storage. The
@@ -260,4 +201,23 @@ func filterInternalClaims(claims jwt.MapClaims) jwt.MapClaims {
 		delete(filtered, key)
 	}
 	return filtered
+}
+
+// bearerChallengeContextKey is the key under which the token validator that
+// admitted a request stores its challenge.
+type bearerChallengeContextKey struct{}
+
+// WithBearerChallenge returns ctx carrying c, the challenge of the token
+// validator that admitted the request. A component that answers the request
+// later, such as a proxy relaying a backend's 401, can then send the same
+// challenge the validator sends when it refuses a token.
+func WithBearerChallenge(ctx context.Context, c BearerChallenge) context.Context {
+	return context.WithValue(ctx, bearerChallengeContextKey{}, c)
+}
+
+// BearerChallengeFromContext returns the challenge stored by
+// WithBearerChallenge, and false when no token validator admitted the request.
+func BearerChallengeFromContext(ctx context.Context) (BearerChallenge, bool) {
+	c, ok := ctx.Value(bearerChallengeContextKey{}).(BearerChallenge)
+	return c, ok
 }

@@ -159,10 +159,11 @@ func AddRemoteAuthFlags(cmd *cobra.Command, config *RemoteAuthFlags) {
 			"client registration (RFC 7591))")
 	cmd.Flags().StringVar(&config.RemoteAuthClientSecret, "remote-auth-client-secret", "",
 		"OAuth client secret for remote server authentication (optional if the authorization server supports dynamic "+
-			"client registration (RFC 7591) or if using PKCE)")
+			"client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url")
 	cmd.Flags().StringVar(&config.RemoteAuthClientSecretFile, "remote-auth-client-secret-file", "",
 		"Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the "+
-			"authorization server supports dynamic client registration (RFC 7591) or if using PKCE)")
+			"authorization server supports dynamic client registration (RFC 7591) or if using PKCE); "+
+			"requires --remote-auth-issuer or --remote-auth-token-url")
 	cmd.Flags().StringSliceVar(&config.RemoteAuthScopes, "remote-auth-scopes", []string{},
 		"OAuth scopes to request for remote server authentication (defaults: OIDC uses 'openid,profile,email')")
 	cmd.Flags().StringVar(&config.RemoteAuthScopeParamName, "remote-auth-scope-param-name", "",
@@ -178,7 +179,7 @@ func AddRemoteAuthFlags(cmd *cobra.Command, config *RemoteAuthFlags) {
 	cmd.Flags().StringVar(&config.RemoteAuthTokenURL, "remote-auth-token-url", "",
 		"OAuth token endpoint URL (alternative to --remote-auth-issuer for non-OIDC OAuth)")
 	cmd.Flags().StringVar(&config.RemoteAuthResource, "remote-auth-resource", "",
-		"OAuth 2.0 resource indicator (RFC 8707)")
+		"OAuth 2.0 resource indicator (RFC 8707); not sent unless set explicitly (or derived from the remote URL via --resource-url)")
 	cmd.Flags().StringVar(&config.RemoteAuthBearerToken, "remote-auth-bearer-token", "",
 		"Bearer token for remote server authentication (alternative to OAuth)")
 	cmd.Flags().StringVar(&config.RemoteAuthBearerTokenFile, "remote-auth-bearer-token-file", "",

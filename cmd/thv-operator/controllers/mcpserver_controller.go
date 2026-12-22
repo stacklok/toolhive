@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -43,6 +42,7 @@ import (
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/externalauthsupport"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/imagepullsecrets"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/rbac"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/validation"
@@ -65,85 +65,76 @@ type MCPServerReconciler struct {
 	// operator chart that are merged with the per-CR imagePullSecrets when
 	// constructing workloads. The zero value is a usable empty Defaults.
 	ImagePullSecretsDefaults imagepullsecrets.Defaults
+	// APIReader reads from the API server, bypassing the informer cache. It
+	// confirms that a workload object is really missing before the operator
+	// creates it. Nil falls back to the cached client.
+	APIReader client.Reader
 }
 
-// defaultRBACRules are the RBAC rules that the ToolHive ProxyRunner and/or MCP
-// server needs to have in order to run, whatever transport is configured.
-// These permissions are needed for MCPServer which deploys and manages MCP server containers.
-// Transport-specific rules are added on top; see rbacRulesForTransport.
-var defaultRBACRules = []rbacv1.PolicyRule{
-	{
-		APIGroups: []string{"apps"},
-		Resources: []string{"statefulsets"},
-		Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"services"},
-		Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"pods"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"pods/log"},
-		Verbs:     []string{"get"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"configmaps"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-}
-
-// stdioRBACRules are granted on top of defaultRBACRules for stdio transport only.
-// The proxy runner talks to a stdio MCP server by attaching to the pod's stdio
-// (Client.AttachToWorkload, reached only from the stdio transport); the HTTP
-// transports speak to the pod over the network and never attach. Security
-// auditors treat pods/attach as equivalent to pod exec, so withhold it where it
-// cannot be used.
-var stdioRBACRules = []rbacv1.PolicyRule{
-	{
-		APIGroups: []string{""},
-		Resources: []string{"pods/attach"},
-		Verbs:     []string{"create", "get"},
-	},
-}
-
-// rbacRulesForTransport returns the proxy-runner Role rules for the given
-// MCPServer transport. An empty transport is treated as stdio: the CRD defaults
-// the field to stdio, so an object can only reach here with an empty value if it
-// predates that default or was built in Go, and granting the extra permission
-// keeps such a server working rather than breaking it.
+// proxyRunnerRBACRules returns the Role rules for an MCPServer's proxy runner.
 //
-// The result is always a fresh slice — appending to defaultRBACRules directly
-// would let a future rule share its backing array.
-func rbacRulesForTransport(mcpTransport string) []rbacv1.PolicyRule {
-	rules := slices.Clone(defaultRBACRules)
+// The proxy runner server-side applies the workload StatefulSet and Services
+// that ensureWorkloadObjects creates, so it gets get, watch and patch on those
+// objects by name and no create: RBAC cannot limit create by resourceNames, so a
+// create grant would cover every StatefulSet and Service in the namespace.
+//
+// The two Services also get delete, still by name. The runner's apply sets each
+// Service's owner reference to the current StatefulSet, and with the
+// OwnerReferencesPermissionEnforcement admission plugin any change to an owner
+// reference needs delete on the object. Without it the runner cannot re-own a
+// Service whose owner reference is stale or gone, for example after the
+// StatefulSet was deleted with --cascade=orphan and recreated. The runner never
+// deletes either Service. The StatefulSet's owner reference is set by the
+// operator, so the StatefulSet gets no delete.
+//
+// Pods stay read-only and unnamed, because the runner finds its pod by label. The
+// runner reads its RunConfig from a mounted volume and never reads pod logs
+// (it looks up pods by the StatefulSet name, which matches no pod), so it gets
+// no ConfigMap, Secret or pods/log access.
+//
+// pods/attach is granted for stdio only, on the StatefulSet's single pod. The
+// proxy runner attaches to the MCP server's stdio (Client.AttachToWorkload) only
+// for the stdio transport; the HTTP transports speak to the pod over the network.
+// An empty transport is treated as stdio: the CRD defaults the field to stdio,
+// so an object can only reach here with an empty value if it predates that
+// default or was built in Go.
+func proxyRunnerRBACRules(name, mcpTransport string) []rbacv1.PolicyRule {
+	rules := []rbacv1.PolicyRule{
+		{
+			APIGroups:     []string{"apps"},
+			Resources:     []string{"statefulsets"},
+			ResourceNames: []string{name},
+			Verbs:         []string{"get", "watch", "patch"},
+		},
+		{
+			APIGroups:     []string{""},
+			Resources:     []string{"services"},
+			ResourceNames: []string{workloadServiceName(name), workloadHeadlessServiceName(name)},
+			Verbs:         []string{"get", "patch", "delete"},
+		},
+		{
+			APIGroups: []string{""},
+			Resources: []string{"pods"},
+			Verbs:     []string{"get", "list", "watch"},
+		},
+	}
 	if mcpTransport == stdioTransport || mcpTransport == "" {
-		rules = append(rules, stdioRBACRules...)
+		rules = append(rules, rbacv1.PolicyRule{
+			APIGroups:     []string{""},
+			Resources:     []string{"pods/attach"},
+			ResourceNames: []string{name + "-0"},
+			Verbs:         []string{"create", "get"},
+		})
 	}
 	return rules
 }
 
-// remoteProxyRBACRules defines minimal RBAC permissions for MCPRemoteProxy.
-// Remote proxies only connect to external MCP servers and do not deploy containers,
-// so they only need read access to ConfigMaps and Secrets (for OIDC/token exchange).
-var remoteProxyRBACRules = []rbacv1.PolicyRule{
-	{
-		APIGroups: []string{""},
-		Resources: []string{"configmaps"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"secrets"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-}
+// remoteProxyRBACRules is empty: an MCPRemoteProxy makes no Kubernetes API
+// calls. Its RunConfig is a mounted ConfigMap volume and the Secrets it uses
+// reach it as secretKeyRef environment variables, both resolved by the kubelet.
+// The Role is still created so that a Role left by an earlier version loses its
+// rules on upgrade.
+var remoteProxyRBACRules []rbacv1.PolicyRule
 
 // mcpContainerName is the name of the mcp container used in pod templates
 const mcpContainerName = "mcp"
@@ -344,6 +335,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Check if the restart annotation has been updated and trigger a rolling restart if needed
 	if shouldTriggerRestart, err := r.handleRestartAnnotation(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		ctxLogger.Error(err, "Failed to handle restart annotation")
 		return ctrl.Result{}, err
 	} else if shouldTriggerRestart {
@@ -490,14 +484,21 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	// Update the MCPServer status with the pod status
-	if err := r.updateMCPServerStatus(ctx, mcpServer); err != nil {
-		ctxLogger.Error(err, "Failed to update MCPServer status")
+	// Every ownership check (the workload children here; RBAC objects and
+	// ConfigMaps below) runs before the pod-based status pass, so a conflict is
+	// reported by a single status write instead of alternating with the phase
+	// that pass computes.
+	if err := r.checkWorkloadOwnership(ctx, mcpServer); ownership.IsNotControlled(err) {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
+	} else if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	// check if the RBAC resources are in place for the MCP server
 	if err := r.ensureRBACResources(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		ctxLogger.Error(err, "Failed to ensure RBAC resources")
 		mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
 		mcpServer.Status.Message = fmt.Sprintf("Failed to ensure RBAC resources: %s", err.Error())
@@ -510,6 +511,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Ensure authorization ConfigMap for inline configuration
 	if err := r.ensureAuthzConfigMap(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		ctxLogger.Error(err, "Failed to ensure authorization ConfigMap")
 		mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
 		mcpServer.Status.Message = fmt.Sprintf("Failed to ensure authorization ConfigMap: %s", err.Error())
@@ -522,6 +526,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Ensure RunConfig ConfigMap exists and is up to date
 	if err := r.ensureRunConfigConfigMap(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		var invalidConfigErr *ctrlutil.InvalidEmbeddedAuthServerConfigError
 		if stderrors.As(err, &invalidConfigErr) {
 			if statusErr := r.handleInvalidEmbeddedAuthServerConfig(ctx, mcpServer, invalidConfigErr); statusErr != nil {
@@ -538,6 +545,12 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if statusErr := r.Status().Update(ctx, mcpServer); statusErr != nil {
 			ctxLogger.Error(statusErr, "Failed to update MCPServer status after RunConfig error")
 		}
+		return ctrl.Result{}, err
+	}
+
+	// Update the MCPServer status with the pod status
+	if err := r.updateMCPServerStatus(ctx, mcpServer); err != nil {
+		ctxLogger.Error(err, "Failed to update MCPServer status")
 		return ctrl.Result{}, err
 	}
 
@@ -577,6 +590,18 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			}
 			return ctrl.Result{}, err
 		}
+		// Create the workload objects before the proxy-runner starts: it can
+		// apply onto them but not create them.
+		if _, _, err := r.ensureWorkloadObjects(ctx, mcpServer); err != nil {
+			ctxLogger.Error(err, "Failed to create workload objects")
+			mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
+			mcpServer.Status.Message = fmt.Sprintf("Failed to create workload objects: %s", err.Error())
+			setReadyCondition(mcpServer, metav1.ConditionFalse, mcpv1beta1.ConditionReasonNotReady, mcpServer.Status.Message)
+			if statusErr := r.Status().Update(ctx, mcpServer); statusErr != nil {
+				ctxLogger.Error(statusErr, "Failed to update MCPServer status after workload object creation failure")
+			}
+			return ctrl.Result{}, err
+		}
 		ctxLogger.Info("Creating a new Deployment", "Deployment.Namespace", dep.Namespace, "Deployment.Name", dep.Name)
 		err = r.Create(ctx, dep)
 		if err != nil {
@@ -595,6 +620,10 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	} else if err != nil {
 		ctxLogger.Error(err, "Failed to get Deployment")
 		return ctrl.Result{}, err
+	}
+	// Every update below writes this Deployment, so check the object actually read.
+	if err := ownership.RequireControlledBy(deployment, mcpServer); err != nil {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
 	}
 
 	// Enforce stdio transport replica cap: stdio requires 1:1 proxy-to-backend
@@ -645,6 +674,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	} else if err != nil {
 		ctxLogger.Error(err, "Failed to get Service")
 		return ctrl.Result{}, err
+	}
+	if err := ownership.RequireControlledBy(service, mcpServer); err != nil {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
 	}
 
 	// Update the MCPServer status with the service URL including transport-specific path
@@ -724,7 +756,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{Requeue: true}, nil
 	}
 
-	if result, err := r.ensureWorkloadStatefulSet(ctx, mcpServer, deployment); err != nil {
+	if result, err := r.ensureWorkloadStatefulSet(ctx, mcpServer, deployment); ownership.IsNotControlled(err) {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
+	} else if err != nil {
 		ctxLogger.Error(err, "Failed to ensure workload StatefulSet")
 		return ctrl.Result{}, err
 	} else if result.RequeueAfter > 0 {
@@ -1082,6 +1116,9 @@ func (r *MCPServerReconciler) performRollingRestart(ctx context.Context, mcpServ
 		}
 		return fmt.Errorf("failed to get deployment for rolling restart: %w", err)
 	}
+	if err := ownership.RequireControlledBy(deployment, mcpServer); err != nil {
+		return err
+	}
 
 	// Update the deployment's pod template annotation to trigger a rolling restart
 	if deployment.Spec.Template.Annotations == nil {
@@ -1181,7 +1218,7 @@ func (r *MCPServerReconciler) ensureRBACResources(ctx context.Context, mcpServer
 	if _, err := rbacClient.EnsureRBACResources(ctx, rbac.EnsureRBACResourcesParams{
 		Name:             proxyRunnerNameForRBAC,
 		Namespace:        mcpServer.Namespace,
-		Rules:            rbacRulesForTransport(mcpServer.Spec.Transport),
+		Rules:            proxyRunnerRBACRules(mcpServer.Name, mcpServer.Spec.Transport),
 		Owner:            mcpServer,
 		ImagePullSecrets: imagePullSecrets,
 	}); err != nil {
@@ -1304,27 +1341,12 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 
 	// Using ConfigMap mode for all configuration
 	// Pod template patch for secrets and service account
-	podTemplateBuilder, err := ctrlutil.NewPodTemplateSpecBuilder(m.Spec.PodTemplateSpec, mcpContainerName)
+	podTemplatePatch, err := mcpServerPodTemplatePatch(m)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build PodTemplateSpec: %w", err)
+		return nil, err
 	}
-	// If service account is not specified, use the default MCP server service account
-	serviceAccount := m.Spec.ServiceAccount
-	if serviceAccount == nil {
-		defaultSA := mcpServerServiceAccountName(m.Name)
-		serviceAccount = &defaultSA
-	}
-	finalPodTemplateSpec := podTemplateBuilder.
-		WithServiceAccount(serviceAccount).
-		WithSecrets(m.Spec.Secrets).
-		Build()
-	// Add pod template patch if we have one
-	if finalPodTemplateSpec != nil {
-		podTemplatePatch, err := json.Marshal(finalPodTemplateSpec)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal PodTemplateSpec: %w", err)
-		}
-		args = append(args, fmt.Sprintf("--k8s-pod-patch=%s", string(podTemplatePatch)))
+	if podTemplatePatch != "" {
+		args = append(args, fmt.Sprintf("--k8s-pod-patch=%s", podTemplatePatch))
 	}
 
 	// Add volume mount for ConfigMap
@@ -1946,21 +1968,43 @@ func (r *MCPServerReconciler) statusIfWorkloadStatefulSetMissing(ctx context.Con
 	return true, r.Status().Update(ctx, m)
 }
 
-// deleteIfExists fetches a Kubernetes object by name and namespace, and deletes it if it exists.
-// Returns nil if the object was not found or was successfully deleted.
-func (r *MCPServerReconciler) deleteIfExists(ctx context.Context, obj client.Object, name, namespace, kind string) error {
+// deleteIfExists deletes the object of the given name in m's namespace if it
+// belongs to m: m controls it, or it is a workload StatefulSet or backend
+// Service with no controller and the runner labels for m
+// (isUnownedRunnerObject). Child names derive from the MCPServer name, which
+// the namespace user chooses, so an object of that name that belongs to
+// anything else is left alone. Objects the workload StatefulSet controls, such
+// as the backend Services the runner applies, are left to garbage collection,
+// which removes them with the StatefulSet.
+// Returns nil if the object was not found, was left alone, or was deleted.
+func (r *MCPServerReconciler) deleteIfExists(
+	ctx context.Context, m *mcpv1beta1.MCPServer, obj client.Object, name, kind string,
+) error {
 	ctxLogger := log.FromContext(ctx)
-	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, obj)
-	if err == nil {
-		if delErr := r.Delete(ctx, obj); delErr != nil && !errors.IsNotFound(delErr) {
-			return fmt.Errorf("failed to delete %s %s: %w", kind, name, delErr)
-		}
-		ctxLogger.V(1).Info("deleted resource", "kind", kind, "name", name, "namespace", namespace)
+	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: m.Namespace}, obj)
+	if errors.IsNotFound(err) {
 		return nil
 	}
-	if !errors.IsNotFound(err) {
+	if err != nil {
 		return fmt.Errorf("failed to check %s %s: %w", kind, name, err)
 	}
+	if isControlledByWorkloadStatefulSet(obj, m) {
+		ctxLogger.V(1).Info("Leaving resource to garbage collection with the workload StatefulSet",
+			"kind", kind, "name", name, "namespace", m.Namespace)
+		return nil
+	}
+	if !metav1.IsControlledBy(obj, m) && !isUnownedRunnerObject(obj, m) {
+		ctxLogger.Info("Not deleting resource that does not belong to the MCPServer",
+			"kind", kind, "name", name, "namespace", m.Namespace)
+		return nil
+	}
+	// The UID precondition stops a same-named object created after the Get
+	// from being deleted.
+	uid := obj.GetUID()
+	if err := r.Delete(ctx, obj, client.Preconditions{UID: &uid}); err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete %s %s: %w", kind, name, err)
+	}
+	ctxLogger.V(1).Info("deleted resource", "kind", kind, "name", name, "namespace", m.Namespace)
 	return nil
 }
 
@@ -1975,20 +2019,20 @@ func (r *MCPServerReconciler) finalizeMCPServer(ctx context.Context, m *mcpv1bet
 	}
 
 	// Delete associated StatefulSet
-	if err := r.deleteIfExists(ctx, &appsv1.StatefulSet{}, m.Name, m.Namespace, "StatefulSet"); err != nil {
+	if err := r.deleteIfExists(ctx, m, &appsv1.StatefulSet{}, m.Name, "StatefulSet"); err != nil {
 		return err
 	}
 
 	// Delete associated services
-	if err := r.deleteIfExists(ctx, &corev1.Service{}, fmt.Sprintf("mcp-%s-headless", m.Name), m.Namespace, "Service"); err != nil {
+	if err := r.deleteIfExists(ctx, m, &corev1.Service{}, fmt.Sprintf("mcp-%s-headless", m.Name), "Service"); err != nil {
 		return err
 	}
-	if err := r.deleteIfExists(ctx, &corev1.Service{}, fmt.Sprintf("mcp-%s", m.Name), m.Namespace, "Service"); err != nil {
+	if err := r.deleteIfExists(ctx, m, &corev1.Service{}, fmt.Sprintf("mcp-%s", m.Name), "Service"); err != nil {
 		return err
 	}
 
 	// Delete associated RunConfig ConfigMap
-	return r.deleteIfExists(ctx, &corev1.ConfigMap{}, fmt.Sprintf("%s-runconfig", m.Name), m.Namespace, "ConfigMap")
+	return r.deleteIfExists(ctx, m, &corev1.ConfigMap{}, fmt.Sprintf("%s-runconfig", m.Name), "ConfigMap")
 }
 
 // deploymentNeedsUpdate checks if the deployment needs to be updated
@@ -2397,6 +2441,35 @@ func serviceNeedsUpdate(
 	}
 
 	return false
+}
+
+// mcpServerPodTemplatePatch returns the pod template patch the operator passes
+// to the proxy-runner with --k8s-pod-patch: the MCPServer's podTemplateSpec
+// plus the backend service account and the secret environment variables. It is
+// empty when there is nothing to patch.
+func mcpServerPodTemplatePatch(m *mcpv1beta1.MCPServer) (string, error) {
+	podTemplateBuilder, err := ctrlutil.NewPodTemplateSpecBuilder(m.Spec.PodTemplateSpec, mcpContainerName)
+	if err != nil {
+		return "", fmt.Errorf("failed to build PodTemplateSpec: %w", err)
+	}
+	// If service account is not specified, use the default MCP server service account
+	serviceAccount := m.Spec.ServiceAccount
+	if serviceAccount == nil {
+		defaultSA := mcpServerServiceAccountName(m.Name)
+		serviceAccount = &defaultSA
+	}
+	finalPodTemplateSpec := podTemplateBuilder.
+		WithServiceAccount(serviceAccount).
+		WithSecrets(m.Spec.Secrets).
+		Build()
+	if finalPodTemplateSpec == nil {
+		return "", nil
+	}
+	podTemplatePatch, err := json.Marshal(finalPodTemplateSpec)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal PodTemplateSpec: %w", err)
+	}
+	return string(podTemplatePatch), nil
 }
 
 // resourceRequirementsForMCPServer returns the resource requirements for the MCPServer

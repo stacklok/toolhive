@@ -43,6 +43,12 @@ OAuth client secrets can be provided via (in order of precedence):
 2. --remote-auth-client-secret-file flag (secure file-based approach)
 3. TOOLHIVE_REMOTE_OAUTH_CLIENT_SECRET environment variable
 
+A client secret is only sent to a token endpoint the operator chose. With
+auto-detection the authorization server comes from the remote server, so the
+proxy refuses to start the OAuth flow with a client secret unless
+--remote-auth-token-url is set. Use --remote-auth with --remote-auth-issuer
+(or both endpoint URLs) instead.
+
 #### Dynamic client registration
 
 When no client credentials are provided, the proxy automatically registers an OAuth client
@@ -115,10 +121,10 @@ thv proxy [flags] SERVER_NAME
       --remote-auth-bearer-token-file string        Path to file containing bearer token (alternative to --remote-auth-bearer-token)
       --remote-auth-callback-port int               Port for OAuth callback server during remote authentication (default 8666)
       --remote-auth-client-id string                OAuth client ID for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591))
-      --remote-auth-client-secret string            OAuth client secret for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE)
-      --remote-auth-client-secret-file string       Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE)
+      --remote-auth-client-secret string            OAuth client secret for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url
+      --remote-auth-client-secret-file string       Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url
       --remote-auth-issuer string                   OAuth/OIDC issuer URL for remote server authentication (e.g., https://accounts.google.com)
-      --remote-auth-resource string                 OAuth 2.0 resource indicator (RFC 8707)
+      --remote-auth-resource string                 OAuth 2.0 resource indicator (RFC 8707); not sent unless set explicitly (or derived from the remote URL via --resource-url)
       --remote-auth-scope-param-name string         Override the query parameter name for scopes in the authorization URL (e.g., 'user_scope' for Slack OAuth)
       --remote-auth-scopes strings                  OAuth scopes to request for remote server authentication (defaults: OIDC uses 'openid,profile,email')
       --remote-auth-skip-browser[=true|false]       Skip opening browser for remote server OAuth flow (default false)
@@ -126,7 +132,7 @@ thv proxy [flags] SERVER_NAME
       --remote-auth-token-url string                OAuth token endpoint URL (alternative to --remote-auth-issuer for non-OIDC OAuth)
       --remote-forward-headers stringArray          Headers to inject into requests to remote server (format: Name=Value, can be repeated)
       --remote-forward-headers-secret stringArray   Headers with secret values from ToolHive secrets manager (format: Name=secret-name, can be repeated)
-      --resource-url string                         Explicit resource URL for OAuth discovery endpoint (RFC 9728)
+      --resource-url string                         Explicit resource URL for OAuth discovery endpoint (RFC 9728); also enables sending the remote server URL as the OAuth resource indicator (RFC 8707)
       --target-uri string                           URI for the target MCP server (e.g., http://localhost:8080) (required)
       --token-exchange-audience string              Target audience for exchanged tokens
       --token-exchange-client-id string             OAuth client ID for token exchange operations

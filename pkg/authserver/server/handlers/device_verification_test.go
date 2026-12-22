@@ -18,10 +18,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -38,7 +39,7 @@ func setupDeviceVerificationHandler(t *testing.T) (*Handler, *mockIDPProvider) {
 	stor := storage.NewMemoryStorage()
 	ctx := context.Background()
 
-	client := &fosite.DefaultClient{
+	client := &oauth2.DefaultClient{
 		ID:         "device-client",
 		GrantTypes: []string{oauthproto.GrantTypeDeviceCode},
 		Scopes:     []string{"openid"},
@@ -60,8 +61,8 @@ func setupDeviceVerificationHandler(t *testing.T) (*Handler, *mockIDPProvider) {
 		},
 	}
 
-	fositeConfig := &fosite.Config{}
-	provider := fosite.NewOAuth2Provider(stor, fositeConfig)
+	fositeConfig := &oauth2.Config{}
+	provider := oauth2.New(stor, fositeConfig)
 	config := &server.AuthorizationServerConfig{
 		Config:            fositeConfig,
 		ScopesSupported:   []string{"openid"},
@@ -76,13 +77,16 @@ func setupDeviceVerificationHandler(t *testing.T) (*Handler, *mockIDPProvider) {
 // issueDeviceCode drives POST /oauth/device_authorization for the
 // "device-client" client registered by setupDeviceVerificationHandler (and
 // the equivalent client every test in this file registers directly) and
-// returns the device_code/user_code pair.
+// returns the device_code/user_code pair. With an auditor attached it writes
+// an auth_server.device_authorization.request event, so a test that asserts
+// on the events of a later step attaches its auditor after this call.
 func issueDeviceCode(t *testing.T, h *Handler) (deviceCode, userCode string) {
 	t.Helper()
 
 	form := url.Values{"client_id": {"device-client"}, "scope": {"openid"}}
 	req := httptest.NewRequest(http.MethodPost, "/oauth/device_authorization", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))
 	rec := httptest.NewRecorder()
 
 	h.DeviceAuthorizationHandler(rec, req)
@@ -235,7 +239,7 @@ func TestDeviceVerificationSubmitHandler_RequiresExactlyOneUpstream(t *testing.T
 
 	stor := storage.NewMemoryStorage()
 	ctx := context.Background()
-	client := &fosite.DefaultClient{
+	client := &oauth2.DefaultClient{
 		ID:         "device-client",
 		GrantTypes: []string{oauthproto.GrantTypeDeviceCode},
 		Scopes:     []string{"openid"},
@@ -243,8 +247,8 @@ func TestDeviceVerificationSubmitHandler_RequiresExactlyOneUpstream(t *testing.T
 	}
 	require.NoError(t, stor.RegisterClient(ctx, client))
 
-	fositeConfig := &fosite.Config{}
-	provider := fosite.NewOAuth2Provider(stor, fositeConfig)
+	fositeConfig := &oauth2.Config{}
+	provider := oauth2.New(stor, fositeConfig)
 	config := &server.AuthorizationServerConfig{
 		Config:            fositeConfig,
 		ScopesSupported:   []string{"openid"},
@@ -675,7 +679,7 @@ type clientGoneStorage struct {
 	err error
 }
 
-func (c clientGoneStorage) GetClient(context.Context, string) (fosite.Client, error) {
+func (c clientGoneStorage) GetClient(context.Context, string) (oauth2.Client, error) {
 	return nil, c.err
 }
 
@@ -807,7 +811,7 @@ func TestDeviceVerificationConfirmHandler_UpstreamAccountConflict(t *testing.T) 
 
 	mem := storage.NewMemoryStorage()
 	ctx := context.Background()
-	require.NoError(t, mem.RegisterClient(ctx, &fosite.DefaultClient{
+	require.NoError(t, mem.RegisterClient(ctx, &oauth2.DefaultClient{
 		ID: "device-client", GrantTypes: []string{oauthproto.GrantTypeDeviceCode},
 		Scopes: []string{"openid"}, Public: true,
 	}))
@@ -828,11 +832,11 @@ func TestDeviceVerificationConfirmHandler_UpstreamAccountConflict(t *testing.T) 
 		assert.NoError(t, userKeyed.StoreUpstreamTokens(userCtx, "seed", providerName, row("rt-rotated", "someone-else")))
 	}
 
-	fositeConfig := &fosite.Config{}
+	fositeConfig := &oauth2.Config{}
 	config := &server.AuthorizationServerConfig{
 		Config: fositeConfig, ScopesSupported: []string{"openid"}, DeviceFlowEnabled: true,
 	}
-	h, err := NewHandler(fosite.NewOAuth2Provider(stor, fositeConfig), config, stor,
+	h, err := NewHandler(oauth2.New(stor, fositeConfig), config, stor,
 		[]NamedUpstream{{Name: providerName, Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}}})
 	require.NoError(t, err)
 

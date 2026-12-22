@@ -30,6 +30,7 @@ import (
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/imagepullsecrets"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 )
 
 // EmbeddingServerReconciler reconciles a EmbeddingServer object
@@ -105,14 +106,18 @@ func (r *EmbeddingServerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	var requeueResult ctrl.Result
 
 	// Ensure statefulset exists and is up to date
-	if result, err := r.ensureStatefulSet(ctx, embedding); err != nil {
+	if result, err := r.ensureStatefulSet(ctx, embedding); ownership.IsNotControlled(err) {
+		return r.handleResourceNotOwned(ctx, embedding, err)
+	} else if err != nil {
 		return ctrl.Result{}, err
 	} else if result.RequeueAfter > 0 {
 		requeueResult = result
 	}
 
 	// Ensure service exists
-	if result, err := r.ensureService(ctx, embedding); err != nil {
+	if result, err := r.ensureService(ctx, embedding); ownership.IsNotControlled(err) {
+		return r.handleResourceNotOwned(ctx, embedding, err)
+	} else if err != nil {
 		return ctrl.Result{}, err
 	} else if result.RequeueAfter > 0 {
 		// If we already have a requeue scheduled, keep the shorter duration
@@ -228,6 +233,9 @@ func (r *EmbeddingServerReconciler) ensureStatefulSet(
 		ctxLogger.Error(err, "Failed to get StatefulSet")
 		return ctrl.Result{}, err
 	}
+	if err := ownership.RequireControlledBy(statefulSet, embedding); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// Ensure the statefulset size matches the spec
 	desiredReplicas := embedding.GetReplicas()
@@ -287,6 +295,9 @@ func (r *EmbeddingServerReconciler) ensureService(
 		return ctrl.Result{}, nil
 	} else if err != nil {
 		ctxLogger.Error(err, "Failed to get Service")
+		return ctrl.Result{}, err
+	}
+	if err := ownership.RequireControlledBy(service, embedding); err != nil {
 		return ctrl.Result{}, err
 	}
 

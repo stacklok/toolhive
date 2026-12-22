@@ -740,6 +740,30 @@ func TestLookupResource_TemplateBackedURI(t *testing.T) {
 	assert.Less(t, len(err.Error()), 256, "oversize URI must not be echoed in the error")
 }
 
+// TestLookupResource_CancelledContext verifies LookupResource stops template
+// matching once the request context is done and returns the context's error.
+func TestLookupResource_CancelledContext(t *testing.T) {
+	t.Parallel()
+	cfg, m := baseConfig(t)
+
+	m.reg.EXPECT().List(gomock.Any()).Return(nil).AnyTimes()
+	m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(&aggregator.AggregatedCapabilities{
+		ResourceTemplates: []vmcp.ResourceTemplate{
+			{URITemplate: "file:///logs/{date}.txt", BackendID: "be1"},
+		},
+	}, nil).AnyTimes()
+
+	c, err := New(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = c.LookupResource(ctx, nil, "file:///logs/2025-01-01.txt")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestClose_Idempotent(t *testing.T) {
 	t.Parallel()
 	cfg, _ := baseConfig(t)

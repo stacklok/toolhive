@@ -14,10 +14,11 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/google/uuid"
-	"github.com/ory/fosite"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -47,7 +48,7 @@ func (h *Handler) RegisterClientHandler(w http.ResponseWriter, req *http.Request
 	// Validate Content-Type header (RFC 7591 requires application/json)
 	contentType := req.Header.Get("Content-Type")
 	if !strings.HasPrefix(contentType, "application/json") {
-		writeDCRError(w, http.StatusBadRequest, &registration.DCRError{
+		h.refuseRegistration(w, req, http.StatusBadRequest, &registration.DCRError{
 			Error:            registration.DCRErrorInvalidClientMetadata,
 			ErrorDescription: "Content-Type must be application/json",
 		})
@@ -59,7 +60,7 @@ func (h *Handler) RegisterClientHandler(w http.ResponseWriter, req *http.Request
 	// array) so we accept either shape transparently here.
 	var dcrReq oauthproto.DynamicClientRegistrationRequest
 	if err := json.NewDecoder(req.Body).Decode(&dcrReq); err != nil {
-		writeDCRError(w, http.StatusBadRequest, &registration.DCRError{
+		h.refuseRegistration(w, req, http.StatusBadRequest, &registration.DCRError{
 			Error:            registration.DCRErrorInvalidClientMetadata,
 			ErrorDescription: decodeErrorDescription(err),
 		})
@@ -70,14 +71,14 @@ func (h *Handler) RegisterClientHandler(w http.ResponseWriter, req *http.Request
 	// client_secret_basic / client_secret_post registrations are accepted.
 	validated, dcrErr := h.validateDCRRequest(&dcrReq)
 	if dcrErr != nil {
-		writeDCRError(w, http.StatusBadRequest, dcrErr)
+		h.refuseRegistration(w, req, http.StatusBadRequest, dcrErr)
 		return
 	}
 
 	// Validate requested scopes against server's supported scopes
 	scopes, droppedDefaults, dcrErr := registration.ValidateScopes(dcrReq.Scopes, h.config.ScopesSupported)
 	if dcrErr != nil {
-		writeDCRError(w, http.StatusBadRequest, dcrErr)
+		h.refuseRegistration(w, req, http.StatusBadRequest, dcrErr)
 		return
 	}
 
@@ -119,7 +120,7 @@ func (h *Handler) RegisterClientHandler(w http.ResponseWriter, req *http.Request
 	// proceed without a client_secret.
 	forcedURI, effectiveAuthMethod, dcrErr := resolveForceConfidentialOverride(validated, h.config.ForceConfidentialRedirectURIs)
 	if dcrErr != nil {
-		writeDCRError(w, http.StatusBadRequest, dcrErr)
+		h.refuseRegistration(w, req, http.StatusBadRequest, dcrErr)
 		return
 	}
 	if forcedURI != "" {
@@ -135,7 +136,7 @@ func (h *Handler) RegisterClientHandler(w http.ResponseWriter, req *http.Request
 		validated.JWKS, validated.TokenEndpointAuthSigningAlg)
 	if err != nil {
 		slog.Error("failed to create client", "error", err)
-		writeDCRError(w, http.StatusInternalServerError, &registration.DCRError{
+		h.refuseRegistration(w, req, http.StatusInternalServerError, &registration.DCRError{
 			Error:            "server_error",
 			ErrorDescription: "failed to create client",
 		})
@@ -152,10 +153,13 @@ func (h *Handler) RegisterClientHandler(w http.ResponseWriter, req *http.Request
 				Error:            "server_error",
 				ErrorDescription: "client registration capacity reached; try again later",
 			})
+			// A 503 on the wire, but a refusal: the server is working as
+			// configured, the registration just does not fit under the cap.
+			h.auditRegistrationRefused(req, coreaudit.OutcomeDenied, reasonRegistrationCapReached)
 			return
 		}
 		slog.Error("failed to register client", "error", err)
-		writeDCRError(w, http.StatusInternalServerError, &registration.DCRError{
+		h.refuseRegistration(w, req, http.StatusInternalServerError, &registration.DCRError{
 			Error:            "server_error",
 			ErrorDescription: "failed to register client",
 		})
@@ -165,9 +169,9 @@ func (h *Handler) RegisterClientHandler(w http.ResponseWriter, req *http.Request
 	// Successful DCR registration is a normal operational event, not a
 	// long-running operation, so it logs at Debug to stay silent at INFO+.
 	// client_id, software_id, token_endpoint_auth_method, and scopes are
-	// public client metadata per RFC 7591 and not credentials. If audit
-	// signal is desired in future, the right home is a dedicated audit-
-	// log emission path rather than promoting this record to INFO.
+	// public client metadata per RFC 7591 and not credentials. The audit
+	// signal for a registration is the auth_server.client.register event
+	// auditClientRegistered writes below, not this record.
 	//
 	// Note: the "issuer" attribute here identifies THIS server (the
 	// ToolHive-embedded AS that is performing the registration), not the
@@ -227,6 +231,7 @@ func (h *Handler) RegisterClientHandler(w http.ResponseWriter, req *http.Request
 	if err := json.NewEncoder(w).Encode(response); err != nil {
 		slog.Error("failed to encode DCR response", "error", err)
 	}
+	h.auditClientRegistered(req, clientID, validated, effectiveAuthMethod)
 }
 
 func (h *Handler) validateDCRRequest(
@@ -349,7 +354,7 @@ func buildDCRClient(
 	validated *oauthproto.DynamicClientRegistrationRequest,
 	scopes, allowedAudiences []string,
 	jwks *jose.JSONWebKeySet, signingAlgorithm string,
-) (fositeClient fosite.Client, clientSecret string, err error) {
+) (client oauth2.Client, clientSecret string, err error) {
 	if effectiveAuthMethod != oauthproto.TokenEndpointAuthMethodNone &&
 		effectiveAuthMethod != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		clientSecret, err = registration.GenerateClientSecret()
@@ -359,7 +364,7 @@ func buildDCRClient(
 	}
 
 	if forced {
-		fositeClient, err = registration.NewConfidentialPlain(registration.Config{
+		client, err = registration.NewConfidentialPlain(registration.Config{
 			ID:            clientID,
 			ClientName:    validated.ClientName,
 			Secret:        clientSecret,
@@ -370,7 +375,7 @@ func buildDCRClient(
 			Audience:      allowedAudiences,
 		})
 	} else {
-		fositeClient, err = registration.New(registration.Config{
+		client, err = registration.New(registration.Config{
 			ID:                                clientID,
 			ClientName:                        validated.ClientName,
 			Secret:                            clientSecret,
@@ -387,7 +392,7 @@ func buildDCRClient(
 	if err != nil {
 		return nil, "", err
 	}
-	return fositeClient, clientSecret, nil
+	return client, clientSecret, nil
 }
 
 // matchForceConfidentialRedirectURI returns the first entry in redirectURIs
@@ -404,6 +409,16 @@ func matchForceConfidentialRedirectURI(redirectURIs, forceConfidentialURIs []str
 		}
 	}
 	return ""
+}
+
+// refuseRegistration answers req with dcrErr and statusCode, and writes the
+// registration's audit event: a refusal with the DCR error code as the reason,
+// or outcome error for a 5xx.
+func (h *Handler) refuseRegistration(
+	w http.ResponseWriter, req *http.Request, statusCode int, dcrErr *registration.DCRError,
+) {
+	writeDCRError(w, statusCode, dcrErr)
+	h.auditRegistrationRefused(req, refusalOutcome(statusCode), dcrErr.Error)
 }
 
 // writeDCRError writes a DCR error response per RFC 7591 Section 3.2.2.

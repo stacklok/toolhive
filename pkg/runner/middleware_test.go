@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/awssts"
 	"github.com/stacklok/toolhive/pkg/auth/obo"
+	"github.com/stacklok/toolhive/pkg/auth/remote"
 	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamswap"
 	"github.com/stacklok/toolhive/pkg/authserver"
@@ -846,6 +848,116 @@ func TestOBORegistration(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})).ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusNoContent, rec.Code)
+}
+
+// TestOBOAuditFollowsAuditConfigFilter exercises the proxyrunner path with audit
+// configured: the runner's factory map builds the audit middleware, which
+// accepts the OBO event type in the audit configuration, and the OBO middleware,
+// which writes its audit event to the audit log file unless the configuration's
+// event filter leaves it out.
+//
+//nolint:paralleltest // Uses t.Setenv for the client secret the factory reads.
+func TestOBOAuditFollowsAuditConfigFilter(t *testing.T) {
+	entra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"interaction_required"}`))
+	}))
+	t.Cleanup(entra.Close)
+	t.Setenv("TEST_RUNNER_OBO_AUDIT_SECRET", "the-secret")
+
+	const (
+		objectID = "00000000-0000-0000-0000-0000000000f6"
+		tenantID = "0a1b2c3d-0000-4000-8000-0123456789ab"
+	)
+	tests := []struct {
+		name      string
+		audit     func(logFile string) *audit.Config
+		wantEvent bool
+	}{
+		{name: "no filter", audit: func(f string) *audit.Config { return &audit.Config{LogFile: f} }, wantEvent: true},
+		{
+			name: "event type selected",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, EventTypes: []string{audit.EventTypeMCPToolCall, audit.EventTypeOBOTokenExchange}}
+			},
+			wantEvent: true,
+		},
+		{
+			name: "allowlist without the event type",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, EventTypes: []string{audit.EventTypeMCPToolCall, audit.EventTypeHTTPRequest}}
+			},
+		},
+		{
+			name: "event type excluded",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, ExcludeEventTypes: []string{audit.EventTypeOBOTokenExchange}}
+			},
+		},
+	}
+
+	//nolint:paralleltest // The subtests share the process environment.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			injected, err := types.NewMiddlewareConfig(obo.MiddlewareType, obo.MiddlewareParameters{
+				TokenURL:           entra.URL + "/tenant/oauth2/v2.0/token",
+				ClientID:           "client-id",
+				Scopes:             []string{"api://backend/.default"},
+				ClientSecretEnvVar: "TEST_RUNNER_OBO_AUDIT_SECRET",
+			})
+			require.NoError(t, err)
+
+			config := &RunConfig{
+				AuditConfig:                 tt.audit(logFile),
+				AdditionalMiddlewareConfigs: []types.MiddlewareConfig{*injected},
+			}
+			require.NoError(t, PopulateMiddlewareConfigs(config))
+			runner := NewRunner(config, nil)
+			t.Cleanup(func() { require.NoError(t, runner.closeMiddlewares()) })
+
+			// The factories run in the order the runner runs them. The audit
+			// middleware validates the audit configuration, event types included.
+			for _, cfg := range config.MiddlewareConfigs {
+				if cfg.Type != audit.MiddlewareType && cfg.Type != obo.MiddlewareType {
+					continue
+				}
+				factory, ok := runner.supportedMiddleware[cfg.Type]
+				require.True(t, ok)
+				require.NoError(t, factory(&cfg, runner))
+			}
+
+			var oboHandler types.MiddlewareFunction
+			for _, named := range runner.namedMiddlewares {
+				if named.Name == obo.MiddlewareType {
+					oboHandler = named.Function
+				}
+			}
+			require.NotNil(t, oboHandler)
+
+			req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+			req = req.WithContext(auth.WithIdentity(req.Context(), &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": objectID, "tid": tenantID}},
+				Token:         "user-token",
+			}))
+			rec := httptest.NewRecorder()
+			oboHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("the denied request must not reach the backend")
+			})).ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+
+			data, err := os.ReadFile(logFile)
+			require.NoError(t, err)
+			if tt.wantEvent {
+				assert.Contains(t, string(data), obo.AuditEventType)
+				assert.Contains(t, string(data), objectID)
+				assert.Contains(t, string(data), `"issuer":"`+entra.URL+"/"+tenantID+`/v2.0"`)
+			} else {
+				assert.NotContains(t, string(data), obo.AuditEventType)
+			}
+		})
+	}
 }
 
 func TestWithHeaderForwardSecretsBuilderOption(t *testing.T) {
@@ -2054,14 +2166,44 @@ func TestValidateCredentialStrippingMiddleware(t *testing.T) {
 			wantErr: "requires strip-auth",
 		},
 		{
-			name:    "token-only accepts auth before strip-auth",
-			config:  &RunConfig{EmbeddedAuthServerConfig: &authserver.RunConfig{}},
-			configs: []types.MiddlewareConfig{{Type: auth.MiddlewareType}, {Type: headerfwd.StripAuthMiddlewareName}},
+			name:   "token-only accepts auth before strip-auth before the parser",
+			config: &RunConfig{EmbeddedAuthServerConfig: &authserver.RunConfig{}},
+			configs: []types.MiddlewareConfig{
+				{Type: auth.MiddlewareType}, {Type: headerfwd.StripAuthMiddlewareName}, {Type: mcp.ParserMiddlewareType},
+			},
 		},
 		{
-			name:    "disabled injection accepts auth before strip-auth",
+			name:   "disabled injection accepts auth before strip-auth before the parser",
+			config: disabledInjectionConfig,
+			configs: []types.MiddlewareConfig{
+				{Type: auth.MiddlewareType}, {Type: headerfwd.StripAuthMiddlewareName}, {Type: mcp.ParserMiddlewareType},
+			},
+		},
+		{
+			// Only the parser refuses Events webhook requests on a workload whose
+			// backend no longer sees the caller: without it they are forwarded.
+			name:    "rejects strip-auth with no parser",
 			config:  disabledInjectionConfig,
 			configs: []types.MiddlewareConfig{{Type: auth.MiddlewareType}, {Type: headerfwd.StripAuthMiddlewareName}},
+			wantErr: "mcp-parser middleware after strip-auth",
+		},
+		{
+			name:   "rejects a parser before strip-auth",
+			config: disabledInjectionConfig,
+			configs: []types.MiddlewareConfig{
+				{Type: auth.MiddlewareType}, {Type: mcp.ParserMiddlewareType}, {Type: headerfwd.StripAuthMiddlewareName},
+			},
+			wantErr: "mcp-parser middleware after strip-auth",
+		},
+		{
+			// The second parser reuses the first parse, which never saw the mark.
+			name:   "rejects a parser both before and after strip-auth",
+			config: disabledInjectionConfig,
+			configs: []types.MiddlewareConfig{
+				{Type: auth.MiddlewareType}, {Type: mcp.ParserMiddlewareType},
+				{Type: headerfwd.StripAuthMiddlewareName}, {Type: mcp.ParserMiddlewareType},
+			},
+			wantErr: "none before it",
 		},
 		{
 			name:    "requires auth",
@@ -2113,6 +2255,93 @@ func TestValidateCredentialStrippingMiddleware(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+// TestValidateSharedCredentialMiddleware pins that a pre-built chain which
+// replaces an authenticated caller's Authorization with a shared credential
+// has auth and the MCP parser before it, as the chains ToolHive builds do:
+// the replacing middleware refuses Events webhook requests by the parsed
+// method, and without a parse it forwards them under the shared credential.
+func TestValidateSharedCredentialMiddleware(t *testing.T) {
+	t.Parallel()
+
+	forwardAuth := func(name string) types.MiddlewareConfig {
+		cfg, err := types.NewMiddlewareConfig(headerfwd.HeaderForwardMiddlewareName,
+			headerfwd.HeaderForwardMiddlewareParams{AddHeaders: map[string]string{name: "Bearer shared"}})
+		require.NoError(t, err)
+		return *cfg
+	}
+	authMW := types.MiddlewareConfig{Type: auth.MiddlewareType}
+	parser := types.MiddlewareConfig{Type: mcp.ParserMiddlewareType}
+	remoteAuth := &RunConfig{RemoteURL: "https://mcp.example.com", RemoteAuthConfig: &remote.Config{}}
+
+	tests := []struct {
+		name    string
+		config  *RunConfig
+		configs []types.MiddlewareConfig
+		wantErr bool
+	}{
+		{name: "remote auth without a parser", config: remoteAuth, configs: []types.MiddlewareConfig{authMW}, wantErr: true},
+		{name: "remote auth with a parser", config: remoteAuth, configs: []types.MiddlewareConfig{authMW, parser}},
+		{name: "forwarded Authorization without a parser", config: &RunConfig{},
+			configs: []types.MiddlewareConfig{authMW, forwardAuth("Authorization")}, wantErr: true},
+		{name: "forwarded authorization, any case, with a late parser", config: &RunConfig{},
+			configs: []types.MiddlewareConfig{authMW, forwardAuth("authorization"), parser}, wantErr: true},
+		{name: "forwarded Authorization before auth", config: &RunConfig{},
+			configs: []types.MiddlewareConfig{parser, forwardAuth("Authorization"), authMW}, wantErr: true},
+		{name: "auth and parser before forwarded Authorization", config: &RunConfig{},
+			configs: []types.MiddlewareConfig{authMW, parser, forwardAuth("Authorization")}},
+		{name: "forwarded header other than Authorization", config: &RunConfig{RemoteURL: "https://mcp.example.com"},
+			configs: []types.MiddlewareConfig{authMW, forwardAuth("X-Api-Key")}},
+		{name: "remote auth with no authenticated caller", config: remoteAuth, configs: []types.MiddlewareConfig{parser}},
+		{name: "remote URL without remote auth", config: &RunConfig{RemoteURL: "https://mcp.example.com"},
+			configs: []types.MiddlewareConfig{authMW}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateSharedCredentialMiddleware(tt.configs, tt.config)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "requires auth and mcp-parser middleware before it")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestPopulateMiddlewareConfigs_SharedCredentialChainIsValid pins that the chain
+// ToolHive builds for a remote workload with authentication, a forwarded
+// Authorization and --remote-auth passes validateSharedCredentialMiddleware.
+func TestPopulateMiddlewareConfigs_SharedCredentialChainIsValid(t *testing.T) {
+	t.Parallel()
+	config := &RunConfig{
+		Name:             "remote",
+		RemoteURL:        "https://mcp.example.com",
+		RemoteAuthConfig: &remote.Config{},
+		OIDCConfig:       &auth.TokenValidatorConfig{Issuer: "https://issuer.example.com", Audience: "aud"},
+		HeaderForward:    &HeaderForwardConfig{AddPlaintextHeaders: map[string]string{"Authorization": "Bearer shared"}},
+	}
+	require.NoError(t, PopulateMiddlewareConfigs(config))
+	require.True(t, slices.ContainsFunc(config.MiddlewareConfigs, forwardsAuthorization))
+	require.NoError(t, validateSharedCredentialMiddleware(config.MiddlewareConfigs, config))
+}
+
+// TestValidateSharedCredentialMiddleware_LegacyChain pins that a hand-written
+// chain with only auth, as in the legacy OIDC fixture, still starts, and is
+// refused only once a shared credential is added to it.
+func TestValidateSharedCredentialMiddleware_LegacyChain(t *testing.T) {
+	t.Parallel()
+	file, err := os.Open("testdata/legacy_oidc_middleware.json")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = file.Close() })
+	config, err := ReadJSON(file)
+	require.NoError(t, err)
+
+	require.NoError(t, validateSharedCredentialMiddleware(config.MiddlewareConfigs, config))
+	config.RemoteURL, config.RemoteAuthConfig = "https://mcp.example.com", &remote.Config{}
+	require.Error(t, validateSharedCredentialMiddleware(config.MiddlewareConfigs, config))
 }
 
 // TestPopulateMiddlewareConfigs_StripAuthConflicts verifies that

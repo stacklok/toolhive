@@ -20,9 +20,8 @@ import (
 //
 // Callers that PRESENT it as a credential — e.g. as the subject_token of an
 // RFC 8693 token exchange — are subject to expiry and must either check its `exp`
-// claim first or handle the resulting rejection. Today's such consumer
-// (pkg/vmcp/auth/strategies) deliberately takes the second option: it lets the IdP
-// reject the exchange and surfaces the `invalid_grant`. Note also that the ID
+// claim first or handle the resulting rejection. vMCP's XAA strategy checks
+// expiry locally when it reads a delegated credential. Note also that the ID
 // token's `aud` is this auth server's client registration with the issuing
 // upstream, not the token-exchange endpoint — whether a target authorization
 // server accepts it as a subject token is governed by that server's policy and
@@ -72,7 +71,8 @@ type TokenReader interface {
 	// creds map. Callers should treat a non-empty failed map as a signal to
 	// return HTTP 401 + WWW-Authenticate so the client can re-authenticate. An
 	// upstream that definitively rejected the refresh (the IdP answered
-	// invalid_grant) satisfies errors.Is(err, upstream.ErrGrantRejected); a
+	// invalid_grant, or an equivalent code that oautherr.IsRejectedRefreshGrant
+	// accepts) satisfies errors.Is(err, upstream.ErrGrantRejected); a
 	// network or 5xx failure does not. When the token endpoint answered, the
 	// error also carries its *oauth2.RetrieveError, so oautherr's
 	// IsPermanentCredentialError tells a structured OAuth verdict (such as

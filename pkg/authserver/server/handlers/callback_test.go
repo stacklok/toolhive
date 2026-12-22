@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -77,7 +77,7 @@ func TestCallbackHandler_UpstreamError(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -122,7 +122,7 @@ func TestCallbackHandler_UpstreamError_LoopbackLocalhostRedirectsToDynamicPort(t
 		ClientID:             clientID,
 		RedirectURI:          "http://localhost:54321/callback",
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -183,7 +183,7 @@ func TestCallbackHandler_ExchangeCodeFailure(t *testing.T) {
 				ClientID:             testAuthClientID,
 				RedirectURI:          testAuthRedirectURI,
 				State:                "client-state",
-				PKCEChallenge:        "challenge123",
+				PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 				PKCEMethod:           "S256",
 				Scopes:               []string{"openid"},
 				InternalState:        internalState,
@@ -223,7 +223,7 @@ func TestCallbackHandler_Success(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        internalState,
@@ -279,7 +279,7 @@ func TestCallbackHandler_SyntheticIdentity_BypassesUserResolver(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        internalState,
@@ -332,7 +332,7 @@ func TestCallbackHandler_ScopeFiltering(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "sneaky_admin"},
 		InternalState:        internalState,
@@ -374,7 +374,7 @@ func TestCallbackHandler_UnknownUpstreamProvider(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -406,7 +406,7 @@ func TestCallbackHandler_ProviderMismatchRejected(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -444,7 +444,7 @@ func TestCallbackHandler_IdentityResolutionFailure(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -487,7 +487,7 @@ func TestCallbackHandler_UserResolutionFailure_UserNotProvisioned_DeniesAccess(t
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -525,7 +525,7 @@ func TestCallbackHandler_UserResolutionFailure_OtherError_ServerError(t *testing
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -560,7 +560,7 @@ func TestCallbackHandler_TwoUpstreams_FirstLeg_RedirectsToSecond(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        firstLegState,
@@ -625,7 +625,7 @@ func TestRememberedMultiLegCarriesExpectedIdentity(t *testing.T) {
 		UserID: "user", ProviderID: "provider-1", ProviderSubject: "user-from-provider1",
 	}
 	pending := &storage.PendingAuthorization{
-		ClientID: testAuthClientID, RedirectURI: testAuthRedirectURI, State: "original", PKCEChallenge: "challenge", PKCEMethod: "S256",
+		ClientID: testAuthClientID, RedirectURI: testAuthRedirectURI, State: "original", PKCEChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", PKCEMethod: "S256",
 		Scopes: []string{"openid"}, UpstreamProviderName: "provider-1", SessionID: "session", CreatedAt: time.Now(),
 		ExpectedUserID: "user", ExpectedProviderSubject: "user-from-provider1", ConsentSessionDigest: "digest",
 	}
@@ -671,7 +671,7 @@ func TestCallbackHandler_TwoUpstreams_SecondLeg_IssuesCode(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        secondLegState,
@@ -687,7 +687,7 @@ func TestCallbackHandler_TwoUpstreams_SecondLeg_IssuesCode(t *testing.T) {
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 
 	handler.CallbackHandler(rec, req)
@@ -726,7 +726,7 @@ func TestCallbackHandler_TwoUpstreams_FilterDropsSecondLeg_IssuesCode(t *testing
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state-drop",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        firstLegState,
@@ -773,7 +773,7 @@ func TestCallbackHandler_TwoUpstreams_FilterKeepsSecondLeg_CarriesChain(t *testi
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state-keep",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        firstLegState,
@@ -819,7 +819,7 @@ func TestCallbackHandler_FilterError_FailsAuthorization(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state-error",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        firstLegState,
@@ -871,7 +871,7 @@ func TestCallbackHandler_SecondLeg_ReusesChain_DoesNotReRunFilter(t *testing.T) 
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state-reuse",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        secondLegState,
@@ -887,7 +887,7 @@ func TestCallbackHandler_SecondLeg_ReusesChain_DoesNotReRunFilter(t *testing.T) 
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -944,7 +944,7 @@ func TestCallbackHandler_Filter_ReceivesFirstUpstreamIdentity(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state-identity",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        firstLegState,
@@ -1018,7 +1018,7 @@ func TestCallbackHandler_SubsequentLeg_MissingChain_FailsClosed(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1033,7 +1033,7 @@ func TestCallbackHandler_SubsequentLeg_MissingChain_FailsClosed(t *testing.T) {
 		CreatedAt: time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1067,7 +1067,7 @@ func TestCallbackHandler_SingleLeg_IssuesCodeWithoutChaining(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        legState,
@@ -1136,7 +1136,7 @@ func TestCallbackHandler_TwoUpstreams_IdentityFromFirstLeg(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1152,7 +1152,7 @@ func TestCallbackHandler_TwoUpstreams_IdentityFromFirstLeg(t *testing.T) {
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=p2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=p2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 
 	handler.CallbackHandler(rec, req)
@@ -1213,7 +1213,7 @@ func TestCallbackHandler_TwoUpstreams_IdentityMismatch_RejectsChain(t *testing.T
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 
 	handler.CallbackHandler(rec, req)
@@ -1231,6 +1231,109 @@ func TestCallbackHandler_TwoUpstreams_IdentityMismatch_RejectsChain(t *testing.T
 	}
 }
 
+// TestCallbackHandler_RepeatedFirstUpstreamLeg covers a chain that sends the
+// browser back to the first upstream after its stored token expired and could not
+// be refreshed. That leg carries the user the first leg resolved, so the account
+// that signs in must be linked to that user before its tokens are stored.
+func TestCallbackHandler_RepeatedFirstUpstreamLeg(t *testing.T) {
+	t.Parallel()
+
+	const (
+		carriedUserID = "carried-user-id"
+		sessionID     = "chain-session-repeated-first"
+		state         = "repeated-first-state"
+	)
+	tests := []struct {
+		name            string
+		linkedUserID    string // user linked to provider-1's "user-from-provider1"; empty means unlinked
+		lookupErr       error
+		wantError       string // error= in the client redirect; empty means a code is issued
+		wantAccessToken string // provider-1 access token stored afterwards
+	}{
+		{
+			name:            "same account issues code",
+			linkedUserID:    carriedUserID,
+			wantAccessToken: "provider1-access-token",
+		},
+		{
+			name:            "account linked to another user is denied",
+			linkedUserID:    "other-user-id",
+			wantError:       "access_denied",
+			wantAccessToken: "expired-p1-at",
+		},
+		{
+			name:            "unlinked account is denied",
+			wantError:       "access_denied",
+			wantAccessToken: "expired-p1-at",
+		},
+		{
+			name:            "lookup failure is a server error",
+			linkedUserID:    carriedUserID,
+			lookupErr:       errors.New("storage offline"),
+			wantError:       "server_error",
+			wantAccessToken: "expired-p1-at",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			provider, oauth2Config, stor, storState := baseTestSetup(t,
+				func(c *baseTestSetupConfig) { c.getProviderIdentityErr = tt.lookupErr })
+			_, _, upstreams := multiUpstreamProviders()
+			handler, err := NewHandler(provider, oauth2Config, stor, upstreams)
+			require.NoError(t, err)
+
+			for _, id := range []string{carriedUserID, "other-user-id"} {
+				storState.users[id] = &storage.User{ID: id, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+			}
+			if tt.linkedUserID != "" {
+				storState.providerIdentities["provider-1:user-from-provider1"] = &storage.ProviderIdentity{
+					UserID: tt.linkedUserID, ProviderID: "provider-1", ProviderSubject: "user-from-provider1",
+				}
+			}
+			storState.upstreamTokens[sessionID+":provider-1"] = &storage.UpstreamTokens{
+				ProviderID: "provider-1", AccessToken: "expired-p1-at", ExpiresAt: time.Now().Add(-time.Minute),
+				ClientID: testAuthClientID, UserID: carriedUserID,
+			}
+			storState.upstreamTokens[sessionID+":provider-2"] = &storage.UpstreamTokens{
+				ProviderID: "provider-2", AccessToken: "p2-at", ExpiresAt: time.Now().Add(time.Hour),
+				ClientID: testAuthClientID, UserID: carriedUserID,
+			}
+			cookie := bindPending(t, storState, state, &storage.PendingAuthorization{
+				ClientID:             testAuthClientID,
+				RedirectURI:          testAuthRedirectURI,
+				State:                "client-state",
+				PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+				PKCEMethod:           "S256",
+				Scopes:               []string{"openid"},
+				InternalState:        state,
+				UpstreamPKCEVerifier: "repeated-first-verifier-123456789012345678",
+				UpstreamNonce:        "repeated-first-nonce",
+				UpstreamProviderName: "provider-1",
+				SessionID:            sessionID,
+				ChainUpstreams:       []string{"provider-1", "provider-2"},
+				ResolvedUserID:       carriedUserID,
+				ResolvedUserName:     "Carried User",
+				ResolvedUserEmail:    "carried@example.com",
+				CreatedAt:            time.Now(),
+			})
+
+			rec := httptest.NewRecorder()
+			handler.CallbackHandler(rec, newCallbackRequest("code=p1-code&state="+state, cookie))
+
+			require.Equal(t, http.StatusSeeOther, rec.Code)
+			location := rec.Header().Get("Location")
+			if tt.wantError == "" {
+				assert.Contains(t, location, "code=")
+			} else {
+				assert.Contains(t, location, "error="+tt.wantError)
+			}
+			require.Contains(t, storState.upstreamTokens, sessionID+":provider-1")
+			assert.Equal(t, tt.wantAccessToken, storState.upstreamTokens[sessionID+":provider-1"].AccessToken)
+		})
+	}
+}
+
 func TestCallbackHandler_TwoUpstreams_FreshSecretsPerLeg(t *testing.T) {
 	t.Parallel()
 	handler, storState, _, _ := multiUpstreamTestSetup(t)
@@ -1244,7 +1347,7 @@ func TestCallbackHandler_TwoUpstreams_FreshSecretsPerLeg(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        firstLegState,
@@ -1291,7 +1394,7 @@ func TestCallbackHandler_TwoUpstreams_FreshSecretsPerLeg(t *testing.T) {
 	assert.Equal(t, testAuthClientID, nextPending.ClientID)
 	assert.Equal(t, testAuthRedirectURI, nextPending.RedirectURI)
 	assert.Equal(t, "client-state", nextPending.State)
-	assert.Equal(t, "client-challenge", nextPending.PKCEChallenge)
+	assert.Equal(t, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", nextPending.PKCEChallenge)
 	assert.Equal(t, "S256", nextPending.PKCEMethod)
 }
 
@@ -1403,8 +1506,8 @@ func TestCallbackHandler_MismatchCleanup_LeavesFilteredOutProvider(t *testing.T)
 	}
 	upstreams := []NamedUpstream{
 		{Name: "provider-1", Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}},
-		{Name: "provider-2", Provider: p2},
-		{Name: "provider-3", Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}},
+		{Name: "provider-2", Provider: p2, CallbackRoute: CallbackPath + "/provider-2"},
+		{Name: "provider-3", Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}, CallbackRoute: CallbackPath + "/provider-3"},
 	}
 	handler, err := NewHandler(provider, oauth2Config, stor, upstreams)
 	require.NoError(t, err)
@@ -1437,7 +1540,7 @@ func TestCallbackHandler_MismatchCleanup_LeavesFilteredOutProvider(t *testing.T)
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1450,7 +1553,7 @@ func TestCallbackHandler_MismatchCleanup_LeavesFilteredOutProvider(t *testing.T)
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1499,7 +1602,7 @@ func TestCallbackHandler_VerifyChainIdentity_StorageFailure_PreservesTokens(t *t
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1512,7 +1615,7 @@ func TestCallbackHandler_VerifyChainIdentity_StorageFailure_PreservesTokens(t *t
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1595,7 +1698,7 @@ func TestCallbackHandler_StoreUpstreamTokensError_LeavesExistingTokens(t *testin
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1610,7 +1713,7 @@ func TestCallbackHandler_StoreUpstreamTokensError_LeavesExistingTokens(t *testin
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1694,7 +1797,7 @@ func TestCallbackHandler_WriteAuthorizationResponseError_OnSatisfiedChain_Preser
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1709,7 +1812,7 @@ func TestCallbackHandler_WriteAuthorizationResponseError_OnSatisfiedChain_Preser
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1749,7 +1852,7 @@ func TestCallbackHandler_Cleanup_ContinuesWhenAProviderDeleteFails(t *testing.T)
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1764,7 +1867,7 @@ func TestCallbackHandler_Cleanup_ContinuesWhenAProviderDeleteFails(t *testing.T)
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1824,7 +1927,7 @@ func TestCallbackHandler_TwoUpstreams_StorePendingError_PreservesTokens(t *testi
 
 	upstreams := []NamedUpstream{
 		{Name: "provider-1", Provider: mockP1},
-		{Name: "provider-2", Provider: mockP2},
+		{Name: "provider-2", Provider: mockP2, CallbackRoute: CallbackPath + "/provider-2"},
 	}
 	handler, err := NewHandler(provider, oauth2Config, stor, upstreams)
 	require.NoError(t, err)
@@ -1996,7 +2099,7 @@ func TestCallbackHandler_RefreshTokenCarryForward(t *testing.T) {
 				ClientID:             testAuthClientID,
 				RedirectURI:          testAuthRedirectURI,
 				State:                "client-state",
-				PKCEChallenge:        "challenge123",
+				PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 				PKCEMethod:           "S256",
 				Scopes:               []string{"openid"},
 				InternalState:        internalState,
@@ -2097,7 +2200,7 @@ func TestCallbackHandler_PlacesCanonicalUserInContext_OnChainRead(t *testing.T) 
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        secondLegState,
@@ -2112,7 +2215,7 @@ func TestCallbackHandler_PlacesCanonicalUserInContext_OnChainRead(t *testing.T) 
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	holder := &auth.IdentityHolder{}
 	req = req.WithContext(auth.WithIdentityHolder(req.Context(), holder))
 	rec := httptest.NewRecorder()
@@ -2156,7 +2259,7 @@ func TestCallbackHandler_CanonicalUserContext_ReachesRefresh(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        firstLegState,
@@ -2209,7 +2312,7 @@ func TestCallbackHandler_UpstreamError_LeavesExistingProviderToken(t *testing.T)
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        reconnectState,
@@ -2246,7 +2349,7 @@ func newSeededPending(state string) *storage.PendingAuthorization {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		ConsentStage:         storage.ConsentStageApproved,
@@ -2421,7 +2524,7 @@ func TestCallbackHandler_TwoUpstreams_EachLegIsBoundToTheBrowser(t *testing.T) {
 		assert.NotEmpty(t, next.BrowserBindingHash)
 
 		rec2 := httptest.NewRecorder()
-		handler.CallbackHandler(rec2, newCallbackRequest("code=provider2-code&state="+next.InternalState, cookie))
+		handler.CallbackHandler(rec2, newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+next.InternalState, cookie))
 		assert.Equal(t, http.StatusSeeOther, rec2.Code, "body: %s", rec2.Body.String())
 		assert.Equal(t, "provider2-code", provider2.capturedCode)
 	})
@@ -2432,7 +2535,7 @@ func TestCallbackHandler_TwoUpstreams_EachLegIsBoundToTheBrowser(t *testing.T) {
 		_, next := runFirstChainLeg(t, handler, storState)
 
 		rec2 := httptest.NewRecorder()
-		handler.CallbackHandler(rec2, newCallbackRequest("code=provider2-code&state="+next.InternalState))
+		handler.CallbackHandler(rec2, newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+next.InternalState))
 		assert.Equal(t, http.StatusBadRequest, rec2.Code)
 		assert.Empty(t, rec2.Header().Get("Location"))
 		assert.Empty(t, provider2.capturedCode, "provider-2's code must not be exchanged")
@@ -2451,7 +2554,7 @@ type scriptedClientLookup struct {
 	calls   int
 }
 
-func (s *scriptedClientLookup) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (s *scriptedClientLookup) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	s.calls++
 	if s.calls > s.okCalls {
 		return nil, s.err
@@ -2462,7 +2565,7 @@ func (s *scriptedClientLookup) GetClient(ctx context.Context, id string) (fosite
 func TestCallbackHandler_CIMDRateLimited_ClientLookup(t *testing.T) {
 	t.Parallel()
 
-	rateLimited := fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
+	rateLimited := oauth2.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
 	errUnexpectedFallback := errors.New("unexpected fallback call")
 	const never = 1 << 20
 
@@ -2535,7 +2638,7 @@ func TestCallbackHandler_CIMDRateLimited_ClientLookup(t *testing.T) {
 				ClientID:             testAuthClientID,
 				RedirectURI:          testAuthRedirectURI,
 				State:                "client-state",
-				PKCEChallenge:        "challenge123",
+				PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 				PKCEMethod:           "S256",
 				Scopes:               []string{"openid"},
 				InternalState:        internalState,
@@ -2566,7 +2669,7 @@ func TestCallbackHandler_CIMDRateLimited_ClientLookup(t *testing.T) {
 func TestCallbackClient_ErrorIdentity(t *testing.T) {
 	t.Parallel()
 
-	rateLimited := fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
+	rateLimited := oauth2.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
 	ordinaryErr := errors.New("ordinary unavailable")
 	fallbackErr := errors.New("fallback unavailable")
 
@@ -2603,8 +2706,8 @@ type unwrappingRateLimitedStorage struct {
 	storage.Storage
 }
 
-func (unwrappingRateLimitedStorage) GetClient(context.Context, string) (fosite.Client, error) {
-	return nil, fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
+func (unwrappingRateLimitedStorage) GetClient(context.Context, string) (oauth2.Client, error) {
+	return nil, oauth2.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
 }
 
 func (s unwrappingRateLimitedStorage) Unwrap() storage.Storage { return s.Storage }
@@ -2614,11 +2717,11 @@ func TestNewHandler_DefaultContinuationFallback(t *testing.T) {
 
 	base := storage.NewMemoryStorage()
 	t.Cleanup(func() { require.NoError(t, base.Close()) })
-	require.NoError(t, base.RegisterClient(t.Context(), &fosite.DefaultClient{ID: testAuthClientID, Public: true}))
+	require.NoError(t, base.RegisterClient(t.Context(), &oauth2.DefaultClient{ID: testAuthClientID, Public: true}))
 	admitted, err := storage.NewClientAdmissionStorage(base, nil)
 	require.NoError(t, err)
 
-	h, err := NewHandler(nil, &server.AuthorizationServerConfig{Config: &fosite.Config{}},
+	h, err := NewHandler(nil, &server.AuthorizationServerConfig{Config: &oauth2.Config{}},
 		unwrappingRateLimitedStorage{Storage: admitted}, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, h.Close()) })
@@ -2658,7 +2761,7 @@ func TestCallbackHandler_OnlyFirstUpstreamEstablishesUsers(t *testing.T) {
 				ClientID:             testAuthClientID,
 				RedirectURI:          testAuthRedirectURI,
 				State:                "client-state",
-				PKCEChallenge:        "challenge",
+				PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 				PKCEMethod:           "S256",
 				Scopes:               []string{"openid"},
 				InternalState:        state,
@@ -2681,7 +2784,7 @@ func TestCallbackHandler_OnlyFirstUpstreamEstablishesUsers(t *testing.T) {
 			cookie := bindPending(t, storState, state, pending)
 
 			rec := httptest.NewRecorder()
-			handler.CallbackHandler(rec, newCallbackRequest("code=upstream-code&state="+state, cookie))
+			handler.CallbackHandler(rec, newLegCallbackRequest(t, handler, tt.upstream, "code=upstream-code&state="+state, cookie))
 
 			assert.Len(t, storState.users, wantUsers, "no user may be created")
 			assert.Len(t, storState.providerIdentities, wantUsers, "no identity link may be created")
@@ -2707,7 +2810,7 @@ func TestCallbackHandler_BindingMismatchIsAccessDenied(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        state,
@@ -2731,7 +2834,7 @@ func TestCallbackHandler_BindingMismatchIsAccessDenied(t *testing.T) {
 	cookie := bindPending(t, storState, state, pending)
 
 	rec := httptest.NewRecorder()
-	handler.CallbackHandler(rec, newCallbackRequest("code=upstream-code&state="+state, cookie))
+	handler.CallbackHandler(rec, newLegCallbackRequest(t, handler, "provider-2", "code=upstream-code&state="+state, cookie))
 
 	require.Equal(t, http.StatusSeeOther, rec.Code)
 	location, err := url.Parse(rec.Header().Get("Location"))

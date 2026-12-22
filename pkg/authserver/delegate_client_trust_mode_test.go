@@ -221,14 +221,28 @@ func TestAuthorizationGrantProfiles(t *testing.T) {
 		want    []string
 	}{
 		{name: "no issuers", want: nil},
-		{name: "unset types do not accept wag", issuers: []tokenexchange.TrustedIssuer{issuer()}, want: nil},
-		{name: "jwt_bearer only", issuers: []tokenexchange.TrustedIssuer{issuer(jwtBearer)}, want: nil},
-		{name: "id_jag only is not advertised", issuers: []tokenexchange.TrustedIssuer{issuer(idJAG)}, want: nil},
-		{name: "wag", issuers: []tokenexchange.TrustedIssuer{issuer(wag)}, want: []string{oauthproto.GrantProfileWAG}},
+		{name: "issuer without jwt-bearer grant", issuers: []tokenexchange.TrustedIssuer{{}}, want: nil},
 		{
-			name:    "wag beside jwt_bearer and id_jag issuers",
-			issuers: []tokenexchange.TrustedIssuer{issuer(jwtBearer, idJAG), issuer(wag)},
-			want:    []string{oauthproto.GrantProfileWAG},
+			name:    "unset types accept id_jag by default",
+			issuers: []tokenexchange.TrustedIssuer{issuer()},
+			want:    []string{oauthproto.GrantProfileIDJAG},
+		},
+		{name: "jwt_bearer only", issuers: []tokenexchange.TrustedIssuer{issuer(jwtBearer)}, want: nil},
+		{
+			name:    "id_jag only",
+			issuers: []tokenexchange.TrustedIssuer{issuer(idJAG)},
+			want:    []string{oauthproto.GrantProfileIDJAG},
+		},
+		{name: "wag only", issuers: []tokenexchange.TrustedIssuer{issuer(wag)}, want: []string{oauthproto.GrantProfileWAG}},
+		{
+			name:    "id_jag and wag on one issuer",
+			issuers: []tokenexchange.TrustedIssuer{issuer(idJAG, wag)},
+			want:    []string{oauthproto.GrantProfileIDJAG, oauthproto.GrantProfileWAG},
+		},
+		{
+			name:    "wag issuer before jwt_bearer and id_jag issuer",
+			issuers: []tokenexchange.TrustedIssuer{issuer(wag), issuer(jwtBearer, idJAG)},
+			want:    []string{oauthproto.GrantProfileIDJAG, oauthproto.GrantProfileWAG},
 		},
 	}
 	for _, tt := range tests {

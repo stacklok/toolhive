@@ -6,7 +6,7 @@ package authserver
 import (
 	"context"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -16,7 +16,7 @@ import (
 // cfg on stor, so the external test package can inspect its grant handlers. It
 // shares newServer's parameter construction, but skips validation, storage
 // preparation and SPIFFE wiring.
-func BuildProviderForTest(ctx context.Context, cfg Config, stor storage.Storage) (fosite.OAuth2Provider, error) {
+func BuildProviderForTest(ctx context.Context, cfg Config, stor storage.Storage) (oauth2.Provider, error) {
 	if err := cfg.applyDefaults(); err != nil {
 		return nil, err
 	}

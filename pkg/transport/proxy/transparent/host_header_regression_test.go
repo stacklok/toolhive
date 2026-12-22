@@ -40,7 +40,7 @@ func TestRegression_LocalhostProxy_NonLocalhostHostHeaderRewritten(t *testing.T)
 			pr.SetXForwarded()
 		},
 		FlushInterval:  -1,
-		Transport:      newTracingTransport(http.DefaultTransport, p),
+		Transport:      newTracingTransport(newTestTransport(t), p),
 		ModifyResponse: p.modifyResponse,
 	}
 
@@ -80,7 +80,7 @@ func TestRegression_TracingTransport_RewritesHostHeader(t *testing.T) {
 	require.NoError(t, err)
 
 	p := NewTransparentProxy("127.0.0.1", 0, "", nil, nil, nil, false, false, "streamable-http", nil, nil, "", false)
-	transport := newTracingTransport(http.DefaultTransport, p)
+	transport := newTracingTransport(newTestTransport(t), p)
 
 	// The request targets the real upstream (req.URL.Host) but carries an
 	// attacker-supplied Host header (req.Host) that differs from it.

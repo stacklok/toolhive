@@ -21,6 +21,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver"
@@ -118,6 +119,41 @@ func TestRunner_SetPrometheusHandler(t *testing.T) {
 	runner.SetPrometheusHandler(handler)
 
 	assert.NotNil(t, runner.prometheusHandler)
+}
+
+// TestRunner_GetConfig_ReportsAuditConfig verifies the configuration a runner
+// hands to its middleware carries the run's audit configuration, nil when audit
+// is not configured: the same setting that adds the audit middleware to the
+// chain.
+func TestRunner_GetConfig_ReportsAuditConfig(t *testing.T) {
+	t.Parallel()
+
+	configured := &audit.Config{LogFile: "/var/log/audit.log"}
+	tests := []struct {
+		name        string
+		auditConfig *audit.Config
+	}{
+		{name: "audit configured", auditConfig: configured},
+		{name: "audit not configured"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			runConfig := NewRunConfig()
+			runConfig.AuditConfig = tt.auditConfig
+			runner := NewRunner(runConfig, statusesmocks.NewMockStatusManager(gomock.NewController(t)))
+
+			reporter, ok := runner.GetConfig().(obo.AuditConfigured)
+			require.True(t, ok, "the runner configuration reports its audit configuration")
+			if tt.auditConfig == nil {
+				assert.Nil(t, reporter.GetAuditConfig())
+				return
+			}
+			assert.Same(t, tt.auditConfig, reporter.GetAuditConfig())
+		})
+	}
 }
 
 func TestRunner_GetConfig(t *testing.T) {
@@ -955,6 +991,53 @@ func TestRunner_RejectsMultiUpstreamConfig(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "does not support multiple upstream providers")
+}
+
+func TestRunner_RejectsEmbeddedAuthServerWithoutAudience(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		oidc *auth.TokenValidatorConfig
+	}{
+		{name: "no oidc config", oidc: nil},
+		{name: "empty audience", oidc: &auth.TokenValidatorConfig{Issuer: "http://localhost:8080"}},
+		{name: "blank audience", oidc: &auth.TokenValidatorConfig{Issuer: "http://localhost:8080", Audience: "  "}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			runConfig := NewRunConfig()
+			runConfig.OIDCConfig = tt.oidc
+			runConfig.EmbeddedAuthServerConfig = &authserver.RunConfig{
+				SchemaVersion: authserver.CurrentSchemaVersion,
+				Issuer:        "http://localhost:8080",
+				Upstreams: []authserver.UpstreamRunConfig{{
+					Name: "github",
+					Type: authserver.UpstreamProviderTypeOAuth2,
+					OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+						AuthorizationEndpoint: "https://github.com/authorize",
+						TokenEndpoint:         "https://github.com/token",
+						ClientID:              "id1",
+						RedirectURI:           "http://localhost:8080/oauth/callback",
+					},
+				}},
+				AllowedAudiences: []string{"https://mcp.example.com"},
+			}
+			runConfig.Transport = types.TransportTypeStdio
+			runConfig.Host = "localhost"
+			runConfig.Name = "test"
+
+			err := NewRunner(runConfig, statusesmocks.NewMockStatusManager(ctrl)).Run(context.Background())
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "requires an OIDC audience")
+		})
+	}
 }
 
 func TestRunner_RejectsNegativeMaxRequestBodySize(t *testing.T) {

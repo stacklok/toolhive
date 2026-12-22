@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"golang.org/x/exp/jsonrpc2"
 )
@@ -162,6 +163,19 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 			r = r.WithContext(ctx)
 		}
 
+		// strip-auth runs before this middleware and cannot see the method, so
+		// it marks the request and the refusal happens here, the first place the
+		// method is known. The parse is published first so audit records it.
+		// A stdio proxy refuses the request itself, after authorization.
+		if req, ok := msg.(*jsonrpc2.Request); ok && IsEventsWebhookMethod(req.Method) &&
+			callerIdentityWithheld(r.Context()) && !eventsWebhookRefusalByTransport(r.Context()) {
+			slog.DebugContext(r.Context(), "refused an events webhook request on a workload "+
+				"that strips client credentials", "method", req.Method)
+			MarkDenied(r.Context(), DenialReasonEventsWebhookRefused)
+			_ = WriteEventsWebhookRefusal(w, req.ID)
+			return
+		}
+
 		// Call the next handler
 		next.ServeHTTP(w, r)
 	})
@@ -240,13 +254,36 @@ type authzDenialMarkerContextKey struct{}
 
 // AuthzDenialMarker is a mutable carrier that lets a check running INSIDE the
 // audit middleware flag a request it refused, so the audit middleware records
-// it as a denial. Two checks write it:
-//   - the authorization middleware (pkg/authz), for a request it refuses with
-//     400 before message-level authorization could run, such as a client
-//     response or a POST reaching authz without parsing middleware; without
-//     the marker that 400 would be audited as a generic failure;
+// it as a denial, and, with an actor resolver, as a refusal (see
+// audit.WithActorResolver). These checks write it:
+//   - the token validator (pkg/auth), for every 401 it answers, with Reason
+//     DenialReasonInvalidToken;
+//   - the authorization middleware (pkg/authz), for every request its policy
+//     check refuses, with Reason DenialReasonPolicyDenied, for a method it
+//     has no authorization rule for, with Reason
+//     DenialReasonUnsupportedMethod, and, with no
+//     Reason, for a request it refuses with 400 before message-level
+//     authorization could run, such as a client response or a POST reaching
+//     authz without parsing middleware (without the marker that 400 would be
+//     audited as a generic failure), and for a request it refuses with 400
+//     because the arguments it would authorize hold a number a float64 round
+//     trip changes (ArgumentsHaveInexactNumber);
+//   - the vMCP's authorization gate (pkg/vmcp/server), for a call its policy
+//     refuses, with Reason DenialReasonPolicyDenied, and its scope challenge,
+//     with no Reason;
 //   - the vMCP's call binding (pkg/vmcp/server), for a request it refuses
-//     after parsing with 401 or 403; it also sets Reason.
+//     after parsing with 401 or 403; it also sets Reason;
+//   - the vMCP's loopback Host guard (pkg/vmcp/server), for a request whose
+//     Host it rejects with 403, with no Reason;
+//   - the Events refusals, for an events/subscribe or events/unsubscribe the
+//     server could not key by caller, with Reason
+//     DenialReasonEventsWebhookRefused: ParsingMiddleware on a strip-auth
+//     workload, RefuseParsedEventsWebhook (header forwarding and token
+//     injection) and both stdio proxies; the legacy SSE stdio proxy also marks
+//     its events/stream refusal, with DenialReasonEventsPushUnsupported.
+//
+// A response no check marked is not a refusal, such as a 401 or 403 a backend
+// returned: the call reached the backend.
 //
 // It follows the same propagation pattern as ParsedRequestHolder: the audit
 // wrapper injects an empty marker via WithAuthzDenialMarker, the inner
@@ -261,8 +298,38 @@ type AuthzDenialMarker struct {
 	Denied bool
 	// Reason optionally names why the request was refused, as a fixed string
 	// that carries no request data. The audit middleware records it as
-	// denial_reason.
+	// denial_reason, or, with an actor resolver, as metadata.extra.reason when
+	// it is a valid reason token.
 	Reason string
+}
+
+// Reasons the checks set on an AuthzDenialMarker. Each is a fixed, lower
+// snake case token that carries no request data.
+const (
+	// DenialReasonInvalidToken marks a request the token validator refused
+	// with 401: no token, or one it did not accept.
+	DenialReasonInvalidToken = "invalid_token"
+	// DenialReasonPolicyDenied marks a request an authorization policy refused.
+	DenialReasonPolicyDenied = "policy_denied"
+	// DenialReasonUnsupportedMethod marks a request the authorization
+	// middleware refused because no authorization rule covers its method,
+	// before any policy was consulted.
+	DenialReasonUnsupportedMethod = "unsupported_method"
+	// DenialReasonEventsWebhookRefused marks an MCP Events webhook request the
+	// proxy refused because the backend cannot see the caller.
+	DenialReasonEventsWebhookRefused = "events_webhook_refused"
+	// DenialReasonEventsPushUnsupported marks an events/stream request the
+	// proxy refused because it cannot deliver the stream's notifications.
+	DenialReasonEventsPushUnsupported = "events_push_unsupported"
+)
+
+// MarkDenied flags the AuthzDenialMarker ctx carries, if any, as refused with
+// reason. It does nothing when no audit middleware injected a marker.
+func MarkDenied(ctx context.Context, reason string) {
+	if marker, ok := AuthzDenialMarkerFromContext(ctx); ok {
+		marker.Denied = true
+		marker.Reason = reason
+	}
 }
 
 // WithAuthzDenialMarker returns a new context carrying the given marker.
@@ -386,6 +453,11 @@ var methodHandlers = map[string]methodHandler{
 	"initialize":                         handleInitializeMethod,
 	"tools/call":                         handleNamedResourceMethod,
 	"prompts/get":                        handleNamedResourceMethod,
+	"events/poll":                        handleNamedResourceMethod,
+	"events/stream":                      handleNamedResourceMethod,
+	"events/subscribe":                   handleNamedResourceMethod,
+	"events/unsubscribe":                 handleNamedResourceMethod,
+	"events/list":                        handleListMethod,
 	"resources/read":                     handleResourceReadMethod,
 	"skills/get":                         handleResourceReadMethod,
 	"resources/list":                     handleListMethod,
@@ -410,6 +482,42 @@ var methodHandlers = map[string]methodHandler{
 	"notifications/tasks/status":         handleTaskStatusNotificationMethod,
 	"notifications/elicitation/complete": handleElicitationCompleteNotificationMethod,
 }
+
+// paramsMembersRead lists every params member that the handlers in
+// methodHandlers and extractResourceAndArguments read, and that the derived
+// checks in pkg/authz (completionChecks, subscriptionsListenChecks) read;
+// paramsNestedMembersRead the members they read inside an object member, and
+// paramsHintMembersRead the members they read inside each
+// params.modelPreferences.hints element. Admission refuses params that spell
+// one of them in a form that a lenient decoder may still match (see
+// paramsMemberAlias). Keep the lists in step with those readers;
+// TestParamsMembersReadCoverHandlers checks the handlers in this file.
+var paramsMembersRead = []string{
+	"_meta", "arguments", "clientInfo", "cursor", "elicitationId", "level", "message", "method",
+	"modelPreferences", "name", "notifications", "progressToken", "ref", "requestId", "systemPrompt",
+	"taskId", "uri",
+}
+
+var paramsNestedMembersRead = map[string][]string{
+	"clientInfo":       {"name"},
+	"modelPreferences": {"hints", "name"},
+	"ref":              {"name", "type", "uri"},
+}
+
+var paramsHintMembersRead = []string{"name"}
+
+// The lists above keyed for paramsMemberAlias.
+var (
+	paramsMemberNames       = newMemberNames(paramsMembersRead...)
+	paramsNestedMemberNames = func() map[string]memberNames {
+		names := make(map[string]memberNames, len(paramsNestedMembersRead))
+		for member, nested := range paramsNestedMembersRead {
+			names[member] = newMemberNames(nested...)
+		}
+		return names
+	}()
+	paramsHintMemberNames = newMemberNames(paramsHintMembersRead...)
+)
 
 // staticResourceIDs maps methods to their static resource IDs
 var staticResourceIDs = map[string]string{
@@ -591,7 +699,8 @@ func handleSamplingMethod(paramsMap map[string]interface{}) (string, map[string]
 		// Use first 50 chars of system prompt as identifier
 		// This provides a reasonable balance between uniqueness and readability
 		if len(systemPrompt) > 50 {
-			return systemPrompt[:50], paramsMap
+			// ToValidUTF8 drops the partial rune the byte cut can leave behind.
+			return strings.ToValidUTF8(systemPrompt[:50], ""), paramsMap
 		}
 		return systemPrompt, paramsMap
 	}

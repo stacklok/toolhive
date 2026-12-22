@@ -23,6 +23,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
@@ -66,6 +67,7 @@ type embeddedAuthServerOptions struct {
 	nonFatalSecondaryLegs        bool
 	connectEntryPoint            bool
 	connectReturnURL             string
+	auditor                      authaudit.Auditor
 }
 
 // WithUserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
@@ -244,6 +246,19 @@ func WithConnectReturnURL(u string) EmbeddedAuthServerOption {
 // docs/arch/11-auth-server-storage.md.
 func WithNonFatalSecondaryLegs() EmbeddedAuthServerOption {
 	return func(options *embeddedAuthServerOptions) { options.nonFatalSecondaryLegs = true }
+}
+
+// WithAuditor makes the embedded server write its audit events through
+// auditor (see authserver.Config.Auditor). Without it the server writes none;
+// pass only a non-nil auditor, since a nil pointer held in the interface is
+// not nil. The server does not close the auditor: the caller owns it, closes
+// it after closing the server, and, for pkg/audit's AuthServerAuditor, keeps
+// one per process across rebuilds of the server so its refusal limiter holds
+// one anonymous budget. It is deliberately not a RunConfig field; the runner
+// and thv vmcp serve build one from their audit config. Repeated options
+// replace the auditor.
+func WithAuditor(auditor authaudit.Auditor) EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.auditor = auditor }
 }
 
 // EmbeddedAuthServer wraps the authorization server for integration with the proxy runner.
@@ -620,6 +635,7 @@ func newEmbeddedAuthServerWithStorage(
 		NonFatalSecondaryLegs:        options.nonFatalSecondaryLegs,
 		ConnectEntryPoint:            options.connectEntryPoint,
 		ConnectReturnURL:             options.connectReturnURL,
+		Auditor:                      options.auditor,
 	}
 
 	listenerKeyPair, err := loadTLSListenerKeyPair(cfg)
@@ -726,13 +742,12 @@ func (e *EmbeddedAuthServer) Issuer() string {
 
 // Handler returns the HTTP handler for OAuth/OIDC endpoints.
 // The handler uses internal chi routing and serves all endpoints:
-//   - /oauth/authorize, /oauth/callback, /oauth/token, /oauth/register
+//   - /oauth/authorize, /oauth/callback[/{upstream}], /oauth/token, /oauth/register
 //   - /oauth/connect (only with WithConnectEntryPoint and user-keyed upstream storage; otherwise 404)
 //   - /.well-known/jwks.json, /.well-known/oauth-authorization-server, /.well-known/openid-configuration
 //
-// The underlying authserver.Server rejects bodies with a declared Content-Length
-// over 64 KiB early with HTTP 413. Bodies with unknown or understated lengths are
-// limited to 64 KiB when downstream handlers read them.
+// Panic recovery, the request ID and the request body limit are those of the
+// underlying authserver.Server; see its Handler method.
 func (e *EmbeddedAuthServer) Handler() http.Handler {
 	return e.server.Handler()
 }
@@ -1118,7 +1133,7 @@ func buildOneUpstreamConfig(
 	// consumeOIDCResolution (run-config fields) and applyResolutionTo*Config
 	// (inline-only fields) is documented in dcr_adapter.go — both calls must
 	// be paired to produce a fully-resolved DCR client.
-	applyDCRResolutionToConfig(cfg, rcCopy.Type, resolution)
+	applyDCRResolutionToConfig(cfg, rcCopy.Type, req, resolution)
 
 	return cfg, recheck, nil
 }
@@ -1178,10 +1193,13 @@ func resolveUpstreamDCR(
 
 // applyDCRResolutionToConfig overlays the DCR-resolved ClientSecret and
 // TokenEndpointAuthMethod onto the built provider config. No-op when
-// resolution is nil (no DCR was performed).
+// resolution is nil (no DCR was performed). req is the request resolution
+// answered; the OAuth2 overlay compares a discovered token endpoint against
+// its operator-configured URLs.
 func applyDCRResolutionToConfig(
 	cfg *authserver.UpstreamConfig,
 	upstreamType authserver.UpstreamProviderType,
+	req *dcr.Request,
 	resolution *dcr.Resolution,
 ) {
 	if resolution == nil {
@@ -1195,7 +1213,7 @@ func applyDCRResolutionToConfig(
 		}
 	case authserver.UpstreamProviderTypeOAuth2:
 		if cfg.OAuth2Config != nil {
-			applied := applyResolutionToOAuth2Config(*cfg.OAuth2Config, resolution)
+			applied := applyResolutionToOAuth2Config(*cfg.OAuth2Config, req, resolution)
 			cfg.OAuth2Config = &applied
 		}
 	}
@@ -1333,6 +1351,7 @@ func buildPureOAuth2Config(rc *authserver.UpstreamRunConfig, insecureAllowHTTP b
 		},
 		AuthorizationEndpoint:   oauth2.AuthorizationEndpoint,
 		TokenEndpoint:           oauth2.TokenEndpoint,
+		Issuer:                  oauth2.Issuer,
 		TokenEndpointAuthMethod: authMethod,
 		UserInfo:                convertUserInfoConfig(oauth2.UserInfo),
 		CAFilePath:              oauth2.CAFilePath,

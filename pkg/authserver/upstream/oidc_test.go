@@ -47,6 +47,9 @@ type mockOIDCServer struct {
 	keyID        string
 	tokenHandler func(w http.ResponseWriter, r *http.Request)
 	jwksHandler  func(w http.ResponseWriter, r *http.Request)
+	// issParameterSupported is advertised as
+	// authorization_response_iss_parameter_supported.
+	issParameterSupported bool
 }
 
 func newMockOIDCServer(t *testing.T) *mockOIDCServer {
@@ -85,6 +88,9 @@ func (m *mockOIDCServer) handleDiscovery(w http.ResponseWriter, _ *http.Request)
 		"response_types_supported":              []string{"code"},
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
+	}
+	if m.issParameterSupported {
+		doc["authorization_response_iss_parameter_supported"] = true
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(doc); err != nil {
@@ -1569,6 +1575,7 @@ func TestOIDCProvider_RefreshTokens(t *testing.T) {
 		_, err = provider.RefreshTokens(ctx, "old-refresh-token", "user-123")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "ID token validation failed")
+		assert.ErrorIs(t, err, ErrIDTokenInvalid, "callers classify the failure with errors.Is")
 		assert.NotErrorIs(t, err, ErrSubjectMismatch)
 		assert.Equal(t, int32(1), tokenCalls.Load(), "token endpoint must not be retried")
 	})
@@ -1597,6 +1604,23 @@ func mustNewOIDCProvider(ctx context.Context, t *testing.T, issuer string) *OIDC
 	})
 	require.NoError(t, err)
 	return provider
+}
+
+func TestOIDCProvider_AuthorizationResponseIssuer(t *testing.T) {
+	t.Parallel()
+	for _, advertised := range []bool{false, true} {
+		t.Run(fmt.Sprintf("advertised %v", advertised), func(t *testing.T) {
+			t.Parallel()
+			mock := newMockOIDCServer(t)
+			t.Cleanup(mock.Close)
+			mock.issParameterSupported = advertised
+
+			provider := mustNewOIDCProvider(context.Background(), t, mock.issuer)
+			issuer, required := provider.AuthorizationResponseIssuer()
+			assert.Equal(t, mock.issuer, issuer)
+			assert.Equal(t, advertised, required)
+		})
+	}
 }
 
 func TestIsTransientIDTokenValidationError(t *testing.T) {

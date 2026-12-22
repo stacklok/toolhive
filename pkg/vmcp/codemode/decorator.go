@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -135,7 +136,20 @@ type decorator struct {
 	// bounds how many run at once across all callers of this decorator. Nil
 	// when the sandbox is disabled: scripts then run in this process.
 	sandbox *script.Sandbox
+
+	// unboundWarned holds the identifiers reportUnbound has logged at WARN,
+	// guarded by unboundMu. Backends choose tool names, so it stops growing at
+	// maxUnboundWarned entries.
+	unboundMu     sync.Mutex
+	unboundWarned map[string]struct{}
 }
+
+const (
+	// maxUnboundWarned bounds decorator.unboundWarned.
+	maxUnboundWarned = 256
+	// maxLoggedTools is how many tool names an unbound-tool line carries.
+	maxLoggedTools = 3
+)
 
 var (
 	_ core.VMCP                      = (*decorator)(nil)
@@ -371,6 +385,7 @@ func (d *decorator) runScript(
 		run.failure = fmt.Errorf("codemode: list tools for script execution: %w", err)
 		return nil, run.failure
 	}
+	d.reportUnbound(ctx, tools, run)
 
 	// Bound the total wall-clock time of the whole script. The engine stops running
 	// Starlark code when this deadline passes, and the inner tool calls inherit it (they
@@ -394,6 +409,52 @@ func (d *decorator) runScript(
 		return errorResult(err.Error()), nil
 	}
 	return fromMCPResult(result), nil
+}
+
+// reportUnbound logs the tools the script cannot call as a function of their
+// own (script.UnboundTools), because their name shadows a builtin or collides
+// with another tool's: at WARN the first time an identifier is seen, so an
+// operator learns of it, and at DEBUG on every later run. It runs here, in
+// the parent, because a sandbox child's log output is dropped when the script
+// succeeds. Identifiers past maxUnboundWarned are logged at DEBUG only.
+func (d *decorator) reportUnbound(ctx context.Context, tools []vmcp.Tool, run *scriptRun) {
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		if t.Name != script.ExecuteToolScriptName {
+			names = append(names, t.Name)
+		}
+	}
+	for _, u := range script.UnboundTools(names) {
+		reason := "collision"
+		if u.Builtin {
+			reason = "builtin"
+		}
+		attrs := []any{
+			"identifier", u.Identifier, "reason", reason,
+			"tool_count", len(u.Tools), "tools", u.Tools[:min(len(u.Tools), maxLoggedTools)],
+		}
+		const msg = "codemode: tool has no function of its own in scripts; callable only through call_tool"
+		if d.firstUnbound(u.Identifier) {
+			slog.WarnContext(ctx, msg, attrs...)
+			continue
+		}
+		slog.DebugContext(ctx, msg, append(attrs, "script_hash", run.hash, "session_id", run.sessionID)...)
+	}
+}
+
+// firstUnbound records identifier in d.unboundWarned and reports whether it
+// was new. It reports false once the set is full.
+func (d *decorator) firstUnbound(identifier string) bool {
+	d.unboundMu.Lock()
+	defer d.unboundMu.Unlock()
+	if _, seen := d.unboundWarned[identifier]; seen || len(d.unboundWarned) >= maxUnboundWarned {
+		return false
+	}
+	if d.unboundWarned == nil {
+		d.unboundWarned = make(map[string]struct{})
+	}
+	d.unboundWarned[identifier] = struct{}{}
+	return true
 }
 
 // finishScript logs the end of a script, records its telemetry and notifies the

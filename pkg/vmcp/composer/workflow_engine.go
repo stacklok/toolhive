@@ -119,8 +119,10 @@ func (e *workflowEngine) ExecuteWorkflow(
 ) (*WorkflowResult, error) {
 	slog.Info("starting workflow execution", "workflow", def.Name)
 
-	// Apply parameter defaults from JSON Schema before execution
-	paramsWithDefaults := applyParameterDefaults(def.Parameters, params)
+	// Apply parameter defaults from JSON Schema before execution. A caller that
+	// authorizes the call first (core.CallTool) passes arguments it already
+	// filled the same way, so this adds nothing for it.
+	paramsWithDefaults := ApplyParameterDefaults(def.Parameters, params)
 
 	// Create workflow context
 	workflowCtx := e.contextManager.CreateContext(paramsWithDefaults)
@@ -146,21 +148,7 @@ func (e *workflowEngine) ExecuteWorkflow(
 	// Audit workflow start
 	e.auditWorkflowStart(ctx, workflowCtx.WorkflowID, def.Name, paramsWithDefaults, timeout)
 
-	// Save initial workflow state
-	if e.stateStore != nil {
-		initialState := &WorkflowStatus{
-			WorkflowID:          workflowCtx.WorkflowID,
-			Status:              WorkflowStatusRunning,
-			CurrentStep:         "",
-			CompletedSteps:      []string{},
-			PendingElicitations: []*PendingElicitation{},
-			StartTime:           result.StartTime,
-			LastUpdateTime:      result.StartTime,
-		}
-		if err := e.stateStore.SaveState(execCtx, workflowCtx.WorkflowID, initialState); err != nil {
-			slog.Warn("failed to save initial workflow state", "error", err)
-		}
-	}
+	e.saveInitialState(execCtx, workflowCtx.WorkflowID, result.StartTime)
 
 	// Execute workflow steps using DAG-based parallel execution
 	// The DAG executor will:
@@ -1410,57 +1398,24 @@ func (*workflowEngine) updateWorkflowMetadata(
 	workflowCtx.Workflow.DurationMs = time.Since(startTime).Milliseconds()
 }
 
-// applyParameterDefaults applies default values from JSON Schema to workflow parameters.
-// This ensures that parameters with defaults are set even if not provided by the client.
-//
-// JSON Schema format:
-//
-//	{
-//	  "type": "object",
-//	  "properties": {
-//	    "param_name": {"type": "string", "default": "default_value"}
-//	  }
-//	}
-//
-// If a parameter is missing from params but has a default in the schema, the default is applied.
-// Parameters explicitly provided by the client are never overwritten.
-func applyParameterDefaults(inputSchema map[string]any, params map[string]any) map[string]any {
-	if params == nil {
-		params = make(map[string]any)
+// saveInitialState records a just-started workflow in the state store, if one
+// is configured. A failure is logged and does not stop the workflow.
+func (e *workflowEngine) saveInitialState(ctx context.Context, workflowID string, startTime time.Time) {
+	if e.stateStore == nil {
+		return
 	}
-	if inputSchema == nil {
-		return params
+	initialState := &WorkflowStatus{
+		WorkflowID:          workflowID,
+		Status:              WorkflowStatusRunning,
+		CurrentStep:         "",
+		CompletedSteps:      []string{},
+		PendingElicitations: []*PendingElicitation{},
+		StartTime:           startTime,
+		LastUpdateTime:      startTime,
 	}
-
-	// Extract properties from JSON Schema
-	properties, ok := inputSchema["properties"].(map[string]any)
-	if !ok || properties == nil {
-		return params
+	if err := e.stateStore.SaveState(ctx, workflowID, initialState); err != nil {
+		slog.Warn("failed to save initial workflow state", "error", err)
 	}
-
-	// Create result map with provided params
-	result := make(map[string]any, len(params))
-	for k, v := range params {
-		result[k] = v
-	}
-
-	// Apply defaults for missing parameters
-	for paramName, propSchema := range properties {
-		// Skip if parameter was explicitly provided
-		if _, exists := result[paramName]; exists {
-			continue
-		}
-
-		// Extract default value from property schema
-		if propMap, ok := propSchema.(map[string]any); ok {
-			if defaultValue, hasDefault := propMap["default"]; hasDefault {
-				result[paramName] = defaultValue
-				slog.Debug("applied default value for parameter", "parameter", paramName, "value", defaultValue)
-			}
-		}
-	}
-
-	return result
 }
 
 // auditWorkflowStart logs workflow start if auditor is configured.

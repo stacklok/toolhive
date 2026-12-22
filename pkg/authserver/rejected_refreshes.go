@@ -87,7 +87,7 @@ type rejectedRefresh struct {
 }
 
 // rejectedRefreshes remembers, per process, refresh tokens the IdP rejected
-// with invalid_grant, so a row holding a dead refresh token does not cost an
+// (upstream.ErrGrantRejected), so a row holding a dead refresh token does not cost an
 // IdP call on every request. An entry is keyed on the row ID, the client
 // registration generation, and a digest of the row's refresh token, access
 // token and access token expiry, so it stops matching as soon as another

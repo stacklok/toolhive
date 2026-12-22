@@ -5,6 +5,7 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"html"
@@ -196,10 +197,18 @@ func authorizeThroughDownstream(
 	ctx := context.Background()
 	jar, err := cookiejar.New(nil)
 	require.NoError(t, err)
-	noRedirect := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+	// A dedicated transport, not http.DefaultTransport: every httptest.Server.Close
+	// in the package's parallel tests calls CloseIdleConnections on the shared
+	// transport, which can break a connection this flow reuses.
+	transport := &http.Transport{DisableKeepAlives: true}
+	t.Cleanup(transport.CloseIdleConnections)
+	noRedirect := &http.Client{Jar: jar, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	challenge := sha256.Sum256([]byte("session-code-verifier-0123456789abcdefghijklmnop"))
+	var verifier [32]byte
+	_, err = rand.Read(verifier[:])
+	require.NoError(t, err)
+	challenge := sha256.Sum256([]byte(base64.RawURLEncoding.EncodeToString(verifier[:])))
 	query := url.Values{
 		"client_id":             {sessionClientID},
 		"redirect_uri":          {sessionCallback},

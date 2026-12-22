@@ -117,6 +117,6 @@ Any code that constructs a direct connection to a container — by using a raw h
 
 **If you find a code path that contacts a container without going through the proxy runner, treat it as a security bug and fix it.**
 
-## Guard JWTs Before go-jose v3 Parses Them
+## Guard Untrusted JWTs Before Provider Parsing
 
-Never hand an untrusted JWT to go-jose v3 or fosite's `token/jwt` package, directly or through a new fosite route or handler, without first refusing it with `fositejose.IsUnsafeJWS`: go-jose v3 decodes JSON with no nesting limit (GHSA-vvm8-gf78-28g4), and the `restrict_go_jose_v3` depguard list in `.golangci.yml` only catches new imports, not new parsing in files already on it.
+Never hand an untrusted JWT to `authelia.com/provider/jose` or `authelia.com/provider/oauth2/token/jwt`, directly or through a new OAuth2 provider route or handler, without first refusing it with `oauth2jose.IsUnsafeJWS`: it enforces defense-in-depth screening (compact JWS only, no embedded `jwk` header, bounded protected header length, and stdlib JSON nesting limits), and the `restrict_provider_jwt` depguard list in `.golangci.yml` only catches new imports, not new parsing in files already on it.

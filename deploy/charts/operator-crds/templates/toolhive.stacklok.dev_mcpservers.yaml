@@ -1627,7 +1627,8 @@ spec:
                       PerUser is a token bucket applied independently to each authenticated user
                       at the server level. Requires authentication to be enabled.
                       Each unique userID creates Redis keys that expire after 2x refillPeriod.
-                      Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.
+                      Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys,
+                      plus one more key per user when the server's MCP Events requests are limited.
                     properties:
                       maxTokens:
                         description: |-
@@ -2961,8 +2962,21 @@ spec:
                     minimum: 0
                     type: integer
                   keyPrefix:
-                    description: KeyPrefix is an optional prefix for all Redis keys
-                      used by ToolHive
+                    description: |-
+                      KeyPrefix is an optional prefix for all Redis keys used by ToolHive.
+
+                      The operator appends a per-resource segment "{<kind>:<namespace>:<name>}:"
+                      to this prefix (default "thv:proxy:session:" for MCPServer and
+                      MCPRemoteProxy, "thv:vmcp:session:" for VirtualMCPServer), so replicas of
+                      one resource share sessions while resources that exist at the same time
+                      never read each other's. A prefix set here gets the segment too, so
+                      upgrading from a version without it changes every session key once:
+                      existing sessions are reset, including while the Deployment rolls. The
+                      prefix must not contain '{' or '}', because the segment is the Redis
+                      Cluster hash tag. The segment does not include the resource UID: a
+                      resource deleted and recreated under the same kind, namespace and name
+                      reaches the old sessions still inside their TTL. Clusters that share one
+                      Redis server must each use their own prefix or database.
                     type: string
                   passwordRef:
                     description: PasswordRef is a reference to a Secret key containing

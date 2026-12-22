@@ -2396,6 +2396,81 @@ func TestBuildAuthServerRunConfig_InvalidDCR(t *testing.T) {
 		"upstream name should appear exactly once in error: %q", err.Error())
 }
 
+// TestBuildAuthServerRunConfig_UpstreamCallbacks pins the callback settings
+// the operator builds and checks at reconcile time: every provider defaults to
+// {resourceUrl}/oauth/callback, an OAuth2 provider without issuer may share
+// that route (the auth server warns at startup), the OAuth2 issuer is carried
+// over, and a per-provider route followed by a slash or an issuer that is not
+// a valid URL is a *authserver.CallbackConfigError naming the provider.
+func TestBuildAuthServerRunConfig_UpstreamCallbacks(t *testing.T) {
+	t.Parallel()
+
+	okta := mcpv1beta1.UpstreamProviderConfig{
+		Name: "okta",
+		Type: mcpv1beta1.UpstreamProviderTypeOIDC,
+		OIDCConfig: &mcpv1beta1.OIDCUpstreamConfig{
+			IssuerURL: "https://okta.example.com", ClientID: "client-id",
+		},
+	}
+	drive := func(issuer, redirectURI string) mcpv1beta1.UpstreamProviderConfig {
+		return mcpv1beta1.UpstreamProviderConfig{
+			Name: "drive",
+			Type: mcpv1beta1.UpstreamProviderTypeOAuth2,
+			OAuth2Config: &mcpv1beta1.OAuth2UpstreamConfig{
+				AuthorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+				TokenEndpoint:         "https://oauth2.googleapis.com/token",
+				Issuer:                issuer,
+				ClientID:              "client-id",
+				RedirectURI:           redirectURI,
+			},
+		}
+	}
+	build := func(providers ...mcpv1beta1.UpstreamProviderConfig) (*authserver.RunConfig, error) {
+		return BuildAuthServerRunConfig(
+			"default", "test-server",
+			&mcpv1beta1.EmbeddedAuthServerConfig{
+				Issuer:               "https://auth.example.com",
+				SigningKeySecretRefs: []mcpv1beta1.SecretKeyRef{{Name: "signing-key", Key: "private.pem"}},
+				HMACSecretRefs:       []mcpv1beta1.SecretKeyRef{{Name: "hmac-secret", Key: "hmac"}},
+				UpstreamProviders:    providers,
+			},
+			[]string{"https://mcp.example.com"}, []string{"openid"}, "https://mcp.example.com/",
+		)
+	}
+
+	t.Run("every provider defaults to the shared route", func(t *testing.T) {
+		t.Parallel()
+		config, err := build(okta, drive("", ""))
+		require.NoError(t, err)
+		assert.Equal(t, "https://mcp.example.com/oauth/callback", config.Upstreams[0].OIDCConfig.RedirectURI)
+		assert.Equal(t, "https://mcp.example.com/oauth/callback", config.Upstreams[1].OAuth2Config.RedirectURI)
+	})
+	t.Run("issuer is carried over", func(t *testing.T) {
+		t.Parallel()
+		config, err := build(okta, drive("https://accounts.google.com", ""))
+		require.NoError(t, err)
+		assert.Equal(t, "https://accounts.google.com", config.Upstreams[1].OAuth2Config.Issuer)
+	})
+	t.Run("per-provider route with a trailing slash is refused", func(t *testing.T) {
+		t.Parallel()
+		config, err := build(okta, drive("", "https://mcp.example.com/oauth/callback/drive/"))
+		require.ErrorContains(t, err, `upstream "drive": the redirect URI (redirect_uri / redirectUri) `+
+			`https://mcp.example.com/oauth/callback/drive/ ends in a slash`)
+		var callbackErr *authserver.CallbackConfigError
+		require.ErrorAs(t, err, &callbackErr)
+		assert.Equal(t, "drive", callbackErr.Upstream)
+		assert.Nil(t, config)
+	})
+	t.Run("issuer over plain HTTP is refused", func(t *testing.T) {
+		t.Parallel()
+		config, err := build(okta, drive("http://accounts.example.com", ""))
+		require.ErrorContains(t, err, `upstream "drive": invalid issuer`)
+		var callbackErr *authserver.CallbackConfigError
+		require.ErrorAs(t, err, &callbackErr)
+		assert.Nil(t, config)
+	})
+}
+
 func TestAddEmbeddedAuthServerConfigOptions_Validation(t *testing.T) {
 	t.Parallel()
 

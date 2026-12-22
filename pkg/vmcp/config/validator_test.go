@@ -593,6 +593,36 @@ func TestValidator_ValidateOutgoingAuth(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "discovered marker accepted per backend in discovered mode",
+			auth: &OutgoingAuthConfig{
+				Source: "discovered",
+				Backends: map[string]*authtypes.BackendAuthStrategy{
+					"github": {Type: authtypes.StrategyTypeDiscovered},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "discovered marker rejected in inline mode",
+			auth: &OutgoingAuthConfig{
+				Source: "inline",
+				Backends: map[string]*authtypes.BackendAuthStrategy{
+					"github": {Type: authtypes.StrategyTypeDiscovered},
+				},
+			},
+			wantErr: true,
+			errMsg:  `requires outgoingAuth.source "discovered"`,
+		},
+		{
+			name: "discovered marker rejected as default",
+			auth: &OutgoingAuthConfig{
+				Source:  "discovered",
+				Default: &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeDiscovered},
+			},
+			wantErr: true,
+			errMsg:  "outgoingAuth.default: type must be one of",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1711,6 +1741,34 @@ func TestValidateAuthServerIntegration(t *testing.T) {
 			rc:      validASRunConfig("http://localhost:9090", "github"),
 			wantErr: true,
 			errMsg:  "not found in auth server upstreams",
+		},
+		{
+			name: "upstream_callback_route_with_trailing_slash",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{
+					Type: IncomingAuthTypeOIDC,
+					OIDC: &OIDCConfig{
+						Issuer:   "http://localhost:9090",
+						Audience: "https://my-vmcp",
+					},
+				},
+				OutgoingAuth: &OutgoingAuthConfig{
+					Source: "inline",
+				},
+			},
+			rc: &authserver.RunConfig{
+				Issuer: "http://localhost:9090",
+				Upstreams: []authserver.UpstreamRunConfig{
+					{Name: "corp", Type: authserver.UpstreamProviderTypeOIDC},
+					{Name: "github", Type: authserver.UpstreamProviderTypeOAuth2,
+						OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+							RedirectURI: "http://localhost:9090/oauth/callback/github/",
+						}},
+				},
+				AllowedAudiences: []string{"https://my-vmcp"},
+			},
+			wantErr: true,
+			errMsg:  `upstream "github": the redirect URI`,
 		},
 		{
 			name: "valid_mode_b_config",

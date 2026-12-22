@@ -27,12 +27,14 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-chi/chi/v5"
-	"github.com/ory/fosite"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/time/rate"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -53,11 +55,27 @@ type NamedUpstream struct {
 	// Either both are set or both are empty.
 	Issuer       string
 	SubjectClaim string
+	// CallbackRoute is the callback route this upstream's redirect_uri points
+	// at, as CallbackRoute derives it: CallbackPath or CallbackPath+"/{name}".
+	// Empty means CallbackPath; any other value matches no request, so that
+	// upstream's legs never complete. With two or more upstreams,
+	// CallbackHandler completes a leg only when the response arrives on the
+	// route of the upstream it was sent to and its iss, if any, names no other
+	// upstream (see callbackFromPendingUpstream).
+	CallbackRoute string
+}
+
+// callbackRoute returns u.CallbackRoute, or CallbackPath when it is empty.
+func (u *NamedUpstream) callbackRoute() string {
+	if u.CallbackRoute == "" {
+		return CallbackPath
+	}
+	return u.CallbackRoute
 }
 
 // Handler provides HTTP handlers for the OAuth authorization server endpoints.
 type Handler struct {
-	provider  fosite.OAuth2Provider
+	provider  oauth2.Provider
 	config    *server.AuthorizationServerConfig
 	storage   storage.Storage
 	upstreams []NamedUpstream
@@ -66,7 +84,7 @@ type Handler struct {
 	// storage.ClientStoreBelowCIMD), selected once at construction.
 	// callbackClient reads it only when the CIMD fetch limiter refuses the
 	// ordinary lookup.
-	continuationFallback fosite.ClientManager
+	continuationFallback oauth2.ClientManager
 	// tokenOnly is derived at construction from the absence of upstreams and is
 	// the single source of truth for token-only capability behavior.
 	tokenOnly    bool
@@ -140,9 +158,12 @@ type Handler struct {
 	// /oauth/device_authorization endpoint, which mints persisted state
 	// (a device_code/user_code pair) on every call, exactly like
 	// /oauth/register. Same default rate and same per-process (not per-IP)
-	// reasoning as registerLimiter. Nil when device flow is disabled — in
-	// that case OAuthRoutes never registers the route, so the nil limiter is
-	// never dereferenced. Also nil in tests that construct Handler directly.
+	// reasoning as registerLimiter. DeviceAuthorizationHandler refuses early
+	// when the bucket is empty, but spends a token only on a request that
+	// passed validation and is about to store a device request, so invalid
+	// requests cannot drain it. Nil when device flow is
+	// disabled, and in tests that construct Handler directly, which skips the
+	// limit.
 	deviceAuthorizationLimiter *rate.Limiter
 	// deviceCodeInterval is the minimum time a device-flow client must wait
 	// between polls of the token endpoint, and the value advertised in the
@@ -175,6 +196,19 @@ type Handler struct {
 	// OAuthRoutes never registers the route in that case, so it is never
 	// dereferenced.
 	deviceVerificationLimiter *perIPLimiter
+	// deviceLoginLimiter bounds how fast POST /oauth/device stores pending
+	// device logins. DeviceVerificationSubmitHandler spends a token only on a
+	// submission that passed every check and is about to store one. Each
+	// stored login lives for storage.DefaultDeviceLoginTTL, so this per-process
+	// rate times that TTL bounds how many one replica can hold, whatever
+	// addresses the callers use; deviceVerificationLimiter alone gives no such
+	// bound. Same default rate and burst as authorizeLimiter. Nil when device
+	// flow is disabled, and in tests that construct Handler directly, which
+	// skips the limit.
+	deviceLoginLimiter *rate.Limiter
+	// auditor writes the handlers' audit events. Nil, the default,
+	// writes none. Set with WithAuditor.
+	auditor authaudit.Auditor
 }
 
 // DefaultRegisterRate and DefaultRegisterBurst bound /oauth/register when no
@@ -286,11 +320,20 @@ func WithConnectEntryPoint() Option {
 	return func(h *Handler) { h.connectEntryPoint = true }
 }
 
+// WithAuditor makes the handler write audit events through auditor. Without
+// it the handler writes no events. Pass only a non-nil auditor, since a nil
+// pointer held in the interface is not nil.
+func WithAuditor(auditor authaudit.Auditor) Option {
+	return func(h *Handler) {
+		h.auditor = auditor
+	}
+}
+
 // NewHandler creates a new Handler with the given dependencies.
 // upstreams defines the ordered sequence of upstream providers consulted
 // during multi-upstream authorization flows (e.g., sequential token acquisition).
 //
-// Returns an error if config is nil, if config's embedded *fosite.Config is
+// Returns an error if config is nil, if config's embedded *oauth2.Config is
 // nil, if the connect return URL is invalid, or if any entry has an empty name,
 // a nil provider, or a duplicate name.
 // Upstream names must be unique: upstreamByName returns the
@@ -299,7 +342,7 @@ func WithConnectEntryPoint() Option {
 // here is far easier to diagnose than a nil-deref panic or a shadowed provider
 // deep inside an HTTP handler at request time.
 func NewHandler(
-	provider fosite.OAuth2Provider,
+	provider oauth2.Provider,
 	config *server.AuthorizationServerConfig,
 	stor storage.Storage,
 	upstreams []NamedUpstream,
@@ -307,7 +350,7 @@ func NewHandler(
 ) (*Handler, error) {
 	if config == nil || config.Config == nil {
 		return nil, fmt.Errorf(
-			"handlers: AuthorizationServerConfig with embedded *fosite.Config must be non-nil")
+			"handlers: AuthorizationServerConfig with embedded *oauth2.Config must be non-nil")
 	}
 	if err := validateNamedUpstreams(upstreams); err != nil {
 		return nil, err
@@ -336,6 +379,7 @@ func NewHandler(
 		// per-process -- see deviceVerificationLimiter's field doc comment
 		// and perIPLimiter's doc comment for why.
 		h.deviceVerificationLimiter = newPerIPLimiter(rate.Limit(1), 5)
+		h.deviceLoginLimiter = rate.NewLimiter(DefaultAuthorizeRate, DefaultAuthorizeBurst)
 		deviceStorage, ok := storage.Unwrap(stor).(storage.DeviceCodeStorage)
 		if !ok {
 			return nil, fmt.Errorf(
@@ -406,21 +450,27 @@ func (h *Handler) Routes(middlewares ...func(http.Handler) http.Handler) http.Ha
 func (h *Handler) OAuthRoutes(r chi.Router) {
 	r.Get("/oauth/authorize", rejectMultipartAuthorizeBody(h.AuthorizeHandler))
 	r.Post("/oauth/consent", h.ConsentHandler)
-	// /oauth/callback is shared by the OAuth-client authorization_code flow
-	// and (when device flow is enabled) the verification page's upstream
-	// login -- an upstream's redirect_uri is fixed per upstream at
-	// construction, so there is no way to register a second callback path
-	// for the device flow. CallbackHandler dispatches between the two based
-	// on which pending record the state parameter matches. An OAuth-client
-	// authorization additionally requires the browser-binding cookie that
-	// /oauth/authorize set, so it must be served on the same host (see
-	// browser_binding.go).
-	r.Get("/oauth/callback", h.CallbackHandler)
+	// Each upstream returns to the callback route its redirect_uri points at:
+	// /oauth/callback (the first upstream's default) or
+	// /oauth/callback/{upstream}. CallbackHandler accepts a response only on
+	// the route of the upstream the leg was sent to, which, with iss where
+	// upstreams share a route, is what tells it which upstream answered (see
+	// callbackFromPendingUpstream). A route is shared by
+	// the OAuth-client authorization_code flow and (when device flow is
+	// enabled) the verification page's upstream login -- an upstream's
+	// redirect_uri is fixed per upstream at construction, so there is no way
+	// to register a second callback path for the device flow. CallbackHandler
+	// dispatches between the two based on which pending record the state
+	// parameter matches. An OAuth-client authorization additionally requires
+	// the browser-binding cookie that /oauth/authorize set, so it must be
+	// served on the same host (see browser_binding.go).
+	r.Get(CallbackPath, h.CallbackHandler)
+	r.Get(CallbackPath+"/{upstream}", h.CallbackHandler)
 	r.Get(ConnectPath, h.ConnectHandler)
 	r.Post(server.TokenEndpointPath, h.TokenHandler)
 	r.Post("/oauth/register", h.rateLimitRegister(h.RegisterClientHandler))
 	if h.config.DeviceFlowEnabled {
-		r.Post("/oauth/device_authorization", h.rateLimitDeviceAuthorization(h.DeviceAuthorizationHandler))
+		r.Post("/oauth/device_authorization", h.DeviceAuthorizationHandler)
 		r.Get("/oauth/device", h.DeviceVerificationHandler)
 		r.Post("/oauth/device", h.rateLimitDeviceVerification(h.DeviceVerificationSubmitHandler))
 		r.Post("/oauth/device/confirm", h.DeviceVerificationConfirmHandler)
@@ -436,6 +486,7 @@ func (h *Handler) rateLimitRegister(next http.HandlerFunc) http.HandlerFunc {
 		if h.registerLimiter != nil && !h.registerLimiter.Allow() {
 			w.Header().Set("Retry-After", strconv.Itoa(limiterRetryAfterSeconds(h.registerLimiter)))
 			http.Error(w, "rate limit exceeded, retry later", http.StatusTooManyRequests)
+			h.auditRegistrationRefused(req, coreaudit.OutcomeDenied, reasonRateLimited)
 			return
 		}
 		next(w, req)
@@ -584,29 +635,12 @@ func writeCIMDRateLimitedOAuth(w http.ResponseWriter) {
 		"client metadata fetch rate limit exceeded, retry later")
 }
 
-// rateLimitDeviceAuthorization gates the unauthenticated
-// /oauth/device_authorization endpoint: over the limit it returns 429 with a
-// Retry-After hint rather than minting persisted state. Mirrors
-// rateLimitRegister exactly, including its nil-tolerant shape (nil when
-// device flow is disabled, in which case this wrapper is never installed by
-// OAuthRoutes anyway).
-func (h *Handler) rateLimitDeviceAuthorization(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, req *http.Request) {
-		if h.deviceAuthorizationLimiter != nil && !h.deviceAuthorizationLimiter.Allow() {
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "rate limit exceeded, retry later", http.StatusTooManyRequests)
-			return
-		}
-		next(w, req)
-	}
-}
-
 // rateLimitDeviceVerification gates the unauthenticated POST /oauth/device
 // endpoint: over the limit it returns 429 with a Retry-After hint rather than
 // running another user_code lookup. Per-IP (see perIPLimiter's doc comment
-// for why this endpoint differs from rateLimitDeviceAuthorization's
-// per-process gate), otherwise the same shape, including tolerating a nil
-// limiter when device flow is disabled.
+// for why this endpoint differs from deviceAuthorizationLimiter's
+// per-process bucket), and like it, a nil limiter (device flow disabled)
+// skips the limit.
 func (h *Handler) rateLimitDeviceVerification(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		if h.deviceVerificationLimiter != nil && !h.deviceVerificationLimiter.allow(clientIP(req)) {
@@ -887,5 +921,5 @@ func (h *Handler) upstreamByName(name string) (upstream.OAuth2Provider, bool) {
 // that h.config and h.config.Config are non-nil, so this method does not
 // re-validate.
 func (h *Handler) issuer() string {
-	return h.config.AccessTokenIssuer
+	return h.config.Issuer
 }

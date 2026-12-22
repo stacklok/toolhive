@@ -339,6 +339,46 @@ func TestRedisStorage(t *testing.T) {
 		})
 	})
 
+	// uuid.Parse accepts these spellings too. Only the canonical form may
+	// become a key, so an ID cannot spell a key under a longer, nested prefix.
+	t.Run("Non-canonical UUID IDs never reach a key", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			const owner = "issuer\x00subject"
+			// A record under a prefix nested inside this storage's prefix.
+			nested := transportsession.NewProxySession(keyFormatID)
+			nested.SetMetadata(transportsession.MetadataKeyIdentityBinding, owner)
+			data, err := transportsession.SerializeSession(nested)
+			require.NoError(t, err)
+			require.NoError(t, mr.Set("test:session:{workload::a}:"+keyFormatID, string(data)))
+
+			for _, id := range []string{
+				"{workload::a}:" + keyFormatID,
+				"{" + keyFormatID + "}",
+				"urn:uuid:" + keyFormatID,
+				"AAAAAAAA-0009-0001-0001-000000000009",
+			} {
+				_, err := s.Load(ctx, id)
+				assert.ErrorIs(t, err, transportsession.ErrSessionNotFound, id)
+				_, err = s.LoadIfOwner(ctx, id, owner)
+				assert.ErrorIs(t, err, transportsession.ErrSessionNotFound, id)
+				_, err = s.LoadMetadata(ctx, id)
+				assert.ErrorIs(t, err, transportsession.ErrSessionNotFound, id)
+				deleted, err := s.DeleteIfOwner(ctx, id, owner)
+				assert.NoError(t, err, id)
+				assert.False(t, deleted, id)
+				assert.NoError(t, s.Delete(ctx, id), id)
+				bad := transportsession.NewProxySession(id)
+				bad.SetMetadata(transportsession.MetadataKeyIdentityBinding, owner)
+				assert.ErrorIs(t, s.Store(ctx, bad), errNonCanonicalSessionID, id)
+				assert.ErrorIs(t, s.Create(ctx, bad), errNonCanonicalSessionID, id)
+				_, err = s.StoreIfOwner(ctx, bad, owner)
+				assert.ErrorIs(t, err, errNonCanonicalSessionID, id)
+			}
+			assert.True(t, mr.Exists("test:session:{workload::a}:"+keyFormatID), "the nested record must be untouched")
+			assert.Len(t, mr.Keys(), 1, "no key may be written for a non-canonical ID")
+		})
+	})
+
 	t.Run("Close closes client; subsequent operations return error", func(t *testing.T) {
 		// Not using withRedisStorage so we control Close timing
 		t.Parallel()

@@ -91,6 +91,7 @@ func (*Factory) Create(config types.Config, opts ...Option) (types.Transport, er
 		httpTransport.sessionTTL = config.SessionTTL
 		httpTransport.readTimeout = config.ReadTimeout
 		httpTransport.stripConsentCookie = config.StripConsentCookie
+		httpTransport.ingressToken = config.IngressToken
 		tr = httpTransport
 	case types.TransportTypeStreamableHTTP:
 		httpTransport := NewHTTPTransport(
@@ -112,6 +113,7 @@ func (*Factory) Create(config types.Config, opts ...Option) (types.Transport, er
 		httpTransport.sessionTTL = config.SessionTTL
 		httpTransport.readTimeout = config.ReadTimeout
 		httpTransport.stripConsentCookie = config.StripConsentCookie
+		httpTransport.ingressToken = config.IngressToken
 		tr = httpTransport
 	case types.TransportTypeInspector:
 		// HTTP transport is not implemented yet

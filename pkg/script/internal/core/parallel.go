@@ -34,11 +34,12 @@ type Parallel struct {
 // NewParallel prepares the children of a parallel() call made on parent.
 //
 // The children share the execution's step budget: each gets an even share of
-// the steps the execution has left. Every value the callables can reach, and
-// every value the script was given as data, is frozen first: the children run
-// on separate goroutines, and Starlark values are only safe to share across
-// goroutines once frozen. Those values stay read-only for the rest of the
-// script.
+// the steps the execution has left. Every value the callables can reach
+// (including the globals of the module a Starlark function was defined in),
+// and every value the script was given as data, is frozen first: the
+// children run on separate goroutines, and Starlark values are only safe to
+// share across goroutines once frozen. Those values stay read-only for the
+// rest of the script.
 func NewParallel(parent *starlark.Thread, callables []starlark.Callable) (*Parallel, error) {
 	e := executionFrom(parent)
 	if e == nil {
@@ -51,6 +52,12 @@ func NewParallel(parent *starlark.Thread, callables []starlark.Callable) (*Paral
 	e.shared.Freeze()
 	for _, c := range callables {
 		c.Freeze()
+		// Freezing a function covers its defaults and the variables it
+		// closes over, but not the globals of the module that defines it,
+		// which it can also reach.
+		if fn, ok := c.(*starlark.Function); ok {
+			fn.Globals().Freeze()
+		}
 	}
 	e.stats.AddParallel(len(callables))
 

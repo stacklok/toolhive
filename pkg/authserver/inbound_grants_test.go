@@ -300,7 +300,9 @@ func TestNormalizeInboundGrantsDeepCopiesCallerInput(t *testing.T) {
 				IssuerRef: "idp", SubjectBindings: []tokenexchange.JWTBearerSubjectBinding{{
 					Subject: "workload", AllowedResources: []string{"resource"},
 				}, {
-					Claim: &tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "db"}, AllowedResources: []string{"resource"},
+					Claim:            &tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "db"},
+					AllowedResources: []string{"resource"},
+					Scopes:           []string{"tickets:read"},
 				}}, AcceptedAudiences: []string{"token-endpoint"},
 			}}},
 		},
@@ -317,6 +319,7 @@ func TestNormalizeInboundGrantsDeepCopiesCallerInput(t *testing.T) {
 	got.TrustedIssuers[0].AllowedDelegateClients[0] = "changed"
 	got.TrustedIssuers[0].JWTBearerGrant.SubjectBindings[0].AllowedResources[0] = "changed"
 	got.TrustedIssuers[0].JWTBearerGrant.SubjectBindings[1].Claim.Value = "changed"
+	got.TrustedIssuers[0].JWTBearerGrant.SubjectBindings[1].Scopes[0] = "changed"
 	got.TrustedIssuers[0].JWTBearerGrant.AcceptedAudiences[0] = "changed"
 	assert.Equal(t, before, cfg, "mutating normalized nested values must not mutate the input")
 
@@ -324,10 +327,12 @@ func TestNormalizeInboundGrantsDeepCopiesCallerInput(t *testing.T) {
 	cfg.InboundGrants.TokenExchange.IssuerPolicies[0].AllowedActors[0] = "source-change"
 	cfg.InboundGrants.JWTBearer.IssuerPolicies[0].SubjectBindings[0].AllowedResources[0] = "source-change"
 	cfg.InboundGrants.JWTBearer.IssuerPolicies[0].SubjectBindings[1].Claim.Value = "source-change"
+	cfg.InboundGrants.JWTBearer.IssuerPolicies[0].SubjectBindings[1].Scopes[0] = "source-change"
 	assert.Equal(t, "changed", got.DelegateClients[0].Scopes[0])
 	assert.Equal(t, "changed", got.TrustedIssuers[0].AllowedActors[0])
 	assert.Equal(t, "changed", got.TrustedIssuers[0].JWTBearerGrant.SubjectBindings[0].AllowedResources[0])
 	assert.Equal(t, "changed", got.TrustedIssuers[0].JWTBearerGrant.SubjectBindings[1].Claim.Value)
+	assert.Equal(t, "changed", got.TrustedIssuers[0].JWTBearerGrant.SubjectBindings[1].Scopes[0])
 }
 
 func TestNormalizeInboundGrantsDeepCopiesTenantClaim(t *testing.T) {
@@ -428,6 +433,31 @@ func TestInboundGrantsRunConfigSerializationLayouts(t *testing.T) {
 			marshal:          func(cfg *RunConfig) ([]byte, error) { return yaml.Marshal(cfg) },
 			serializedFields: []string{"single_tenant_issuer: true"},
 			absentFields:     []string{"tenant_claim:"},
+			wantCapabilities: InboundGrantCapabilities{TokenExchange: true, JWTBearer: true},
+		},
+		{
+			name:             "canonical YAML scoped binding",
+			input:            "trusted_issuers:\n  - name: platform\n    issuer_url: https://platform.example.com\n    expected_audience: \"\"\ninbound_grants:\n  jwt_bearer:\n    issuer_policies:\n      - issuer_ref: platform\n        max_assertion_age: 5m\n        accepted_assertion_types: [wag]\n        tenant_claim: {name: tenant, value: acme}\n        subject_bindings:\n          - claim: {name: roles, value: db}\n            allowed_resources: [resource]\n            scopes: [tickets:read, comments:write]\n",
+			unmarshal:        func(data []byte, cfg *RunConfig) error { return yaml.Unmarshal(data, cfg) },
+			marshal:          func(cfg *RunConfig) ([]byte, error) { return yaml.Marshal(cfg) },
+			serializedFields: []string{"scopes:", "tickets:read", "comments:write"},
+			wantCapabilities: InboundGrantCapabilities{JWTBearer: true},
+		},
+		{
+			name:             "legacy JSON scoped binding",
+			input:            `{"trusted_issuers":[{"issuer_url":"https://platform.example.com","expected_audience":"","jwt_bearer_grant":{"max_assertion_age":"5m","accepted_assertion_types":["wag"],"tenant_claim":{"name":"tenant","value":"acme"},"subject_bindings":[{"claim":{"name":"roles","value":"db"},"allowed_resources":["resource"],"scopes":["tickets:read"]}]}}]}`,
+			unmarshal:        func(data []byte, cfg *RunConfig) error { return json.Unmarshal(data, cfg) },
+			marshal:          func(cfg *RunConfig) ([]byte, error) { return json.Marshal(cfg) },
+			serializedFields: []string{`"scopes":["tickets:read"]`},
+			wantCapabilities: InboundGrantCapabilities{TokenExchange: true, JWTBearer: true},
+		},
+		{
+			name:             "unscoped binding omits scopes",
+			input:            `{"trusted_issuers":[{"issuer_url":"https://platform.example.com","expected_audience":"","jwt_bearer_grant":{"max_assertion_age":"5m","subject_bindings":[{"subject":"workload","allowed_resources":["resource"]}]}}]}`,
+			unmarshal:        func(data []byte, cfg *RunConfig) error { return json.Unmarshal(data, cfg) },
+			marshal:          func(cfg *RunConfig) ([]byte, error) { return json.Marshal(cfg) },
+			serializedFields: []string{`"allowed_resources"`},
+			absentFields:     []string{`"scopes"`},
 			wantCapabilities: InboundGrantCapabilities{TokenExchange: true, JWTBearer: true},
 		},
 	}

@@ -344,8 +344,13 @@ direct Streamable HTTP uses `Mcp-Session-Id` and validates a session query
 parameter the same way, as the authz middleware scopes tool hints by it (an unknown
 one gets 404, not sessionless handling); transparent proxies validate both
 that header and the backend SSE `sessionId` query parameter, rejecting ambiguous
-carriers, including a query key that differs from a known spelling only in case
-(such as `SessionId`), which a backend may read case-insensitively. Transparent requests that forward a backend SID are checked even for
+carriers, including a query key that a backend's parser may read as a known
+spelling: one that differs only in case or in `_` and `-` (such as `SessionId` or
+`session-id`), a bracket or dot form (`sessionId[]`, `sessionId[0]`, `[sessionId]`,
+`sessionId.x`), a name with `.`, a space or an unmatched `[` inside it, which PHP
+reads as `_` (`session.id`, `session[id`), a Unicode case variant such as the dotless
+`ı` (`sessıonId`), and an empty name (`?=sessionId=...`). Such a request gets 404, and
+the parameter name is logged at DEBUG. Transparent requests that forward a backend SID are checked even for
 Modern MCP. Direct Modern POST requests intentionally ignore the SID and retain
 fresh per-request routing tokens; truly sessionless requests remain unaffected.
 
@@ -363,6 +368,51 @@ actually absent identity uses the unauthenticated sentinel. Non-nil identities
 (including synthetic anonymous/local identities) require valid nonempty string
 `iss` and `sub` claims without NUL bytes. Ownership never comes from outbound
 Authorization headers. Shared metadata does not replace live-stream affinity.
+
+Ownership alone does not tie a session to a workload: one principal may use
+several workloads that share a Redis server, and a proxy record carries the
+backend it routes to. The operator therefore always derives the session key
+prefix from the resource kind, namespace and name,
+`<keyPrefix or default>{mcpserver|mcpremoteproxy|virtualmcpserver:<ns>:<name>}:`
+(`runner.ScopedSessionKeyPrefix` in `pkg/runner/session_key_prefix.go`; the
+default is `thv:proxy:session:` for proxies and `thv:vmcp:session:` for vMCP),
+matching the auth server (`thv:auth:{ns:name}:`) and rate limiter
+(`thv:rl:{ns:name}:`) layouts. Replicas of one resource share sessions; a
+session ID presented to a different resource is looked up under that
+resource's prefix, is not found, and gets the usual 404. The scope has no UID,
+so a resource recreated under the same name reaches sessions still inside their
+TTL. `ScopedSessionKeyPrefix` refuses a namespace or name containing `:`, `{`
+or `}`, so one scoped prefix never starts another, and a base prefix containing
+`{` or `}`, so the per-resource segment stays the key's Redis Cluster hash tag. Both Redis session stores,
+the proxy's (`redisstore.RedisStorage`) and vMCP's
+(`redisstore.RedisSessionDataStorage`), only build a key from the canonical
+`uuid.String()` form of an ID and treat any other spelling (`{...}`,
+`urn:uuid:...`, upper case) as a missing session, so no client-supplied ID can
+name a key under a nested prefix, whichever proxy or vMCP passes it in. This
+matters for vMCP in particular, which checks ownership only after reading a
+record. The transparent proxy keeps an upstream ID that is already canonical and
+maps every other spelling to a UUID v5 of its exact bytes
+(`normalizeSessionID`), so distinct upstream tokens stay distinct sessions.
+The client still sees the upstream ID as issued. An upstream that issues IDs in
+another form (the Python MCP SDK's 32 hex characters, upper case) therefore had
+its records stored under the raw ID before this mapping and under the v5 UUID
+after it, which resets those sessions once on upgrade, and again on a rollback
+of the proxy runner alone.
+
+A RunConfig without `scaling_config.session_redis.key_prefix`, such as a
+hand-written one passed to `thv run --from-config`, gets the same protection:
+the proxy runner defaults to `thv:proxy:session:{workload:<ns>:<name>}:`, with
+an empty namespace outside Kubernetes (`proxySessionKeyPrefix`). In Kubernetes
+the namespace must come from the service account mount or `POD_NAMESPACE`
+(`k8s.GetPodNamespace`), and the runner refuses to start when it cannot read it
+or the workload has no name, instead of deriving a prefix that another workload
+could derive too. It resolves the prefix before deploying the workload, so a
+refused start leaves no backend behind. The `workload` kind is never written by the operator, whose
+configs always carry an explicit, already-scoped prefix and are used unchanged.
+An explicit prefix is never extended, so workloads given the same explicit
+prefix share sessions by the user's choice. User-facing effects, including the
+one-time session reset on upgrade, are in
+[Redis session storage](../session-storage.md).
 
 vMCP applies the same check (`sessionbinding.Validate`) to every Legacy request
 carrying `Mcp-Session-Id`, with the shared carrier parsing. Its 404 is a plain-text
@@ -493,10 +543,16 @@ Remote MCP servers can require OAuth 2.0 authentication. The architecture uses:
 4. **Token injection middleware** - Bearer token added to Authorization header
 5. **Client credentials storage** - Only OAuth client secrets stored in secrets provider (not access tokens)
 
+**Endpoint trust:** the remote MCP server drives discovery, so `pkg/auth/remote` and `pkg/auth/discovery` do not let its metadata choose where a static client secret goes. A static client secret is only used when the operator configured the issuer or the token URL. Operator-pinned endpoints are never replaced by discovered ones. Public clients (no secret, DCR, CIMD) follow discovered endpoints unchanged. See [Remote MCP Authentication](../remote-mcp-authentication.md#trust-in-discovered-endpoints-and-client-secrets).
+
 **Implementation:**
 - `pkg/runner/config.go` - `RemoteAuthConfig` struct
 - `pkg/transport/http.go` - `SetTokenSource` method
 - `pkg/auth/oauth/flow.go` - OAuth flow and TokenSource creation
+
+**Private targets:** discovery and renewal requests whose URLs the remote server supplies are refused on private addresses unless the configured remote is internal: an IP literal or `localhost`, or a name whose every DNS answer is private and whose detection request was answered from a private address (`networking.TargetIsPrivate`, `discovery.AuthInfo.ReachedPublicAddress`). See [Remote MCP Authentication](../remote-mcp-authentication.md#private-network-targets).
+
+**Authorization server mix-up defense (RFC 9207):** the callback of the authorization code flow checks the `iss` parameter of the authorization response, error responses included, before it reads the code, and a response that fails the check is not redeemed (RFC 9700 section 4.4). `state` cannot do this: the server the flow starts at sees it and can replay it in a request to any other server. The expected issuer (`oauth.Config.Issuer`) for endpoints from metadata that a remote MCP server points at is the metadata's `issuer` when that is the URL the metadata was discovered at. When the metadata names another issuer, that issuer's own metadata is fetched with the same discovery client and private-address policy, must name it (RFC 8414 section 3.3), and must list identical authorization and token endpoints in one of its two documents, which then also supply the RFC 9207 flag; otherwise, or if the fetch fails, responses must name the metadata URL (`discovery.AuthServerInfo.ResponseIssuer`). At most five entries of a protected resource's `authorization_servers` list are tried. Metadata of an operator-configured issuer is taken as published (`discovery.DiscoverConfiguredAuthServer`). A missing `iss` is refused only when the metadata advertises `authorization_response_iss_parameter_supported` (in either the OpenID Connect or the OAuth document of the same issuer). With both endpoints pinned by the operator, `iss` is compared only when an issuer is configured as well, and is never required. With only one pinned, the other endpoint is discovered from the issuer (the operator's, or else the one the remote server names), from that issuer's own verified metadata, and responses are checked against that issuer (required only when the pinned endpoint is the token endpoint and the issuer advertises it); the pinned endpoint itself may be on any host. The browser sign-in of `thv registry login` and `thv llm` (`pkg/auth/tokensource`) checks `iss` the same way against the configured issuer as its verified metadata names it. An authorization server that does not send `iss` is not protected by this check.
 
 ### TLS and CA trust
 
@@ -563,6 +619,10 @@ The streamable HTTP proxy (used by stdio transport) has a configurable timeout f
 export TOOLHIVE_PROXY_REQUEST_TIMEOUT=5m
 thv run my-slow-server
 ```
+
+An `events/stream` request with an SSE response is exempt: it stays open until the client or the server ends it.
+When a request times out, the proxy sends the backend `notifications/cancelled` for it
+(see [Server->Client Routing (Streamable HTTP)](#server-client-routing-streamable-http)).
 
 **Note:** This MCP response-correlation timeout only affects the streamable HTTP proxy used with stdio transport.
 The transparent proxy used by SSE and streamable-http transports (where the container runs its own HTTP server)
@@ -760,6 +820,18 @@ stdin, stdout, err := t.deployer.AttachToWorkload(ctx, t.containerName)
   [Tool annotation attributes](../authz.md#tool-annotation-attributes)).
   `/health`, `/metrics` and `/.well-known/` stay outside the chain
 - Message channel per client
+- `events/subscribe` and `events/unsubscribe` are never forwarded: the stdio
+  backend cannot see the caller, so the proxy answers them on the session's
+  stream with `-32024` (Forbidden), as the streamable proxy does (see
+  [Events](../authz.md#events-mcp-events-extension)). Both stdio proxies mark
+  each request (`mcp.WithEventsWebhookRefusalByTransport`) so the parser and the
+  shared-credential middleware in front of them leave the refusal to the proxy:
+  authorization and the session checks run first, and a legacy SSE client,
+  which ignores a refusal written as the POST body, gets it on its stream
+- `events/stream` is never forwarded either: the proxy cannot attribute a
+  `notifications/events/*` message to a session and drops every one, so it
+  answers with `-32026` (Unsupported, `data.value` `push`) and the client
+  falls back to `events/poll`
 - No replay buffer: a message the backend emits while no client is connected
   reaches nobody, then or later (same as the streamable proxy)
 - Automatic cleanup after TTL
@@ -824,7 +896,8 @@ otherwise be delivered to whichever session remains.
 **Implementation**: `pkg/transport/proxy/streamable/streamable_proxy.go`,
 `pkg/transport/proxy/streamable/dispatcher.go`,
 `pkg/transport/proxy/streamable/dispatcher_streams.go`,
-`pkg/transport/proxy/streamable/dispatcher_routing.go`
+`pkg/transport/proxy/streamable/dispatcher_routing.go`,
+`pkg/transport/proxy/streamable/subscription_streams.go`
 
 The streamable HTTP proxy sits in front of a single shared backend process
 (one container, one stdio pipe -- see `pkg/transport/stdio.go`) that may be
@@ -861,8 +934,9 @@ routes by concrete JSON-RPC type and method:
 | `notifications/tools\|resources\|prompts/list_changed` | every connected session's standalone GET stream | `serverStreams.broadcast` -- GLOBAL, no session-specific payload |
 | `notifications/progress` | the ONE originating request's POST SSE stream | `routeProgress` + `sessionRouter`'s progress-token table |
 | `notifications/resources/updated` | only sessions subscribed to the notification's `uri` | `routeResourceUpdated` + `sessionRouter`'s subscription table |
+| `notifications/events/*` except `list_changed` | the ONE `events/stream` request named by the notification's `_meta["io.modelcontextprotocol/subscriptionId"]` | `routeSubscriptionNotification` + `subscriptionStreamRegistry` |
 | `notifications/message` (logging) | nobody -- **SECURE-DROP** | shared-backend log content is unattributable to any session |
-| anything else | nobody | dropped, logged at Debug |
+| anything else, including `notifications/events/list_changed` | nobody | dropped, logged at Debug |
 
 **Progress correlation.** A client that wants progress for a request sets
 `params._meta.progressToken` and sends the request with
@@ -887,6 +961,116 @@ Because `ptGlobal` is unique per request regardless of what token value the
 client chose, two different sessions asking for progress with the identical
 client-visible token can never cross-deliver: each is keyed internally by its
 own UUID.
+
+**Subscription streams (MCP Events).** An `events/stream` request sent with
+`Accept: text/event-stream` opens a subscription stream: its POST SSE response
+stays open while the server pushes `notifications/events/active`, `event` and
+`heartbeat`, each tagged with `_meta["io.modelcontextprotocol/subscriptionId"]`
+set to the id of the request that opened the stream. On the backend side of the
+proxy that id is the request's composite key, so `handleSingleRequestSSE`
+registers a `subscriptionStream` (delivery channel + the client's *original*
+JSON-RPC id) under that key in `subscriptionStreamRegistry`
+(`subscription_streams.go`). The route is registered by a hook that
+`sendCorrelatedRequest` runs after `createWaiter` mints the key and **before**
+the request is sent, because the server may notify before it answers.
+`routeSubscriptionNotification` looks the tag up, puts the client's own id
+(string or number) back in it, and hands the notification to that one stream.
+A notification with no tag, or a tag that matches no in-flight stream, is
+dropped, never fanned out. Because the key is unique per request, two clients
+that open streams with the same JSON-RPC id each receive only their own
+notifications. The route is retired when the stream's final response is routed,
+so a notification after it is dropped, and removed with the request's waiter.
+The string id of a request that opens a stream over SSE is limited to 256
+bytes (the proxy answers 400 beyond it): every queued notification carries it, so one as
+large as the request body limit would be copied 256 times per stalled stream.
+`notifications/events/list_changed` carries no subscription id and is not
+routed. A plain JSON POST of `events/stream` gets no route and keeps
+`requestTimeout`, since it has no stream to push notifications on.
+
+An `events/stream` request on the SSE path is exempt from the proxy request
+timeout (`requestContext`): it lives until the client closes it or the server
+ends it, and the server's heartbeat frames are its liveness signal. The proxy
+writes no SSE keep-alive comments on it, so the wire matches a direct
+connection to the server. Every other request keeps `requestTimeout`.
+
+**Back-pressure.** Each subscription stream has a delivery buffer of 256
+notifications (`subscriptionStreamBufferSize`). The handler writes each one to
+the client as it arrives, so the buffer fills when the client stops reading,
+or when the server sends faster than the client takes them, as in a replay
+burst. A full buffer does not leave a silent gap in the middle of the stream:
+`subscriptionStreamRegistry.offer` removes the route, so the notification that
+did not fit and every later one are dropped as unmatched, and the routing side
+logs a warning and sends `notifications/cancelled` upstream at once, even if
+the handler is still blocked writing to the stalled client. The handler then
+writes the notifications already queued, a final `-32000` error event ("stream
+ended: messages for it were dropped"), and closes the client's response,
+without sending a second cancellation. If the server answers right after the
+overflow, as it does once cancelled, the overflow error still ends the stream:
+the result does not hide the gap. The client reconnects with the last
+cursor it received and the server replays from there. An event type without
+replay support has no cursor, so what was dropped is lost.
+
+When the client disconnects from an SSE response before the final response,
+the handler aborts with `http.ErrAbortHandler`, as `httputil.ReverseProxy` does
+for a cut-off response; it writes no error event, since nobody reads it. Audit
+records that abort as a failure for an ordinary SSE request, and for an
+`events/stream` whose client leaves before its first data event. An
+`events/stream` already recorded at that first event keeps its opening record:
+closing a push stream writes no second record (see the audit middleware in
+`docs/middleware.md`).
+
+**Cancellation on client abandonment.** When the proxy stops waiting for a
+request before its response arrives, it can send the backend
+`notifications/cancelled` with `requestId` set to the request's composite key
+and a fixed reason (`abandonRequest`), on both the SSE path
+(`handleSingleRequestSSE`) and the JSON path (`doRequest`):
+
+- the request timeout firing, a full subscription stream buffer (cancelled by
+  the routing side, see above) and proxy shutdown cancel every request;
+- the client disconnecting, or a failed write to the client's SSE stream,
+  cancels only a subscription stream (`events/stream`). MCP Streamable HTTP
+  says a disconnect is not a cancellation, so a tool call keeps running as it
+  did before; a push stream has no other way to end, and the server would keep
+  it until it restarts.
+
+Internal round trips that use `doRequest`, such as forwarded
+`resources/subscribe` and the `logging/setLevel` reconcile, are cancelled the
+same way on timeout. The cancellation is best effort: on proxy shutdown the
+stdio transport stops reading the proxy's outgoing messages before the proxy
+stops, so a shutdown cancellation does not reach the server today. A request
+whose response is already queued sends no cancellation, and neither does
+`initialize`, which MCP forbids cancelling. A subscription stream sends at most
+one: a per-stream once-guard (`subscriptionStream.claimCancel`) is claimed by
+whichever comes first of the overflow cancel, the handler abandoning the
+request, or the response arriving, which claims it without sending anything.
+The send never blocks: if the backend is gone or its channel is full, the
+failure is logged at Warn.
+
+**Messages dropped before routing.** The stdio transport hands each server
+message to the proxy over one channel shared by every session. If that channel
+is full, for example during a large replay burst, the message is dropped with
+an error log before it reaches a stream's buffer. This is the same channel, and
+the same drop, as for any other server message on stdio. When the dropped
+message belongs to an `events/stream`, the proxy ends that stream as on
+overflow (`endStreamOfDroppedMessage`): the client gets the queued
+notifications and the same `-32000` error event, and reconnects with its last
+cursor, so the gap is replayed rather than skipped. That holds for:
+
+- a stream notification (`notifications/events/*` other than `list_changed`),
+  found by its `_meta` subscription tag: the stream is also cancelled upstream
+  once, with the reason "proxy dropped a message for the stream";
+- the stream's final response, which has no `requestTimeout` to end the wait:
+  no cancellation is sent, since the server already answered.
+
+Other dropped messages, such as `list_changed` or a notification for no
+in-flight stream, are lost as before.
+
+**Limit: a stalled writer.** The proxy sets no write deadline on SSE responses
+(they end through request contexts, see `WriteTimeout`). A client that keeps
+its connection open but stops reading blocks the handler in `Write`, so the
+overflow cancel reaches the server but the handler, its waiter and the
+notifications queued for it stay until the connection closes. This holds for
+every SSE response of the proxy, not only `events/stream`.
 
 **Subscriptions.** `resources/subscribe` and `resources/unsubscribe` are
 ref-counted per `uri` in `sessionRouter`'s subscription table, for **Legacy,
@@ -968,7 +1152,9 @@ path for server->client messages.
   restore the prior behavior (GET returns 405).
 - Delivery is **best-effort and non-blocking** throughout: a stream (or
   progress delivery channel) whose buffer is full has its message dropped
-  (logged) rather than blocking delivery to anything else.
+  (logged) rather than blocking delivery to anything else. A subscription
+  stream is the exception: a full buffer ends the stream instead (see
+  back-pressure above).
 - A notification dispatched while no GET stream is connected for its target
   session is dropped. There is no replay buffer or pending-message queue -- a
   client that wants server->client notifications must keep a GET stream open.

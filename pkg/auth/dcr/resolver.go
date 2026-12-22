@@ -254,6 +254,15 @@ type Resolution struct {
 	// compute age against dcrStaleAgeThreshold and emit a warn log when a
 	// cached registration exceeds the threshold.
 	CreatedAt time.Time
+
+	// Scopes is the RFC 7591 §3.2.1 "scope" granted to the client in the
+	// registration response, if returned by the authorization server. Nil when
+	// omitted by the server (or loaded from a durable CredentialStore that does
+	// not persist registration scopes). Callers running an authorization flow
+	// immediately after DCR can intersect requested scopes with this list so a
+	// server that narrowed registration scopes does not reject /authorize with
+	// invalid_scope.
+	Scopes []string
 }
 
 // Step identifiers for structured error logs emitted by the caller of
@@ -1054,6 +1063,7 @@ func performRegistration(
 		registrationEndpoint,
 		req.AllowPrivateIPs,
 		req.ServerSuppliedEndpoints || registrationEndpointServerSupplied,
+		req.ProxyFromEnvironment,
 		caFilePath,
 	)
 	if err != nil {
@@ -1120,6 +1130,7 @@ func buildResolution(
 		ClientIDIssuedAt:        epochSecondsToTime(response.ClientIDIssuedAt),
 		ClientSecretExpiresAt:   epochSecondsToTime(derefInt64(response.ClientSecretExpiresAt)),
 		CreatedAt:               time.Now(),
+		Scopes:                  slices.Clone([]string(response.Scopes)),
 	}
 }
 
@@ -1242,6 +1253,7 @@ func resolveDCREndpoints(
 		discoveryHost,
 		req.AllowPrivateIPs,
 		req.ServerSuppliedEndpoints,
+		req.ProxyFromEnvironment,
 		req.CAFilePath,
 	)
 	if err != nil {
@@ -1741,14 +1753,14 @@ var errDCRRedirectRefused = errors.New(
 // prevents the token-leak class of bug.
 func newDCRHTTPClient(
 	initialAccessToken, registrationEndpoint string,
-	allowPrivateIPs, serverSuppliedEndpoints bool,
+	allowPrivateIPs, serverSuppliedEndpoints, proxyFromEnvironment bool,
 	caFilePath string,
 ) (*http.Client, error) {
 	host, err := hostFromURL(registrationEndpoint)
 	if err != nil {
 		return nil, err
 	}
-	client, err := newGuardedDCRClient(host, allowPrivateIPs, serverSuppliedEndpoints, caFilePath)
+	client, err := newGuardedDCRClient(host, allowPrivateIPs, serverSuppliedEndpoints, proxyFromEnvironment, caFilePath)
 	if err != nil {
 		return nil, err
 	}
@@ -1784,12 +1796,19 @@ func newDCRHTTPClient(
 // the discovery client restricts them to the same host). The dial guard alone
 // does not stop a redirect to a different public host, so the redirect policy
 // is a required complement, not an optional one.
-func newGuardedDCRClient(host string, allowPrivateIPs, serverSuppliedEndpoints bool, caFilePath string) (*http.Client, error) {
+func newGuardedDCRClient(
+	host string, allowPrivateIPs, serverSuppliedEndpoints, proxyFromEnvironment bool, caFilePath string,
+) (*http.Client, error) {
+	// HTTP(S)_PROXY / NO_PROXY apply only when the caller opted in
+	// (Request.ProxyFromEnvironment) and the endpoint is operator-configured:
+	// a proxy resolves the destination itself, so routing a server-supplied
+	// host through it would hand the private-IP decision to the proxy.
 	builder := func() *networking.HttpClientBuilder {
 		if serverSuppliedEndpoints {
 			return networking.NewServerSuppliedHostClientBuilder(host, allowPrivateIPs, false)
 		}
-		return networking.NewHostScopedClientBuilder(host, allowPrivateIPs, false)
+		return networking.NewHostScopedClientBuilder(host, allowPrivateIPs, false).
+			WithProxyFromEnvironment(proxyFromEnvironment)
 	}()
 	if caFilePath != "" {
 		builder.WithSystemRootsPlusCABundle(caFilePath)

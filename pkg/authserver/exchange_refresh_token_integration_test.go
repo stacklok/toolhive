@@ -20,12 +20,13 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
@@ -187,7 +188,7 @@ func startXRTServerOn(
 	stor := newStorageForBackend(t, backend)
 	// The source app is a user-facing client, as a DCR registration would be:
 	// it logs users in, and the broker exchanges its access tokens for grants.
-	require.NoError(t, stor.RegisterClient(t.Context(), &fosite.DefaultClient{
+	require.NoError(t, stor.RegisterClient(t.Context(), &oauth2.DefaultClient{
 		ID: xrtSourceApp, Public: true, RedirectURIs: []string{cfgRedirectURI},
 		ResponseTypes: []string{"code"},
 		GrantTypes:    []string{oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeRefreshToken},
@@ -307,7 +308,7 @@ func assertJSONEqual(t *testing.T, want map[string]any, got string) {
 }
 
 // hinted is the error_description fosite builds from a base error and a hint.
-func hinted(base *fosite.RFC6749Error, hint string) string {
+func hinted(base *oauth2.RFC6749Error, hint string) string {
 	return base.WithHint(hint).GetDescription()
 }
 
@@ -545,7 +546,7 @@ func runExchangeRefreshTokenRefusals(t *testing.T, env *xrtEnv) {
 			f.Set("requested_token_type", oauthproto.TokenTypeAccessToken)
 			f.Del("authorization_details")
 		})
-		requireError(t, res, "invalid_request", hinted(fosite.ErrInvalidRequest, fmt.Sprintf(
+		requireError(t, res, "invalid_request", hinted(oauth2.ErrInvalidRequest, fmt.Sprintf(
 			"The 'subject_token_type' value %q is not supported. Use %q or %q.",
 			oauthproto.TokenTypeRefreshToken, oauthproto.TokenTypeAccessToken, oauthproto.TokenTypeJWT)))
 
@@ -610,7 +611,7 @@ func runExchangeRefreshTokenRefusals(t *testing.T, env *xrtEnv) {
 			requireError(t, env.requestRefreshToken(t, env.broker, "garbage", nil), "invalid_request", "subject_token_invalid")
 		})
 
-		for name, typ := range map[string]string{"JWT-bearer-issued token": "JWT", "ID-JAG-issued token": oauthproto.JWTTypeIDJAG} {
+		for name, typ := range map[string]string{"JWT-bearer-issued token": "JWT", "ID-JAG-issued token": corejose.JWTTypeIDJAG} {
 			t.Run(name, func(t *testing.T) {
 				assertion := signAssertionOfType(t, env.idpKey, typ, env.issuer, cfgNoCodeID, "jti-"+strings.ReplaceAll(typ, "+", "-")+"-"+t.Name())
 				issued := postToken(t, env.srv.URL, env.noCode, url.Values{
@@ -643,17 +644,17 @@ func runExchangeRefreshTokenRefusals(t *testing.T, env *xrtEnv) {
 				f.Set("actor_token", "x")
 				f.Set("actor_token_type", oauthproto.TokenTypeAccessToken)
 			},
-				code: "invalid_request", description: hinted(fosite.ErrInvalidRequest, "The 'actor_token' parameter is not supported when requesting a refresh token.")},
+				code: "invalid_request", description: hinted(oauth2.ErrInvalidRequest, "The 'actor_token' parameter is not supported when requesting a refresh token.")},
 			{name: "actor_token_type alone", mutate: func(f url.Values) { f.Set("actor_token_type", oauthproto.TokenTypeAccessToken) },
-				code: "invalid_request", description: hinted(fosite.ErrInvalidRequest, "The 'actor_token' parameter is not supported when requesting a refresh token.")},
+				code: "invalid_request", description: hinted(oauth2.ErrInvalidRequest, "The 'actor_token' parameter is not supported when requesting a refresh token.")},
 			{name: "scope", mutate: func(f url.Values) { f.Set("scope", "openid") },
-				code: "invalid_scope", description: hinted(fosite.ErrInvalidScope, "The 'scope' parameter is not supported when requesting a refresh token.")},
+				code: "invalid_scope", description: hinted(oauth2.ErrInvalidScope, "The 'scope' parameter is not supported when requesting a refresh token.")},
 			{name: "resource", mutate: func(f url.Values) { f.Set("resource", cfgAudienceA) },
 				code: "invalid_target", description: targetRefused},
 			{name: "audience", mutate: func(f url.Values) { f.Set("audience", cfgAudienceA) },
 				code: "invalid_target", description: targetRefused},
 			{name: "subject_token_type jwt", mutate: func(f url.Values) { f.Set("subject_token_type", oauthproto.TokenTypeJWT) },
-				code: "invalid_request", description: hinted(fosite.ErrInvalidRequest, fmt.Sprintf("The 'subject_token_type' value %q is not supported when requesting a refresh token. Use %q.", oauthproto.TokenTypeJWT, oauthproto.TokenTypeAccessToken))},
+				code: "invalid_request", description: hinted(oauth2.ErrInvalidRequest, fmt.Sprintf("The 'subject_token_type' value %q is not supported when requesting a refresh token. Use %q.", oauthproto.TokenTypeJWT, oauthproto.TokenTypeAccessToken))},
 			{name: "absent authorization_details", mutate: func(f url.Values) { f.Del("authorization_details") },
 				code: "invalid_request", description: "The authorization_details parameter is required."},
 			{name: "empty authorization_details", mutate: details(""),
@@ -663,7 +664,8 @@ func runExchangeRefreshTokenRefusals(t *testing.T, env *xrtEnv) {
 			{name: "repeated authorization_details", mutate: func(f url.Values) {
 				f["authorization_details"] = []string{"[" + refreshEntry + "]", "[" + refreshEntry + "]"}
 			},
-				code: "invalid_request", description: "The authorization_details parameter must not be repeated."},
+				code:        "invalid_request",
+				description: "The request is missing a required parameter, includes an invalid parameter value, includes a parameter more than once, or is otherwise malformed. The 'authorization_details' parameter must not be included more than once."},
 			{name: "two entries", mutate: details("[" + refreshEntry + "," + refreshEntry + "]"),
 				code: "invalid_authorization_details", description: "single_entry_required"},
 			{name: "entry with no type", mutate: details(`[{"issuable_token_types":["` + oauthproto.TokenTypeRefreshToken + `"]}]`),
@@ -728,7 +730,7 @@ func postFormWithSecret(serverURL, clientID, secret string, form url.Values) (in
 // unsupportedTypeDescription is the error_description of a token type the
 // client or request cannot use.
 func unsupportedTypeDescription(param, value string) string {
-	return hinted(fosite.ErrInvalidRequest, fmt.Sprintf(
+	return hinted(oauth2.ErrInvalidRequest, fmt.Sprintf(
 		"The '%s' value %q is not supported for this client. The access token type %q is always supported.",
 		param, value, oauthproto.TokenTypeAccessToken))
 }

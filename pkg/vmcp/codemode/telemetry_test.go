@@ -167,7 +167,7 @@ func TestTelemetry_FailedScriptSpanStatus(t *testing.T) {
 	require.NoError(t, err)
 
 	d := NewDecorator(errorBackend(assert.AnError), &Config{Telemetry: tel})
-	res := callScript(context.Background(), t, d, `return fail()`)
+	res := callScript(context.Background(), t, d, `return broken()`)
 	require.True(t, res.IsError)
 
 	for _, s := range recorder.Ended() {

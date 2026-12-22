@@ -30,9 +30,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
@@ -45,6 +45,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
+	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 )
@@ -586,6 +587,7 @@ func TestBuildPureOAuth2Config(t *testing.T) {
 			OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
 				AuthorizationEndpoint: "https://example.com/authorize",
 				TokenEndpoint:         "https://example.com/token",
+				Issuer:                "https://example.com",
 				ClientID:              "my-client-id",
 				ClientSecretFile:      secretFile,
 				RedirectURI:           "https://my-app.com/callback",
@@ -602,6 +604,7 @@ func TestBuildPureOAuth2Config(t *testing.T) {
 
 		assert.Equal(t, "https://example.com/authorize", cfg.AuthorizationEndpoint)
 		assert.Equal(t, "https://example.com/token", cfg.TokenEndpoint)
+		assert.Equal(t, "https://example.com", cfg.Issuer)
 		assert.Equal(t, "my-client-id", cfg.ClientID)
 		assert.Equal(t, "my-client-secret", cfg.ClientSecret)
 		assert.Empty(t, cfg.TokenEndpointAuthMethod)
@@ -1280,11 +1283,11 @@ func TestEmbeddedAuthServerConsentOptionConstructors(t *testing.T) {
 		ctx := context.Background()
 		baseStorage := storage.NewMemoryStorage()
 		t.Cleanup(func() { require.NoError(t, baseStorage.Close()) })
-		client := &fosite.DefaultClient{
+		client := &oauth2.DefaultClient{
 			ID:            "exempt-client",
-			Secret:        []byte("test-secret"),
-			GrantTypes:    fosite.Arguments{"authorization_code"},
-			ResponseTypes: fosite.Arguments{"code"},
+			ClientSecret:  oauth2.NewPlainTextClientSecret("test-secret"),
+			GrantTypes:    oauth2.Arguments{"authorization_code"},
+			ResponseTypes: oauth2.Arguments{"code"},
 			RedirectURIs:  []string{"https://client.example.com/callback"},
 		}
 		require.NoError(t, baseStorage.RegisterClient(ctx, client))
@@ -2202,7 +2205,7 @@ func TestCreateStorage_NoAuthRedisConnects(t *testing.T) {
 	// A real write/read round-trip proves the unauthenticated client is usable,
 	// not merely that construction's ping succeeded.
 	ctx := context.Background()
-	require.NoError(t, stor.RegisterClient(ctx, &fosite.DefaultClient{ID: "noauth-client"}))
+	require.NoError(t, stor.RegisterClient(ctx, &oauth2.DefaultClient{ID: "noauth-client"}))
 	got, err := stor.GetClient(ctx, "noauth-client")
 	require.NoError(t, err)
 	assert.Equal(t, "noauth-client", got.GetID())
@@ -2655,7 +2658,7 @@ func TestNewEmbeddedAuthServerWithStorage_SPIFFECollisionPrecedesDCR(t *testing.
 
 	upstreamServer, requestCount := newMockAuthorizationServer(t)
 	stor := storage.NewMemoryStorage()
-	require.NoError(t, stor.RegisterClient(context.Background(), &fosite.DefaultClient{ID: "spiffe-client"}))
+	require.NoError(t, stor.RegisterClient(context.Background(), &oauth2.DefaultClient{ID: "spiffe-client"}))
 
 	cfg := &authserver.RunConfig{
 		TLSListener:       writeTestSPIFFEListener(t),
@@ -2826,7 +2829,7 @@ type dcrStorageDecorator struct {
 	storage.DCRCredentialStore
 }
 
-func (s *sessionRecordingStorage) CreateAuthorizeCodeSession(ctx context.Context, code string, request fosite.Requester) error {
+func (s *sessionRecordingStorage) CreateAuthorizeCodeSession(ctx context.Context, code string, request oauth2.Requester) error {
 	s.authorizeCodeSessions.Add(1)
 	return s.MemoryStorage.CreateAuthorizeCodeSession(ctx, code, request)
 }
@@ -2834,7 +2837,7 @@ func (s *sessionRecordingStorage) CreateAuthorizeCodeSession(ctx context.Context
 func (s *sessionRecordingStorage) CreateAccessTokenSession(
 	ctx context.Context,
 	signature string,
-	request fosite.Requester,
+	request oauth2.Requester,
 ) error {
 	s.accessTokenSessions.Add(1)
 	return s.MemoryStorage.CreateAccessTokenSession(ctx, signature, request)
@@ -2844,7 +2847,7 @@ func (s *sessionRecordingStorage) CreateRefreshTokenSession(
 	ctx context.Context,
 	signature string,
 	accessSignature string,
-	request fosite.Requester,
+	request oauth2.Requester,
 ) error {
 	s.refreshTokenSessions.Add(1)
 	return s.MemoryStorage.CreateRefreshTokenSession(ctx, signature, accessSignature, request)
@@ -3131,6 +3134,101 @@ func TestBuildUpstreamConfigs_DCRConfiguredAuthMethod(t *testing.T) {
 	}
 }
 
+// TestBuildUpstreamConfigs_DCRDiscoveredTokenEndpointDialPolicy builds an
+// OAuth2 upstream whose token endpoint is left to discovery and redeems a
+// token through the resulting provider. A token endpoint the upstream's
+// metadata names on an authority the operator did not configure is dialed
+// under the server-supplied policy, so a loopback one is refused unless
+// allow_private_ips is set. One on the discovery URL's authority, or one the
+// operator configured, keeps the operator-configured policy.
+func TestBuildUpstreamConfigs_DCRDiscoveredTokenEndpointDialPolicy(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		// otherAuthority makes the metadata name a token endpoint on a
+		// second loopback listener rather than on the discovery server.
+		otherAuthority  bool
+		configured      bool
+		allowPrivateIPs bool
+		wantReached     bool
+	}{
+		"discovered on the discovery authority": {wantReached: true},
+		"discovered on another authority":       {otherAuthority: true},
+		"discovered on another authority with allow_private_ips": {
+			otherAuthority: true, allowPrivateIPs: true, wantReached: true,
+		},
+		"configured on another authority": {otherAuthority: true, configured: true, wantReached: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var reached atomic.Bool
+			tokenHandler := func(w http.ResponseWriter, _ *http.Request) {
+				reached.Store(true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"a","token_type":"Bearer"}`))
+			}
+			other := httptest.NewServer(http.HandlerFunc(tokenHandler))
+			t.Cleanup(other.Close)
+
+			var as *httptest.Server
+			mux := http.NewServeMux()
+			mux.HandleFunc("/token", tokenHandler)
+			mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+				tokenEndpoint := as.URL + "/token"
+				if tc.otherAuthority {
+					tokenEndpoint = other.URL + "/token"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(oauthproto.AuthorizationServerMetadata{
+					Issuer:                            as.URL,
+					AuthorizationEndpoint:             as.URL + "/authorize",
+					TokenEndpoint:                     tokenEndpoint,
+					RegistrationEndpoint:              as.URL + "/register",
+					TokenEndpointAuthMethodsSupported: []string{"client_secret_post"},
+				})
+			})
+			mux.HandleFunc("/register", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(oauthproto.DynamicClientRegistrationResponse{
+					ClientID: "dcr-client-id", ClientSecret: "dcr-client-secret",
+					TokenEndpointAuthMethod: "client_secret_post",
+				})
+			})
+			as = httptest.NewServer(mux)
+			t.Cleanup(as.Close)
+
+			rc := &authserver.OAuth2UpstreamRunConfig{
+				AllowPrivateIPs: tc.allowPrivateIPs,
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					DiscoveryURL: as.URL + "/.well-known/oauth-authorization-server",
+				},
+			}
+			if tc.configured {
+				rc.TokenEndpoint = other.URL + "/token"
+			}
+			got, _, err := buildUpstreamConfigs(context.Background(), []authserver.UpstreamRunConfig{{
+				Name: "dcr-upstream", Type: authserver.UpstreamProviderTypeOAuth2, OAuth2Config: rc,
+			}}, as.URL, newMemoryDCRStore(t), false)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+
+			provider, err := upstream.NewOAuth2Provider(got[0].OAuth2Config)
+			require.NoError(t, err)
+			t.Cleanup(provider.CloseIdleConnections)
+
+			_, err = provider.RefreshTokens(context.Background(), "refresh-token", "")
+			assert.Equal(t, tc.wantReached, reached.Load())
+			if !tc.wantReached {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "private IP address")
+			}
+		})
+	}
+}
+
 // TestNewEmbeddedAuthServer_DCRBoot drives the full NewEmbeddedAuthServer
 // boot path against a mock upstream AS: signing keys are generated
 // ephemerally, storage defaults to memory, and the DCR resolver runs
@@ -3353,7 +3451,7 @@ func TestNewEmbeddedAuthServer_StorageOnDCRFailure(t *testing.T) {
 				assert.Equal(t, int32(1), tracker.closeCount.Load())
 			} else {
 				assert.Zero(t, tracker.closeCount.Load())
-				require.NoError(t, base.RegisterClient(t.Context(), &fosite.DefaultClient{ID: "still-usable"}))
+				require.NoError(t, base.RegisterClient(t.Context(), &oauth2.DefaultClient{ID: "still-usable"}))
 			}
 		})
 	}

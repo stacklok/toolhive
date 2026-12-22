@@ -23,12 +23,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/compose"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/compose"
 	"github.com/spiffe/go-spiffe/v2/bundle/jwtbundle"
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"golang.org/x/time/rate"
 
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/clientcredentials"
@@ -45,6 +46,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
 	"github.com/stacklok/toolhive/pkg/bodylimit/httplimit"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/recovery"
 )
 
 // server is the internal implementation of the Server interface.
@@ -104,12 +106,37 @@ func DefaultUpstreamFactory(ctx context.Context, cfg *UpstreamConfig) (upstream.
 	}
 }
 
+// effectiveUpstreamConfig returns an upstream config with the server-wide
+// InsecureAllowHTTP flag ORed into the provider-specific config, matching
+// validateUpstreamType. It returns a shallow copy when the flag needs to be
+// promoted so the caller's Config.Upstreams slice and nested configs are never
+// mutated.
+func effectiveUpstreamConfig(up *UpstreamConfig, insecureAllowHTTP bool) *UpstreamConfig {
+	if !insecureAllowHTTP {
+		return up
+	}
+	upCopy := *up
+	if upCopy.OIDCConfig != nil && !upCopy.OIDCConfig.InsecureAllowHTTP {
+		c := *upCopy.OIDCConfig
+		c.InsecureAllowHTTP = true
+		upCopy.OIDCConfig = &c
+	}
+	if upCopy.OAuth2Config != nil && !upCopy.OAuth2Config.InsecureAllowHTTP {
+		c := *upCopy.OAuth2Config
+		c.InsecureAllowHTTP = true
+		upCopy.OAuth2Config = &c
+	}
+	return &upCopy
+}
+
 // buildUpstreams constructs the ordered upstream provider list using
 // cfg.UpstreamFactory, or DefaultUpstreamFactory when the caller supplied none.
 // A required upstream that fails to construct aborts the whole list — but the
 // providers already built have live connection pools, so they are drained
 // before the error is returned. An optional upstream keeps its slot even when
 // it fails to construct; see buildOneUpstream and UpstreamConfig.Required.
+// Each entry carries the callback route its redirect_uri points at, which the
+// callback handler uses to tell which upstream answered.
 func buildUpstreams(ctx context.Context, cfg Config) ([]handlers.NamedUpstream, error) {
 	factory := cfg.UpstreamFactory
 	if factory == nil {
@@ -117,7 +144,7 @@ func buildUpstreams(ctx context.Context, cfg Config) ([]handlers.NamedUpstream, 
 	}
 	upstreams := make([]handlers.NamedUpstream, 0, len(cfg.Upstreams))
 	for i := range cfg.Upstreams {
-		upCfg := &cfg.Upstreams[i]
+		upCfg := effectiveUpstreamConfig(&cfg.Upstreams[i], cfg.InsecureAllowHTTP)
 		slog.Debug("creating upstream IDP provider",
 			"type", upCfg.Type, "name", upCfg.Name, "required", upCfg.IsRequired())
 		provider, err := buildOneUpstream(ctx, factory, upCfg)
@@ -129,6 +156,7 @@ func buildUpstreams(ctx context.Context, cfg Config) ([]handlers.NamedUpstream, 
 		upstreams = append(upstreams, handlers.NamedUpstream{
 			Name: upCfg.Name, DisplayName: upCfg.DisplayName, Provider: provider,
 			Issuer: issuer, SubjectClaim: subjectClaim,
+			CallbackRoute: handlers.CallbackRoute(upCfg.redirectURI()),
 		})
 		slog.Debug("upstream IDP provider configured", "type", upCfg.Type, "name", upCfg.Name)
 	}
@@ -399,6 +427,7 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	}
 
 	logConfidentialClientStartup(cfg.AllowConfidentialClientRegistration)
+	logUpstreamRedirectURIs(cfg.Upstreams)
 
 	stor, dcrStore, bundleSource, spiffeRegistry, err := prepareServerStorageAndRegisterClients(ctx, cfg, stor)
 	if err != nil {
@@ -430,6 +459,7 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	if err != nil {
 		return nil, err
 	}
+	warnExposedCallbackRoutes(cfg.Upstreams, upstreams)
 	// trustedIssuerValidator is assigned from buildProvider below; the deferred
 	// cleanup captures it by reference so a failure after it is built releases
 	// its per-issuer JWKS worker pools rather than leaking them.
@@ -460,6 +490,14 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	// and handed to the upstream refresh guard, ensuring every path shares one
 	// process-local singleflight.Group keyed by opaque storage-row identity.
 	refresher := newUpstreamTokenRefresher(upstreams, stor, cfg.RefreshTokenLifespan)
+	if refresher != nil {
+		failures, failuresErr := newRefreshFailureAudit(refreshFailureAuditMaxEntries, refreshFailureAuditWindow, time.Now)
+		if failuresErr != nil {
+			// Only reachable if the refreshFailureAudit* constants are changed to invalid values.
+			panic(failuresErr)
+		}
+		refresher.audit = upstreamAudit{auditor: cfg.Auditor, issuer: cfg.Issuer, failures: failures}
+	}
 	refresherIface := refresherInterface(refresher)
 
 	// Create fosite provider with the configured storage decorators.
@@ -471,13 +509,21 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 
 	handlerInstance, err := handlers.NewHandler(fositeProvider, authServerConfig, stor, upstreams,
 		buildHandlerOptions(refresherIface, cfg.UpstreamFilter, cfg.RegistrationRateLimit, cfg.ConsentExemptClientIDs,
-			cfg.ConnectEntryPoint, cfg.ConnectReturnURL)...)
+			cfg.ConnectEntryPoint, cfg.ConnectReturnURL, cfg.Auditor)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create handler: %w", err)
 	}
 
-	// Cap every endpoint for direct embedders as well as runner-hosted servers.
-	router := handlerInstance.Routes(httplimit.Middleware(handlers.MaxDCRBodySize))
+	// Every endpoint, for direct embedders as well as runner-hosted servers,
+	// gets a request ID on its context, panic recovery and a capped body. The
+	// request ID is first so recovery runs with it on the context (it can only
+	// panic if crypto/rand fails); recovery wraps everything else, as the hosts
+	// mount this handler outside their own middleware chains.
+	router := handlerInstance.Routes(
+		requestIDMiddleware,
+		recovery.Middleware,
+		httplimit.Middleware(handlers.MaxDCRBodySize),
+	)
 
 	slog.Debug("oauth authorization server initialized",
 		"issuer", cfg.Issuer,
@@ -660,9 +706,9 @@ func hasPrivateKeyJWTDelegateClient(clients []DelegateClient) bool {
 // built, before it is written, so a bad ID aborts startup without leaving new
 // delegate rows in shared storage; any other ID is read from stor.
 func validateConsentExemptClients(
-	ctx context.Context, stor storage.Storage, delegates []fosite.Client, clientIDs []string,
+	ctx context.Context, stor storage.Storage, delegates []oauth2.Client, clientIDs []string,
 ) error {
-	byID := make(map[string]fosite.Client, len(delegates))
+	byID := make(map[string]oauth2.Client, len(delegates))
 	for _, delegate := range delegates {
 		byID[delegate.GetID()] = delegate
 	}
@@ -683,8 +729,8 @@ func validateConsentExemptClients(
 
 // buildDelegateClients builds the configured delegate clients in memory
 // without touching storage.
-func buildDelegateClients(delegateClients []DelegateClient) ([]fosite.Client, error) {
-	clients := make([]fosite.Client, 0, len(delegateClients))
+func buildDelegateClients(delegateClients []DelegateClient) ([]oauth2.Client, error) {
+	clients := make([]oauth2.Client, 0, len(delegateClients))
 	for _, delegateClient := range delegateClients {
 		client, err := registration.NewStaticDelegateClient(registration.Config{
 			ID:                                delegateClient.ClientID,
@@ -707,7 +753,7 @@ func buildDelegateClients(delegateClients []DelegateClient) ([]fosite.Client, er
 
 // registerDelegateClients writes the built delegate clients to stor, replacing
 // any stored row at the same ID.
-func registerDelegateClients(ctx context.Context, stor storage.Storage, clients []fosite.Client) error {
+func registerDelegateClients(ctx context.Context, stor storage.Storage, clients []oauth2.Client) error {
 	for _, client := range clients {
 		if err := stor.ReconcileConfiguredClient(ctx, client); err != nil {
 			return fmt.Errorf("failed to register delegate client %q: %w", client.GetID(), err)
@@ -793,7 +839,7 @@ func newSPIFFEClientResolver(registry *SPIFFEAssociationRegistry) oauthserver.SP
 	return func(
 		_ context.Context, spiffeID, clientID string, method spiffeauth.SPIFFEAuthenticationMethod,
 		credentialExpiry time.Time,
-	) (fosite.Client, error) {
+	) (oauth2.Client, error) {
 		client, err := registry.Resolve(spiffeID, clientID, method, credentialExpiry)
 		if err != nil {
 			return nil, err
@@ -881,15 +927,19 @@ func idJAGRedeemable(trustedIssuers []tokenexchange.TrustedIssuer) bool {
 		trustedIssuers, tokenexchange.JWTBearerAssertionTypeIDJAG)) > 0
 }
 
-// authorizationGrantProfiles returns the grant profile URNs advertised in
-// metadata: WAG when any trusted issuer accepts wag assertions, nil otherwise.
-// ID-JAG is redeemable but not advertised in this version.
+// authorizationGrantProfiles returns the grant profile URNs advertised in metadata
+// when any trusted issuer accepts the corresponding assertion type. The profiles
+// are returned in [id-jag, wag] order, or nil when neither is accepted.
 func authorizationGrantProfiles(trustedIssuers []tokenexchange.TrustedIssuer) []string {
-	if len(tokenexchange.IssuersAcceptingAssertionType(
-		trustedIssuers, tokenexchange.JWTBearerAssertionTypeWAG)) == 0 {
-		return nil
+	var profiles []string
+	if idJAGRedeemable(trustedIssuers) {
+		profiles = append(profiles, oauthproto.GrantProfileIDJAG)
 	}
-	return []string{oauthproto.GrantProfileWAG}
+	if len(tokenexchange.IssuersAcceptingAssertionType(
+		trustedIssuers, tokenexchange.JWTBearerAssertionTypeWAG)) > 0 {
+		profiles = append(profiles, oauthproto.GrantProfileWAG)
+	}
+	return profiles
 }
 
 // exchangeRefreshTokenCaps converts a delegate client's exchange_refresh_tokens
@@ -1043,7 +1093,7 @@ func discoverExchangeGrantStorage(
 func buildProvider(
 	cfg Config, authServerConfig *oauthserver.AuthorizationServerConfig, stor storage.Storage,
 	refresher storage.UpstreamTokenRefresher, upstreams []handlers.NamedUpstream,
-) (_ fosite.OAuth2Provider, _ *tokenexchange.MultiIssuerTokenValidator, retErr error) {
+) (_ oauth2.Provider, _ *tokenexchange.MultiIssuerTokenValidator, retErr error) {
 	delegateIDs := delegateClientIDs(cfg.DelegateClients)
 	clientPolicies, policyErr := configuredClientPolicies(cfg.DelegateClients, cfg.ActorTokenValidators)
 	if policyErr != nil {
@@ -1174,7 +1224,7 @@ func buildTokenExchangeFactories(
 // checks only the first upstream, the identity provider.
 func refreshGrantValidatorChain(
 	cfg Config, stor storage.Storage, refresher storage.UpstreamTokenRefresher, upstreams []handlers.NamedUpstream,
-) ([]fosite.TokenEndpointHandler, error) {
+) ([]oauth2.TokenEndpointHandler, error) {
 	if cfg.DisableUpstreamRefreshGuard || refresher == nil {
 		return cfg.RefreshGrantHandlers, nil
 	}
@@ -1190,7 +1240,8 @@ func refreshGrantValidatorChain(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create upstream refresh guard: %w", err)
 	}
-	return append([]fosite.TokenEndpointHandler{guard}, cfg.RefreshGrantHandlers...), nil
+	guard.audit = upstreamAudit{auditor: cfg.Auditor, issuer: cfg.Issuer}
+	return append([]oauth2.TokenEndpointHandler{guard}, cfg.RefreshGrantHandlers...), nil
 }
 
 // buildJWTBearerFactoriesForConfig builds the JWT-bearer and ID-JAG factories
@@ -1310,8 +1361,8 @@ func buildDeviceFlowFactory(cfg Config, stor storage.Storage) (oauthserver.Facto
 // refresher is always wired, the filter is added only when configured so a nil
 // filter preserves walking every upstream, the register rate limit only when
 // configured so a nil one keeps the handler default, and consent-exempt IDs
-// only when the caller supplied a non-empty allowlist, and the connect return
-// URL only when set.
+// only when the caller supplied a non-empty allowlist, the connect return
+// URL only when set, and the auditor only when set.
 func buildHandlerOptions(
 	refresher storage.UpstreamTokenRefresher,
 	filter upstreamfilter.UpstreamFilter,
@@ -1319,6 +1370,7 @@ func buildHandlerOptions(
 	consentExemptClientIDs []string,
 	connectEntryPoint bool,
 	connectReturnURL string,
+	auditor authaudit.Auditor,
 ) []handlers.Option {
 	opts := []handlers.Option{handlers.WithUpstreamRefresher(refresher)}
 	if filter != nil {
@@ -1336,6 +1388,9 @@ func buildHandlerOptions(
 	}
 	if connectReturnURL != "" {
 		opts = append(opts, handlers.WithConnectReturnURL(connectReturnURL))
+	}
+	if auditor != nil {
+		opts = append(opts, handlers.WithAuditor(auditor))
 	}
 	return opts
 }
@@ -1516,8 +1571,8 @@ func createProvider(
 	stor storage.Storage,
 	signer *oauthserver.Signer,
 	extraFactories ...oauthserver.Factory,
-) (fosite.OAuth2Provider, error) {
-	slog.Debug("configuring fosite OAuth2 provider",
+) (oauth2.Provider, error) {
+	slog.Debug("configuring OAuth2 provider",
 		"key_id", authServerConfig.SigningKey.KeyID,
 		"algorithm", authServerConfig.SigningKey.Algorithm,
 	)
@@ -1595,12 +1650,31 @@ func logConfidentialClientStartup(allowConfidentialClientRegistration bool) {
 		"this server issues client secrets over unauthenticated dynamic registration")
 }
 
+// logUpstreamRedirectURIs logs, once at startup, the redirect URI every
+// upstream sends when there are two or more, reduced to scheme, host and path
+// (redirectURIForLog). Each of them returns to the callback route its
+// redirect URI names, so this line is where an operator reads the URI
+// registered at each upstream. A single upstream is not logged: its redirect
+// URI is whatever was configured, as before per-upstream routes.
+func logUpstreamRedirectURIs(upstreams []UpstreamConfig) {
+	if len(upstreams) < 2 {
+		return
+	}
+	uris := make([]string, 0, len(upstreams))
+	for i := range upstreams {
+		uris = append(uris, upstreams[i].Name+"="+redirectURIForLog(upstreams[i].redirectURI()))
+	}
+	slog.Info("upstreams return to the callback routes of their redirect URIs; "+
+		"each redirect URI must be registered at its upstream",
+		"redirect_uris", uris)
+}
+
 // wrapComposeFactory adapts a compose.Factory to a server.Factory.
-// Compose factories take (fosite.Configurator, interface{}, interface{}) while
-// server factories take (*AuthorizationServerConfig, fosite.Storage, any).
-// The embedded *fosite.Config satisfies fosite.Configurator.
+// Compose factories take (oauth2.Configurator, any, any) while
+// server factories take (*AuthorizationServerConfig, oauth2.Storage, any).
+// The embedded *oauth2.Config satisfies oauth2.Configurator.
 func wrapComposeFactory(cf compose.Factory) oauthserver.Factory {
-	return func(config *oauthserver.AuthorizationServerConfig, storage fosite.Storage, strategy any) (any, error) {
+	return func(config *oauthserver.AuthorizationServerConfig, storage oauth2.Storage, strategy any) (any, error) {
 		return cf(config.Config, storage, strategy), nil
 	}
 }

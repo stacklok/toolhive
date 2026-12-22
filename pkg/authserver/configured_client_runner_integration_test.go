@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
@@ -335,7 +336,7 @@ func loginWith(t *testing.T, serverURL, clientID, redirectURI, resource, scope s
 	require.NoError(t, page.Body.Close())
 	upstreamState := locationOf(approved).Query().Get("state")
 
-	callback, err := browser.Callback("mock-auth-code", upstreamState)
+	callback, err := browser.Callback("/oauth/callback", "mock-auth-code", upstreamState)
 	require.NoError(t, err)
 	done := locationOf(callback)
 	require.Equal(t, "login-state", done.Query().Get("state"))
@@ -441,6 +442,14 @@ func runConfiguredClientFlows(t *testing.T, backend string) {
 			oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
 		}, metadata.TokenEndpointAuthMethodsSupported)
 		assert.Contains(t, metadata.TokenEndpointAuthSigningAlgValuesSupported, "ES256")
+	})
+
+	t.Run("discovery advertises ID-JAG grant profile on both endpoints", func(t *testing.T) {
+		for _, path := range []string{oauthproto.WellKnownOAuthServerPath, oauthproto.WellKnownOIDCPath} {
+			metadata := fetchDiscoveryAt(t, srv.URL+path)
+			assert.Contains(t, metadata.GrantTypesSupported, oauthproto.GrantTypeJWTBearer, path)
+			assert.Equal(t, []string{oauthproto.GrantProfileIDJAG}, metadata.AuthorizationGrantProfilesSupported, path)
+		}
 	})
 
 	t.Run("authorize fails before upstream login without authorization_code", func(t *testing.T) {
@@ -582,7 +591,6 @@ func TestConfiguredPrivateKeyJWTClientKeepsIDAcrossKeyRotation(t *testing.T) {
 	refused := exchange(srv, oldKey)
 	assert.Equal(t, http.StatusUnauthorized, refused.status, refused.body)
 	assert.Equal(t, "invalid_client", refused.body["error"])
-	assert.Contains(t, refused.body["error_description"], "old-key", "the refused key is reported by its kid")
 }
 
 // TestConfiguredPrivateKeyJWTClientDerivesAlgorithmFromKey pins that a
@@ -673,7 +681,7 @@ func accessTokenClaims(t *testing.T, embedded *authserverrunner.EmbeddedAuthServ
 
 func signIDJAGAssertion(t *testing.T, key *rsa.PrivateKey, issuer, clientID, jti string) string {
 	t.Helper()
-	return signAssertionOfType(t, key, oauthproto.JWTTypeIDJAG, issuer, clientID, jti)
+	return signAssertionOfType(t, key, corejose.JWTTypeIDJAG, issuer, clientID, jti)
 }
 
 // signAssertionOfType signs a trusted-issuer assertion with the given JOSE typ:

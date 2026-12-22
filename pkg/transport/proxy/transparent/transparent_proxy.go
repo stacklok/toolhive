@@ -32,9 +32,11 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/sessionbinding"
 	"github.com/stacklok/toolhive/pkg/bodylimit"
+	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/healthcheck"
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/transport/proxy/socket"
 	"github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/transport/types"
@@ -111,6 +113,21 @@ type TransparentProxy struct {
 
 	// stripConsentCookie prevents remembered-consent cookies (__Host-thv_consent_*) from reaching the backend.
 	stripConsentCookie bool
+
+	// ingressToken is sent in runtime.IngressTokenHeader on every request to
+	// the target (see WithIngressToken). Never log it.
+	ingressToken string
+
+	// transport is the round tripper for all upstream requests (proxied traffic
+	// and health-check pings). Initialized once in NewTransparentProxyWithOptions
+	// so each proxy owns an isolated connection pool when http.DefaultTransport
+	// is a standard *http.Transport.
+	transport http.RoundTripper
+
+	// ownedTransport is the proxy-owned *http.Transport backing transport (nil
+	// when reusing an embedder's custom http.DefaultTransport wrapper). Drained
+	// in Stop() after the HTTP server has finished shutting down.
+	ownedTransport *http.Transport
 
 	// Callback when the health check failure threshold is reached
 	onHealthCheckFailed types.HealthCheckFailedCallback
@@ -254,6 +271,77 @@ func WithRemoteRawQuery(rawQuery string) Option {
 func WithStripConsentCookie() Option {
 	return func(p *TransparentProxy) {
 		p.stripConsentCookie = true
+	}
+}
+
+// WithIngressToken makes the proxy send token in runtime.IngressTokenHeader on
+// every request to the target, including health checks and session
+// re-initialization. The ingress proxy of a network-isolated workload refuses
+// requests without it, so only this proxy runner can use the ingress.
+func WithIngressToken(token string) Option {
+	return func(p *TransparentProxy) {
+		p.ingressToken = token
+	}
+}
+
+// buildUpstreamTransport creates the round tripper for every request to the
+// target, along with the proxy-owned *http.Transport to drain in Stop() (if any).
+//
+// When an ingress token is set, the transport is a fresh or cloned
+// *http.Transport with Proxy cleared so the token never goes through HTTP_PROXY,
+// wrapped in ingressTokenTransport.
+//
+// Without an ingress token, when http.DefaultTransport is a standard
+// *http.Transport, it is cloned so each proxy owns an isolated connection pool.
+// Sharing http.DefaultTransport allows unrelated CloseIdleConnections calls
+// (such as httptest.Server.Close in parallel tests) to close a pooled upstream
+// connection right before a bodyless response is delivered, surfacing as a
+// spurious 502 Bad Gateway. When an embedder has replaced http.DefaultTransport
+// with a custom RoundTripper wrapper, that wrapper is returned unchanged and
+// owned is nil so Stop() does not drain it.
+func (p *TransparentProxy) buildUpstreamTransport() (http.RoundTripper, *http.Transport) {
+	if p.ingressToken != "" {
+		base := networking.CloneDefaultTransportWithDialControl(nil)
+		base.Proxy = nil
+		return &ingressTokenTransport{base: base, token: p.ingressToken}, base
+	}
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := dt.Clone()
+		return cloned, cloned
+	}
+	return http.DefaultTransport, nil
+}
+
+// upstreamTransport returns the round tripper for every request to the target.
+// Proxies created via NewTransparentProxyWithOptions reuse the transport built
+// at construction time; zero-value struct literals in tests build one on demand.
+func (p *TransparentProxy) upstreamTransport() http.RoundTripper {
+	if p.transport != nil {
+		return p.transport
+	}
+	rt, _ := p.buildUpstreamTransport()
+	return rt
+}
+
+// ingressTokenTransport sets the ingress token header on a copy of each
+// request, overwriting any value a client supplied.
+type ingressTokenTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+// RoundTrip implements http.RoundTripper.
+func (t *ingressTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	out := req.Clone(req.Context())
+	out.Header.Set(runtime.IngressTokenHeader, t.token)
+	return t.base.RoundTrip(out)
+}
+
+// CloseIdleConnections forwards to the underlying transport so draining the
+// proxy's transport reaches its connection pool.
+func (t *ingressTokenTransport) CloseIdleConnections() {
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
 	}
 }
 
@@ -450,6 +538,11 @@ func NewTransparentProxyWithOptions(
 		opt(proxy)
 	}
 
+	// Build the upstream transport once after options (such as WithIngressToken)
+	// have been applied, so health checks and proxied requests share one pool
+	// that Stop() can drain cleanly.
+	proxy.transport, proxy.ownedTransport = proxy.buildUpstreamTransport()
+
 	// Construct the session manager once, after options have resolved sessionTTL and sessionStorage.
 	proxyFactory := func(id string) session.Session { return session.NewProxySession(id) }
 	if proxy.sessionStorage != nil {
@@ -472,9 +565,9 @@ func NewTransparentProxyWithOptions(
 	if enableHealthCheck {
 		healthCheckURL := proxy.healthCheckURL()
 		if proxy.stateless {
-			mcpPinger = NewStatelessMCPPingerWithTimeout(healthCheckURL, proxy.healthCheckPingTimeout)
+			mcpPinger = newStatelessMCPPinger(healthCheckURL, proxy.healthCheckPingTimeout, proxy.upstreamTransport())
 		} else {
-			mcpPinger = NewMCPPingerWithTimeout(healthCheckURL, proxy.healthCheckPingTimeout)
+			mcpPinger = newMCPPinger(healthCheckURL, proxy.healthCheckPingTimeout, proxy.upstreamTransport())
 		}
 		// monitorHealth pings the backend on its own schedule, and /health answers
 		// from its last result, so a slow backend cannot hold a probe past its timeout.
@@ -1140,8 +1233,52 @@ func (r *backendRecovery) replay(req *http.Request, origBody []byte, backendSID,
 // modifyResponse modifies HTTP responses based on transport-specific requirements.
 // Delegates to the appropriate ResponseProcessor based on transport type.
 func (p *TransparentProxy) modifyResponse(resp *http.Response) error {
+	dropBackendChallenge(resp, p.authInfoHandler != nil)
 	return p.responseProcessor.ProcessResponse(resp)
 }
+
+// dropBackendChallenge removes the backend's WWW-Authenticate header from the
+// final response, and its trailer, when the proxy authenticates clients itself.
+// The proxy then is the protected resource the client signs in to: it issues
+// its own challenge and serves its own protected resource metadata. A backend
+// challenge would name another resource or authorization server, and a client
+// that follows it would sign in there with the proxy's identity provider.
+//
+// proxyAuthenticatesClients is authInfoHandler != nil, which holds for OIDC
+// validation with the Authorization header. OIDC with tokenHeader leaves
+// authInfoHandler nil, and CreateMiddleware allows tokenHeader only for vMCP,
+// so it never reaches this proxy; if that changes, this check must change too.
+//
+// A backend 401 must still carry a challenge (RFC 9110 §15.5.2), and MCP
+// clients read the resource metadata URL from it, so on a 401 the proxy sets
+// the challenge of the token validator that admitted the request, as the
+// validator does when it refuses an unusable upstream token. Other statuses,
+// 403 included, go out without a challenge. Without client authentication the
+// backend's challenge is the only one and is passed through.
+func dropBackendChallenge(resp *http.Response, proxyAuthenticatesClients bool) {
+	if !proxyAuthenticatesClients || resp == nil {
+		return
+	}
+	resp.Header.Del("WWW-Authenticate")
+	resp.Trailer.Del("WWW-Authenticate")
+	if resp.StatusCode != http.StatusUnauthorized {
+		return
+	}
+	if resp.Request == nil {
+		return
+	}
+	challenge, ok := auth.BearerChallengeFromContext(resp.Request.Context())
+	if !ok {
+		slog.Debug("backend answered 401 and no token validator challenge is on the request; sending none",
+			"status", resp.StatusCode)
+		return
+	}
+	resp.Header.Set("WWW-Authenticate", challenge.Header(auth.OAuthErrInvalidToken, backendRefusalDescription))
+}
+
+// backendRefusalDescription is the error_description of the challenge the proxy sets
+// on a backend 401.
+const backendRefusalDescription = "the MCP server refused the request"
 
 // setXForwardedHeaders populates the standard X-Forwarded-* headers on the
 // outbound request. For remote upstreams X-Forwarded-Host is removed: a
@@ -1274,7 +1411,7 @@ func (p *TransparentProxy) Start(ctx context.Context) error {
 		},
 	}
 
-	proxy.Transport = newTracingTransport(http.DefaultTransport, p)
+	proxy.Transport = newTracingTransport(p.upstreamTransport(), p)
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		return p.modifyResponse(resp)
 	}
@@ -1722,6 +1859,12 @@ func (p *TransparentProxy) Stop(ctx context.Context) error {
 		if err := p.sessionManager.Stop(); err != nil {
 			slog.Warn("error stopping session manager", "error", err)
 		}
+	}
+
+	// Drain idle connections on the proxy-owned upstream transport now that
+	// server.Shutdown has finished serving in-flight requests.
+	if p.ownedTransport != nil {
+		p.ownedTransport.CloseIdleConnections()
 	}
 
 	return nil

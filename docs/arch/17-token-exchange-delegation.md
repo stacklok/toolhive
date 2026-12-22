@@ -289,7 +289,7 @@ policy is present, or when any SPIFFE association lists the token-exchange
 grant. It is disabled, and no longer advertised, only when none of these is
 present (see the enablement rules in the token-only section above).
 `Config.DisableTokenExchange` and `AuthorizationServerConfig.TokenExchangeEnabled`
-carry the result. The same flag governs both registration with fosite and
+carry the result. The same flag governs both registration with the OAuth2 provider and
 discovery advertisement, so they cannot drift out of sync. `token_endpoint_auth_methods_supported` always
 includes `none`. It also includes `client_secret_basic` and
 `client_secret_post` when confidential DCR is enabled or a configured delegate
@@ -374,7 +374,7 @@ gap between clock reads. It hands that deadline to the store, so replay
 protection holds across the margin. This holds for any store that keeps the
 `jti` until the deadline it is given, provided the store's
 `ClientAssertionJWTValid` or `SetClientAssertionJWT` is atomic for a `jti`.
-ToolHive's backends reserve the `jti` in `ClientAssertionJWTValid`; fosite's
+ToolHive's backends reserve the `jti` in `ClientAssertionJWTValid`; the OAuth2 provider's
 `MemoryStore` checks and inserts in `SetClientAssertionJWT`.
 
 Two limits apply. First, the grace does not cover clock differences between
@@ -391,11 +391,11 @@ than 6 minutes.
 A marker whose deadline is already past would allow replay, so one function,
 `server.ValidateClientAssertionExp`, refuses an assertion unless that deadline
 is in the future and `exp` is not too far ahead. This refuses an `exp` of 0,
-which fosite's expiry check skips, and an `exp` near the int64 limit, which
-wraps to a time before 1970. An assertion fosite accepts in the second
-named by its `exp` is accepted.
+which a zero-check could otherwise skip, and an `exp` near the int64 limit, which
+wraps to a time before 1970. An assertion accepted within the configured clock
+margin is accepted.
 
-The storage given to fosite's provider is wrapped, and the clock skew fallback
+The storage given to the OAuth2 provider is wrapped, and the clock skew fallback
 uses the same wrapper. The wrapper applies the rule and passes the deadline to
 the backend, so retention is decided in one place. The memory and Redis backends
 store the deadline they are given, and refuse one that is in the past or more
@@ -424,8 +424,8 @@ Private-key JWT registration accepts only inline `jwks`; `jwks_uri`, SPIFFE/SVID
 authentication, AWS STS `act` mapping, and ID-JAG chaining are deferred and out
 of scope. `token_endpoint_auth_signing_alg` is required and the supported
 values are `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`,
-`ES384`, and `ES512` (not `EdDSA` — the pinned fosite version's
-client-assertion verification doesn't handle it). RSA keys must have a
+`ES384`, and `ES512` (not `EdDSA` — excluded from
+`crypto.SupportedClientKeyAlgorithms`). RSA keys must have a
 2048–8192-bit modulus and an odd public exponent between 3 and 65537, and a
 registration may carry at most 10 inline JWKS keys. Stored `private_key_jwt`
 clients whose keys no longer meet these limits are rejected with
@@ -507,8 +507,9 @@ with a `token_exchange` block, `checkSourcePolicy` and
    external-issuer authorization below is skipped entirely
    (`validateExternalToken` never calls `resolveActorAuthorization` when
    `may_act` is present), and `checkDelegationConsent` enforces `may_act.sub`
-   against the resolved actor (for a SPIFFE client, the client ID is also
-   accepted). A malformed `may_act` is rejected outright by
+   against the resolved actor. For a SPIFFE client the resolved actor is its
+   verified SPIFFE ID, and a `may_act` that names its client ID is accepted
+   too. A malformed `may_act` is rejected outright by
    `validateMayActShape`, not silently ignored. On the external path,
    `may_act.iss` is mandatory, not merely constrained when present as on the
    self-issued path — `validateMayActShape`'s `requireIss` parameter is `true`
@@ -620,40 +621,73 @@ with a `token_exchange` block, `checkSourcePolicy` and
 RFC 8693 also defines an optional `actor_token`/`actor_token_type` pair,
 which `resolveActorIdentity` (`handler.go`) supports for self-issued actor
 tokens only — an `actor_token` validated against any other issuer is
-rejected. Two claims on the `actor_token` matter, and they play different
-roles:
+rejected. An `actor_token` can confirm who the caller is, but it cannot name
+anyone else, so it never changes the resolved actor; it is accepted for compatibility (an authorization-details hook still sees `ActorTokenPresent` in `ExchangeContext`).
+No token ToolHive issues has a client that is not a SPIFFE client as its
+`sub`, so in practice every `actor_token` from such a client is rejected. Two
+claims on it are checked:
 
-- **`client_id`** is the authenticated-client binding: it must equal the
-  authenticated OAuth client ID (the client fosite already authenticated for
-  this request). This is the same role a `client_id` claim plays on a normal
-  issued token — it says which client the token was minted for.
-- **`sub`** is the actor identity that flows into the delegated token's
-  `act.sub`, in the same slot the authenticated client ID would otherwise
-  occupy. It is not required to equal the client ID: this is what lets a
-  single OAuth client present a more specific actor identity (e.g. a
-  particular agent instance or delegate persona) than its own `client_id`.
+- **`client_id`** must equal the authenticated OAuth client ID (the client
+  the OAuth2 provider already authenticated for this request). This is the same role a
+  `client_id` claim plays on a normal issued token — it says which client the
+  token was minted for.
+- **`sub`** must equal the caller's own identity: the verified SPIFFE ID for a
+  SPIFFE client, the client ID for every other client. Otherwise the request
+  fails with `invalid_request` and the hint `The actor token's subject does not
+  match the authenticated workload.` (SPIFFE client) or `The actor token's
+  subject does not match the authenticated client.` (any other client), and
+  the server logs a warning naming the `client_id`.
 
-Presenting a distinct `sub` this way does not itself grant any extra
-privilege — the resulting actor identity still has to clear
-`checkDelegationConsent` above like any other actor identity would (via
-`may_act`, `ExternalActor`, the `client_id` binding, or the configured-
-delegate exemption).
+So the outermost `act.sub` of the issued token is always the caller's own
+identity, with or without an `actor_token`.
 
-An authenticated SPIFFE client cannot present a distinct actor this way: its
-actor token's `sub` must equal the client's verified SPIFFE ID, or the request
-fails with `invalid_request`. See [SPIFFE association
-declarations](18-spiffe-association-declarations.md).
+The `sub` rule is what keeps a client from acting as someone whose token it
+holds. A client that is not a SPIFFE client cannot get a `client_credentials`
+token, so every self-issued token it holds names someone else: a user it
+logged in, or a subject it exchanged. For example, a delegate client D that
+exchanges workload A's token receives `{sub: A, client_id: D, act: {sub: D}}`.
+If D could present that token as its `actor_token` with `sub` taken as the
+actor, D would become `act.sub = A` and satisfy a `may_act` meant for A. For a
+SPIFFE client the same rule stops workload B from presenting workload A's
+`client_credentials` token when both share a client ID. See [SPIFFE
+association declarations](18-spiffe-association-declarations.md).
 
-A SPIFFE client that sends no `actor_token` is in the same position. Its
-acting party is its verified SPIFFE ID, not its client ID, so the outermost
-`act.sub` of the issued token is the workload's SPIFFE ID. The `client_id`
-claim is still the client ID. Non-SPIFFE clients without an `actor_token` keep
-their client ID as the outermost `act.sub`. See [Workloads that share a client
-ID](18-spiffe-association-declarations.md) for the full rules.
+A client that needs an actor identity different from its own does not get one
+from plain token exchange. That is available only through an actor profile on
+ID-JAG issuance; see [Actor-token validation at ID-JAG
+issuance](#actor-token-validation-at-id-jag-issuance).
 
-Plain token exchange is unchanged for every client, including a client with an
-`actor_profile`. The profile applies only to ID-JAG issuance from an exchange
-grant; see [Actor-token validation at ID-JAG issuance](#actor-token-validation-at-id-jag-issuance).
+For a SPIFFE client the acting party is its verified SPIFFE ID, not its client
+ID, so the outermost `act.sub` of the issued token is the workload's SPIFFE ID.
+The `client_id` claim is still the client ID. See [Workloads that share a
+client ID](18-spiffe-association-declarations.md) for the full rules.
+
+The one exception is a SPIFFE client exchanging its own marked
+`client_credentials` token: a token with no `act`, whose `sub` is the client's
+SPIFFE ID, that was issued to the client's own client ID and carries the
+no-upstream-session marker. This holds with or without an `actor_token` naming
+the workload itself. Nobody acts for anyone else, so the issued token gets no
+new `act` hop and keeps the marker. The client's own previously delegated token
+still gets a hop. See [Workloads that share a client
+ID](18-spiffe-association-declarations.md) for the conditions.
+
+Client IDs and SPIFFE IDs share `act.sub`, so client IDs in the SPIFFE ID
+namespace (starting with `spiffe:`, any case) are rejected.
+`RunConfig.Validate()` and `NewSPIFFETrustConfig` reject a SPIFFE association
+`clientId` with that prefix, and both `RunConfig.Validate()` and
+`Config.Validate()` reject such a delegate client ID. The operator rejects both
+at reconcile time (`ValidateInboundGrants`), and client registration in storage
+refuses the prefix. A
+stored client that is not a SPIFFE client and whose own ID still has the
+prefix, such as one an embedder wrote before the rule, cannot become `act.sub`
+either: its exchange fails with `unauthorized_client`, with or without an
+`actor_token`, and the server logs a warning naming the `client_id`. With that
+in place, an `actor_token` cannot put a SPIFFE ID in `act.sub` for any other
+client, because its `sub` must equal the client ID.
+
+Plain token exchange for a client with an `actor_profile` follows the same
+rules as for any other client. The profile applies only to ID-JAG issuance
+from an exchange grant; see [Actor-token validation at ID-JAG issuance](#actor-token-validation-at-id-jag-issuance).
 
 `actor_token_type` only accepts `access_token` or `jwt`; `id_token` is
 rejected outright. Similarly, `subject_token_type` accepts `access_token` or
@@ -730,7 +764,7 @@ optional; a client that sets none of them is the same client as before.
 | Field | Meaning |
 |---|---|
 | `token_endpoint_auth_method` | Omitted: the client authenticates with its secret by HTTP Basic or form body. `client_secret_basic` or `client_secret_post` pins one of them. `private_key_jwt` authenticates with a signed assertion instead of a secret. |
-| `jwks_file` | Path to the client's public JWKS. Required for `private_key_jwt`, forbidden otherwise. Each key must have `use: sig`. Private and symmetric keys are rejected, at most 10 keys are allowed, and the keys must match `token_endpoint_auth_signing_alg`. When that field is omitted, it is derived from the keys: each key's `alg`, or `ES256`, `ES384` or `ES512` from an EC key's curve; RSA keys without `alg` use `RS256`; keys that disagree are rejected and the field must be set. When the file holds more than one key, every key must have a unique, non-empty `kid`, and the client must send the `kid` of its signing key in the assertion header: fosite checks an assertion that has no `kid` only against the first signing key of the matching type, so a key added during a rotation would never be used otherwise. The `kid` rule is checked when the keys are loaded at startup, not when `RunConfig` is validated. |
+| `jwks_file` | Path to the client's public JWKS. Required for `private_key_jwt`, forbidden otherwise. Each key must have `use: sig`. Private and symmetric keys are rejected, at most 10 keys are allowed, and the keys must match `token_endpoint_auth_signing_alg`. When that field is omitted, it is derived from the keys: each key's `alg`, or `ES256`, `ES384` or `ES512` from an EC key's curve; RSA keys without `alg` use `RS256`; keys that disagree are rejected and the field must be set. When the file holds more than one key, every key must have a unique, non-empty `kid`, and the client must send the `kid` of its signing key in the assertion header: an assertion without a `kid` is checked only against the first signing key of the matching type, so a key added during a rotation would never be used otherwise. The `kid` rule is checked when the keys are loaded at startup, not when `RunConfig` is validated. |
 | `grant_types` | Omitted or empty means token exchange only. When set, the list must include token exchange. The other allowed values are `authorization_code`, `refresh_token` and the JWT-bearer grant. `refresh_token` is allowed only together with `authorization_code`. A client that sets `grant_types`, or uses `private_key_jwt`, must also declare a `token_exchange` block with `self_issued_subject_tokens` (see [Source policy and subject token audiences](#source-policy-and-subject-token-audiences)). |
 | `redirect_uris` | Required with `authorization_code`, forbidden without it. Each URI must be https and not loopback, as for any other confidential client. |
 | `access_token_lifespan` | A Go duration string, for example `30s`. The lifetime of the access tokens the client gets by redeeming an ID-JAG. Omitted: the server's `access_token_lifespan` applies. When set it must be at least `2s` and at most `24h`; smaller (including zero and negative) and larger values are refused when the configuration is loaded, so a bad value fails at startup and a zero never means unlimited. The floor exists because `exp` is signed in whole seconds, rounded down, so a sub-second lifespan could issue a token that is already expired after its single-use ID-JAG is consumed. `expires_in` is rounded down, so it is usually one second less than a whole-second lifespan. A client that sets it must be able to redeem ID-JAGs: startup fails when no trusted issuer accepts ID-JAG assertions (an enabled JWT-bearer grant whose issuers accept only plain assertions is not enough), or when the client sets `grant_types` without the JWT-bearer grant. Other grants ignore it. It is a `RunConfig` field only; the operator CRDs have no matching field. See [Lifetime of a redeemed token](#lifetime-of-a-redeemed-token). |
@@ -766,8 +800,8 @@ refusing the client in between:
    example RSA keys without `alg` next to an RSA key labelled PS256.
 2. Switch the client to sign with the new key.
 3. Remove the old key from the file and restart again. An assertion signed with
-   the old key now gets `401 invalid_client`, and the `error_description` names
-   the refused `kid`.
+   the old key now gets `401 invalid_client` (the refused `kid` is logged at
+   debug level rather than echoed in `error_description`).
 
 The order matters: a client that signs with a key the server has not loaded gets
 `401 invalid_client`, so do step 2 only after step 1 has taken effect. With
@@ -794,7 +828,7 @@ in addition to other grants can log users in.
   the server's sole allowed audience and is checked the same way. The check
   applies to every client, including dynamically registered and CIMD clients.
   It uses the client's own `audiences`, or its resource allowlist for SPIFFE
-  clients (which have no audiences), and the server's configured audience matching strategy (fosite's
+  clients (which have no audiences), and the server's configured audience matching strategy (the OAuth2 provider's
   path-prefix strategy by default), which is the rule the authorization code
   callback and the refresh grant already apply to a client's audiences. For a
   client without a separate resource list, a request the check accepts therefore
@@ -804,17 +838,21 @@ in addition to other grants can log users in.
   client-level refusal return the same error text, so an unauthenticated caller
   cannot tell which of the two refused a resource. (SPIFFE clients, which keep
   a resource list, have no response types and never reach `/authorize`.) The
-  default strategy compares scheme and host exactly and accepts a path that
-  equals the client's audience path or extends it at a segment boundary
-  (`https://api.example.com/v1` matches an audience of
-  `https://api.example.com`, but `/v1x` does not match `/v1`). The resource must still be an exact member of the server's allowed
-  audiences, which is checked first. The RFC 8693 `resource` check uses the
-  same strategy. Code redemption reuses the audience bound at `/authorize`, and
-  refresh is enforced by fosite.
+  default strategy (`oauth2.PrefixResourceStrategy`) compares scheme, host, and
+  query string exactly, rejects requested audiences containing userinfo,
+  fragments, or dot-segments, skips unparsable entries in the client's allowlist,
+  and accepts a path that equals the client's audience path or extends it at a
+  segment boundary (`https://api.example.com/v1` matches an audience of
+  `https://api.example.com`, but `/v1x` does not match `/v1`). Refusals return
+  `invalid_target` (HTTP 400). The resource must still be an exact member of the
+  server's allowed audiences, which is checked first. The RFC 8693 `resource`
+  check uses the same strategy, as does startup validation in
+  `pkg/authserver/config.go`. Code redemption reuses the audience bound at
+  `/authorize`, and refresh is enforced by the OAuth2 provider.
 - **Token exchange audience refusal.** The RFC 8693 token exchange refuses an
   `audience` or a `resource` that is outside the client's audiences with
   `invalid_target` (HTTP 400), as RFC 8693 §2.2.2 says to. Before this, an
-  `audience` refusal returned fosite's `invalid_request`
+  `audience` refusal returned `invalid_request`
   ("Requested audience ... has not been whitelisted"), so a client that
   branched on the error code saw a different code depending on which parameter
   it used. The hint does not say which list refused the audience. An `audience`
@@ -878,8 +916,8 @@ including an empty `token_exchange: {}`, fails validation. It has two values:
   it also narrows `may_act`: a token whose `may_act` names this client is still
   refused when the client it was issued to is not listed. If the token passes
   and also carries `may_act`, `may_act.sub` must match the resolved actor as
-  well: the `actor_token` subject when one is supplied, otherwise the
-  authenticated client ID. The source check itself always uses the
+  well: the caller's own identity, which an `actor_token` cannot change. The
+  source check itself always uses the
   authenticated client. Both checks must pass and neither overrides the other.
 - **`any`.** The client keeps the blanket trust described above: it may
   exchange any self-issued subject token. The startup WARN is logged with
@@ -1246,7 +1284,8 @@ delegate_clients:
    those; nesting a bare `{iss: <external-issuer>}` there would misrepresent
    the issuer as a prior actor to any RFC-8693-aware consumer walking the
    chain, including this codebase's own audit tooling (`pkg/audit`'s
-   `DelegationChain`, documented as "the full chain of acting parties").
+   `DelegationChain`, which records the chain of acting parties up to the
+   configured depth).
    The external issuer is instead always recorded as its own top-level
    `external_issuer` claim — set whenever `ValidatedClaims.ExternalIssuer`
    is non-empty, regardless of whether an actor was also nested under
@@ -1408,7 +1447,7 @@ resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
 - **Clientless.** `JWTBearerHandler.CanSkipClientAuth` permits a
   credential-free plain assertion. Client credentials in the form or in HTTP
   Basic prevent this clientless path. Every storage backend's request-marshaling path still
-  needs a non-nil `fosite.Client`, so the handler attaches a synthetic one —
+  needs a non-nil `oauth2.Client`, so the handler attaches a synthetic one —
   see "Synthetic subject and client identity" below.
 - **Assertion bounds.** Beyond the standard RFC 7523 §3 claims (`iss`, `sub`,
   `aud`, `exp`; `iat` is required here specifically, for the age bound below),
@@ -1463,7 +1502,7 @@ resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
   native ToolHive UUID subject). Its `client_id` claim has the precise format
   `synthetic:jwt-bearer-<base64url SHA-256>`: the base64url value is the
   unpadded SHA-256 digest of `<issuer>\x00<subject>` (`jwtBearerClientID`). It
-  is never a real registered `fosite.Client`. `storage.NewSyntheticClient`
+  is never a real registered `oauth2.Client`. `storage.NewSyntheticClient`
   builds the client object attached to the access request, and
   `storage.IsSyntheticClientID` lets a storage backend reconstruct it on read
   (e.g. `RedisStorage.unmarshalRequester`) without a client-registry lookup,
@@ -1471,7 +1510,7 @@ resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
   can reuse it, not just this one.
 - **Replay model.** `storage.AssertionJWTConsumer.ConsumeAssertionJWT` atomically
   records `(purpose, issuer, key)` as consumed, keyed until the assertion's own
-  `exp`, and returns `fosite.ErrJTIKnown` on a repeat. `key` is not always the
+  `exp`, and returns `oauth2.ErrJTIKnown` on a repeat. `key` is not always the
   assertion's `jti`: many real-world IdPs (e.g. Entra ID `client_credentials`
   tokens) never emit one, so `jti` is not a required claim here. `assertionReplayKey`
   uses `jti` when present. Plain JWT-bearer assertions must first be compact
@@ -1500,12 +1539,17 @@ resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
   `urn:ietf:params:oauth:grant-type:jwt-bearer` only when at least one trusted
   issuer has `jwtBearerGrant` configured (`AuthorizationServerConfig.JWTBearerGrantEnabled`,
   computed by the same `jwtBearerGrantEnabled` helper that decides whether
-  `buildProvider` registers the grant with fosite in the first place — the two
+  `buildProvider` registers the grant with the OAuth2 provider in the first place — the two
   can't drift out of sync).
   `authorization_grant_profiles_supported` in the same two documents lists
-  `urn:ietf:params:oauth:grant-profile:wag` when at least one trusted issuer
-  accepts `wag` assertions, and is omitted otherwise. It is computed from the
-  same trusted issuers as the grant type. ID-JAG is not advertised.
+  `urn:ietf:params:oauth:grant-profile:id-jag` when at least one trusted issuer
+  accepts `id_jag` assertions, and `urn:ietf:params:oauth:grant-profile:wag` when
+  at least one trusted issuer accepts `wag` assertions. When both are accepted,
+  the order is `[id-jag, wag]`; when neither is accepted, the member is omitted.
+  The profiles are computed from the same trusted issuers as the grant type via
+  `IssuersAcceptingAssertionType`. Unset `accepted_assertion_types` defaults to
+  accepting `jwt_bearer` and `id_jag`; for plain RFC 7523 only, set
+  `accepted_assertion_types: [jwt_bearer]`.
 - **Validator sharing.** Whenever any trusted issuer is configured,
   `buildProvider` constructs a single `MultiIssuerTokenValidator`
   (`tokenexchange.NewSharedTrustedIssuerValidator`), holds it on the server, and
@@ -1563,6 +1607,7 @@ validator answer such a token with `401 invalid_token`.
 ```yaml
 issuer: https://tickets-as.example.com
 allowed_audiences: [https://tickets.mcp.example.com/mcp]
+scopes_supported: [openid, offline_access, tickets:read, comments:write, tickets:close]
 trusted_issuers:
   - name: platform-a
     issuer_url: https://agents.platform-a.example
@@ -1577,6 +1622,7 @@ inbound_grants:
         subject_bindings:
           - claim: {name: roles, value: databases-team}
             allowed_resources: [https://tickets.mcp.example.com/mcp]
+            scopes: [tickets:read, comments:write]
           - claim: {name: team, value: sre}
             allowed_resources: [https://tickets.mcp.example.com/mcp]
 ```
@@ -1682,6 +1728,48 @@ instead of a subject: `claim: {name, value}`. A binding sets exactly one of
   white space.
 - Plain `subject` bindings still work on a WAG issuer.
 
+**Scopes.** A binding in a `[wag]` policy may list `scopes`, each of which
+must be in `scopes_supported`. They apply to every resource the binding lists.
+A redemption is granted scopes by these rules:
+
+- The ceiling is the union, in binding order without duplicates, of the
+  `scopes` of the matching bindings that list the requested resource. A
+  binding that matches but does not list the resource adds nothing.
+- If the WAG has a `scope` claim, it must be a string of space-separated
+  scopes, and the ceiling is narrowed to the scopes it names. Treating the
+  claim as a ceiling that can only remove scopes is this server's design
+  choice. draft-carleton-workload-authz-grant-02 (section 5.1) says only that
+  the server decides under its own policy and may grant a subset of the
+  asserted scopes; it does not make the claim a ceiling or forbid adding
+  scopes. `scp` is never read for a WAG.
+- With no `scope` request parameter, the whole (narrowed) ceiling is granted.
+  With a `scope` parameter, each requested scope must be in the ceiling and
+  only the requested scopes are granted. A requested scope outside it is
+  refused with `invalid_scope`. This includes any `scope` parameter sent when
+  the matching bindings list no scopes. When the ceiling is not empty but the
+  `scope` claim leaves nothing of it and no scope is requested, the redemption
+  is refused with `invalid_scope` too, because an empty grant cannot be
+  written as a valid `scope` value. When the bindings list no scopes and none
+  is requested, the redemption succeeds with an empty grant, as before.
+- The granted scopes appear in the response `scope` member and in the access
+  token's `scp` claim.
+
+For example, with bindings `roles=dbteam -> [tickets] scopes [tickets:read,
+comments:write]` and `roles=dbteam -> [logs] scopes [logs:read]`, a WAG with
+`roles: ["dbteam"]` redeemed for the tickets resource and no `scope` parameter
+is granted `tickets:read comments:write`, never `logs:read`. The same WAG with
+the claim `"scope": "tickets:read logs:read"` is granted `tickets:read`. With
+`scope=tickets:close` it is refused with `invalid_scope`. With the claim
+`"scope": ["tickets:read"]` it is refused with `invalid_grant`.
+
+An agent whose claims match several bindings for the same resource gets the
+union of their scopes: `roles: ["dbteam", "closers"]` with a second binding
+`closers -> [tickets] scopes [tickets:close]` is granted all three scopes.
+Bindings only add scopes; there are no deny bindings. Because a binding's scopes
+apply to each resource it lists, give each resource its own binding when the
+scopes should differ. Plain JWT-bearer and ID-JAG redemptions are unchanged:
+they accept no binding scopes and grant none.
+
 **Assertion rules.** These are the ID-JAG rules, shared through one code path:
 the `aud` must hold exactly one value, which is this server's issuer
 identifier or its token endpoint URL (or a value in a configured
@@ -1697,18 +1785,24 @@ unless the issuer is also a resource audience. An issuer that lists both
 configuration](#jwt-bearer-configuration)). The assertion's lifetime is bounded by
 `max_assertion_age` and the `resource` request parameter selects the target,
 as for the plain grant. Unlike an ID-JAG, which requires client
-authentication, a WAG needs none. A stolen WAG is limited by the `cnf`
-refusal, the single-use `jti`, and the issuer's bindings, which allow only the
-listed resources.
+authentication, a WAG needs none. A stolen WAG is limited by its single-use
+`jti`, its short validity and the issuer's bindings, which allow only the
+listed resources. Refusing `cnf` means the issued token cannot be bound to a
+key, so it does not limit a stolen WAG. Whoever redeems a stolen WAG first
+receives a token valid for up to five minutes.
 
 **The issued token.** The subject is `<assertion issuer>#<assertion subject>`,
 the same form as every assertion-derived token. The `client_id` is a
 server-minted client whose id starts with `synthetic:jwt-bearer-`. The token
 carries the `https://toolhive.dev/no_upstream_session` claim set to `true`, carries no refresh token, and copies none of the
-platform's claims (neither `roles`, `nickname` nor `act`). Its lifetime is
-capped by the assertion's remaining validity, as for the other forms. The
-server stores no per-agent state, only the replay entry and the token row, and
-both expire.
+platform's claims (neither `roles`, `nickname` nor `act`). Unlike plain
+JWT-bearer and ID-JAG assertions, the issued token does not expire with the
+WAG. It lives for the shorter of the server's `access_token_lifespan` and five
+minutes, a deliberate deviation from the WAG draft explained in [Lifetime of a
+redeemed token](#lifetime-of-a-redeemed-token). Expired WAGs are still
+rejected, and the server stores no per-agent
+state — only the replay entry (expiring at the WAG's `exp`) and the token row,
+and both expire.
 
 **Refusals.** A WAG whose claims match no binding, or whose bindings do not
 list the requested resource, is refused with `400 invalid_target` and reason
@@ -1727,12 +1821,16 @@ too:
 | `cnf` present | `invalid_assertion: The WAG assertion must not carry a 'cnf' claim.` |
 | Issuer does not list `wag`, or the tenant claim does not match | `invalid_assertion: The WAG assertion issuer is not enabled for this grant.` |
 | No `jti` | `invalid_assertion: The WAG assertion must carry a 'jti' claim.` |
+| `scope` claim present but not a string | `invalid_assertion: The WAG assertion scope claim must be a string.` |
 | `authorization_details` claim | `invalid_assertion: The assertion must not carry an 'authorization_details' claim.` |
 | `authorization_details` request parameter, one non-empty value (a single empty value counts as absent) | `400 invalid_authorization_details`, `parameter_not_allowed` |
 | `authorization_details` request parameter, repeated (empty values included) | `400 invalid_request`, `The authorization_details parameter must not be repeated.` |
 | Lifetime above `max_assertion_age`, replay, expired | the existing `invalid_assertion` hints |
 | `resource` missing or repeated | `400 invalid_request` |
 | No binding matches, or none lists the resource | `400 invalid_target`, `resource_denied` |
+| `scope` request parameter repeated (empty values included) | `400 invalid_request`, `The scope parameter must not be repeated.` |
+| Requested scope outside the ceiling, including any requested scope when the matching bindings list no scopes | `400 invalid_scope`, text naming the scope |
+| No scope requested, the ceiling is not empty, and the `scope` claim leaves nothing of it | `400 invalid_scope`, `The WAG scope claim leaves no scope to grant.` |
 | JWKS unavailable | `503 temporarily_unavailable`, `issuer_unavailable` |
 
 **Security.**
@@ -1740,13 +1838,19 @@ too:
 - **Trust moves to the platform.** With subject bindings, trust sits with each
   agent the operator lists. With a WAG, it sits with the platform and the
   claims it asserts. A compromised platform signing key yields every resource
-  its claims match, and there is no per-agent entry to revoke. Choose claim
-  names and values the platform controls, and keep the resource lists narrow.
+  its claims match, and there is no per-agent entry to revoke. Removing a
+  binding or rotating the platform's key does not shorten tokens already
+  issued; they stay valid for up to five minutes. Choose claim names and values
+  the platform controls, and keep the resource lists narrow.
 - **Single use depends on storage.** Each WAG redeems once, by `jti`. With
   in-memory storage the replay record is per pod, so with more than one replica
-  one WAG can redeem once on each pod. Use Redis storage when running more
-  than one replica. Keep `max_assertion_age` short (5 minutes or less is
-  recommended) so a stolen WAG is useful only briefly.
+  one WAG can redeem once on each pod, and each extra redemption yields a token
+  valid for up to five minutes. Use Redis storage when running more than one
+  replica. Keep `max_assertion_age` short (5 minutes or less is recommended) so
+  a stolen WAG has only a brief window and replay entries (stored until the
+  WAG's `exp`) stay small. It does not set the token's lifetime: that is fixed
+  at five minutes, or the server's `access_token_lifespan` if that is shorter,
+  and `access_token_lifespan` is server-wide, so it affects every grant.
 - **One issuer URL per authorization server.** If two servers share an issuer
   URL, both accept the same WAG, once each. Give each its own.
 - **A WAG is not an access token.** Token validation and RFC 8693 subject-token
@@ -1754,11 +1858,12 @@ too:
   ID-JAG, in any spelling (RFC 8725 Section 3.12). This is what makes it safe
   to accept the issuer as a WAG `aud`.
 - **Cedar and permit-all.** Authorization policies see the subject
-  `<iss>#<sub>` and the internal `synthetic:jwt-bearer-` client. A WAG grants no
-  scopes, and the policies do not see the platform's claims. A permit-all
-  policy on a resource therefore admits every agent whose claims match a
-  binding. The `no_upstream_session` claim and the client prefix mark a class
-  of tokens that have no upstream session and came from the JWT-bearer grant.
+  `<iss>#<sub>` and the internal `synthetic:jwt-bearer-` client. A WAG grants
+  only the scopes its bindings list (see Scopes above), and the policies do
+  not see the platform's claims. A permit-all policy on a resource therefore
+  admits every agent whose claims match a binding. The `no_upstream_session`
+  claim and the client prefix mark a class of tokens that have no upstream
+  session and came from the JWT-bearer grant.
   Plain JWT-bearer tokens carry both too, so they do not show that a token
   came from a WAG. Write policies on the subject if the claim binding is too
   coarse.
@@ -1962,9 +2067,10 @@ A resolved redemption issues a token with these properties. `sub` is the local
 user, not `<iss>#<sub>`. It carries the delegated-access marker (see
 "Delegated-access marker") and `no_upstream_session`, has no `tsid`, and gets
 no refresh token even when the client asks for `offline_access`. It is granted
-no scope: requested scopes, `offline_access` included, are ignored, the
-response's `scope` member is the empty string and the token's `scp` claim is
-empty. Its granted audience is the resource, and its lifetime is capped as described below. `act`
+no scope: requested scopes, `offline_access` included, are ignored, and a
+request that omits `scope` succeeds identically. The response omits the `scope`
+member (RFC 6749 §3.3 does not allow an empty value) and the token's `scp`
+claim is empty. Its granted audience is the resource, and its lifetime is capped as described below. `act`
 is copied from the ID-JAG. The token's `iss` is this server, so when the
 ID-JAG's `act` has no `iss` the server writes the ID-JAG issuer into the copy,
 the same issuer the actor check used. An `act.iss` the ID-JAG already carries,
@@ -1973,9 +2079,10 @@ and any nested actor, stay as they are, and the ID-JAG itself is not changed.
 A `namespaced` redemption copies `act` as is, and its `sub` stays
 `<iss>#<sub>`. It carries the no-upstream-session claim but not the
 delegated-access marker, has no `tsid`, and gets no refresh token. It is also
-granted no scope: requested scopes, `offline_access` included, are ignored, the
-response's `scope` member is the empty string and the token's `scp` claim is
-empty.
+granted no scope: requested scopes, `offline_access` included, are ignored, and a
+request that omits `scope` succeeds identically. The response omits the `scope`
+member (RFC 6749 §3.3 does not allow an empty value) and the token's `scp`
+claim is empty.
 
 The token's lifetime is the shortest of: the client's `access_token_lifespan`
 (the server's access-token lifespan when the client sets none), the ID-JAG's
@@ -1989,18 +2096,18 @@ Both assertion forms refuse with an `error_description` that starts with a
 reason code, so a client can act on the refusal without parsing prose. This
 holds for every refusal that carries a reason; the plain grant's two
 `subject_bindings` refusals, a repeated `authorization_details` parameter and
-fosite's own client-authentication errors do not (see the table). The description matches
+the OAuth2 provider's own client-authentication errors do not (see the table). The description matches
 `^[a-z_]+(: .*)?$`: the reason, optionally followed by `: ` and a fixed hint. The hint is printable ASCII without `"` or `\` and never
 contains a claim value (`sub`, `jti`, `client_id`, issuer). The handlers build
-the error as a literal (`redemptionRefusal`) because fosite's `WithHint` puts
-its own default text before the reason.
+the error as a literal (`redemptionRefusal`) because `WithHint` puts
+the provider's default text before the reason.
 
 | Refusal | Plain JWT-bearer | ID-JAG |
 | --- | --- | --- |
 | Not a compact signed JWT, bad `typ` or algorithm (an assertion with such a `typ` is routed to the plain handler, never the ID-JAG one) | 400 `invalid_grant`, `invalid_assertion: <hint>` | n/a |
 | Signature or claim validation fails, issuer not enabled, assertion whose issued lifetime (`exp` − `iat`) exceeds `max_assertion_age`, replayed or expired | 400 `invalid_grant`, `invalid_assertion: <hint>` | same code and reason; the hint names an ID-JAG for the first two |
-| Redeeming client is public, or the request names no client at all (no `client_id`, `client_secret`, `client_assertion` or `client_assertion_type` form field, and no HTTP Basic credentials) | n/a (the plain grant does not require client authentication) | 401 `invalid_client`, `client_authentication_required: The ID-JAG grant requires client authentication.` The status is 401 whatever the request sent, the same as fosite's own `invalid_client`. The check runs before the assertion is validated or consumed (only its unverified `typ` header is read, to route the request), so the response says nothing about the assertion and the ID-JAG is not consumed |
-| Client credentials sent, but fosite cannot authenticate them (wrong secret, unknown client, a confidential client that sends only `client_id`, or a `client_secret` without a `client_id`) | fosite's error, before the handler runs: usually 401 `invalid_client`, or 400 `invalid_request` for missing or malformed credentials; fosite's text, no reason | same |
+| Redeeming client is public, or the request names no client at all (no `client_id`, `client_secret`, `client_assertion` or `client_assertion_type` form field, and no HTTP Basic credentials) | n/a (the plain grant does not require client authentication) | 401 `invalid_client`, `client_authentication_required: The ID-JAG grant requires client authentication.` The status stays 401 whatever the request sent (whereas the OAuth2 provider's own `invalid_client` for a request with no credentials is 400). The check runs before the assertion is validated or consumed (only its unverified `typ` header is read, to route the request), so the response says nothing about the assertion and the ID-JAG is not consumed |
+| Client credentials sent, but the OAuth2 provider cannot authenticate them (wrong secret, unknown client, a confidential client that sends only `client_id`, or a `client_secret` without a `client_id`) | the provider's error, before the handler runs: usually 401 `invalid_client`, or 400 `invalid_request` for malformed credentials; provider text, no reason | same |
 | ID-JAG without a `jti` or `client_id`, or issued to another client | n/a | 400 `invalid_grant`, `invalid_assertion: <hint>` |
 | ID-JAG whose `aud` is an array with more than one value, for any issuer | n/a | 400 `invalid_grant`, `invalid_assertion: <hint>` |
 | Assertion that carries a `cnf` claim, with any value including `null`, for any issuer | 400 `invalid_grant`, `invalid_assertion: The JWT bearer assertion must not carry a 'cnf' claim.` | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion must not carry a 'cnf' claim.` Both checks run before the assertion is consumed |
@@ -2012,7 +2119,7 @@ its own default text before the reason.
 | ID-JAG whose claim holds an entry that breaks the generic shape rules | n/a | 400 `invalid_authorization_details`, `malformed_entry`. The ID-JAG is not consumed |
 | ID-JAG whose claim a type's hook refuses, or of whose entries the hooks together keep none | n/a | 400 with the hook's code and reason, or `invalid_authorization_details`, `empty_grant`. The ID-JAG is not consumed |
 | ID-JAG whose claim a hook fails on, or for which a hook returns an entry the ID-JAG did not sign | n/a | 500 `server_error`, fixed text. The ID-JAG is not consumed |
-| Subject not listed in `subject_bindings` (namespaced issuers) | 400 `invalid_grant`, fosite text, no reason | 400 `access_denied`, `subject_unknown` |
+| Subject not listed in `subject_bindings` (namespaced issuers) | 400 `invalid_grant`, provider text, no reason | 400 `access_denied`, `subject_unknown` |
 | Subject listed, resource not in its `allowed_resources` | 400 `invalid_target`, no description | 400 `access_denied`, `resource_denied` |
 | A malformed `resource` claim | n/a | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion resource claim is malformed.` |
 | A `resource` claim with a value that is not in `allowed_audiences` or is not a valid resource URI, whatever the request holds | n/a | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion resource claim names a resource this server does not govern.` |
@@ -2076,7 +2183,7 @@ acceptable.
 
 ### Lifetime of a redeemed token
 
-A JWT-bearer or ID-JAG access token lives for the shortest of:
+A plain JWT-bearer or ID-JAG access token lives for the shortest of:
 
 1. the redeeming client's `access_token_lifespan` (see
    [Configured client metadata](#configured-client-metadata)), or the server's
@@ -2090,11 +2197,25 @@ A JWT-bearer or ID-JAG access token lives for the shortest of:
 The token's `exp` and the response's `expires_in` use that one value. It is
 computed once, from a single clock reading, as the earliest of now plus the
 lifespan, the assertion's own `exp`, and (for a marked token) now plus the cap,
-so a token never outlives its assertion. The
+so a plain JWT-bearer or ID-JAG token never outlives its assertion. The
 per-client lifespan applies to ID-JAG redemption only, where the client is
 authenticated. A plain JWT-bearer assertion has no client and uses the server
 lifespan. Other grants are not affected. A client lifespan may be longer than
 the server lifespan; it replaces it, it is not capped by it.
+
+A WAG (`oauth-wag+jwt`) is an exception to rule 2. Its token lives for the
+shorter of the server's `access_token_lifespan` and five minutes, not until the
+WAG's `exp`. This is a deliberate deviation from draft-carleton-workload-authz-grant
+section 5 and RFC 7521 section 4.1, which say the token SHOULD NOT outlive the
+assertion by a significant period. Some WAG issuers sign assertions valid for
+well under a minute (one issuer signs them for 45 seconds or less), and a token
+that died with its WAG would force a new WAG for every tool call. The five
+minutes is fixed, not configurable. Expired WAGs (`exp <= now`) are still
+rejected, and the `jti` replay entry still expires at the WAG's `exp`.
+
+ID-JAG tokens keep rule 2 on purpose. The ID-JAG draft does not require the
+token to expire with the ID-JAG; capping it there is ToolHive's own, stricter
+choice, and this exception for WAGs does not change it.
 
 The client lifespan is an upper bound, not a guarantee. A longer lifespan is
 shortened silently, with no error, when the ID-JAG has less time left. AS-2
@@ -2157,7 +2278,7 @@ rejection as an issuer that was never configured. Both
 handlers are registered whenever the jwt-bearer grant type is enabled, even
 with an empty policy map, so either assertion form from an excluded issuer
 gets that precise rejection instead of falling through every registered
-handler to fosite's generic `invalid_request`.
+handler to the OAuth2 provider's generic `invalid_request`.
 
 Two things to know about the ID-JAG form:
 
@@ -2179,7 +2300,7 @@ Where the two differ is the trust model — the ID-JAG handler is **bound**:
 
 - **The client must authenticate.** An ID-JAG carries a `client_id`
   claim naming the OAuth client that may redeem it (draft §4.4.1; the IdP
-  mints it from its administrator-configured resource connection). fosite
+  mints it from its administrator-configured resource connection). The OAuth2 provider
   authenticates a confidential client before the handler runs. A public client
   it only identifies by `client_id`, and a request with no credentials gets a
   placeholder client with an empty ID. Before it validates the assertion, the
@@ -2190,8 +2311,8 @@ Where the two differ is the trust model — the ID-JAG handler is **bound**:
   single-use, short-lived and audience-pinned to this AS only decides who
   redeems a leaked copy first. For a request with no client credentials at
   all, `CanSkipClientAuth` returns true so that the handler returns this
-  refusal instead of fosite's `invalid_request`. A request with any
-  credentials is authenticated by fosite first, and a failure is fosite's own
+  refusal instead of the provider's `invalid_client` or `invalid_request`. A request with any
+  credentials is authenticated by the provider first, and a failure is the provider's own
   error with no reason code (see the table). After the check, the handler
   rejects the grant unless the authenticated client is the one the assertion
   names. A CIMD or public DCR client therefore cannot redeem an ID-JAG. The
@@ -2248,8 +2369,8 @@ Where the two differ is the trust model — the ID-JAG handler is **bound**:
   the shared `MultiIssuerTokenValidator`, `NoUpstreamSessionClaimKey` stamping
   (an ID-JAG conveys no upstream vendor session at this server),
   consume-before-issue, and the issued token's lifetime being capped by the
-  assertion's remaining validity (see "Lifetime of a redeemed token"; only the
-  ID-JAG handler applies a client's own lifespan).
+  assertion's remaining validity (a WAG is the exception; see "Lifetime of a
+  redeemed token"; only the ID-JAG handler applies a client's own lifespan).
 - **The `resource` claim.** Draft §4.4.1 restricts the access token to the
   resources in the `resource` claim, so the handler checks it. A claim that is
   not a non-empty string or a non-empty array of distinct non-empty strings
@@ -2337,6 +2458,35 @@ the plain path for it.
 
 ## Operational notes
 
+- **Audit.** With audit enabled, an RFC 8693 token exchange that issues an
+  access token writes `auth_server.token.exchange`: the actor is the issued
+  token's `sub` acting through the authenticated exchange client
+  (`subjects.client_id`), as a service account for a SPIFFE workload
+  exchanging its own token and as a user otherwise, the event's `delegation` chain is parsed from the
+  issued token's `act` claim, and the target is the access token's `jti` with
+  the `grant_type`, `requested_token_type`, `scope` and `audience`. The
+  upstream provider would be recorded for an exchange that releases upstream
+  credentials, but none does: a delegated token links no upstream session. A
+  plain RFC 7523 JWT-bearer grant (and a WAG) writes `auth_server.token.issue`
+  with the issued token's `sub` as the actor, acting through the client the
+  request authenticated: a confidential client whose secret or client
+  assertion was verified, and none for a credential-free assertion or a bare
+  public `client_id`, which proves nothing. It is never the synthetic client
+  the issued token names: the redemption records the authenticated client
+  before it installs the synthetic one. Refusals and errors carry the OAuth error code. Their
+  actor is the verified caller when there is one (a confidential client or a
+  SPIFFE workload, as a service account), and otherwise the anonymous actor
+  naming the public client looked up, or the claimed client id before one
+  was. A token exchange refused after the server built the delegated token's
+  `act` claim keeps that chain as `delegation`.
+  Neither event records the subject token, the actor token or the assertion.
+  Requests the exchange-grant and ID-JAG events own write none of these: an
+  ID-JAG redemption, and a token exchange with a refresh token as its
+  requested or subject token type, which issues or redeems an exchange grant
+  or mints an ID-JAG from one (the routing predicate
+  `server.IsRefreshTokenExchange`) (see "Logging" under
+  "Minting ID-JAGs from a grant"). See `docs/middleware.md` for the event
+  shape.
 - **Audience.** The requested audience is bounded by the subject token's own
   `aud` claim (`ensureAudienceSubsetOfSubject`); a request for an audience the
   subject token doesn't carry fails with `invalid_target`. An external IdP's
@@ -2351,7 +2501,7 @@ the plain path for it.
   scope absent from the subject token's granted scopes, with `invalid_scope`.
   Both the RFC 9068 `"scope"` string claim and the `"scp"` array claim are
   read (`"scope"` wins if both are present) — `"scp"` is not an Entra
-  quirk, it is what fosite's own default JWT claims strategy writes for a
+  quirk, it is what the OAuth2 provider's own default JWT claims strategy writes for a
   self-issued ToolHive access token, so a genuine subject token minted by
   this server's own token endpoint carries scopes this way already.
 - **Delegated token lifetime.** `min(subject token's remaining lifetime,
@@ -2446,7 +2596,7 @@ under JSON case folding (the folding `encoding/json` uses to match struct
 fields), values over 64 KiB, and nesting deeper than 64 containers.
 
 Each type's `Grant` hook runs once per request, with all of that type's entries
-and the request context (a request for an ID-JAG decides in both of fosite's
+and the request context (a request for an ID-JAG decides in both of the OAuth2 provider's
 handler phases, so there it runs twice). The `Request` holds what every grant has (`Entries`,
 `GrantType`, `ClientID`, `GrantedAudience`, `Subject`) at the top level. What
 only one grant has is in its own part, nil on the other grant: `Exchange`
@@ -2469,7 +2619,7 @@ An absent parameter or a single empty value (`authorization_details=`) is
 ignored and nothing is echoed, while `[]` is accepted and echoed as
 `"authorization_details":[]`.
 
-**Check order.** Fosite authenticates the client. The handler then checks for a
+**Check order.** The OAuth2 provider authenticates the client. The handler then checks for a
 public client, the grant type and the required parameters. Next come the
 repeated-value rejection and shape parsing, then the `requested_token_type`,
 subject token, actor, source policy (restricted delegate clients), delegation
@@ -2570,7 +2720,7 @@ nothing is minted.
 | A hook refuses with an `authorizationdetails.Error` | its code, its reason as `error_description` |
 | `[]`, or the hooks together keep none of the entries | `invalid_authorization_details`, `empty_grant` |
 | The kept entries are over 32 KiB in their signed form | `invalid_authorization_details`, `malformed_entry` |
-| A hook fails (any error but an `authorizationdetails.Error`, a fosite error included), returns invalid output, or changes or adds an entry | 500 `server_error`, "The authorization_details could not be processed." |
+| A hook fails (any error but an `authorizationdetails.Error`, an OAuth2 provider error included), returns invalid output, or changes or adds an entry | 500 `server_error`, "The authorization_details could not be processed." |
 
 Each refusal is logged as `Exchange grant refused` at WARN with a fixed reason:
 `repeated`, `unknown_type`, `malformed_entry`, `details_too_large`,
@@ -2846,7 +2996,7 @@ one that is not a number, is refused.
 There is no `refresh_token` member. The echoed `expires_at` is the granted value
 and equals the whole second of the response time plus `expires_in`.
 
-The token is stored only in the exchange-grant store, not in fosite's store. The
+The token is stored only in the exchange-grant store, not in the OAuth2 provider's store. The
 server has no revocation or introspection endpoint today. One added later must
 look these tokens up in the exchange-grant store.
 
@@ -2886,8 +3036,8 @@ gets the unsupported `requested_token_type` text instead.
 **Errors.** Each `error_description` is one of two kinds. The reason-code rows,
 the `authorization_details` rows and the internal-failure row are exact: the
 client gets the text shown. Every other row with text is a hint built with
-fosite's `WithHint`. For those, the client gets fosite's generic description for
-the `error` code, then a space, then the hint. fosite also replaces every double
+`oauth2.RFC6749Error.WithHint`. For those, the client gets the OAuth2 provider's generic description for
+the `error` code, then a space, then the hint. The provider also replaces every double
 quote with a single quote, so the quoted values below show single quotes as the
 client receives them.
 
@@ -3382,24 +3532,28 @@ JWT-bearer assertion (see "Keeping AS-2 ID-JAG-only").
 
 ### Logging
 
-There is no audit record yet, so the Debug line below is the only record of a
-mint. A refusal logs "Exchange grant refused" at Warn with the reason and
-without `sub_id`. The Warn line's `error` field, when present, is the validator's
-own text with the literal actor token replaced by `[redacted]`, or ToolHive's own
-description of a timeout, a cancellation, a slot wait, a bad result or a panic
-(a panic includes a stack). For a server error from the grant's own checks, the token endpoint logs
-the cause once, at Error in `debug`, and the Warn line does not repeat it. A
-validator server error has no `debug` text. A 400 refusal
-has no Error line, because the endpoint logs 4xx at Debug. A successful mint is
-one Debug line, `ID-JAG minted`, with `client_id`, `sub`, `target`, `resource`,
-`has_parent`, `jti` and, when recorded, `sub_id`. For a client with an actor
-profile it also has `act_sub` (the AgentID) and, when the validator gives one,
-`actor_credential_subject`. ToolHive does not log the subject token,
-the actor token, the ID-JAG, any assertion, the form, the DPoP proof or
-`upstream_subject`. Of `authorization_details` it logs only the entry `types`
-of a refusal, never an entry's value (see [On ID-JAG
-minting](#on-id-jag-minting)). ToolHive redacts only the literal actor token, so a validator
-must keep credentials and user identifiers out of its error text (see the
+The auth server's audit events cover logins, the user grants, and the plain
+token exchange and JWT-bearer grants (`auth_server.token.exchange` and
+`auth_server.token.issue`), but the exchange grant and ID-JAG issuance and
+redemption write no audit record yet, so the Debug line below is the only
+record of a mint. A refusal logs "Exchange
+grant refused" at Warn with the reason and without `sub_id`. The Warn line's
+`error` field, when present, is the validator's own text with the literal actor
+token replaced by `[redacted]`, or ToolHive's own description of a timeout, a
+cancellation, a slot wait, a bad result or a panic (a panic includes a stack).
+For a server error from the grant's own checks, the token endpoint logs the
+cause once, at Error in `debug`, and the Warn line does not repeat it. A
+validator server error has no `debug` text. A 400 refusal has no Error line,
+because the endpoint logs 4xx at Debug. A successful mint is one Debug line,
+`ID-JAG minted`, with `client_id`, `sub`, `target`, `resource`, `has_parent`,
+`jti` and, when recorded, `sub_id`. For a client with an actor profile it also
+has `act_sub` (the AgentID) and, when the validator gives one,
+`actor_credential_subject`. ToolHive does not log the subject token, the actor
+token, the ID-JAG, any assertion, the form, the DPoP proof or
+`upstream_subject`. Of `authorization_details` it logs only the entry `types` of
+a refusal, never an entry's value (see [On ID-JAG minting](#on-id-jag-minting)).
+ToolHive redacts only the literal actor token, so a validator must keep
+credentials and user identifiers out of its error text (see the
 `ActorTokenValidator` contract in
 `pkg/authserver/server/tokenexchange/actor_validator.go`). The Warn line carries
 whatever the validator's error says.
@@ -3607,7 +3761,7 @@ more earlier is a `server_error`, because a retry would not help. A zero
 #### Outcomes
 
 A validator refusal reaches the client as `invalid_request`, with the reason as
-the whole `error_description`. A server error's `error_description` is fosite's generic
+the whole `error_description`. A server error's `error_description` is the OAuth2 provider's generic
 `server_error` text, followed by the hint shown. Clients should match on `error`.
 The last column is the reason on the Warn line of the log.
 
@@ -3670,8 +3824,8 @@ stored upstream credentials may read them for a marked token. Nothing in the
 shape of `sub` can say this: a synthetic subject, made for an upstream provider
 with no userinfo endpoint, looks like a real one.
 
-**Meaning.** Consumers check only that the claim is present and never read its
-value. The marker counts only on a token the embedded authorization server
+**Meaning.** Presence of the claim decides that a token must be delegated or
+refused; only the boolean `true` is admitted. The marker counts only on a token the embedded authorization server
 issued and the consumer validated against that server's own keys. The same claim
 on a token from any other issuer means nothing to a consumer. Middleware sees
 the claim in the validated raw claims, but it is left out of `Identity.Claims`,
@@ -3746,21 +3900,33 @@ unrestricted token. The ID-JAG draft (section 4.4.1) defines the claim, and the
 ID-JAG handler processes it and carries the entries its hooks keep into the
 token.
 
-**Admission route.** The token validator records how it admitted a request's
-token in `Identity.AdmissionRoute`. Only the token validator sets it. It is
-internal provenance and is left out of `PrincipalInfo` and the JSON form of the
+**Admission route.** `Identity.AdmissionRoute` records how a request's token
+was admitted. `auth.AdmissionPolicy.Identity` (which `TokenValidator` calls)
+can set `interactive` or `delegated` but never sets `direct`; only an embedder
+calling `Identity.AdmitDirect` sets that route. The route is internal
+provenance and is left out of `PrincipalInfo` and the JSON form of the
 identity.
 
 | Value | Meaning |
 | --- | --- |
-| `interactive` | The token came from an interactive login. It carries a non-empty token session ID (`tsid`), no delegated-access marker, and no proof of a session-less mint: no well-formed `act` chain and no `no_upstream_session` claim set to `true`. |
-| `delegated` | The token carries the delegated-access marker (any value) and has no usable `tsid`: the claim is absent, empty or not a string. |
-| (empty) | An admitted token that fits neither route. This is the zero value, `AdmissionRouteUnspecified`. |
+| `interactive` | The token came from an interactive login. It carries a non-empty token session ID (`tsid`), no delegated-access marker, no `act` claim at all (any value, including `null`, `{}` or a malformed one), and no `no_upstream_session` claim set to `true`. |
+| `delegated` | The token carries the delegated-access marker set to the boolean `true` and has no usable `tsid`: the claim is absent, empty or not a string. |
+| `direct` (`AdmissionRouteDirect`) | An embedder verified a third-party access token and called `Identity.AdmitDirect` with its provider. |
+| (empty) | An admitted token with no classified route (neither interactive, delegated, nor direct). This is the zero value, `AdmissionRouteUnspecified`. |
+
+The marker is recognised by its presence. Only the boolean `true` admits the
+delegated route; any other value (`false`, the string `"true"`, `null`, a
+number) is refused on a bound policy. The logged reason is `marker_not_true`
+unless an earlier check fails first (key source, audience, or a usable
+`tsid`). The embedded server only mints it as `true`, and checking presence
+means a marked token is either admitted as delegated or refused. It
+never falls back to ordinary admission.
 
 The validator classifies a route only when all of these hold:
 
 - It is bound to the embedded authorization server, meaning its own issuer is
-  the embedded server's issuer.
+  the embedded server's issuer, and the token's `iss` and `aud` match the
+  issuer and audience the policy names.
 - The JWT was verified with the embedded server's in-process signing keys. A
   key found only through the HTTP JWKS fallback, or an introspection response,
   gets no route. A validator bound to the embedded server but given no
@@ -3770,29 +3936,81 @@ The validator classifies a route only when all of these hold:
   for another resource on the same authorization server would otherwise be
   given a route.
 
-`SessionlessGrant` is looser on one point: any verified JWT signature counts,
-but claims from an introspection response never do, because they are the
-introspection endpoint's word, not a signature this validator checked.
+An external verifier can use the same admission policy by passing its verified
+claims and key source to `auth.AdmissionPolicy.Identity`, with the policy set to
+reflect the issuer and audience the verifier enforces. `Identity` sets the route,
+`SessionlessGrant`, and `AdmittedAfterExpiry`. On a policy bound to the embedded
+issuer, it refuses a token with the delegated-access marker that does not qualify
+for the delegated route. The caller maps `PlatformUserID` if it needs a value
+other than `sub`, then calls `auth.AdmissionPolicy.LoadUpstreamTokens` if it has
+an upstream token reader. Publishing the identity for audit remains the caller's job.
+
+The reader gets the token session ID (`tsid`). For user-keyed storage, the policy
+and route determine which user the reader sees:
+
+- **Bound, interactive:** `PlatformUserID` must be non-empty and takes precedence
+  over any user already on the context.
+- **Bound, any other route:** the reader sees no canonical user, so user-keyed
+  storage loads nothing.
+- **Unbound:** the context is left alone. An existing canonical user wins; if
+  none is set, readers using `auth.CanonicalUserFromContext` fall back to
+  `PlatformUserID`, while embedded user-keyed storage sees no user.
+
+See the Go doc comments for `auth.AdmissionPolicy.Identity` in
+[`pkg/auth/admission.go`](../../pkg/auth/admission.go) and
+`auth.AdmissionPolicy.LoadUpstreamTokens` in
+[`pkg/auth/upstream_load.go`](../../pkg/auth/upstream_load.go) for error types,
+nil-map and reauthentication semantics, expired-admission handling, and
+`SessionlessGrant` clearing rules. `LoadUpstreamTokens` does not cover delegated
+credentials, which are read per request, or user-keyed loading without a session.
+
+A token whose `iss` or `aud` does not match the policy gets no route and no
+`SessionlessGrant`.
+
+`SessionlessGrant` has the same precondition as a route, plus no usable `tsid`
+and proof of a session-less mint: a well-formed, untruncated `act` chain whose
+current actor names a `sub` and whose every hop names an `iss` or a `sub` (an
+empty `act` object is not proof), or
+`no_upstream_session: true`. It needs a JWT signature made with the embedded
+server's in-process key, a bound issuer that matches `iss`, and a configured
+audience that matches `aud`. A session-less grant is a claim about how the
+embedded server minted the token. Only a signature from its in-process key
+proves that it did, and without an audience check a token minted for another
+resource on the same server would qualify.
+
+The interactive route is stricter about `act` than the grant. A present `act`
+key of any kind keeps a token off the interactive route, even when the chain
+would not count as proof for the grant. A token with a `tsid` and `act: {}` has
+no route and no grant, and so does a token with a `tsid` and `act: null` or a
+malformed `act`.
+
+A validator bound to the embedded issuer that verifies a token with a key from
+the HTTP JWKS (it has no in-process key provider, or the key was found only
+through the JWKS fallback), or that has no audience configured, sets
+`SessionlessGrant` to false. Under a pinned `primaryUpstreamProvider`, a token
+for which no upstream credentials were loaded is then denied with "no
+session-less grant provenance".
 
 An unmarked token that fits neither route is still served as before, including
 loading its upstream tokens when applicable, except with user-keyed storage on a
 validator bound to the embedded issuer, where it loads nothing: this covers a
 validator without an audience, without an in-process key provider, a token
-verified through the JWKS fallback, and a token with a `tsid` plus proof of a
-session-less mint. `auth.NewTokenValidator` refuses to start a bound validator
-without an audience or key provider when its upstream token reader reports
-user-keyed storage. See
+verified through the JWKS fallback, and a token with a `tsid` plus any `act`
+claim or `no_upstream_session: true`. `auth.NewTokenValidator` refuses to start
+a bound validator without an audience or key provider when its upstream token
+reader reports user-keyed storage. See
 [Validator rule for embedded-issuer tokens](11-auth-server-storage.md#validator-rule-for-embedded-issuer-tokens).
 For a validator bound to the
 embedded issuer, a marked token that cannot be classified as `delegated` is
-rejected instead. This includes a token with a usable `tsid`, validation without
-an audience, and validation through introspection or HTTP JWKS fallback rather
-than the in-process keys. The middleware returns HTTP 401 `invalid_token` before
+rejected instead. This includes a token with a usable `tsid`, a marker whose
+value is not the boolean `true`, validation without an audience, and validation
+through introspection or HTTP JWKS fallback rather than the in-process keys. The
+middleware returns HTTP 401 `invalid_token` before
 loading any upstream credentials.
 
-When the validator has an upstream token reader, a token that carries a
-non-empty `tsid` is never `SessionlessGrant`, even if it also carries a proof of
-a session-less mint. The authorization server never issues that combination.
+A token that carries a usable (non-empty string) `tsid` is never
+`SessionlessGrant`, with or without an upstream token reader, even if it also
+carries a proof of a session-less mint. The authorization server never issues that combination.
 
 An unmarked token validated without an audience gets no route, even one that
 would otherwise be interactive. With session-keyed storage it is
@@ -3830,8 +4048,41 @@ a nested `act: null` just ends the chain. Without an actor, the binding isolates
 only if each uses its own `client_id`. See
 [vMCP Session Ownership](10-virtual-mcp-architecture.md#session-ownership).
 The vMCP capability cache uses the same session binding in its key, so
-delegated and interactive identities never share a cached view, and an identity
-whose binding fails bypasses the cache.
+delegated and interactive identities never share a cached view. The cache key
+also includes direct admission status and the direct provider, so direct
+identities never share a cached view with interactive or unspecified identities
+or with identities admitted for a different direct provider. An identity whose
+binding fails bypasses the cache.
+
+### Direct admission for embedders
+
+A program that embeds ToolHive's handlers and verifies tokens itself can call
+`Identity.AdmitDirect(provider)` after verifying a third-party access token and
+before publishing the identity to the request context. `AdmitDirect` records
+provenance; it does not verify the token. If `AdmitDirect` returns an error, it
+leaves `Identity` unchanged, so the embedder must stop rather than publish it.
+`Identity.DirectProvider()` reports the provider only on the direct route. The
+bearer stays in `Identity.Token`; its provider must not have an entry in
+`UpstreamTokens` or `UpstreamIDTokens`.
+
+Session binding requires admission through `AdmitDirect` and uses the same
+`iss` + NUL + `sub` binding as interactive and unspecified identities. A direct
+route without an admitted provider returns `ErrInvalidBinding`. The provider,
+client, and actor do not contribute to this binding.
+
+The shared outgoing credential resolver uses `Identity.Token` as the exchange
+subject for `token_exchange`, `obo`, and `aws_sts` when the configured provider
+is the direct identity's own provider or no provider is named. `upstream_inject`
+and `xaa` refuse the own provider with `ErrDirectCredentialNotForwardable`
+without reading the maps. Other named providers read the appropriate upstream
+token map. Unknown routes fail closed for every use, including unnamed subjects.
+
+These rules apply to the built-in resolver; out-of-tree strategies can still
+read `Identity` directly. `AdmissionPolicy.LoadUpstreamTokens` rejects direct
+identities with an error when a reader is configured. Embedders must not
+configure Cedar's `primaryUpstreamProvider` to be the direct provider. STS
+accepts the token only when the IAM OIDC provider trusts its audience, and STS
+does not preserve `act`.
 
 ### Delegated upstream credentials in vMCP
 
@@ -3841,6 +4092,21 @@ than the acting agent, through `upstreamtoken.UserCredentialReader`. If the
 reader is missing or the read fails, the strategy fails closed; it never falls
 back to `Identity.UpstreamTokens` or the incoming bearer token. Interactive and
 unspecified routes are unchanged. See [embedder wiring](vmcp-library.md#delegated-upstream-credentials).
+
+The built-in `token_exchange`, `aws_sts`, and `obo` strategies also accept a
+credential reader at construction. With a named subject provider, these
+strategies read its access token through the reader on the delegated route and
+fail closed if it is unavailable. Interactive and unspecified routes read
+`Identity.UpstreamTokens`; direct identities follow the rules above. With no
+subject provider, supported routes use the incoming token.
+
+`xaa` also accepts a credential reader and reads the user's stored ID token for
+its configured subject provider on the delegated route. Before exchanging the
+token, it checks `exp` with zero skew locally and returns a
+`DelegatedAuthRequiredError` when the ID token is missing, malformed, or
+expired so the caller can prompt the user to reconnect the provider. Interactive
+and unspecified routes keep reading `Identity.UpstreamIDTokens` and leave
+expiry checks to the IdP; direct identities follow the rules above.
 
 If the read says the user must authorize the provider while vMCP lists a
 backend's tools, the backend stays in the view with no capabilities. An embedder

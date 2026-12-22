@@ -444,6 +444,10 @@ func (d *DefaultManager) stopRemoteWorkload(ctx context.Context, name string, ru
 	// running — an orphaned proxy can still be holding the port.
 	if runConfig.BaseName != "" {
 		d.ensureProxyStopped(ctx, name, runConfig.BaseName, runConfig)
+		// A stop during an import is not a failed import: keep the imported
+		// config and settle the journal here, because the detached child cannot
+		// when it is terminated without running its signal handler (Windows).
+		importtx.RemoveForWorkload(runConfig.BaseName)
 	}
 
 	if active {
@@ -2252,6 +2256,10 @@ func (d *DefaultManager) stopSingleContainerWorkload(
 		slog.Debug("skipping proxy stop for auxiliary workload", "workload", name)
 	} else {
 		d.ensureProxyStopped(ctx, name, name, runConfig)
+		// A stop during an import is not a failed import: keep the imported
+		// config and settle the journal here, because the detached child cannot
+		// when it is terminated without running its signal handler (Windows).
+		importtx.RemoveForWorkload(name)
 	}
 
 	slog.Debug("stopping containers", "workload", name)

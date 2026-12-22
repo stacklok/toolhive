@@ -3750,6 +3750,65 @@ func TestDefaultManager_MoveToGroupCoordinatesWithImportTransaction(t *testing.T
 	assert.Equal(t, "new-group", moved.Group)
 }
 
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestDefaultManager_StopRemoteWorkloadClearsPendingImportJournal(t *testing.T) {
+	isolateManagerXDG(t)
+	ctx := context.Background()
+
+	const appName = "stop-import-app"
+	newCfg := func(image string) *runner.RunConfig {
+		return &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          appName,
+			BaseName:      appName,
+			ContainerName: appName,
+			Image:         image,
+			Group:         "old-group",
+			Transport:     types.TransportTypeStdio,
+		}
+	}
+	prevCfg := newCfg("ghcr.io/example/app:v1")
+	require.NoError(t, prevCfg.SaveState(ctx))
+	prevBytes, _, err := importtx.ReadCurrentSavedConfigBytes(ctx, appName)
+	require.NoError(t, err)
+
+	importedCfg := newCfg("ghcr.io/example/app:v2-imported")
+	intendedBytes, err := importedCfg.MarshalStateJSON()
+	require.NoError(t, err)
+
+	release, err := importtx.AcquireLock(ctx, appName)
+	require.NoError(t, err)
+	tx, err := importtx.StageLocked(ctx, importtx.RecordInput{
+		BaseName:      appName,
+		IntendedBytes: intendedBytes,
+		PrevBytes:     prevBytes,
+		HadPrev:       true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, importedCfg.SaveState(ctx))
+	require.NoError(t, importtx.SealLocked(ctx, tx))
+	release()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	sm := statusMocks.NewMockStatusManager(ctrl)
+	sm.EXPECT().GetWorkload(gomock.Any(), appName).Return(core.Workload{}, runtime.ErrWorkloadNotFound)
+	sm.EXPECT().GetWorkloadPID(gomock.Any(), appName).Return(0, nil)
+	sm.EXPECT().ResetWorkloadPID(gomock.Any(), appName).Return(nil)
+	mgr := &DefaultManager{statuses: sm}
+	withPortFreer(func(_ context.Context, _ *runner.RunConfig) {})(mgr)
+
+	require.NoError(t, mgr.stopRemoteWorkload(ctx, appName, importedCfg))
+
+	// The stop settled the journal without rolling back, so a later group move
+	// neither reports an import in progress nor restores the pre-import config.
+	require.NoError(t, (&DefaultManager{}).MoveToGroup(ctx, []string{appName}, "old-group", "new-group"))
+	moved, err := runner.LoadState(ctx, appName)
+	require.NoError(t, err)
+	assert.Equal(t, "ghcr.io/example/app:v2-imported", moved.Image)
+	assert.Equal(t, "new-group", moved.Group)
+}
+
 //nolint:paralleltest // SaveState/LoadState use process-wide XDG directories
 func TestSaveRunConfigCoordinated_RejectsCrossRuntimeOverwrite(t *testing.T) {
 	tmpDir := t.TempDir()

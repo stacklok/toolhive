@@ -388,8 +388,10 @@ func Commit(baseName string) {
 	}
 }
 
-// RemoveForWorkload removes any pending import journal for baseName when the
-// workload is deleted. It is a fast no-op when no journal exists.
+// RemoveForWorkload removes any pending import journal for baseName without
+// rolling back saved state. Callers use it when the workload is deleted and
+// when a user stop ends an import before it reaches running, so the imported
+// configuration is kept. It is a fast no-op when no journal exists.
 func RemoveForWorkload(baseName string) {
 	if baseName == "" {
 		return

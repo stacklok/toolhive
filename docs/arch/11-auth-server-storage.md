@@ -1839,6 +1839,7 @@ When passing configuration across process boundaries (operator → proxy-runner)
 ## Security Considerations
 
 - **ACL or legacy authentication**: Redis ACL users (Redis 6+) provide fine-grained access control. When a username is omitted, go-redis sends legacy password-only `AUTH`, which is required for managed Redis tiers that do not expose an ACL subsystem (e.g. GCP Memorystore Basic/Standard HA, Azure Cache for Redis).
+- **Azure Entra ID authentication**: `auth_type: azureEntra` authenticates to Azure Managed Redis with a short-lived Entra token (workload identity) via `redisconn.Config.DynamicAuth`, leaving the password empty. It requires TLS and is rejected together with `acl_user_config`. `redisstore.ConvertRedisRunConfig` is exported so embedders building their own client get new auth types without copying it. See [Redis Storage](../redis-storage.md#azure-managed-redis-microsoft-entra-id).
 - **Key prefix isolation**: Each auth server is restricted to its own key prefix via Redis ACL rules (`~thv:auth:*`).
 - **Credential handling**: In Kubernetes, credentials are stored in Secrets and injected as environment variables. They are never written to disk or logged.
 - **TLS support**: TLS is supported for both master and Sentinel connections via `tls` and `sentinelTls` in the CRD. For managed services with private CAs (e.g. GCP Memorystore), provide the CA certificate via `caCertSecretRef`.

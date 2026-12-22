@@ -2184,7 +2184,7 @@ func TestCreateStorage(t *testing.T) {
 // TestCreateStorage_NoAuthRedisConnects covers the second half of issue #6550's
 // suggested test #1: a config with no ACLUserConfig must not only yield empty
 // credentials but actually connect to an unauthenticated Redis. It builds the
-// storage backend through createStorage/convertRedisRunConfig (the production
+// storage backend through createStorage/ConvertRedisRunConfig (the production
 // path) against a no-auth miniredis and proves a real round-trip succeeds.
 func TestCreateStorage_NoAuthRedisConnects(t *testing.T) {
 	t.Parallel()

@@ -92,6 +92,20 @@ func TestBuildPORC(t *testing.T) {
 			wantRes:   "mrn:mcp:test:skill:mcp://example/skill",
 		},
 		{
+			name:       "event subscribe",
+			feature:    authorizers.MCPFeatureEvent,
+			operation:  authorizers.MCPOperationSubscribe,
+			resourceID: "clock-tick",
+			claims: map[string]interface{}{
+				"sub": "user@example.com",
+			},
+			arguments: map[string]interface{}{
+				"zone": "UTC",
+			},
+			wantOp:  "mcp:event:subscribe",
+			wantRes: "mrn:mcp:test:event:clock-tick",
+		},
+		{
 			name:       "tool list",
 			feature:    authorizers.MCPFeatureTool,
 			operation:  authorizers.MCPOperationList,

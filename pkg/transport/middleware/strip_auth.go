@@ -6,6 +6,7 @@ package middleware
 import (
 	"net/http"
 
+	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
@@ -36,7 +37,9 @@ func (*StripAuthMiddleware) Handler() types.MiddlewareFunction {
 			for _, h := range clientCredentialHeaders {
 				r.Header.Del(h)
 			}
-			next.ServeHTTP(w, r)
+			// The backend can no longer tell callers apart, so the parser
+			// refuses MCP Events webhook requests (see mcp.EventsWebhookRefusal).
+			next.ServeHTTP(w, r.WithContext(mcp.WithCallerIdentityWithheld(r.Context())))
 		})
 	}
 }

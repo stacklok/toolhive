@@ -56,6 +56,11 @@ func newUpstreamAuthSecrets() *upstreamAuthSecrets {
 // default), so a legitimate client cannot depend on a longer one.
 const MaxAuthorizeQueryLength = 8 * 1024
 
+// errAuthorizeRateLimited marks the error of a request the authorize limiter
+// refused, so its audit event is a rate_limited refusal rather than the
+// server error its 503 temporarily_unavailable answer would suggest.
+var errAuthorizeRateLimited = errors.New("authorize rate limit exceeded")
+
 // AuthorizeHandler handles GET /oauth/authorize requests.
 // It validates the client's request, then displays ToolHive consent when required
 // or redirects to an upstream provider for exempt or remembered requests.
@@ -155,7 +160,9 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	if !promptConsent {
 		if exempt {
 			pending.ConsentStage = storage.ConsentStageApproved
-			h.beginUpstream(ctx, w, req, errAr, pending)
+			if h.beginUpstream(ctx, w, req, errAr, pending) {
+				h.auditAuthorizationStarted(req, pending)
+			}
 			return
 		}
 		if h.beginIfRemembered(ctx, w, req, errAr, pending, redirectURI, scopes, resource) {
@@ -171,6 +178,7 @@ func (h *Handler) AuthorizeHandler(w http.ResponseWriter, req *http.Request) {
 	}
 	h.setBrowserBindingCookie(w, handle, binding.value)
 	h.renderConsent(w, handle, pending, ar.GetClient())
+	h.auditAuthorizationStarted(req, pending)
 }
 
 // admitAuthorization runs the last checks before a validated request stores a
@@ -194,7 +202,8 @@ func (h *Handler) admitAuthorization(ctx context.Context, ar oauth2.AuthorizeReq
 	// not drain the bucket for legitimate users. The client and redirect_uri
 	// are validated, so this is the RFC 6749 section 4.1.2.1 error redirect.
 	if h.authorizeLimiter != nil && !h.authorizeLimiter.Allow() {
-		return "", oauth2.ErrTemporarilyUnavailable.WithHint("Too many authorization requests, retry later.")
+		return "", oauth2.ErrTemporarilyUnavailable.WithHint("Too many authorization requests, retry later.").
+			WithWrap(errAuthorizeRateLimited)
 	}
 	return resource, nil
 }
@@ -251,7 +260,9 @@ func (h *Handler) beginIfRemembered(ctx context.Context, w http.ResponseWriter, 
 	pending.ExpectedUserID = remembered.UserID
 	pending.ExpectedProviderSubject = remembered.ProviderSubject
 	pending.ConsentSessionDigest = digest
-	h.beginUpstream(ctx, w, req, errAr, pending)
+	if h.beginUpstream(ctx, w, req, errAr, pending) {
+		h.auditAuthorizationStarted(req, pending)
+	}
 	return true
 }
 
@@ -289,22 +300,25 @@ func (h *Handler) consentExempt(
 		ar.GetRedirectURI().String() == redirectURIs[0]
 }
 
-// beginUpstream starts an approved request using fresh per-leg secrets.
+// beginUpstream starts an approved request using fresh per-leg secrets. It
+// reports whether it redirected the browser upstream; when it did not, it has
+// already answered with the error.
 func (h *Handler) beginUpstream(ctx context.Context, w http.ResponseWriter, req *http.Request,
 	ar oauth2.AuthorizeRequester, pending *storage.PendingAuthorization,
-) {
+) bool {
 	provider, ok := h.upstreamByName(pending.UpstreamProviderName)
 	if !ok {
 		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("upstream provider not configured"))
-		return
+		return false
 	}
 	leg, rfcErr, err := h.startUpstreamLeg(ctx, provider, pending)
 	if err != nil {
 		h.provider.WriteAuthorizeError(ctx, w, ar, rfcErr)
-		return
+		return false
 	}
 	h.setBrowserBindingCookie(w, leg.state, leg.bindingValue)
 	http.Redirect(w, req, leg.redirectURL, http.StatusSeeOther)
+	return true
 }
 
 // upstreamLegStart is a stored pending authorization and the browser redirect

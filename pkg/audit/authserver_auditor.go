@@ -31,15 +31,20 @@ var _ authaudit.Auditor = (*AuthServerAuditor)(nil)
 // toolhive-core audit.RefusalLimiter, which bounds them: anonymous events
 // share one budget per minute per limiter, so a flood of refused requests
 // cannot flood the audit log, and past the budget they are only counted in an
-// overflow summary. Other events go to the auditor's logger every time.
+// overflow summary. The exception is a successful anonymous event on an
+// endpoint open by design (authaudit.Event.OpenEndpoint): it is not a
+// refusal, so the limiter writes it straight through, unbounded and
+// uncounted, and the endpoint's own rate limit bounds its volume. Other events
+// go to the auditor's logger every time.
 //
 // Events record identifiers only: never a token, an authorization code, a
 // device or user code, a PKCE verifier, an assertion or a client secret. An
 // event built from a request records the address of the connection the
-// request arrived on (RemoteAddr): a success event, and a failure or error
-// event for a user actor. An event Record writes without a request has the
-// builder's local source. Refusals and every event for an anonymous actor go
-// through the limiter, which gives them its local source. Every event carries
+// request arrived on (RemoteAddr): a success event, including an anonymous
+// success on an open endpoint, and a failure or error event for a user actor.
+// An event Record writes without a request has the builder's local source.
+// Refusals and the other events for an anonymous actor go through the
+// limiter, which gives them its local source. Every event carries
 // the request id the request context holds (toolhive-core's
 // audit.ContextWithRequestID) as metadata.extra.request_id.
 //
@@ -137,11 +142,14 @@ func (a *AuthServerAuditor) Close() error {
 // Record builds and writes event. r is the request that caused it, whose
 // connection is the event's source, or nil, in which case the event has the
 // builder's local source; ctx carries the request id. An event with outcome
-// denied is built as a refusal. Refusals and anonymous events go through the
-// limiter; the rest go to the logger. An event that cannot be built is logged
-// at WARN and not written: every input that could make the build fail comes
-// from the server, not from the caller, so this cannot be driven at request
-// rate. Nothing here can change the response the request gets.
+// denied is built as a refusal, and an anonymous success with OpenEndpoint
+// set is built with toolhive-core's audit.WithOpenEndpoint, so the anonymous
+// actor may have outcome success; any other event ignores OpenEndpoint. Refusals and anonymous events go through the limiter (see
+// the type comment for the open-endpoint exception); the rest go to the
+// logger. An event that cannot be built is logged at WARN and not written:
+// every input that could make the build fail comes from the server, not from
+// the caller, so this cannot be driven at request rate. Nothing here can
+// change the response the request gets.
 func (a *AuthServerAuditor) Record(ctx context.Context, r *http.Request, event authaudit.Event) {
 	if a == nil || !a.config.ShouldAuditEvent(event.Type) {
 		return
@@ -160,6 +168,18 @@ func (a *AuthServerAuditor) Record(ctx context.Context, r *http.Request, event a
 		opts = append(opts, coreaudit.WithDelegation(
 			rebindDelegationChain(event.Delegation, a.config.MaxDelegationDepthOrDefault()),
 		))
+	}
+	// The mark is what lets an anonymous actor record outcome success, so it
+	// is set on that event only: a refusal, or an event of a known actor, is
+	// written without it even when the caller set OpenEndpoint.
+	if event.OpenEndpoint && event.Outcome == OutcomeSuccess &&
+		event.Actor.Kind() == coreaudit.PrincipalKindAnonymous {
+		opts = append(opts, coreaudit.WithOpenEndpoint())
+	}
+	if event.SuppressedRepeats > 0 {
+		opts = append(opts, coreaudit.WithExtra(map[string]any{
+			MetadataExtraKeySuppressedRepeats: event.SuppressedRepeats,
+		}))
 	}
 
 	refusal := event.Outcome == OutcomeDenied

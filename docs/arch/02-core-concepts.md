@@ -678,14 +678,15 @@ permit(
 - Notification events (MCP notifications, ping, logging, completion)
 - Generic fallback events (unrecognized MCP requests, HTTP requests)
 - Authorization server events (`auth_server.*`): the embedded auth server's
-  token endpoint grants, logins and user creation, `/oauth/authorize`
-  refusals, device-flow approval, upstream token refresh and the refresh
-  guard's revocations. The auth server's handlers, its upstream token
-  refresher and its refresh guard write them through the `authaudit.Auditor`
-  interface (`pkg/authserver/authaudit`, which imports only toolhive-core and
-  the standard library). `audit.AuthServerAuditor` implements it, and the
-  runner and the vMCP build one from the same audit config as the middleware,
-  so they reach the same log
+  token endpoint grants, logins and user creation, the open endpoints
+  (client registration, authorization starts and refusals, consent
+  decisions, device authorization requests), device-flow approval, upstream
+  token refresh and the refresh guard's revocations. The auth server's
+  handlers, its upstream token refresher and its refresh guard write them
+  through the `authaudit.Auditor` interface (`pkg/authserver/authaudit`,
+  which imports only toolhive-core and the standard library).
+  `audit.AuthServerAuditor` implements it, and the runner and the vMCP build
+  one from the same audit config as the middleware, so they reach the same log
 
 See `pkg/audit/mcp_events.go` and `pkg/audit/authserver_events.go` for the
 complete list of event types.

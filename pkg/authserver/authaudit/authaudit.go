@@ -48,9 +48,28 @@ const (
 	// EventTypeAuthCodeIssue is written when the server issues an
 	// authorization code at the end of a login.
 	EventTypeAuthCodeIssue = "auth_server.auth_code.issue"
-	// EventTypeAuthorizationRequest is written when /oauth/authorize refuses
-	// a request (outcome denied) or fails to serve it (outcome error).
+	// EventTypeAuthorizationRequest is written when /oauth/authorize or the
+	// connect entry point starts an authorization (outcome success, by the
+	// anonymous actor on an open endpoint), and when either refuses a request
+	// (outcome denied) or fails to serve it (outcome error) before anything
+	// is stored.
 	EventTypeAuthorizationRequest = "auth_server.authorization.request"
+	// EventTypeConsentDecide is written when the browser approves (success)
+	// or declines (denied) the consent page of a pending authorization, by
+	// the anonymous actor on an open endpoint, and when /oauth/consent refuses
+	// the form before taking the decision (denied, or error for a server
+	// failure).
+	EventTypeConsentDecide = "auth_server.consent.decide"
+	// EventTypeClientRegister is written when /oauth/register registers a
+	// client (success, by the anonymous actor on an open endpoint), refuses a
+	// registration (denied) or fails to serve it (error).
+	EventTypeClientRegister = "auth_server.client.register"
+	// EventTypeDeviceAuthorizationRequest is written when
+	// /oauth/device_authorization issues a device request (success, by the
+	// client's service account, or by the anonymous actor on an open endpoint
+	// for a public client), refuses one (denied) or fails to serve it
+	// (error).
+	EventTypeDeviceAuthorizationRequest = "auth_server.device_authorization.request"
 	// EventTypeDeviceAuthorizationApprove is written when a signed-in user
 	// approves (success) or declines (denied) a pending device request, and as
 	// a refusal when a submitted user code matches no pending request.
@@ -110,6 +129,19 @@ type Event struct {
 	// Delegation is the RFC 8693 delegation chain of the token the event is
 	// about, or nil.
 	Delegation *coreaudit.DelegationChain
+	// OpenEndpoint marks an action on an endpoint that is unauthenticated by
+	// design, such as /oauth/register or /oauth/authorize. It is what lets an
+	// anonymous actor record outcome success (toolhive-core's
+	// audit.WithOpenEndpoint). Set it only on the events of such an endpoint.
+	// Only an anonymous success carries the mark; a refusal or an event of a
+	// known actor is written without it.
+	OpenEndpoint bool
+	// SuppressedRepeats is the number of events identical to this one (same
+	// type, actor, target and reason) that the server did not write since
+	// the last one it wrote, because it bounds how often such an event
+	// repeats. It is written as metadata.extra.suppressed_repeats when not
+	// zero.
+	SuppressedRepeats int
 }
 
 // Auditor writes every audit event of the auth server. The server calls it

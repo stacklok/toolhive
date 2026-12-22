@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -76,13 +77,16 @@ func setupDeviceVerificationHandler(t *testing.T) (*Handler, *mockIDPProvider) {
 // issueDeviceCode drives POST /oauth/device_authorization for the
 // "device-client" client registered by setupDeviceVerificationHandler (and
 // the equivalent client every test in this file registers directly) and
-// returns the device_code/user_code pair.
+// returns the device_code/user_code pair. With an auditor attached it writes
+// an auth_server.device_authorization.request event, so a test that asserts
+// on the events of a later step attaches its auditor after this call.
 func issueDeviceCode(t *testing.T, h *Handler) (deviceCode, userCode string) {
 	t.Helper()
 
 	form := url.Values{"client_id": {"device-client"}, "scope": {"openid"}}
 	req := httptest.NewRequest(http.MethodPost, "/oauth/device_authorization", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))
 	rec := httptest.NewRecorder()
 
 	h.DeviceAuthorizationHandler(rec, req)

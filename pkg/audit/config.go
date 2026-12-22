@@ -210,6 +210,8 @@ func (c *Config) Validate() error {
 		EventTypeMCPInitialize:       true,
 		EventTypeMCPToolCall:         true,
 		EventTypeMCPToolsList:        true,
+		EventTypeMCPEventSubscribe:   true,
+		EventTypeMCPEventsList:       true,
 		EventTypeMCPResourceRead:     true,
 		EventTypeMCPResourcesList:    true,
 		EventTypeMCPPromptGet:        true,

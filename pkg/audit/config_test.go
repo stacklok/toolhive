@@ -224,6 +224,29 @@ func TestValidateOBOTokenExchangeEventType(t *testing.T) {
 	}
 }
 
+// TestValidateMCPEventsEventTypes pins that the MCP Events event types the
+// middleware writes can be selected and excluded like the other MCP types.
+func TestValidateMCPEventsEventTypes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		config *Config
+	}{
+		{name: "subscribe selected", config: &Config{EventTypes: []string{EventTypeMCPEventSubscribe}}},
+		{name: "list selected", config: &Config{EventTypes: []string{EventTypeMCPToolCall, EventTypeMCPEventsList}}},
+		{name: "subscribe excluded", config: &Config{ExcludeEventTypes: []string{EventTypeMCPEventSubscribe}}},
+		{name: "list excluded", config: &Config{ExcludeEventTypes: []string{EventTypeMCPEventsList}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.NoError(t, tt.config.Validate())
+		})
+	}
+}
+
 func TestConfigJSONSerialization(t *testing.T) {
 	t.Parallel()
 	originalConfig := &Config{

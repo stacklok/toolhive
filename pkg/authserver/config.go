@@ -2387,8 +2387,10 @@ type Config struct {
 
 	// Auditor writes the server's audit events, the auth_server.* types of
 	// pkg/authserver/authaudit: the token endpoint's grants, logins, user
-	// creation, authorization refusals, device approval, upstream token
-	// refresh and the refresh guard's revocations. Nil, the default, writes
+	// creation, the open endpoints (client registration, authorization starts
+	// and refusals, consent decisions, device authorization requests), device
+	// approval, upstream token refresh and the refresh guard's revocations.
+	// Nil, the default, writes
 	// none; set it only to a non-nil value, since a nil pointer held in the
 	// interface is not nil. The server never closes it: the caller owns it.
 	// pkg/audit's AuthServerAuditor implements it; keep one per process

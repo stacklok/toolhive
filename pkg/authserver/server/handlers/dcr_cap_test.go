@@ -22,6 +22,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"golang.org/x/time/rate"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -239,4 +241,37 @@ func liveClientGauge(t *testing.T, reader *sdkmetric.ManualReader) int64 {
 	require.True(t, ok)
 	require.Len(t, gauge.DataPoints, 1)
 	return gauge.DataPoints[0].Value
+}
+
+// TestRegister_Audit_CapAndRateLimit drives /oauth/register through the cap
+// and the rate limit with an auditor: the registration that fills the cap is
+// a success, the one refused at the cap is a denied event with
+// registration_cap_reached although it answers 503, and the rate-limited one
+// is a denied event with rate_limited.
+func TestRegister_Audit_CapAndRateLimit(t *testing.T) {
+	t.Parallel()
+
+	stor := storage.NewMemoryStorage(storage.WithMaxDCRClients(1))
+	t.Cleanup(func() { _ = stor.Close() })
+	h := newRegisterTestHandler(t, stor, WithRegisterRateLimit(0.001, 2))
+	log := withTestAuditor(t, h, &audit.Config{})
+	routes := h.Routes()
+
+	require.Equal(t, http.StatusCreated, postRegister(t, routes).Code)
+	require.Equal(t, http.StatusServiceUnavailable, postRegister(t, routes).Code)
+	require.Equal(t, http.StatusTooManyRequests, postRegister(t, routes).Code)
+
+	events := log.events(t)
+	require.Len(t, events, 3, log.String())
+	for i, want := range []struct{ outcome, reason any }{
+		{outcome: audit.OutcomeSuccess},
+		{outcome: audit.OutcomeDenied, reason: "registration_cap_reached"},
+		{outcome: audit.OutcomeDenied, reason: "rate_limited"},
+	} {
+		assert.Equal(t, audit.EventTypeAuthServerClientRegister, events[i]["type"], "event %d", i)
+		assert.Equal(t, want.outcome, events[i]["outcome"], "event %d", i)
+		assert.Equal(t, want.reason, eventExtra(t, events[i])[coreaudit.MetadataExtraKeyReason], "event %d", i)
+		assert.Equal(t, map[string]any{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous)},
+			eventObject(t, events[i], "subjects"), "event %d", i)
+	}
 }

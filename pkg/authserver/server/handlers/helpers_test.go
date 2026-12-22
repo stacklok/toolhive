@@ -824,7 +824,8 @@ func newCallbackRequest(query string, cookies ...*http.Cookie) *http.Request {
 
 // newCallbackRequestAt builds GET <route>?<query> carrying cookies, with the
 // request id auditTestRequestID on its context as the server's request id
-// middleware would set it.
+// middleware would set it. Any GET route works, the connect entry point
+// included.
 func newCallbackRequestAt(route, query string, cookies ...*http.Cookie) *http.Request {
 	req := httptest.NewRequest(http.MethodGet, route+"?"+query, nil)
 	req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))

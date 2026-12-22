@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -54,7 +55,7 @@ func PluginsRouter(pluginService plugins.PluginService, opts ...RouterOption) ht
 	r.With(longTimeout).Post("/build", apierrors.ErrorHandler(routes.buildPlugin))
 	r.With(longTimeout).Post("/push", apierrors.ErrorHandler(routes.pushPlugin))
 	r.With(stdTimeout).Get("/builds", apierrors.ErrorHandler(routes.listBuilds))
-	r.With(stdTimeout).Delete("/builds/{tag}", apierrors.ErrorHandler(routes.deleteBuild))
+	r.With(stdTimeout).Delete("/builds/*", apierrors.ErrorHandler(routes.deleteBuild))
 	r.With(stdTimeout, rejectCrossSiteFetch).Get("/content", apierrors.ErrorHandler(routes.getPluginContent))
 	r.With(longTimeout).Post("/sync", apierrors.ErrorHandler(routes.syncPlugins))
 	r.With(longTimeout).Post("/upgrade", apierrors.ErrorHandler(routes.upgradePlugins))
@@ -272,6 +273,7 @@ func (s *PluginsRoutes) validatePlugin(w http.ResponseWriter, r *http.Request) e
 //	@Param			request	body		buildPluginRequest	true	"Build request"
 //	@Success		200		{object}	plugins.BuildResult
 //	@Failure		400		{string}	string	"Bad Request"
+//	@Failure		409		{string}	string	"Conflict"
 //	@Failure		500		{string}	string	"Internal Server Error"
 //	@Router			/api/v1beta/plugins/build [post]
 func (s *PluginsRoutes) buildPlugin(w http.ResponseWriter, r *http.Request) error {
@@ -291,8 +293,9 @@ func (s *PluginsRoutes) buildPlugin(w http.ResponseWriter, r *http.Request) erro
 	}
 
 	result, err := s.pluginService.Build(r.Context(), plugins.BuildOptions{
-		Path: req.Path,
-		Tag:  req.Tag,
+		Path:  req.Path,
+		Tag:   req.Tag,
+		Force: req.Force,
 	})
 	if err != nil {
 		return err
@@ -397,15 +400,24 @@ func (s *PluginsRoutes) listBuilds(w http.ResponseWriter, r *http.Request) error
 // deleteBuild removes a locally-built OCI plugin artifact from the local store.
 //
 //	@Summary		Delete a locally-built plugin artifact
-//	@Description	Remove a locally-built OCI plugin artifact and its blobs from the local store
+//	@Description	Remove a locally-built OCI plugin artifact and its blobs from the local store.
+//	@Description	The path parameter may contain slashes (e.g. org/plugin:v1), matched via wildcard route /builds/*.
 //	@Tags			plugins
-//	@Param			tag	path		string	true	"Artifact tag"
+//	@Param			tag	path		string	true	"Artifact tag or reference (may contain '/')"
 //	@Success		204	{string}	string	"No Content"
+//	@Failure		400	{string}	string	"Bad Request"
 //	@Failure		404	{string}	string	"Not Found"
 //	@Failure		500	{string}	string	"Internal Server Error"
 //	@Router			/api/v1beta/plugins/builds/{tag} [delete]
 func (s *PluginsRoutes) deleteBuild(w http.ResponseWriter, r *http.Request) error {
-	tag := chi.URLParam(r, "tag")
+	rawTag := chi.URLParam(r, "*")
+	tag, err := url.PathUnescape(rawTag)
+	if err != nil {
+		return httperr.WithCode(fmt.Errorf("invalid tag encoding: %w", err), http.StatusBadRequest)
+	}
+	if tag == "" {
+		return httperr.WithCode(errors.New("tag is required"), http.StatusBadRequest)
+	}
 	if err := s.pluginService.DeleteBuild(r.Context(), tag); err != nil {
 		return err
 	}

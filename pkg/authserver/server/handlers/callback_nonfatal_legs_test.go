@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,7 +36,7 @@ func threeLegSetup(t *testing.T, nonFatal bool) (*Handler, *testStorageState, ma
 
 	mocks := make(map[string]*mockIDPProvider, len(threeUpstreamChain))
 	upstreams := make([]NamedUpstream, 0, len(threeUpstreamChain))
-	for _, name := range threeUpstreamChain {
+	for i, name := range threeUpstreamChain {
 		m := &mockIDPProvider{
 			providerType:     upstream.ProviderTypeOAuth2,
 			authorizationURL: "https://" + name + ".example.com/authorize",
@@ -50,7 +51,7 @@ func threeLegSetup(t *testing.T, nonFatal bool) (*Handler, *testStorageState, ma
 			},
 		}
 		mocks[name] = m
-		upstreams = append(upstreams, NamedUpstream{Name: name, Provider: m})
+		upstreams = append(upstreams, NamedUpstream{Name: name, Provider: m, CallbackRoute: perUpstreamRoute(i, name)})
 	}
 	handler, err := NewHandler(provider, oauth2Config, stor, upstreams)
 	require.NoError(t, err)
@@ -64,7 +65,7 @@ func firstLegPending(sessionID string) *storage.PendingAuthorization {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		UpstreamPKCEVerifier: "first-leg-verifier-1234567890123456789012",
@@ -198,7 +199,7 @@ func TestCallback_NonFatalSecondaryLeg_IdPErrorSkipsTheLeg(t *testing.T) {
 
 	// The IdP answers provider-2's leg with access_denied: the browser goes to provider-3.
 	rec2 := httptest.NewRecorder()
-	handler.CallbackHandler(rec2, newCallbackRequest(
+	handler.CallbackHandler(rec2, newLegCallbackRequest(t, handler, "provider-2",
 		"error=access_denied&error_description=user+cancelled&state="+leg2State,
 		bindingCookieFrom(t, rec, leg2State)))
 	require.Equal(t, http.StatusFound, rec2.Code, rec2.Body.String())
@@ -209,7 +210,7 @@ func TestCallback_NonFatalSecondaryLeg_IdPErrorSkipsTheLeg(t *testing.T) {
 
 	// Leg 3 completes: the client receives an authorization code.
 	rec3 := httptest.NewRecorder()
-	handler.CallbackHandler(rec3, newCallbackRequest("code=leg3-code&state="+leg3State, bindingCookieFrom(t, rec2, leg3State)))
+	handler.CallbackHandler(rec3, newLegCallbackRequest(t, handler, "provider-3", "code=leg3-code&state="+leg3State, bindingCookieFrom(t, rec2, leg3State)))
 	requireCodeIssued(t, rec3)
 	assert.Equal(t, "leg3-code", mocks["provider-3"].capturedCode)
 	assert.Contains(t, storState.upstreamTokens, sessionID+":provider-1")
@@ -259,7 +260,7 @@ func TestCallback_NonFatalSecondaryLeg_ExchangeFailureCompletesTheChain(t *testi
 
 			cookie := bindPending(t, storState, "leg3", laterLegPending(sessionID, "provider-3"))
 			rec := httptest.NewRecorder()
-			handler.CallbackHandler(rec, newCallbackRequest("code=leg3-code&state=leg3", cookie))
+			handler.CallbackHandler(rec, newLegCallbackRequest(t, handler, "provider-3", "code=leg3-code&state=leg3", cookie))
 
 			requireCodeIssued(t, rec)
 			assert.NotContains(t, storState.upstreamTokens, sessionID+":provider-3", "the skipped leg has no stored token")
@@ -287,7 +288,7 @@ func TestCallback_NonFatalSecondaryLeg_SkippedLegKeepsItsStoredToken(t *testing.
 
 	cookie := bindPending(t, storState, "leg2", laterLegPending(sessionID, "provider-2"))
 	rec := httptest.NewRecorder()
-	handler.CallbackHandler(rec, newCallbackRequest("error=access_denied&state=leg2", cookie))
+	handler.CallbackHandler(rec, newLegCallbackRequest(t, handler, "provider-2", "error=access_denied&state=leg2", cookie))
 
 	requireCodeIssued(t, rec)
 	require.Contains(t, storState.upstreamTokens, sessionID+":provider-2", "the skipped leg's earlier credential is kept")
@@ -343,6 +344,36 @@ func TestCallback_NonFatalSecondaryLeg_AuthorizeURLFailureSkips(t *testing.T) {
 			require.Len(t, storState.pendingAuths, 1, "no pending is left behind for a skipped leg")
 			_, next := pendingFor(t, storState, tt.wantNextLeg)
 			assert.Equal(t, tt.failURLFor, next.SkippedUpstreams)
+		})
+	}
+}
+
+// An optional upstream that is still unavailable refuses its leg like any other
+// failure to build the authorization URL: skipped under NonFatalSecondaryLegs,
+// temporarily_unavailable otherwise.
+//
+//nolint:paralleltest // mutates the process-global slog default
+func TestCallback_NonFatalSecondaryLeg_UnavailableOptionalUpstream(t *testing.T) {
+	for _, nonFatal := range []bool{true, false} {
+		t.Run(fmt.Sprintf("nonFatal=%v", nonFatal), func(t *testing.T) {
+			records := captureWarnings(t)
+			handler, storState, mocks := threeLegSetup(t, nonFatal)
+			mocks["provider-3"].authURLErr = fmt.Errorf("upstream %q: %w", "provider-3", upstream.ErrUpstreamUnavailable)
+			const sessionID = "unavailable-session"
+			seedToken(storState, sessionID, "provider-2")
+
+			cookie := bindPending(t, storState, "leg1", firstLegPending(sessionID))
+			rec := httptest.NewRecorder()
+			handler.CallbackHandler(rec, newCallbackRequest("code=leg1-code&state=leg1", cookie))
+
+			if nonFatal {
+				assert.Equal(t, []map[string]any{skipRecord("provider-3", "authorization_url")}, skipRecords(records()))
+				requireCodeIssued(t, rec)
+			} else {
+				assert.Empty(t, skipRecords(records()))
+				requireClientError(t, rec, "temporarily_unavailable")
+			}
+			assert.Empty(t, storState.pendingAuths, "no pending is left behind for the unavailable leg")
 		})
 	}
 }
@@ -515,12 +546,15 @@ func TestCallback_NonFatalSecondaryLeg_UnskippableFailuresStayFatal(t *testing.T
 					m.exchangeErr = errors.New("exchange failed")
 				}
 			}
-			cookie := bindPending(t, storState, "leg", tt.pending())
+			pending := tt.pending()
+			cookie := bindPending(t, storState, "leg", pending)
 			if tt.unbound {
 				cookie.Value = "not-the-binding"
 			}
 			rec := httptest.NewRecorder()
-			handler.CallbackHandler(rec, newCallbackRequest(tt.query, cookie))
+			handler.CallbackHandler(rec, newCallbackRequestAt(
+				perUpstreamRoute(slices.Index(threeUpstreamChain, pending.UpstreamProviderName), pending.UpstreamProviderName),
+				tt.query, cookie))
 			tt.check(t, rec, storState)
 			assert.NotContains(t, rec.Header().Get("Location"), "code=")
 		})
@@ -554,7 +588,7 @@ func TestCallback_NonFatalSecondaryLeg_RejectedPendingLogsNoSkip(t *testing.T) {
 			cookie := bindPending(t, storState, "leg", tt.pending)
 
 			rec := httptest.NewRecorder()
-			handler.CallbackHandler(rec, newCallbackRequest("error=access_denied&state=leg", cookie))
+			handler.CallbackHandler(rec, newLegCallbackRequest(t, handler, tt.pending.UpstreamProviderName, "error=access_denied&state=leg", cookie))
 
 			requireClientError(t, rec, "server_error")
 			assert.Empty(t, skipRecords(records()), "a rejected pending is not logged as a skipped leg")
@@ -688,7 +722,7 @@ func TestCallback_SecondaryLegFailureIsFatalByDefault(t *testing.T) {
 			cookie := bindPending(t, storState, "leg", pending)
 
 			rec := httptest.NewRecorder()
-			handler.CallbackHandler(rec, newCallbackRequest(query, cookie))
+			handler.CallbackHandler(rec, newLegCallbackRequest(t, handler, pending.UpstreamProviderName, query, cookie))
 			requireClientError(t, rec, tt.wantErr)
 		})
 	}

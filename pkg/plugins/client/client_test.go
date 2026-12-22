@@ -445,7 +445,14 @@ func TestBuild(t *testing.T) {
 			name:       "success",
 			opts:       plugins.BuildOptions{Path: "/home/user/my-plugin", Tag: "v1.0.0"},
 			wantBody:   buildRequest{Path: "/home/user/my-plugin", Tag: "v1.0.0"},
-			response:   plugins.BuildResult{Reference: "ghcr.io/org/my-plugin:v1.0.0"},
+			response:   plugins.BuildResult{Reference: "my-plugin:v1.0.0"},
+			statusCode: http.StatusOK,
+		},
+		{
+			name:       "forwards force flag",
+			opts:       plugins.BuildOptions{Path: "/home/user/my-plugin", Tag: "my-plugin:v1.0.0", Force: true},
+			wantBody:   buildRequest{Path: "/home/user/my-plugin", Tag: "my-plugin:v1.0.0", Force: true},
+			response:   plugins.BuildResult{Reference: "my-plugin:v1.0.0"},
 			statusCode: http.StatusOK,
 		},
 		{

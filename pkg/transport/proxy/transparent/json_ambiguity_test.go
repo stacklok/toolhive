@@ -90,7 +90,7 @@ func TestTransparentProxyRejectsAmbiguousJSONAndPreservesValidRequests(t *testin
 						req.Header.Set("Content-Type", tc.contentType)
 					}
 					req.Header.Set("Mcp-Session-Id", sid)
-					response, err := http.DefaultClient.Do(req)
+					response, err := newTestClient(t).Do(req)
 					require.NoError(t, err)
 					drainAndClose(t, response)
 					assert.Equal(t, tc.status, response.StatusCode)

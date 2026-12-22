@@ -10,7 +10,7 @@ import (
 	"log/slog"
 
 	"github.com/stacklok/toolhive/pkg/auth"
-	baseratelimit "github.com/stacklok/toolhive/pkg/ratelimit"
+	baseratelimit "github.com/stacklok/toolhive/pkg/ratelimit/contract"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/core"
 )

@@ -20,8 +20,10 @@ import (
 	"github.com/stacklok/toolhive/pkg/storage"
 )
 
-// newPushFixture builds an OCI store with a manifest tagged "my-tag" and a
-// registry mock, mirroring TestPush's setup.
+const testPushVerifyRef = "ghcr.io/org/my-skill:v1.0.0"
+
+// newPushFixture builds an OCI store with a manifest tagged with a
+// registry-qualified reference and a registry mock, mirroring TestPush's setup.
 func newPushFixture(t *testing.T) (*ocimocks.MockRegistryClient, *ociskills.Store, string) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
@@ -29,7 +31,7 @@ func newPushFixture(t *testing.T) (*ocimocks.MockRegistryClient, *ociskills.Stor
 	require.NoError(t, err)
 	d, err := ociStore.PutManifest(t.Context(), []byte(`{"schemaVersion":2}`))
 	require.NoError(t, err)
-	require.NoError(t, ociStore.Tag(t.Context(), d, "my-tag"))
+	require.NoError(t, ociStore.Tag(t.Context(), d, testPushVerifyRef))
 	return ocimocks.NewMockRegistryClient(ctrl), ociStore, d.String()
 }
 
@@ -63,7 +65,7 @@ func TestPushValidatesSigningInputs(t *testing.T) {
 			reg, ociStore, _ := newPushFixture(t)
 			svc := New(&storage.NoopSkillStore{}, WithRegistryClient(reg), WithOCIStore(ociStore))
 
-			tc.opts.Reference = "my-tag"
+			tc.opts.Reference = testPushVerifyRef
 			err := svc.Push(t.Context(), tc.opts)
 			require.Error(t, err)
 			assert.Equal(t, http.StatusBadRequest, httperr.Code(err))
@@ -78,13 +80,13 @@ func TestPushSignsAfterPushing(t *testing.T) {
 	reg, ociStore, digest := newPushFixture(t)
 
 	ms := signermocks.NewMockSigner(gomock.NewController(t))
-	ms.EXPECT().SignOCI(gomock.Any(), "my-tag", digest, signer.Options{Key: "/tmp/cosign.key"}).
+	ms.EXPECT().SignOCI(gomock.Any(), testPushVerifyRef, digest, signer.Options{Key: "/tmp/cosign.key"}).
 		Return(&signer.Result{Bundle: []byte(`{"bundle":true}`)}, nil)
-	reg.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any(), "my-tag").Return(nil)
+	reg.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any(), testPushVerifyRef).Return(nil)
 
 	svc := New(&storage.NoopSkillStore{},
 		WithRegistryClient(reg), WithOCIStore(ociStore), WithSigner(ms))
-	err := svc.Push(t.Context(), skills.PushOptions{Reference: "my-tag", Key: "/tmp/cosign.key"})
+	err := svc.Push(t.Context(), skills.PushOptions{Reference: testPushVerifyRef, Key: "/tmp/cosign.key"})
 	require.NoError(t, err)
 }
 
@@ -98,16 +100,16 @@ func TestPushSignsKeylessWithIdentityToken(t *testing.T) {
 	t.Setenv(envRekorURL, "https://rekor.example.test")
 
 	ms := signermocks.NewMockSigner(gomock.NewController(t))
-	ms.EXPECT().SignOCI(gomock.Any(), "my-tag", digest, signer.Options{
+	ms.EXPECT().SignOCI(gomock.Any(), testPushVerifyRef, digest, signer.Options{
 		IdentityToken: "a.b.c",
 		FulcioURL:     "https://fulcio.example.test",
 		RekorURL:      "https://rekor.example.test",
 	}).Return(&signer.Result{Bundle: []byte(`{"bundle":true}`)}, nil)
-	reg.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any(), "my-tag").Return(nil)
+	reg.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any(), testPushVerifyRef).Return(nil)
 
 	svc := New(&storage.NoopSkillStore{},
 		WithRegistryClient(reg), WithOCIStore(ociStore), WithSigner(ms))
-	err := svc.Push(t.Context(), skills.PushOptions{Reference: "my-tag", IdentityToken: "a.b.c"})
+	err := svc.Push(t.Context(), skills.PushOptions{Reference: testPushVerifyRef, IdentityToken: "a.b.c"})
 	require.NoError(t, err)
 }
 
@@ -120,11 +122,11 @@ func TestPushSigningFailurePropagates(t *testing.T) {
 	ms := signermocks.NewMockSigner(gomock.NewController(t))
 	ms.EXPECT().SignOCI(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(nil, signer.ErrKeyRequired)
-	reg.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any(), "my-tag").Return(nil)
+	reg.EXPECT().Push(gomock.Any(), gomock.Any(), gomock.Any(), testPushVerifyRef).Return(nil)
 
 	svc := New(&storage.NoopSkillStore{},
 		WithRegistryClient(reg), WithOCIStore(ociStore), WithSigner(ms))
-	err := svc.Push(t.Context(), skills.PushOptions{Reference: "my-tag", Key: "/bad/key"})
+	err := svc.Push(t.Context(), skills.PushOptions{Reference: testPushVerifyRef, Key: "/bad/key"})
 	require.Error(t, err)
 	assert.Equal(t, http.StatusBadRequest, httperr.Code(err))
 }

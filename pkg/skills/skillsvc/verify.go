@@ -517,10 +517,15 @@ func isAllowedUnsigned(verifyErr error, opts skills.InstallOptions, expected *lo
 
 // lockDrivenInstall reports whether this install materializes an existing
 // lock entry rather than making a new trust decision: sync restores and
-// upgrade re-pins (both set internal-only options). Such operations honor
-// the trust state the entry already records.
+// upgrade re-pins (all set internal-only options no HTTP caller can reach).
+// Such operations honor the trust state the entry already records.
+//
+// ExpectedCanonicalName is included because a local-store upgrade
+// deliberately clears LockResolvedReference so sync restores by digest;
+// without it, unsignedLockedDecision would misread the upgrade as a fresh
+// user install and demand --allow-unsigned, which upgrade cannot pass.
 func lockDrivenInstall(opts skills.InstallOptions) bool {
-	return opts.SyncRestore || opts.LockResolvedReference != ""
+	return opts.SyncRestore || opts.LockResolvedReference != "" || opts.ExpectedCanonicalName != ""
 }
 
 // classifyInstallVerifyError maps a verifier failure to the HTTP-coded

@@ -847,6 +847,10 @@ func requestSPIFFEToken(podName, method, socketPath, issuer, clientID, resource 
 }
 
 func requestSPIFFETokenE(podName, method, socketPath, issuer, clientID, resource string) (string, error) {
+	return requestSPIFFETokenWithScopeE(podName, method, socketPath, issuer, clientID, resource, spiffeClientScope)
+}
+
+func requestSPIFFETokenWithScopeE(podName, method, socketPath, issuer, clientID, resource, scope string) (string, error) {
 	token, err := testutil.ExecutePodCommand(ctx, defaultNamespace, podName, "spiffe-client", []string{
 		"/ko-app/spiffe-client",
 		"token",
@@ -855,7 +859,7 @@ func requestSPIFFETokenE(podName, method, socketPath, issuer, clientID, resource
 		"--issuer", issuer,
 		"--client-id", clientID,
 		"--resource", resource,
-		"--scope", spiffeClientScope,
+		"--scope", scope,
 		"--server-ca-file", "/var/run/spiffe-ca/ca.crt",
 	})
 	if err != nil {

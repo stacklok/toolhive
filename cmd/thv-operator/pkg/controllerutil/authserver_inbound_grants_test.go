@@ -71,6 +71,52 @@ func TestBuildAuthServerRunConfigConvertsCanonicalInboundGrants(t *testing.T) {
 	assert.Equal(t, []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeIDJAG},
 		config.InboundGrants.JWTBearer.IssuerPolicies[0].AcceptedAssertionTypes,
 		"canonical inboundGrants.jwtBearer.issuerPolicies[*].acceptedAssertionTypes must thread through to the RunConfig")
+
+	t.Run("claim binding", func(t *testing.T) {
+		t.Parallel()
+		claimConfig := authConfig.DeepCopy()
+		claimConfig.InboundGrants.JWTBearer.IssuerPolicies[0].SubjectBindings = []mcpv1beta1.JWTBearerSubjectBinding{{
+			Claim:            &mcpv1beta1.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+			AllowedResources: []string{"https://resource.example.com"},
+		}}
+		claimConfig.InboundGrants.JWTBearer.IssuerPolicies[0].AcceptedAssertionTypes = []mcpv1beta1.JWTBearerAssertionType{
+			mcpv1beta1.JWTBearerAssertionTypeWAG}
+		claimConfig.InboundGrants.JWTBearer.IssuerPolicies[0].TenantClaim =
+			&mcpv1beta1.JWTBearerClaimMatch{Name: "tenant", Value: "acme"}
+
+		got, err := BuildAuthServerRunConfig(
+			"default", "server", claimConfig, []string{"https://resource.example.com"}, []string{"openid"},
+			"https://resource.example.com")
+		require.NoError(t, err)
+		policy := got.InboundGrants.JWTBearer.IssuerPolicies[0]
+		require.NotNil(t, policy.SubjectBindings[0].Claim)
+		assert.Equal(t, tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+			*policy.SubjectBindings[0].Claim)
+		assert.Equal(t, []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG},
+			policy.AcceptedAssertionTypes)
+		require.NotNil(t, policy.TenantClaim)
+		assert.Equal(t, tokenexchange.JWTBearerClaimMatch{Name: "tenant", Value: "acme"}, *policy.TenantClaim)
+		assert.False(t, policy.SingleTenantIssuer)
+
+		claimConfig.InboundGrants.JWTBearer.IssuerPolicies[0].TenantClaim.Name = "mutated"
+		assert.Equal(t, "tenant", policy.TenantClaim.Name, "the RunConfig must not share the CRD's pointer")
+	})
+
+	t.Run("single tenant issuer", func(t *testing.T) {
+		t.Parallel()
+		singleConfig := authConfig.DeepCopy()
+		singleConfig.InboundGrants.JWTBearer.IssuerPolicies[0].AcceptedAssertionTypes = []mcpv1beta1.JWTBearerAssertionType{
+			mcpv1beta1.JWTBearerAssertionTypeWAG}
+		singleConfig.InboundGrants.JWTBearer.IssuerPolicies[0].SingleTenantIssuer = true
+
+		got, err := BuildAuthServerRunConfig(
+			"default", "server", singleConfig, []string{"https://resource.example.com"}, []string{"openid"},
+			"https://resource.example.com")
+		require.NoError(t, err)
+		policy := got.InboundGrants.JWTBearer.IssuerPolicies[0]
+		assert.True(t, policy.SingleTenantIssuer)
+		assert.Nil(t, policy.TenantClaim)
+	})
 }
 
 func TestGenerateAuthServerEnvVarsUsesCanonicalDelegateClients(t *testing.T) {

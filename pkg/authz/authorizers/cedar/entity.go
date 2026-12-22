@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -206,6 +207,65 @@ func (f *EntityFactory) CreateEntitiesForRequest(
 	entities[resourceUID] = resourceEntity
 
 	return entities, nil
+}
+
+// mergeEntities returns the entity map a request is evaluated against: the
+// configured entities (entities_json) together with the entities built for the
+// request. An entity present in only one of the maps is used as is. For a UID
+// present in both, the two are merged by mergeEntity rather than one replacing
+// the other: a request-built entity carries none of the attributes or parents
+// an administrator declared for it, so replacing would silently drop them.
+// Neither input map is modified.
+func mergeEntities(configured, request cedar.EntityMap) cedar.EntityMap {
+	merged := make(cedar.EntityMap, len(configured)+len(request))
+	maps.Copy(merged, configured)
+	for uid, requestEntity := range request {
+		configuredEntity, ok := configured[uid]
+		if !ok {
+			merged[uid] = requestEntity
+			continue
+		}
+		merged[uid] = mergeEntity(configuredEntity, requestEntity)
+	}
+	return merged
+}
+
+// mergeEntity merges a request-built entity into the configured entity with the
+// same UID. Parents are unioned, so both the configured hierarchy and the
+// request's parents (group claims, MCP server, vMCP backend) apply. For
+// attributes and tags the configured value wins: a request value is added only
+// for a top-level key the configured entity does not define. Request values come
+// from token claims, tool arguments and server-reported annotations, so they
+// must never override what the administrator declared.
+func mergeEntity(configured, request cedar.Entity) cedar.Entity {
+	parents := make([]cedar.EntityUID, 0, configured.Parents.Len()+request.Parents.Len())
+	for p := range configured.Parents.All() {
+		parents = append(parents, p)
+	}
+	for p := range request.Parents.All() {
+		parents = append(parents, p)
+	}
+	return cedar.Entity{
+		UID:        configured.UID,
+		Parents:    cedar.NewEntityUIDSet(parents...),
+		Attributes: mergeRecords(configured.Attributes, request.Attributes),
+		Tags:       mergeRecords(configured.Tags, request.Tags),
+	}
+}
+
+// mergeRecords returns a record holding every key of primary, plus each key of
+// secondary that primary does not have. Only top-level keys are merged; a nested
+// record in primary is kept whole.
+func mergeRecords(primary, secondary cedar.Record) cedar.Record {
+	// Record.Map returns a clone, safe to mutate; it is nil for a zero-value Record.
+	m := secondary.Map()
+	if m == nil {
+		m = make(cedar.RecordMap, primary.Len())
+	}
+	for k, v := range primary.All() {
+		m[k] = v
+	}
+	return cedar.NewRecord(m)
 }
 
 // convertMapToCedarRecord converts a Go map to a Cedar record. Nesting beyond

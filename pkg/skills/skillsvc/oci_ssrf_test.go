@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"testing"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -15,6 +14,7 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	ociskills "github.com/stacklok/toolhive-core/oci/skills"
 	ocimocks "github.com/stacklok/toolhive-core/oci/skills/mocks"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	skillsmocks "github.com/stacklok/toolhive/pkg/skills/mocks"
 	"github.com/stacklok/toolhive/pkg/storage"
@@ -91,7 +91,7 @@ func TestResolveOCILatestRejectsPrivateRegistryHost(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			svc := newOCIUpgradeService(t, ocimocks.NewMockRegistryClient(ctrl), nil)
 
-			ref, err := nameref.ParseReference(tt.ref)
+			ref, err := oci.ParseRef(tt.ref)
 			require.NoError(t, err)
 			_, _, err = svc.resolveOCILatest(t.Context(), ref)
 			assertSSRFRejection(t, err)

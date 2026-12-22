@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/net/http/httpproxy"
 	"golang.org/x/oauth2"
 )
 
@@ -199,10 +200,6 @@ type IdleConnectionCloser interface {
 // for the process lifetime; this is the leak Build fixes for its own clients
 // (see the constant block above). Setting all three fields together keeps a
 // call site from bounding two of the three by mistake.
-//
-// pkg/networking imports pkg/oauthproto, so leaf packages that oauthproto's
-// import graph reaches cannot call this without a cycle; those mirror the
-// values with a local const block instead.
 func SetIdleConnBounds(t *http.Transport) {
 	t.IdleConnTimeout = idleConnTimeout
 	t.MaxIdleConns = maxIdleConns
@@ -313,6 +310,7 @@ type HttpClientBuilder struct {
 	allowPrivate          bool
 	insecureAllowHTTP     bool
 	disableKeepAlives     bool
+	proxyFromEnvironment  bool
 }
 
 // NewHttpClientBuilder returns a new HttpClientBuilder
@@ -417,6 +415,34 @@ func (b *HttpClientBuilder) WithDisableKeepAlives(disable bool) *HttpClientBuild
 	return b
 }
 
+// WithProxyFromEnvironment routes requests through the forward proxy named by
+// HTTPS_PROXY / HTTP_PROXY (and their lowercase forms), honoring NO_PROXY. It
+// is off by default, so a client ignores those variables unless the caller
+// opts in. Enable it only on clients whose endpoints the operator configures,
+// such as an OIDC issuer or an upstream identity provider; a client that
+// fetches a URL a remote server supplied must not, because the proxy, not
+// this client, then decides which destinations are reachable.
+//
+// The environment is read when Build is called. With the option on and
+// private IPs not allowed (see WithPrivateIPs):
+//
+//   - The dial to the configured proxy host:port for a proxied request is
+//     exempt from the private-IP guard, so a proxy on a private address is
+//     reachable without allowing private destinations. No other dial gets that
+//     exemption, and a request that is not proxied but names the proxy's own
+//     address is refused.
+//   - A proxied request whose destination is a private IP literal, a loopback
+//     name or a numeric host such as "127.1" is refused. Any other destination
+//     hostname is not resolved locally; the proxy resolves it and enforces its
+//     own egress policy, so a hostname that resolves to an internal address is
+//     only blocked if the proxy blocks it.
+//   - Requests matching NO_PROXY, and requests to localhost or a loopback
+//     address (never proxied), dial directly and keep the private-IP guard.
+func (b *HttpClientBuilder) WithProxyFromEnvironment(enable bool) *HttpClientBuilder {
+	b.proxyFromEnvironment = enable
+	return b
+}
+
 // WithTimeout sets the HTTP client timeout
 func (b *HttpClientBuilder) WithTimeout(timeout time.Duration) *HttpClientBuilder {
 	b.clientTimeout = timeout
@@ -441,10 +467,17 @@ func (b *HttpClientBuilder) Build() (*http.Client, error) {
 	SetIdleConnBounds(transport)
 	transport.DisableKeepAlives = b.disableKeepAlives
 
+	exemptProxyAddrs := map[string]struct{}{}
+	if b.proxyFromEnvironment {
+		// Unlike http.ProxyFromEnvironment, which caches the environment for
+		// the life of the process, this reads it on every Build.
+		cfg := httpproxy.FromEnvironment()
+		exemptProxyAddrs = proxyDialAddrs(cfg)
+		transport.Proxy = proxyFunc(cfg, exemptProxyAddrs, b.allowPrivate)
+	}
+
 	if !b.allowPrivate {
-		transport.DialContext = (&net.Dialer{
-			Control: protectedDialerControl,
-		}).DialContext
+		transport.DialContext = newGuardedDialContext(exemptProxyAddrs)
 	}
 
 	if b.caCertPath != "" {

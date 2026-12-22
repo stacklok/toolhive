@@ -9,6 +9,7 @@ import (
 
 	nameref "github.com/google/go-containerregistry/pkg/name"
 
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
 )
@@ -85,9 +86,10 @@ func isFullCommitHash(ref string) bool {
 }
 
 // isLocalStorePin reports whether entry pins a local OCI-store artifact by
-// digest: a plain plugin Source, no restorable ResolvedReference, and an OCI
-// digest. Sync restores these by loading the exact digest from the local
-// store rather than reinterpreting Source as a Docker Hub reference.
+// digest: a non-git, non-registry Source (plain plugin name or local ref like
+// "my-plugin:v0.1.0"), no restorable ResolvedReference, and an OCI digest.
+// Sync restores these by loading the exact digest from the local store rather
+// than reinterpreting Source as a Docker Hub reference.
 func isLocalStorePin(entry lockfile.Entry) bool {
 	if entry.ResolvedReference != "" || entry.Digest == "" {
 		return false
@@ -95,11 +97,7 @@ func isLocalStorePin(entry lockfile.Entry) bool {
 	if gitresolver.IsGitReference(entry.Source) {
 		return false
 	}
-	_, isOCI, err := parseOCIReference(entry.Source)
-	if err != nil || isOCI {
-		return false
-	}
-	return true
+	return !oci.IsRegistryReference(entry.Source)
 }
 
 // buildPinnedReference returns the exact reference sync must install: entry's

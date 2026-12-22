@@ -3,11 +3,9 @@
 
 package secrets
 
-import "github.com/stacklok/toolhive/pkg/secrets/clients"
-
 // NewOnePasswordManagerWithClient creates an OnePasswordManager backed by the
 // provided 1Password client, for tests that inject a mock client.
-func NewOnePasswordManagerWithClient(client clients.OnePasswordClient) *OnePasswordManager {
+func NewOnePasswordManagerWithClient(client OnePasswordService) *OnePasswordManager {
 	return &OnePasswordManager{
 		client: client,
 	}

@@ -101,7 +101,7 @@ type stubWatcher struct{}
 
 func (stubWatcher) WaitForCacheSync(context.Context) bool { return true }
 
-// stubServeReporter is a non-nil vmcpstatus.Reporter for the drift-guard test.
+// stubServeReporter is a non-nil vmcp.StatusReporter for the drift-guard test.
 type stubServeReporter struct{}
 
 func (stubServeReporter) ReportStatus(context.Context, *vmcp.Status) error { return nil }
@@ -434,6 +434,9 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		UsageMetricsMiddleware:  func(h http.Handler) http.Handler { return h },
 		AuditConfig:             &audit.Config{},
 		AuditSubjectEnricher:    stubSubjectEnricher,
+		AuditLogger:             testAuditLogger,
+		AuditActorResolver:      stubActorResolver,
+		AuditRefusalLimiter:     newTestRefusalLimiter(t),
 		CallBinding:             testCallBinding(),
 	}
 

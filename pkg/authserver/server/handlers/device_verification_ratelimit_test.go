@@ -4,6 +4,7 @@
 package handlers
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -59,17 +60,23 @@ func TestClientIP(t *testing.T) {
 	}
 }
 
-func TestPerIPLimiter_EvictsIdleEntries(t *testing.T) {
+func TestPerIPLimiter_BoundedEntries(t *testing.T) {
 	t.Parallel()
 
-	l := newPerIPLimiter(rate.Limit(1), 1)
-	for i := range perIPLimiterEvictionThreshold + 1 {
-		require.True(t, l.allow(string(rune('a'+i%26))+string(rune('0'+i/26))))
+	l := newPerIPLimiter(rate.Limit(0), 1)
+	ip := func(i int) string { return fmt.Sprintf("10.%d.%d.%d", i>>16&0xff, i>>8&0xff, i&0xff) }
+
+	// Every IP spends its single token.
+	for i := range perIPLimiterMaxEntries + 100 {
+		require.True(t, l.allow(ip(i)))
 	}
 
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	// Every entry above was just touched, so none are idle yet -- this just
-	// asserts the sweep didn't panic or drop live entries.
-	assert.Len(t, l.limiters, perIPLimiterEvictionThreshold+1)
+	assert.Equal(t, perIPLimiterMaxEntries, l.limiters.Len(), "the map must not grow past its bound")
+	l.mu.Unlock()
+
+	// The most recent IPs keep their empty buckets.
+	assert.False(t, l.allow(ip(perIPLimiterMaxEntries+99)))
+	// The oldest IP was dropped, so it starts with a fresh bucket.
+	assert.True(t, l.allow(ip(0)))
 }

@@ -5,12 +5,18 @@ package strategies
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/awssts"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	healthcontext "github.com/stacklok/toolhive/pkg/vmcp/health/context"
@@ -94,6 +100,75 @@ func TestAwsStsStrategy_Authenticate(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+//nolint:paralleltest // Uses t.Setenv for the mock STS endpoint.
+func TestAwsStsStrategy_SubjectTokenRoutes(t *testing.T) {
+	var exchanges sync.Map
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "invalid STS form", http.StatusBadRequest)
+			return
+		}
+		exchanges.Store(r.Form.Get("RoleSessionName"), r.Form)
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = io.WriteString(w, `<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+			<AssumeRoleWithWebIdentityResult><Credentials>
+			<AccessKeyId>test-access-key</AccessKeyId><SecretAccessKey>test-secret-key</SecretAccessKey>
+			<SessionToken>test-session-token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>
+			</Credentials></AssumeRoleWithWebIdentityResult>
+			</AssumeRoleWithWebIdentityResponse>`)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("AWS_ENDPOINT_URL_STS", server.URL)
+	t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
+
+	const (
+		fallbackRole  = "arn:aws:iam::123456789012:role/fallback"
+		delegatedRole = "arn:aws:iam::123456789012:role/delegated"
+	)
+	//nolint:paralleltest // Uses t.Setenv for the mock STS endpoint.
+	for _, tt := range backendSubjectTokenRouteCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, reader := tt.setup(t)
+			s := NewAwsStsStrategy()
+			if reader != nil {
+				s = NewAwsStsStrategy(WithUserCredentialReader(reader))
+			}
+			cfg := &authtypes.BackendAuthStrategy{
+				Type: authtypes.StrategyTypeAwsSts,
+				AwsSts: &authtypes.AwsStsConfig{
+					Region:              "us-east-1",
+					FallbackRoleArn:     fallbackRole,
+					RoleMappings:        []authtypes.RoleMapping{{Matcher: `"act" in claims`, RoleArn: delegatedRole}},
+					SessionNameClaim:    "session_name",
+					SubjectProviderName: tt.provider(),
+				},
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://backend.example.com/mcp", nil)
+
+			before := calls.Load()
+			err := s.Authenticate(ctx, req, cfg)
+			tt.checkError(t, err)
+			form, exchanged := exchanges.Load(tt.name)
+			if tt.refused() {
+				assert.Equal(t, before, calls.Load(), "STS called without a usable subject token")
+				assert.Empty(t, req.Header.Get("Authorization"))
+				return
+			}
+			require.True(t, exchanged, "STS did not receive the expected session name")
+			values := form.(url.Values)
+			assert.Equal(t, tt.wantToken, values.Get("WebIdentityToken"))
+			wantRole := fallbackRole
+			if tt.route == auth.AdmissionRouteDelegated {
+				wantRole = delegatedRole
+			}
+			assert.Equal(t, wantRole, values.Get("RoleArn"))
+			assert.Contains(t, req.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential=test-access-key/")
 		})
 	}
 }

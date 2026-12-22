@@ -62,12 +62,23 @@ Error types with HTTP status codes are defined in:
 - [`toolhive-core/httperr`](https://github.com/stacklok/toolhive-core/tree/main/httperr) - Core error utilities (`WithCode`, `Code`, `CodedError`)
 - `pkg/groups/errors.go` - Group-related errors
 - `pkg/container/runtime/types.go` - Runtime errors (`ErrWorkloadNotFound`)
-- `pkg/workloads/types/validate.go` - Workload validation errors
+- `pkg/workloads/naming/naming.go` - Workload validation errors
 - `pkg/secrets/factory.go` - Secrets provider errors
 - `pkg/transport/session/errors.go` - Transport session errors
 - `pkg/vmcp/errors.go` - Virtual MCP Server domain errors
 
 In general, define errors near the code that produces the error.
+
+## vMCP direct admission failures
+
+For [direct identities](arch/17-token-exchange-delegation.md#direct-admission-for-embedders),
+`upstream_inject` and `xaa` reject the identity's own provider with
+`ErrDirectCredentialNotForwardable` rather than sending the token. The backend
+client classifies this as `vmcp.ErrAuthenticationFailed`, even when the sentinel
+is wrapped. It is not a delegated credential failure and does not trigger a
+provider sign-in prompt. Unknown admission routes fail outgoing
+credential resolution instead of falling back to the identity's token or token
+maps.
 
 ## vMCP delegated credential failures
 

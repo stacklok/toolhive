@@ -21,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/config"
 	ct "github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/core"
 	"github.com/stacklok/toolhive/pkg/fileutils"
@@ -30,8 +31,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
-	"github.com/stacklok/toolhive/pkg/transport"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	"github.com/stacklok/toolhive/pkg/workloads/lister"
 	"github.com/stacklok/toolhive/pkg/workloads/statuses"
 	"github.com/stacklok/toolhive/pkg/workloads/types"
 )
@@ -347,24 +348,8 @@ func (d *DefaultManager) DoesWorkloadExist(ctx context.Context, workloadName str
 
 // ListWorkloads retrieves the states of all workloads.
 func (d *DefaultManager) ListWorkloads(ctx context.Context, listAll bool, labelFilters ...string) ([]core.Workload, error) {
-	// For the sake of minimizing changes, delegate to the status manager.
-	// Whether this method should still belong to the workload manager is TBD.
-	containerWorkloads, err := d.statuses.ListWorkloads(ctx, listAll, labelFilters)
-	if err != nil {
-		return nil, err
-	}
-
-	// Get remote workloads from the state store
-	remoteWorkloads, err := d.getRemoteWorkloadsFromState(ctx, listAll, labelFilters)
-	if err != nil {
-		slog.Warn("failed to get remote workloads from state", "error", err)
-		// Continue with container workloads only
-	} else {
-		// Combine container and remote workloads
-		containerWorkloads = append(containerWorkloads, remoteWorkloads...)
-	}
-
-	return containerWorkloads, nil
+	l := lister.NewFromStatusManager(d.statuses, lister.WithRunConfigLoader(loadListerRunConfig))
+	return l.ListWorkloads(ctx, listAll, labelFilters...)
 }
 
 // StopWorkloads stops the specified workloads by name.
@@ -1758,108 +1743,18 @@ func (*DefaultManager) ListWorkloadsUsingSecret(ctx context.Context, secretName 
 	return workloadsUsingSecret, nil
 }
 
-// getRemoteWorkloadsFromState retrieves remote servers from the state store
-func (d *DefaultManager) getRemoteWorkloadsFromState(
-	ctx context.Context,
-	listAll bool,
-	labelFilters []string,
-) ([]core.Workload, error) {
-	// Create a state store
-	store, err := state.NewRunConfigStore(state.DefaultAppName)
+// loadListerRunConfig keeps the migrations `runner.LoadState` applies.
+func loadListerRunConfig(ctx context.Context, name string) (lister.RunConfig, error) {
+	runConfig, err := runner.LoadState(ctx, name)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create state store: %w", err)
+		return lister.RunConfig{}, err
 	}
-
-	// List all configurations
-	configNames, err := store.List(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list configurations: %w", err)
-	}
-
-	// Parse the filters into a format we can use for matching
-	parsedFilters, err := types.ParseLabelFilters(labelFilters)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse label filters: %w", err)
-	}
-
-	var remoteWorkloads []core.Workload
-
-	for _, name := range configNames {
-		// Load the run configuration
-		runConfig, err := runner.LoadState(ctx, name)
-		if err != nil {
-			slog.Warn("failed to load state", "workload", name, "error", err)
-			continue
-		}
-
-		// Only include remote servers (those with RemoteURL set)
-		if runConfig.RemoteURL == "" {
-			continue
-		}
-
-		// Check the status from the status file
-		workloadStatus, err := d.statuses.GetWorkload(ctx, name)
-		if err != nil {
-			slog.Warn("failed to get status for remote workload", "workload", name, "error", err)
-			continue
-		}
-
-		// Apply listAll filter. AuthRetrying and Unhealthy are intentionally
-		// surfaced alongside Running because the workload is still
-		// self-recovering without user intervention: an unhealthy remote
-		// proxy stays up and returns to Running when the server answers
-		// again. Every other non-Running status is terminal until external
-		// intervention, and is hidden. This deliberately surfaces more than
-		// the local filter in file_status.go:ListWorkloads, because a local
-		// workload whose health checks fail has its proxy stopped, so
-		// Unhealthy is terminal there.
-		if !listAll &&
-			workloadStatus.Status != rt.WorkloadStatusRunning &&
-			workloadStatus.Status != rt.WorkloadStatusAuthRetrying &&
-			workloadStatus.Status != rt.WorkloadStatusUnhealthy {
-			continue
-		}
-
-		// Use the transport type directly since it's already parsed
-		transportType := runConfig.Transport
-
-		// Generate the local proxy URL (not the remote server URL)
-		proxyURL := ""
-		if runConfig.Port > 0 {
-			proxyURL = transport.GenerateMCPServerURL(
-				transportType.String(),
-				string(runConfig.ProxyMode),
-				transport.LocalhostIPv4,
-				runConfig.Port,
-				name,
-				runConfig.RemoteURL, // Pass remote URL to preserve path
-			)
-		}
-
-		// Calculate the effective proxy mode that clients should use
-		effectiveProxyMode := types.GetEffectiveProxyMode(transportType, string(runConfig.ProxyMode))
-
-		// Create a workload from the run configuration
-		workload := core.Workload{
-			Name:          name,
-			Package:       "remote",
-			Status:        workloadStatus.Status,
-			StatusContext: workloadStatus.StatusContext,
-			URL:           proxyURL,
-			Port:          runConfig.Port,
-			TransportType: transportType,
-			ProxyMode:     effectiveProxyMode,
-			Group:         runConfig.Group,
-			CreatedAt:     workloadStatus.CreatedAt,
-			Labels:        runConfig.ContainerLabels,
-			Remote:        true,
-		}
-
-		// Apply label filtering
-		if types.MatchesLabelFilters(workload.Labels, parsedFilters) {
-			remoteWorkloads = append(remoteWorkloads, workload)
-		}
-	}
-
-	return remoteWorkloads, nil
+	return lister.RunConfig{
+		RemoteURL:       runConfig.RemoteURL,
+		Transport:       runConfig.Transport,
+		ProxyMode:       runConfig.ProxyMode,
+		Port:            runConfig.Port,
+		Group:           runConfig.Group,
+		ContainerLabels: runConfig.ContainerLabels,
+	}, nil
 }

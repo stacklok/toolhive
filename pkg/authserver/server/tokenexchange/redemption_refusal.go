@@ -9,8 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 )
 
 // Reason codes a client can read from the start of a redemption refusal's
@@ -56,7 +56,7 @@ const hintAssertionValidationFailed = "The assertion could not be validated."
 //
 // The description must match ^[a-z_]+(: .*)?$ and hint must be printable ASCII
 // without '"' or '\', and must never contain a claim value.
-func redemptionRefusal(code, reason, hint string) *fosite.RFC6749Error {
+func redemptionRefusal(code, reason, hint string) *oauth2.RFC6749Error {
 	description := reason
 	if hint != "" {
 		description += ": " + hint
@@ -67,7 +67,7 @@ func redemptionRefusal(code, reason, hint string) *fosite.RFC6749Error {
 // invalidAssertion is the refusal for an assertion that failed a validation
 // rule: invalid_grant with the invalid_assertion reason.
 func invalidAssertion(hint string) error {
-	return errorsx.WithStack(redemptionRefusal(fosite.ErrInvalidGrant.ErrorField, reasonInvalidAssertion, hint))
+	return errorsx.WithStack(redemptionRefusal(oauth2.ErrInvalidGrant.ErrorField, reasonInvalidAssertion, hint))
 }
 
 // refuseSignedDetails refuses a plain RFC 7523 assertion that carries an
@@ -101,7 +101,7 @@ func (r *redeemer) refuseSignedDetails(ctx context.Context, claims *ValidatedCla
 // when the client used the Authorization header, so one status fits all. The
 // hint says nothing about the assertion.
 func clientAuthRequired() error {
-	refusal := redemptionRefusal(fosite.ErrInvalidClient.ErrorField, reasonClientAuthRequired,
+	refusal := redemptionRefusal(oauth2.ErrInvalidClient.ErrorField, reasonClientAuthRequired,
 		"The ID-JAG grant requires client authentication.")
 	refusal.CodeField = http.StatusUnauthorized
 	return errorsx.WithStack(refusal)
@@ -114,8 +114,8 @@ func clientAuthRequired() error {
 // logs it once per backoff window, and a per-request copy would repeat it on
 // every refused request.
 func issuerUnavailable(cause error) error {
-	refusal := redemptionRefusal(fosite.ErrTemporarilyUnavailable.ErrorField, reasonIssuerUnavailable, "")
-	refusal.CodeField = fosite.ErrTemporarilyUnavailable.CodeField
+	refusal := redemptionRefusal(oauth2.ErrTemporarilyUnavailable.ErrorField, reasonIssuerUnavailable, "")
+	refusal.CodeField = oauth2.ErrTemporarilyUnavailable.CodeField
 	return errorsx.WithStack(refusal.WithWrap(cause))
 }
 

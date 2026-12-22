@@ -9,9 +9,8 @@ import "time"
 // package (NewDefaultDCRClient, buildDiscoveryHTTPClient). They mirror the
 // bounds pkg/networking.Build applies via networking.SetIdleConnBounds; a zero
 // IdleConnTimeout never expires a pooled connection, pinning a socket and its
-// goroutine pair for the process lifetime. pkg/networking imports this package,
-// so it cannot reference networking's constants without an import cycle — keep
-// these values in sync with networking's Build bounds by hand.
+// goroutine pair for the process lifetime. Keep these values in sync with
+// networking's Build bounds by hand.
 const (
 	idleConnTimeout     = 90 * time.Second
 	maxIdleConns        = 100
@@ -107,14 +106,6 @@ const (
 	// asked to mint an ID-JAG for a target application.
 	TokenTypeIDJAG = "urn:ietf:params:oauth:token-type:id-jag"
 
-	// JWTTypeIDJAG is the JOSE `typ` header value of an ID-JAG, as defined by
-	// draft-ietf-oauth-identity-assertion-authz-grant.
-	JWTTypeIDJAG = "oauth-id-jag+jwt"
-
-	// JWTTypeWAG is the JOSE typ header value of a Workload Authorization Grant,
-	// as defined by draft-carleton-workload-authz-grant-02, Section 5.1.
-	JWTTypeWAG = "oauth-wag+jwt"
-
 	// TokenTypeRefreshToken indicates an OAuth 2.0 refresh token (RFC 8693 Section 3).
 	TokenTypeRefreshToken = "urn:ietf:params:oauth:token-type:refresh_token"
 )
@@ -144,11 +135,17 @@ const (
 	GrantTypeDeviceCode = "urn:ietf:params:oauth:grant-type:device_code"
 )
 
-// GrantProfileWAG is the Workload Authorization Grant profile URN advertised in
-// authorization_grant_profiles_supported (draft-carleton-workload-authz-grant-02,
-// Sections 8 and 11.2). The metadata member itself is defined by
-// draft-ietf-oauth-identity-assertion-authz-grant-06, Section 7.2.
-const GrantProfileWAG = "urn:ietf:params:oauth:grant-profile:wag"
+// JWT authorization grant profile URNs advertised in authorization_grant_profiles_supported
+// (draft-ietf-oauth-identity-assertion-authz-grant-06, Section 7.2).
+const (
+	// GrantProfileIDJAG is the Identity Assertion JWT Authorization Grant profile URN
+	// (draft-ietf-oauth-identity-assertion-authz-grant-06, Sections 7.2 and 11.2).
+	GrantProfileIDJAG = "urn:ietf:params:oauth:grant-profile:id-jag"
+
+	// GrantProfileWAG is the Workload Authorization Grant profile URN
+	// (draft-carleton-workload-authz-grant-02, Sections 8 and 11.2).
+	GrantProfileWAG = "urn:ietf:params:oauth:grant-profile:wag"
+)
 
 // HTTP client constants.
 const (

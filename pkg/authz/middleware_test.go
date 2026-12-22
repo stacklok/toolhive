@@ -1340,8 +1340,11 @@ func TestMiddlewareOptimizerMetaTools(t *testing.T) {
 		name             string
 		toolName         string
 		arguments        map[string]interface{}
+		response         string // backend answer; empty writes only the status
 		expectStatus     int
 		expectHandlerHit bool
+		expectBody       []string
+		expectNotInBody  []string
 	}{
 		{
 			name:     "call_tool with authorized inner tool passes through",
@@ -1437,6 +1440,21 @@ func TestMiddlewareOptimizerMetaTools(t *testing.T) {
 			expectStatus:     http.StatusOK,
 			expectHandlerHit: true,
 		},
+		{
+			// The request names no MCP session, so the answer has no session to
+			// record hints in. It is still filtered.
+			name:     "sessionless find_tool answer is filtered without recording hints",
+			toolName: "find_tool",
+			arguments: map[string]interface{}{
+				"tool_description": "search for web tools",
+			},
+			response: `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":` +
+				`"{\"tools\":[{\"name\":\"allowed_backend\"},{\"name\":\"forbidden_backend\"}]}"}]}}`,
+			expectStatus:     http.StatusOK,
+			expectHandlerHit: true,
+			expectBody:       []string{"allowed_backend"},
+			expectNotInBody:  []string{"forbidden_backend"},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1446,7 +1464,11 @@ func TestMiddlewareOptimizerMetaTools(t *testing.T) {
 			var handlerCalled bool
 			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				handlerCalled = true
+				if tc.response != "" {
+					w.Header().Set("Content-Type", "application/json")
+				}
 				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.response))
 			})
 
 			mw := mcpparser.ParsingMiddleware(Middleware(authorizer, handler, passThroughTools))
@@ -1455,6 +1477,12 @@ func TestMiddlewareOptimizerMetaTools(t *testing.T) {
 
 			assert.Equal(t, tc.expectStatus, rr.Code)
 			assert.Equal(t, tc.expectHandlerHit, handlerCalled)
+			for _, want := range tc.expectBody {
+				assert.Contains(t, rr.Body.String(), want)
+			}
+			for _, unwanted := range tc.expectNotInBody {
+				assert.NotContains(t, rr.Body.String(), unwanted)
+			}
 		})
 	}
 }
@@ -1854,7 +1882,7 @@ func TestAuthorizeListAndServe_UnregisteredMethodGuard(t *testing.T) {
 				nil,
 				parsedRequest,
 				tc.featureOp,
-				NewAnnotationCache(),
+				newTestSessionAnnotations(),
 				nil,
 				next,
 			)
@@ -1931,7 +1959,7 @@ func TestAuthorizeAndServe(t *testing.T) {
 			require.NoError(t, err)
 			rr := httptest.NewRecorder()
 
-			authorizeAndServe(rr, req, stub, featureOp.Feature, featureOp.Operation, 1, "weather", nil, next)
+			authorizeAndServe(rr, req, stub, &mcpparser.ParsedMCPRequest{ID: 1}, featureOp.Feature, featureOp.Operation, "weather", nil, next)
 
 			assert.Equal(t, tc.expectHandlerHit, handlerCalled)
 			assert.Equal(t, tc.expectStatus, rr.Code)
@@ -1949,19 +1977,25 @@ func TestWithToolCallAnnotations(t *testing.T) {
 
 	tests := []struct {
 		name string
-		// seed records "weather" in the cache before the lookup; nil leaves it unlisted.
-		seed     func(c *AnnotationCache)
-		nilCache bool
-		want     *authorizers.ToolAnnotations
+		// seed records "weather" in the session's cache before the lookup; nil
+		// leaves it unlisted.
+		seed func(c *AnnotationCache)
+		// noSession makes the call without a session id, after the seed was
+		// recorded for the session.
+		noSession bool
+		want      *authorizers.ToolAnnotations
 	}{
 		{
 			name: "never-listed tool gets all four defaults",
 			want: authorizers.WithMCPDefaults(nil),
 		},
 		{
-			name:     "nil cache gets all four defaults",
-			nilCache: true,
-			want:     authorizers.WithMCPDefaults(nil),
+			name: "call without a session gets all four defaults",
+			seed: func(c *AnnotationCache) {
+				seedCache(c, "weather", &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)})
+			},
+			noSession: true,
+			want:      authorizers.WithMCPDefaults(nil),
 		},
 		{
 			name: "listed tool without hints gets all four defaults",
@@ -2022,19 +2056,20 @@ func TestWithToolCallAnnotations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			cache := NewAnnotationCache()
+			annotations := newTestSessionAnnotations()
+			listReq := sessionRequest(t, testSessionA, nil)
+			cache := sessionCache(t, annotations, listReq)
 			if tc.seed != nil {
 				tc.seed(cache)
-			}
-			if tc.nilCache {
-				cache = nil
 			}
 			cachedBefore, _ := cache.Lookup("weather")
 			cachedSnapshot := authorizers.AnnotationsToMap(cachedBefore)
 
-			req, err := http.NewRequest(http.MethodPost, "/messages", nil)
-			require.NoError(t, err)
-			got := authorizers.ToolAnnotationsFromContext(withToolCallAnnotations(req, cache, "weather").Context())
+			req := listReq
+			if tc.noSession {
+				req = sessionRequest(t, "", nil)
+			}
+			got := authorizers.ToolAnnotationsFromContext(withToolCallAnnotations(req, annotations, "weather").Context())
 
 			assert.Equal(t, tc.want, got)
 			assert.Nil(t, authorizers.ToolAnnotationsFromContext(req.Context()), "the original request is unchanged")
@@ -2161,12 +2196,7 @@ func TestHandleToolsCall(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			cache := NewAnnotationCache()
-			// For call_tool tests that expect annotations, cache them under the inner tool name.
-			if tc.cacheAnnotation != nil {
-				innerName, _ := tc.arguments["tool_name"].(string)
-				seedCache(cache, innerName, tc.cacheAnnotation)
-			}
+			annotations := newTestSessionAnnotations()
 
 			stub := &stubAuthorizer{allowed: tc.allowed}
 
@@ -2190,9 +2220,14 @@ func TestHandleToolsCall(t *testing.T) {
 			require.NoError(t, err)
 			body, err := jsonrpc2.EncodeMessage(call)
 			require.NoError(t, err)
-			req, err := http.NewRequest(http.MethodPost, "/messages", bytes.NewBuffer(body))
-			require.NoError(t, err)
+			req := sessionRequest(t, testSessionA, body)
 			req.Header.Set("Content-Type", "application/json")
+			// For call_tool tests that expect annotations, record them for this
+			// session under the inner tool name.
+			if tc.cacheAnnotation != nil {
+				innerName, _ := tc.arguments["tool_name"].(string)
+				seedCache(sessionCache(t, annotations, req), innerName, tc.cacheAnnotation)
+			}
 
 			parsedReq := &mcpparser.ParsedMCPRequest{
 				Method:     "tools/call",
@@ -2202,7 +2237,7 @@ func TestHandleToolsCall(t *testing.T) {
 			}
 
 			rr := httptest.NewRecorder()
-			handleToolsCall(rr, req, stub, parsedReq, featureOp, cache, passThroughTools, next)
+			handleToolsCall(rr, req, stub, parsedReq, featureOp, annotations, passThroughTools, next)
 
 			assert.Equal(t, tc.expectHandlerHit, handlerCalled)
 			assert.Equal(t, tc.expectStatus, rr.Code)

@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -89,7 +90,7 @@ func (s *inMemoryStore) Get(_ context.Context, key Key) (*Resolution, bool, erro
 	if !ok {
 		return nil, false, nil
 	}
-	return &current, true, nil
+	return cloneResolution(current), true, nil
 }
 
 func (s *inMemoryStore) PutIfAbsent(_ context.Context, key Key, resolution *Resolution) (*Resolution, error) {
@@ -103,7 +104,7 @@ func (s *inMemoryStore) PutIfAbsent(_ context.Context, key Key, resolution *Reso
 	defer s.mu.Unlock()
 	if current, ok := s.entries[key]; ok &&
 		(current.ClientSecretExpiresAt.IsZero() || !time.Now().After(current.ClientSecretExpiresAt)) {
-		return &current, nil
+		return cloneResolution(current), nil
 	}
 	return s.write(key, resolution), nil
 }
@@ -115,7 +116,7 @@ func (s *inMemoryStore) ReplaceIfUnchanged(_ context.Context, key Key, expected,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if current, ok := s.entries[key]; ok && current.ClientID != expected.ClientID {
-		return &current, nil
+		return cloneResolution(current), nil
 	}
 	if err := validateResolution(key, replacement); err != nil {
 		return nil, err
@@ -131,8 +132,14 @@ func (s *inMemoryStore) write(key Key, resolution *Resolution) *Resolution {
 	normalized := *resolution
 	normalized.RedirectURI = key.RedirectURI
 	normalized.ClientIDIssuedAt = time.Time{}
+	normalized.Scopes = slices.Clone(resolution.Scopes)
 	s.entries[key] = normalized
-	return &normalized
+	return cloneResolution(normalized)
+}
+
+func cloneResolution(r Resolution) *Resolution {
+	r.Scopes = slices.Clone(r.Scopes)
+	return &r
 }
 
 // validateResolution applies the shared persistence validation so the

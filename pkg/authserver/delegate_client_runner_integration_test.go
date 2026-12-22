@@ -49,6 +49,10 @@ func TestConfiguredDelegateClientTokenExchange(t *testing.T) {
 		mutateRequest func(url.Values)
 		wantStatus    int
 		wantError     string
+		// wantChallenge pins the WWW-Authenticate header on error responses:
+		// "basic" requires a Basic challenge, "none" requires the header absent,
+		// and "" leaves it unchecked.
+		wantChallenge string
 	}{
 		{
 			name: "client_secret_basic",
@@ -63,19 +67,33 @@ func TestConfiguredDelegateClientTokenExchange(t *testing.T) {
 			wantStatus:   http.StatusOK,
 		},
 		{
-			// fosite treats a request with no credentials presented at all (neither
-			// Basic auth nor a client_id/client_secret form pair) as a malformed
-			// request, not an authentication failure -- 401 invalid_client is reserved
-			// for credentials that were presented but are wrong (see "invalid_secret"
-			// below).
+			// Per RFC 6749 §5.2 and RFC 9110 §15.5.2, a request with no client
+			// credentials presented returns 400 invalid_client with no
+			// WWW-Authenticate header rather than a bare 401 without challenge.
 			name:         "missing_credentials",
 			authenticate: func(_ *http.Request) {},
 			mutateRequest: func(values url.Values) {
 				values.Del("client_id")
 				values.Del("client_secret")
 			},
-			wantStatus: http.StatusBadRequest,
-			wantError:  "invalid_request",
+			wantStatus:    http.StatusBadRequest,
+			wantError:     "invalid_client",
+			wantChallenge: "none",
+		},
+		{
+			// A failed HTTP Basic attempt keeps 401 and carries the provider's
+			// Basic challenge.
+			name: "invalid_basic_secret",
+			authenticate: func(req *http.Request) {
+				req.SetBasicAuth(delegateClientID, "wrong-secret")
+			},
+			mutateRequest: func(values url.Values) {
+				values.Del("client_id")
+				values.Del("client_secret")
+			},
+			wantStatus:    http.StatusUnauthorized,
+			wantError:     "invalid_client",
+			wantChallenge: "basic",
 		},
 		{
 			name:         "invalid_secret",
@@ -160,6 +178,14 @@ func TestConfiguredDelegateClientTokenExchange(t *testing.T) {
 			require.Equal(t, tt.wantStatus, response.StatusCode, "token response: %v", body)
 			if tt.wantError != "" {
 				assert.Equal(t, tt.wantError, body["error"])
+				assert.NotContains(t, body, "access_token", "an error response must not carry tokens")
+				switch tt.wantChallenge {
+				case "basic":
+					assert.True(t, strings.HasPrefix(response.Header.Get("WWW-Authenticate"), "Basic "),
+						"WWW-Authenticate: %q", response.Header.Get("WWW-Authenticate"))
+				case "none":
+					assert.Empty(t, response.Header.Get("WWW-Authenticate"))
+				}
 				return
 			}
 
@@ -192,7 +218,7 @@ func TestConfiguredDelegateClientTokenExchange_WithActorToken(t *testing.T) {
 		name             string
 		subjectClientID  string // client_id claim baked into the subject token
 		actorTokenClient string // client_id claim of the actor_token (binding check)
-		actorTokenSub    string // sub claim of the actor_token (asserted actor identity)
+		actorTokenSub    string // sub claim of the actor_token (must name the client)
 		wantStatus       int
 		wantError        string
 	}{
@@ -461,10 +487,8 @@ func signedSubjectTokenWithScopes(
 // signedActorToken mints a self-issued RFC 8693 actor_token with the given
 // "client_id" and "sub" claims. resolveActorIdentity requires "client_id" to
 // equal the authenticated client's ID (the client-ID binding check) or the
-// exchange is rejected before delegation consent is ever consulted; "sub" is
-// the asserted actor identity, which flows into the
-// delegated token's act.sub and may legitimately differ from "client_id" —
-// see TestConfiguredDelegateClientTokenExchange_WithActorToken.
+// exchange is rejected before delegation consent is ever consulted; "sub"
+// must equal that client ID too.
 func signedActorToken(
 	t *testing.T,
 	embedded *authserverrunner.EmbeddedAuthServer,

@@ -384,11 +384,27 @@ Total number of MCP requests processed.
 > **Note**: SSE connection establishment events also increment this counter
 > with `mcp_method="sse_connection"` and do not include `mcp_resource_id`.
 
+A request is counted when it ends, however it ends: also when the client
+goes away before the response is complete, or when a panic reaches the
+telemetry middleware (counted as `status_code="500"`, except an abort by the
+client, which keeps the status written). A push stream
+(`events/stream`, `subscriptions/listen`) is therefore counted once, only when
+it closes; an open stream does not appear here yet.
+
 #### `toolhive_mcp_request_duration` (Histogram, seconds)
 
-Duration of MCP requests. Uses default histogram bucket boundaries.
+Duration of MCP requests. Uses the same bucket boundaries as
+`mcp.server.operation.duration`.
 
 **Attributes**: Same as `toolhive_mcp_requests`.
+
+Long-lived push streams, `events/stream` and `subscriptions/listen`, are not
+recorded: a stream stays open as long as the client keeps it, minutes to days,
+and would skew the percentiles of every other method. The exclusion is by
+method, so a short answer to one of them (a denial or a JSON-RPC error) is
+left out too. A standalone `GET` that opens an SSE stream is left out for the
+same reason. They are still counted in `toolhive_mcp_requests`, and
+`toolhive_mcp_active_connections` tracks the streams that are open.
 
 #### `mcp.server.operation.duration` (Histogram, seconds)
 
@@ -396,6 +412,9 @@ Duration of MCP server operations per the
 [OTEL MCP semantic conventions](https://github.com/open-telemetry/semantic-conventions/blob/main/docs/gen-ai/mcp.md).
 
 **Bucket boundaries**: `[0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300]`
+
+Like `toolhive_mcp_request_duration`, it does not record `events/stream` or
+`subscriptions/listen`.
 
 | Attribute | Type | Condition | Description |
 |-----------|------|-----------|-------------|
@@ -451,6 +470,14 @@ do not increment this counter.
 | `scope` | string | `"shared"` or `"per_user"` |
 | `operation_type` | string | `"server"` or `"tool"` |
 | `tool_name` | string | Tool with the configured bucket. Present only when `operation_type` is `"tool"`; omitted for server-scoped decisions. Bounded by the configured per-tool buckets, never by client input |
+
+MCP Events requests (`events/poll`, `events/stream`, `events/subscribe`) spend
+only the server-level buckets, so their decisions always have
+`operation_type="server"` and never carry a name: the event name is client
+input with no configured bucket. Tool calls without a bucket of their own use
+the same label, so this metric does not tell event and tool traffic apart at the
+server level: the request's span does, through its MCP method. See
+[Rate-limited methods](./middleware.md#rate-limited-methods).
 
 #### `toolhive_rate_limit_redis_errors` (Counter)
 
@@ -525,6 +552,21 @@ with the cap, the live count, the `Retry-After` value and the number of
 rejections since the previous line. On Redis, it also logs one WARN at startup
 when existing clients already fill the cap.
 
+### Audit Metrics
+
+#### `stacklok.audit.write.failures` (Counter)
+
+Total number of audit records the default logger of the audit middleware
+and the workflow auditor failed to write, in full or in part, to stdout or
+the audit log file. The `obo_token_exchange` events are not counted. Prometheus exports it as
+`stacklok_audit_write_failures_total`. It carries no attributes. It is
+emitted by toolhive-core's audit handler on the global meter provider, by
+`thv`, the proxy runner and the vMCP. A failed write is neither logged nor
+returned to the request, so alert on any increase, for example
+`increase(stacklok_audit_write_failures_total[15m]) > 0`. Events routed to an
+embedder-supplied audit logger are not counted here (see
+[Embedder-supplied logger](middleware.md#embedder-supplied-logger)).
+
 ## Span Attributes
 
 ### HTTP Attributes
@@ -582,7 +624,7 @@ attributes below.
 | `rate_limit.decision` | string | `"allowed"` or `"rejected"` |
 | `rate_limit.rejected_by` | string | `"none"` for allowed requests, otherwise the bucket that rejected the request |
 | `rate_limit.fail_open` | bool | `true` when an enforcement error is allowed to fail open; otherwise `false` |
-| `rate_limit.tool_name` | string | Tool the request targeted. Set only when the tool has a configured shared or per-user bucket, so client-supplied names without a bucket never reach the span |
+| `rate_limit.tool_name` | string | Tool the request targeted. Set only when the tool has a configured shared or per-user bucket, so client-supplied names without a bucket never reach the span. Never set for an MCP Events request, even when a tool with the same name has a bucket |
 | `rate_limit.user_id` | string | Caller identity used for per-user bucketing. Set whenever the request has an authenticated user |
 
 `rate_limit.user_id` carries the raw identity value (for example a token subject
@@ -617,6 +659,10 @@ span, the latest outcome replaces earlier values (last write wins).
 | `gen_ai.tool.name` | string | Tool name |
 | `gen_ai.operation.name` | string | Always `"execute_tool"` |
 | `gen_ai.tool.call.arguments` | string | Sanitized tool arguments (max 200 chars) |
+
+Argument values under keys that look sensitive (containing `password`, `token`,
+`secret`, `key`, `auth`, `credential`, or `private`, case-insensitive) are
+replaced with `[REDACTED]` at any nesting depth, including inside arrays.
 
 **For `prompts/get`:**
 
@@ -658,6 +704,56 @@ span, the latest outcome replaces earlier values (last write wins).
 - HTTP 5xx: Span status set to `Error` with message `"HTTP {code}"`
 - HTTP 4xx: Span status left as `Unset` (client errors per OTEL semconv)
 - HTTP 2xx/3xx: Span status set to `Ok`
+- A panic that reaches the telemetry middleware, other than a client abort:
+  recorded as HTTP 500 (`http.response.status_code`, `error.type`, span
+  status `Error` and the metrics), whatever status was written before it, as
+  the recovery middleware would have answered. The panic is re-raised after
+  the span is finalized, and the span keeps the `exception` event the OTel
+  SDK records for it. A client abort gets no `exception` event
+- A 5xx answer to a request the client abandoned: span status left as
+  `Unset`, with no `error.type` (see [Abandoned Requests](#abandoned-requests))
+
+### Abandoned Requests
+
+| Attribute | Type | Condition | Description |
+|-----------|------|-----------|-------------|
+| `mcp.request.client_aborted` | bool | Client went away | `true` when the request ended because the client disconnected |
+
+A request counts as abandoned when:
+
+- the handler panics with `http.ErrAbortHandler`, which
+  `httputil.ReverseProxy` raises when it can no longer write to the client,
+  and the client is gone: its request context is canceled, which `net/http`
+  does when the client disconnects, and on HTTP/1 within the write to the
+  connection that fails. The same panic with the client still connected is a
+  server fault, recorded as HTTP 500 like any other panic: the upstream body
+  failed mid-copy, or a wrapping middleware refused the write (the
+  instructions middleware withholding an invalid response); or
+- the request context is canceled before the response started: the handler
+  wrote nothing, or started writing only after the client had left.
+
+A context canceled after the response started, for example when the client
+closes the connection once it has read a complete answer, does not count.
+The span still gets its MCP name and attributes, and the request is counted
+in the metrics.
+
+The span status keeps following the HTTP status, so a client-closed push
+stream is `Ok`: closing `events/stream` is how a client ends it. A response
+starts at its first header, write or flush. When the client leaves before any
+of them, the request is recorded with the 200 that `net/http` would have sent,
+but the span status is left `Unset`: nothing was answered. The same holds for
+a response that starts only after the client left, such as an answer the
+stdio proxy builds itself: nobody received the 200. The one
+exception is a 5xx answer: when the client leaves before the upstream server
+answers, the transparent proxy's upstream request fails and the proxy writes
+502. That is not a server fault, so the span status is left `Unset` and no
+`error.type` is set. The metrics still record the HTTP status. The attribute
+tells a tool call the client gave up on apart from one that completed.
+
+A client abort is told apart from a server fault by the request context,
+which `net/http` cancels when an HTTP/1 connection drops. The proxies serve
+HTTP/1.1. Over HTTP/2, `net/http` can fail a write to a dropped connection
+before it cancels the context, so such an abort would be recorded as a 500.
 
 ### Environment and Custom Attributes
 
@@ -687,12 +783,22 @@ Span names follow the OTEL MCP semantic conventions:
 
 | Pattern | When | Example |
 |---------|------|---------|
-| `{mcp.method.name} {target}` | MCP request with resource ID | `"tools/call fetch"` |
+| `{mcp.method.name} {target}` | MCP request with resource ID | `"tools/call fetch"`, `"events/stream clock-tick"` |
 | `{mcp.method.name}` | MCP request without resource ID | `"initialize"` |
 | `{HTTP_METHOD} {url.path}` | Non-MCP requests (fallback) | `"GET /health"` |
 | `sse.connection_established` | SSE connection setup | — |
 
 All proxy spans use `SpanKindServer`.
+
+An `events/stream` push stream gets one span for its whole life, named after
+the event, such as `"events/stream clock-tick"`. The span, like the stream's
+count in `toolhive_mcp_requests`, is exported only when the stream closes.
+Through the transparent proxy for a streamable HTTP server (a legacy SSE
+server answers a POST event stream with 502), a stream the client closed ends with the `http.ErrAbortHandler` panic, so its span also
+carries `mcp.request.client_aborted=true` (see
+[Abandoned Requests](#abandoned-requests)). Through the stdio proxy the
+stream handler returns normally when the client leaves, after the stream has
+started, so the attribute is not set.
 
 ## Distributed Tracing
 

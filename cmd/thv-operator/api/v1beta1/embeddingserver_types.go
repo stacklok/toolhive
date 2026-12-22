@@ -105,6 +105,7 @@ type EmbeddingServerSpec struct {
 	// Replicas is the number of embedding server replicas to run
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=1
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 }
@@ -179,6 +180,8 @@ type EmbeddingServerStatus struct {
 	URL string `json:"url,omitempty"`
 
 	// ReadyReplicas is the number of ready replicas
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
 

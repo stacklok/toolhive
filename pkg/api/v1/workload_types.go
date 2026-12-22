@@ -88,11 +88,15 @@ type updateRequest struct {
 	NetworkIsolation *bool `json:"network_isolation,omitempty"`
 	// Whether to trust X-Forwarded-* headers from reverse proxies
 	TrustProxyHeaders bool `json:"trust_proxy_headers"`
-	// Whether to permit outbound connections to Docker gateway addresses
-	// (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
+	// Whether to permit outbound connections to Docker or Podman gateway addresses
+	// (all daemon bridge gateways, host.docker.internal, gateway.docker.internal,
+	// and host.containers.internal), and to stop refusing the host's own interface
+	// addresses, which the permission profile then decides about. These are
 	// blocked by default in the egress proxy even when network isolation is on.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// Only applicable to Docker and Podman deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway bool `json:"allow_docker_gateway,omitempty"`
 	// Whether to mount the container's root filesystem as read-only.
 	// Only applicable to Docker/Podman deployments.

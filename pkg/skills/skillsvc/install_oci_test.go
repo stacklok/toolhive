@@ -20,6 +20,7 @@ import (
 	ociskills "github.com/stacklok/toolhive-core/oci/skills"
 	ocimocks "github.com/stacklok/toolhive-core/oci/skills/mocks"
 	regtypes "github.com/stacklok/toolhive-core/registry/types"
+	"github.com/stacklok/toolhive/pkg/oci"
 	regmocks "github.com/stacklok/toolhive/pkg/registry/mocks"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
@@ -364,6 +365,7 @@ func TestInstallFromLocalStore(t *testing.T) {
 		setup       func(t *testing.T, ctrl *gomock.Controller) (*ociskills.Store, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver)
 		wantCode    int
 		wantErr     string
+		wantErrHint string
 		wantStatus  string
 		wantVersion string
 		wantDigest  bool
@@ -376,9 +378,9 @@ func TestInstallFromLocalStore(t *testing.T) {
 				ociStore, err := ociskills.NewStore(tempDir(t))
 				require.NoError(t, err)
 
-				// Build an artifact and tag it with the skill name.
+				// Build an artifact and tag it as a local build with the legacy bare skill name.
 				indexDigest := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
-				require.NoError(t, ociStore.Tag(t.Context(), indexDigest, "my-skill"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, indexDigest, "my-skill"))
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				pr := skillsmocks.NewMockPathResolver(ctrl)
@@ -409,7 +411,7 @@ func TestInstallFromLocalStore(t *testing.T) {
 
 				// Build "real-skill" but tag it as "evil-skill".
 				indexDigest := buildTestArtifact(t, ociStore, "real-skill", "1.0.0")
-				require.NoError(t, ociStore.Tag(t.Context(), indexDigest, "evil-skill"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, indexDigest, "evil-skill"))
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				pr := skillsmocks.NewMockPathResolver(ctrl)
@@ -458,7 +460,7 @@ func TestInstallFromLocalStore(t *testing.T) {
 				badManifest := []byte(`not valid json`)
 				d, putErr := ociStore.PutManifest(t.Context(), badManifest)
 				require.NoError(t, putErr)
-				require.NoError(t, ociStore.Tag(t.Context(), d, "corrupt-skill"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "corrupt-skill"))
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				pr := skillsmocks.NewMockPathResolver(ctrl)
@@ -479,7 +481,7 @@ func TestInstallFromLocalStore(t *testing.T) {
 				// Build "my-skill" but tag it as "v1.0.0" (typical
 				// `thv skill build --tag v1.0.0` flow).
 				indexDigest := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
-				require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, indexDigest, "v1.0.0"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, indexDigest, "v1.0.0"))
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				pr := skillsmocks.NewMockPathResolver(ctrl)
@@ -520,7 +522,7 @@ func TestInstallFromLocalStore(t *testing.T) {
 				// Artifact's cfg.Version is "1.0.0" (no leading 'v'); the
 				// caller passes the tag "v1.0.0" as `version`.
 				d := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
-				require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "v1.0.0"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "v1.0.0"))
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				pr := skillsmocks.NewMockPathResolver(ctrl)
@@ -552,9 +554,9 @@ func TestInstallFromLocalStore(t *testing.T) {
 				require.NoError(t, err)
 
 				d1 := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
-				require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d1, "v1"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d1, "v1"))
 				d2 := buildTestArtifact(t, ociStore, "my-skill", "2.0.0")
-				require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d2, "v2"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "v2"))
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				pr := skillsmocks.NewMockPathResolver(ctrl)
@@ -584,9 +586,9 @@ func TestInstallFromLocalStore(t *testing.T) {
 				require.NoError(t, err)
 
 				d1 := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
-				require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d1, "alpha"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d1, "alpha"))
 				d2 := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
-				require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d2, "beta"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "beta"))
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				pr := skillsmocks.NewMockPathResolver(ctrl)
@@ -608,7 +610,7 @@ func TestInstallFromLocalStore(t *testing.T) {
 				require.NoError(t, err)
 
 				d := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
-				require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "v1"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "v1"))
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				pr := skillsmocks.NewMockPathResolver(ctrl)
@@ -630,10 +632,10 @@ func TestInstallFromLocalStore(t *testing.T) {
 
 				// Canonical tag at version 1.0.0.
 				d1 := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
-				require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d1, "my-skill"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d1, "my-skill"))
 				// Sibling build at version 2.0.0.
 				d2 := buildTestArtifact(t, ociStore, "my-skill", "2.0.0")
-				require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d2, "next"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "next"))
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				pr := skillsmocks.NewMockPathResolver(ctrl)
@@ -667,7 +669,7 @@ func TestInstallFromLocalStore(t *testing.T) {
 				otherIndex := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","artifactType":"application/vnd.docker.distribution.manifest.v2","manifests":[]}`
 				d, putErr := ociStore.PutManifest(t.Context(), []byte(otherIndex))
 				require.NoError(t, putErr)
-				require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "non-skill-tag"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "non-skill-tag"))
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				pr := skillsmocks.NewMockPathResolver(ctrl)
@@ -675,6 +677,190 @@ func TestInstallFromLocalStore(t *testing.T) {
 			},
 			wantCode: http.StatusNotFound,
 			wantErr:  "not found in local store or registry",
+		},
+		{
+			name: "plain name resolves default name:latest directly",
+			opts: skills.InstallOptions{Name: "my-skill", Clients: []string{"claude-code"}},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*ociskills.Store, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				ociStore, err := ociskills.NewStore(tempDir(t))
+				require.NoError(t, err)
+
+				d := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-skill:latest"))
+
+				store := storemocks.NewMockSkillStore(ctrl)
+				pr := skillsmocks.NewMockPathResolver(ctrl)
+				targetDir := filepath.Join(tempDir(t), "installed", "my-skill")
+				pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(targetDir, nil)
+				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(skills.InstalledSkill{}, storage.ErrNotFound)
+				store.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, sk skills.InstalledSkill) error {
+						assert.Equal(t, "my-skill:latest", sk.Reference)
+						return nil
+					})
+				return ociStore, store, pr
+			},
+			wantStatus:  string(skills.InstallStatusInstalled),
+			wantVersion: "1.0.0",
+			wantDigest:  true,
+		},
+		{
+			name: "plain name with version matches scoped tag suffix",
+			opts: skills.InstallOptions{Name: "my-skill", Version: "v0.1.0", Clients: []string{"claude-code"}},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*ociskills.Store, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				ociStore, err := ociskills.NewStore(tempDir(t))
+				require.NoError(t, err)
+
+				d := buildTestArtifact(t, ociStore, "my-skill", "")
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-skill:v0.1.0"))
+
+				store := storemocks.NewMockSkillStore(ctrl)
+				pr := skillsmocks.NewMockPathResolver(ctrl)
+				targetDir := filepath.Join(tempDir(t), "installed", "my-skill")
+				pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(targetDir, nil)
+				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(skills.InstalledSkill{}, storage.ErrNotFound)
+				store.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, sk skills.InstalledSkill) error {
+						assert.Equal(t, "my-skill:v0.1.0", sk.Reference)
+						return nil
+					})
+				return ociStore, store, pr
+			},
+			wantStatus:  string(skills.InstallStatusInstalled),
+			wantVersion: "v0.1.0",
+			wantDigest:  true,
+		},
+		{
+			name: "plain name with full LocalBuild.Tag as version resolves (Desktop compatibility)",
+			opts: skills.InstallOptions{Name: "my-skill", Version: "my-skill:v0.1.0", Clients: []string{"claude-code"}},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*ociskills.Store, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				ociStore, err := ociskills.NewStore(tempDir(t))
+				require.NoError(t, err)
+
+				d := buildTestArtifact(t, ociStore, "my-skill", "")
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-skill:v0.1.0"))
+
+				store := storemocks.NewMockSkillStore(ctrl)
+				pr := skillsmocks.NewMockPathResolver(ctrl)
+				targetDir := filepath.Join(tempDir(t), "installed", "my-skill")
+				pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(targetDir, nil)
+				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(skills.InstalledSkill{}, storage.ErrNotFound)
+				store.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
+				return ociStore, store, pr
+			},
+			wantStatus: string(skills.InstallStatusInstalled),
+			wantDigest: true,
+		},
+		{
+			name: "explicit name:tag installs from local store without remote pull",
+			opts: skills.InstallOptions{Name: "my-skill:v0.1.0", Clients: []string{"claude-code"}},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*ociskills.Store, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				ociStore, err := ociskills.NewStore(tempDir(t))
+				require.NoError(t, err)
+
+				d := buildTestArtifact(t, ociStore, "my-skill", "0.1.0")
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-skill:v0.1.0"))
+
+				store := storemocks.NewMockSkillStore(ctrl)
+				pr := skillsmocks.NewMockPathResolver(ctrl)
+				targetDir := filepath.Join(tempDir(t), "installed", "my-skill")
+				pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(targetDir, nil)
+				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(skills.InstalledSkill{}, storage.ErrNotFound)
+				store.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, sk skills.InstalledSkill) error {
+						assert.Equal(t, "my-skill", sk.Metadata.Name)
+						assert.Equal(t, "my-skill:v0.1.0", sk.Reference)
+						return nil
+					})
+				return ociStore, store, pr
+			},
+			wantStatus:  string(skills.InstallStatusInstalled),
+			wantVersion: "0.1.0",
+			wantDigest:  true,
+		},
+		{
+			name: "explicit org/name:tag and custom local alias install under Config.Name",
+			opts: skills.InstallOptions{Name: "myorg/custom-alias:v1", Clients: []string{"claude-code"}},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*ociskills.Store, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				ociStore, err := ociskills.NewStore(tempDir(t))
+				require.NoError(t, err)
+
+				d := buildTestArtifact(t, ociStore, "tech-writer", "1.0.0")
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "myorg/custom-alias:v1"))
+
+				store := storemocks.NewMockSkillStore(ctrl)
+				pr := skillsmocks.NewMockPathResolver(ctrl)
+				targetDir := filepath.Join(tempDir(t), "installed", "tech-writer")
+				pr.EXPECT().GetSkillPath("claude-code", "tech-writer", skills.ScopeUser, "").Return(targetDir, nil)
+				store.EXPECT().Get(gomock.Any(), "tech-writer", skills.ScopeUser, "").Return(skills.InstalledSkill{}, storage.ErrNotFound)
+				store.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, sk skills.InstalledSkill) error {
+						assert.Equal(t, "tech-writer", sk.Metadata.Name)
+						assert.Equal(t, "myorg/custom-alias:v1", sk.Reference)
+						return nil
+					})
+				return ociStore, store, pr
+			},
+			wantStatus:  string(skills.InstallStatusInstalled),
+			wantVersion: "1.0.0",
+			wantDigest:  true,
+		},
+		{
+			name: "missing explicit local name:tag returns 404",
+			opts: skills.InstallOptions{Name: "my-skill:v9.9.9"},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*ociskills.Store, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				ociStore, err := ociskills.NewStore(tempDir(t))
+				require.NoError(t, err)
+				return ociStore, storemocks.NewMockSkillStore(ctrl), skillsmocks.NewMockPathResolver(ctrl)
+			},
+			wantCode:    http.StatusNotFound,
+			wantErr:     "local skill build",
+			wantErrHint: "docker.io/",
+		},
+		{
+			name: "unmarked tag in local store is not treated as local build",
+			opts: skills.InstallOptions{Name: "my-skill:v0.1.0"},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*ociskills.Store, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				ociStore, err := ociskills.NewStore(tempDir(t))
+				require.NoError(t, err)
+				d := buildTestArtifact(t, ociStore, "my-skill", "0.1.0")
+				require.NoError(t, ociStore.Tag(t.Context(), d, "my-skill:v0.1.0"))
+				return ociStore, storemocks.NewMockSkillStore(ctrl), skillsmocks.NewMockPathResolver(ctrl)
+			},
+			wantCode:    http.StatusNotFound,
+			wantErr:     "local skill build",
+			wantErrHint: "docker.io/",
+		},
+		{
+			name: "multiple builds tie-break prefers name:latest over other tags",
+			opts: skills.InstallOptions{Name: "my-skill", Clients: []string{"claude-code"}},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*ociskills.Store, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				ociStore, err := ociskills.NewStore(tempDir(t))
+				require.NoError(t, err)
+				d1 := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
+				d2 := buildTestArtifact(t, ociStore, "my-skill", "2.0.0")
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d1, "my-skill:v1.0.0"))
+				require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "my-skill:latest"))
+
+				store := storemocks.NewMockSkillStore(ctrl)
+				pr := skillsmocks.NewMockPathResolver(ctrl)
+				targetDir := filepath.Join(tempDir(t), "installed", "my-skill")
+				pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(targetDir, nil)
+				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(skills.InstalledSkill{}, storage.ErrNotFound)
+				store.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
+				return ociStore, store, pr
+			},
+			wantStatus:  string(skills.InstallStatusInstalled),
+			wantVersion: "2.0.0",
+			wantDigest:  true,
 		},
 	}
 
@@ -700,6 +886,9 @@ func TestInstallFromLocalStore(t *testing.T) {
 				assert.Equal(t, tt.wantCode, httperr.Code(err))
 				if tt.wantErr != "" {
 					assert.Contains(t, err.Error(), tt.wantErr)
+				}
+				if tt.wantErrHint != "" {
+					assert.Contains(t, err.Error(), tt.wantErrHint)
 				}
 				return
 			}

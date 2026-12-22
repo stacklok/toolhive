@@ -4,6 +4,7 @@
 package v1
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/skills"
+	skillsclient "github.com/stacklok/toolhive/pkg/skills/client"
 	skillsmocks "github.com/stacklok/toolhive/pkg/skills/mocks"
 	"github.com/stacklok/toolhive/pkg/storage"
 )
@@ -450,10 +452,34 @@ func TestSkillsRouter(t *testing.T) {
 			body:   `{"path":"/tmp/skill","tag":"v1.0.0"}`,
 			setupMock: func(svc *skillsmocks.MockSkillService, _ string) {
 				svc.EXPECT().Build(gomock.Any(), skills.BuildOptions{Path: "/tmp/skill", Tag: "v1.0.0"}).
-					Return(&skills.BuildResult{Reference: "v1.0.0"}, nil)
+					Return(&skills.BuildResult{Reference: "my-skill:v1.0.0"}, nil)
 			},
 			expectedStatus: http.StatusOK,
-			expectedBody:   `"reference":"v1.0.0"`,
+			expectedBody:   `"reference":"my-skill:v1.0.0"`,
+		},
+		{
+			name:   "build skill forwards force flag",
+			method: "POST",
+			path:   "/build",
+			body:   `{"path":"/tmp/skill","tag":"my-skill:v1.0.0","force":true}`,
+			setupMock: func(svc *skillsmocks.MockSkillService, _ string) {
+				svc.EXPECT().Build(gomock.Any(), skills.BuildOptions{Path: "/tmp/skill", Tag: "my-skill:v1.0.0", Force: true}).
+					Return(&skills.BuildResult{Reference: "my-skill:v1.0.0"}, nil)
+			},
+			expectedStatus: http.StatusOK,
+			expectedBody:   `"reference":"my-skill:v1.0.0"`,
+		},
+		{
+			name:   "build skill conflict returns 409",
+			method: "POST",
+			path:   "/build",
+			body:   `{"path":"/tmp/skill","tag":"other-skill:v1.0.0"}`,
+			setupMock: func(svc *skillsmocks.MockSkillService, _ string) {
+				svc.EXPECT().Build(gomock.Any(), skills.BuildOptions{Path: "/tmp/skill", Tag: "other-skill:v1.0.0"}).
+					Return(nil, httperr.WithCode(fmt.Errorf("tag already points to another skill"), http.StatusConflict))
+			},
+			expectedStatus: http.StatusConflict,
+			expectedBody:   "tag already points to another skill",
 		},
 		{
 			name:           "build skill bad request",
@@ -570,6 +596,33 @@ func TestSkillsRouter(t *testing.T) {
 			expectedStatus: http.StatusNoContent,
 		},
 		{
+			name:   "delete build with scoped name:tag",
+			method: "DELETE",
+			path:   "/builds/my-skill:v0.1.0",
+			setupMock: func(svc *skillsmocks.MockSkillService, _ string) {
+				svc.EXPECT().DeleteBuild(gomock.Any(), "my-skill:v0.1.0").Return(nil)
+			},
+			expectedStatus: http.StatusNoContent,
+		},
+		{
+			name:   "delete build with slash in tag",
+			method: "DELETE",
+			path:   "/builds/myorg/my-skill:v0.1.0",
+			setupMock: func(svc *skillsmocks.MockSkillService, _ string) {
+				svc.EXPECT().DeleteBuild(gomock.Any(), "myorg/my-skill:v0.1.0").Return(nil)
+			},
+			expectedStatus: http.StatusNoContent,
+		},
+		{
+			name:   "delete build with percent-encoded slash and colon",
+			method: "DELETE",
+			path:   "/builds/" + url.PathEscape("ghcr.io/org/my-skill:v1.0.0"),
+			setupMock: func(svc *skillsmocks.MockSkillService, _ string) {
+				svc.EXPECT().DeleteBuild(gomock.Any(), "ghcr.io/org/my-skill:v1.0.0").Return(nil)
+			},
+			expectedStatus: http.StatusNoContent,
+		},
+		{
 			name:   "delete build not found",
 			method: "DELETE",
 			path:   "/builds/missing",
@@ -661,4 +714,57 @@ func TestListSkillsResponseFormat(t *testing.T) {
 	require.Len(t, resp.Skills, 1)
 	assert.Equal(t, "skill-one", resp.Skills[0].Metadata.Name)
 	assert.Equal(t, skills.InstallStatusInstalled, resp.Skills[0].Status)
+}
+
+func TestDeleteBuildInvalidEncoding(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockSvc := skillsmocks.NewMockSkillService(ctrl)
+	routes := &SkillsRoutes{skillService: mockSvc}
+
+	req := httptest.NewRequest(http.MethodDelete, "/builds/invalid", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("*", "my-skill%ZZ")
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+	err := routes.deleteBuild(httptest.NewRecorder(), req)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusBadRequest, httperr.Code(err))
+}
+
+func TestDeleteBuildClientRoundTripWithSlashes(t *testing.T) {
+	t.Parallel()
+
+	for _, tag := range []string{
+		"my-skill:v0.1.0",
+		"myorg/my-skill:v0.1.0",
+		"ghcr.io/org/my-skill:v1.0.0",
+	} {
+		t.Run(tag, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			mockSvc := skillsmocks.NewMockSkillService(ctrl)
+			mockSvc.EXPECT().DeleteBuild(gomock.Any(), tag).Return(nil)
+
+			router := chi.NewRouter()
+			router.Mount("/api/v1beta/skills", SkillsRouter(mockSvc))
+			srv := httptest.NewServer(router)
+			t.Cleanup(srv.Close)
+
+			c := skillsclient.NewClient(srv.URL, skillsclient.WithHTTPClient(srv.Client()))
+			require.NoError(t, c.DeleteBuild(t.Context(), tag))
+
+			// Also verify the RFC 3986 path encoding produced by the generated
+			// Go SDK (%2F for slashes, literal ':').
+			mockSvc.EXPECT().DeleteBuild(gomock.Any(), tag).Return(nil)
+			sdkPath := "/api/v1beta/skills/builds/" + strings.ReplaceAll(tag, "/", "%2F")
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, srv.URL+sdkPath, nil)
+			require.NoError(t, err)
+			resp, err := srv.Client().Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+		})
+	}
 }

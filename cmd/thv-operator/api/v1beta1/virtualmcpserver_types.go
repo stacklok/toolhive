@@ -24,6 +24,10 @@ import (
 // +kubebuilder:validation:XValidation:rule="!(has(self.embeddingServerRef) && has(self.config) && has(self.config.optimizer) && has(self.config.optimizer.embeddingProvider) && self.config.optimizer.embeddingProvider == 'openai')",message="embeddingServerRef provisions a managed TEI server and cannot be combined with optimizer.embeddingProvider 'openai'; openai mode uses embeddingService directly"
 //
 // +kubebuilder:validation:XValidation:rule="!(has(self.instructions) && has(self.config) && has(self.config.instructions))",message="set instructions or config.instructions, not both"
+// +kubebuilder:validation:XValidation:rule="!has(self.config) || !has(self.config.incomingAuth) || !has(self.config.incomingAuth.scopeAuthorization)",message="set incomingAuth.scopeAuthorization instead of config.incomingAuth.scopeAuthorization"
+// +kubebuilder:validation:XValidation:rule="!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization) || ((!has(self.config) || !has(self.config.optimizer)) && !has(self.embeddingServerRef))",message="scope authorization does not support optimizer or embeddingServerRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization) || !has(self.config) || !has(self.config.codeMode) || !has(self.config.codeMode.enabled) || !self.config.codeMode.enabled",message="scope authorization does not support enabled code mode"
+// +kubebuilder:validation:XValidation:rule="!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization) || !has(self.config) || ((!has(self.config.compositeTools) || size(self.config.compositeTools) == 0) && (!has(self.config.compositeToolRefs) || size(self.config.compositeToolRefs) == 0))",message="scope authorization does not support composite tools or compositeToolRefs"
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.authServerUpstreamFilter) || has(self.authServerConfig)",message="authServerUpstreamFilter requires authServerConfig to be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.authServerUpstreamFilter) || (has(self.authServerConfig) && has(self.authServerConfig.upstreamProviders) && size(self.authServerConfig.upstreamProviders) >= 2)",message="authServerUpstreamFilter requires at least two configured upstream providers"
@@ -157,6 +161,7 @@ type VirtualMCPServerSpec struct {
 	// When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
 	// management to an HPA or other external controller.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 
@@ -213,6 +218,9 @@ type EmbeddingServerRef struct {
 //
 // +kubebuilder:validation:XValidation:rule="self.type == 'oidc' ? has(self.oidcConfigRef) : true",message="spec.incomingAuth.oidcConfigRef is required when type is oidc"
 // +kubebuilder:validation:XValidation:rule="!(has(self.authzConfig) && has(self.authzConfigRef))",message="authzConfig and authzConfigRef are mutually exclusive; use authzConfigRef to reference a shared MCPAuthzConfig"
+// +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || self.type == 'oidc'",message="scope authorization requires incomingAuth.type oidc"
+// +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || (has(self.oidcConfigRef) && has(self.oidcConfigRef.resourceUrl) && (self.oidcConfigRef.resourceUrl.startsWith('http://') || self.oidcConfigRef.resourceUrl.startsWith('https://')))",message="scope authorization requires explicit incomingAuth.oidcConfigRef.resourceUrl"
+// +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || !has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader) || size(self.oidcConfigRef.tokenHeader) == 0 || self.oidcConfigRef.tokenHeader.matches('(?i)^authorization$')",message="scope authorization requires the Authorization token header"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type IncomingAuthConfig struct {
@@ -244,6 +252,12 @@ type IncomingAuthConfig struct {
 	// error because the vMCP runtime authz middleware is Cedar-only.
 	// +optional
 	AuthzConfigRef *MCPAuthzConfigReference `json:"authzConfigRef,omitempty"`
+
+	// ScopeAuthorization optionally requires incoming-token scopes for direct tools.
+	// Omitted configuration preserves existing authorization behavior. Requires an
+	// explicit HTTP(S) oidcConfigRef.resourceUrl and the Authorization token header.
+	// +optional
+	ScopeAuthorization *config.ScopeAuthorizationConfig `json:"scopeAuthorization,omitempty"`
 }
 
 // OutgoingAuthConfig configures authentication from Virtual MCP to backend resources.
@@ -263,8 +277,10 @@ type OutgoingAuthConfig struct {
 	// +optional
 	Default *BackendAuthConfig `json:"default,omitempty"`
 
-	// Backends defines per-backend authentication overrides
-	// Works in all modes (discovered, inline)
+	// Backends defines per-backend authentication overrides, keyed by backend name.
+	// Works in all modes (discovered, inline). An externalAuthConfigRef entry wins
+	// over the auth the backend's workload references; a discovered entry keeps the
+	// workload's own auth.
 	// +optional
 	Backends map[string]BackendAuthConfig `json:"backends,omitempty"`
 }
@@ -410,6 +426,8 @@ type VirtualMCPServerRuntimeStatus struct {
 	DiscoveredBackends []DiscoveredBackend `json:"discoveredBackends,omitempty"`
 
 	// BackendCount is the number of routable backends observed by the runtime.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	BackendCount int32 `json:"backendCount,omitempty"`
 }
@@ -452,6 +470,8 @@ type VirtualMCPServerStatus struct {
 
 	// BackendCount is the number of routable backends (ready + unauthenticated).
 	// Excludes unavailable, degraded, and unknown backends.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	BackendCount int32 `json:"backendCount,omitempty"`
 
@@ -527,6 +547,13 @@ const (
 	// ConditionTypeVirtualMCPServerDeprecatedInboundGrantConfiguration reports
 	// whether inline auth uses released legacy inbound grant fields.
 	ConditionTypeVirtualMCPServerDeprecatedInboundGrantConfiguration = "DeprecatedInboundGrantConfiguration"
+
+	// ConditionTypeVirtualMCPServerBackendNameConflict is an advisory condition set
+	// to True when objects of different kinds in the group share a name. Backend
+	// IDs are the bare object name, so only the first in the order MCPServer,
+	// MCPRemoteProxy, MCPServerEntry becomes a backend; the message names the
+	// skipped objects. The condition is removed once every name is unique.
+	ConditionTypeVirtualMCPServerBackendNameConflict = "BackendNameConflict"
 )
 
 // Condition reasons for VirtualMCPServer
@@ -593,6 +620,11 @@ const (
 
 	// ConditionReasonAuthServerConfigInvalid indicates the AuthServerConfig is invalid
 	ConditionReasonAuthServerConfigInvalid = "AuthServerConfigInvalid"
+
+	// ConditionReasonVirtualMCPServerBackendNameConflict indicates that a group
+	// member was skipped because an object of a higher-precedence kind in the
+	// group has the same name.
+	ConditionReasonVirtualMCPServerBackendNameConflict = "NameConflict"
 
 	// ConditionReasonVirtualMCPServerLegacyInboundGrantFields indicates that
 	// inline auth uses released legacy inbound grant fields.

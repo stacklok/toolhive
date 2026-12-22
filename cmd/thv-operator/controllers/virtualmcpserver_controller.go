@@ -40,6 +40,7 @@ import (
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/externalauthsupport"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/imagepullsecrets"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/rbac"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/virtualmcpserverstatus"
@@ -215,6 +216,10 @@ func (r *VirtualMCPServerReconciler) reconcileResources(
 ) (ctrl.Result, bool, error) {
 	result, err := r.ensureAllResources(ctx, vmcp, telemetryCfg, statusManager)
 	if err != nil {
+		if ownership.IsNotControlled(err) {
+			notOwnedResult, statusErr := r.handleResourceNotOwned(ctx, vmcp, statusManager, err)
+			return notOwnedResult, true, statusErr
+		}
 		if handled, statusErr := r.handleInvalidEmbeddedAuthServerConfig(ctx, vmcp, statusManager, err); handled {
 			if statusErr != nil {
 				log.FromContext(ctx).Error(statusErr, "Failed to apply status updates after invalid embedded auth server configuration")
@@ -1198,11 +1203,17 @@ func (r *VirtualMCPServerReconciler) validateCompositeToolRefs(
 			return err
 		}
 
-		// Check that the composite tool definition is validated and valid
-		if compositeToolDef.Status.ValidationStatus == mcpv1beta1.ValidationStatusInvalid {
+		// Check that the composite tool definition is validated and valid. Nested
+		// output properties that did not decode are checked here too: the error is
+		// lost when the spec is copied into the vMCP config, which would ship the
+		// tool with those properties silently dropped.
+		decodeErr := vmcpconfig.ValidateOutputDecoded("spec", compositeToolDef.Spec.Output)
+		if compositeToolDef.Status.ValidationStatus == mcpv1beta1.ValidationStatusInvalid || decodeErr != nil {
 			message := fmt.Sprintf("Referenced VirtualMCPCompositeToolDefinition %s is invalid", ref.Name)
 			if len(compositeToolDef.Status.ValidationErrors) > 0 {
 				message = fmt.Sprintf("%s: %s", message, strings.Join(compositeToolDef.Status.ValidationErrors, "; "))
+			} else if decodeErr != nil {
+				message = fmt.Sprintf("%s: %s", message, decodeErr)
 			}
 			statusManager.SetObservedGeneration(vmcp.Generation)
 			statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
@@ -1335,12 +1346,15 @@ func (r *VirtualMCPServerReconciler) ensureAllResources(
 	// List workloads once and pass to functions that need them
 	// This ensures consistency - all functions use the same workload list
 	// rather than listing at different times which could yield different results
-	workloadDiscoverer := workloads.NewK8SDiscovererWithClient(r.Client, vmcp.Namespace)
-	workloadNames, err := workloadDiscoverer.ListWorkloadsInGroup(ctx, vmcp.ResolveGroupName())
+	// Same-named objects of different kinds are resolved here exactly as the
+	// vMCP resolves them, so per-backend config never reaches a skipped object.
+	workloadNames, nameConflicts, err := workloads.ListGroupWorkloads(
+		ctx, r.Client, vmcp.Namespace, vmcp.ResolveGroupName())
 	if err != nil {
 		ctxLogger.Error(err, "Failed to list workloads in group")
 		return ctrl.Result{}, fmt.Errorf("failed to list workloads in group: %w", err)
 	}
+	setBackendNameConflictCondition(statusManager, nameConflicts)
 
 	// Ensure RBAC resources
 	if err := r.ensureRBACResources(ctx, vmcp); err != nil {
@@ -1743,6 +1757,9 @@ func (r *VirtualMCPServerReconciler) ensureDeployment(
 		ctxLogger.Error(err, "Failed to get Deployment")
 		return ctrl.Result{}, err
 	}
+	if err := ownership.RequireControlledBy(deployment, vmcp); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	if r.deploymentNeedsUpdate(ctx, deployment, vmcp, vmcpConfigChecksum, caBundleChecksum, telemetryCfg, typedWorkloads) {
 		return r.updateDeployment(ctx, vmcp, deployment, telemetryCfg, typedWorkloads, vmcpConfigChecksum, caBundleChecksum)
@@ -1853,6 +1870,9 @@ func (r *VirtualMCPServerReconciler) ensureService(
 		return ctrl.Result{}, nil
 	} else if err != nil {
 		ctxLogger.Error(err, "Failed to get Service")
+		return ctrl.Result{}, err
+	}
+	if err := ownership.RequireControlledBy(service, vmcp); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -2696,42 +2716,9 @@ func (*VirtualMCPServerReconciler) convertExternalAuthConfigToStrategy(
 
 	// Set unique env var names per ExternalAuthConfig to avoid conflicts
 	// when multiple configs of the same type reference different secrets
-	setUniqueSecretEnvNames(strategy, externalAuthConfig)
+	ctrlutil.SetUniqueSecretEnvNames(strategy, externalAuthConfig)
 
 	return strategy, nil
-}
-
-// setUniqueSecretEnvNames points each secret-bearing strategy at the env var
-// name the deployment mounts its secret under (see
-// getExternalAuthConfigSecretEnvVars). The names incorporate the
-// ExternalAuthConfig name so several configs of one type never collide.
-func setUniqueSecretEnvNames(
-	strategy *authtypes.BackendAuthStrategy,
-	externalAuthConfig *mcpv1beta1.MCPExternalAuthConfig,
-) {
-	if strategy.TokenExchange != nil &&
-		externalAuthConfig.Spec.TokenExchange != nil &&
-		externalAuthConfig.Spec.TokenExchange.ClientSecretRef != nil {
-		strategy.TokenExchange.ClientSecretEnv = ctrlutil.GenerateUniqueTokenExchangeEnvVarName(externalAuthConfig.Name)
-	}
-	if strategy.HeaderInjection != nil &&
-		externalAuthConfig.Spec.HeaderInjection != nil &&
-		externalAuthConfig.Spec.HeaderInjection.ValueSecretRef != nil {
-		strategy.HeaderInjection.HeaderValueEnv = ctrlutil.GenerateUniqueHeaderInjectionEnvVarName(externalAuthConfig.Name)
-	}
-	if strategy.OBO != nil &&
-		externalAuthConfig.Spec.OBO != nil &&
-		externalAuthConfig.Spec.OBO.ClientSecretRef != nil {
-		strategy.OBO.ClientSecretEnv = ctrlutil.GenerateUniqueOBOSecretEnvVarName(externalAuthConfig.Name)
-	}
-	if strategy.XAA != nil && externalAuthConfig.Spec.XAA != nil {
-		if externalAuthConfig.Spec.XAA.IDPClientSecretRef != nil {
-			strategy.XAA.IDPClientSecretEnv = ctrlutil.GenerateUniqueXAAIDPSecretEnvVarName(externalAuthConfig.Name)
-		}
-		if externalAuthConfig.Spec.XAA.TargetClientSecretRef != nil {
-			strategy.XAA.TargetClientSecretEnv = ctrlutil.GenerateUniqueXAATargetSecretEnvVarName(externalAuthConfig.Name)
-		}
-	}
 }
 
 // convertBackendAuthConfigToVMCP converts a BackendAuthConfig from CRD to vmcp config.
@@ -2906,13 +2893,9 @@ func (r *VirtualMCPServerReconciler) discoverExternalAuthConfigs(
 			continue
 		}
 
-		// Only add if not already overridden in inline config.
-		shouldAssign := true
-		if vmcp.Spec.OutgoingAuth != nil && vmcp.Spec.OutgoingAuth.Backends != nil {
-			_, exists := vmcp.Spec.OutgoingAuth.Backends[workloadInfo.Name]
-			shouldAssign = !exists
-		}
-		if shouldAssign {
+		// Only add if not overridden by a spec.outgoingAuth.backends entry. A
+		// "discovered" entry defers to the workload's auth, so it is kept here.
+		if !hasBackendAuthOverride(vmcp, workloadInfo.Name) {
 			injected, err := injectSubjectProviderIfNeeded(strategy, vmcp.Spec.AuthServerConfig)
 			if err != nil {
 				authErrors = append(authErrors, AuthConfigError{
@@ -2928,6 +2911,43 @@ func (r *VirtualMCPServerReconciler) discoverExternalAuthConfigs(
 	}
 
 	return backendsWithAuthConfig, authErrors
+}
+
+// setBackendNameConflictCondition reports group members that are not served
+// because an object of a higher-precedence kind in the group has the same name
+// (see workloads.ResolveNameConflicts), and clears the condition once every
+// name is unique.
+func setBackendNameConflictCondition(
+	statusManager virtualmcpserverstatus.StatusManager,
+	conflicts []workloads.NameConflict,
+) {
+	if len(conflicts) == 0 {
+		statusManager.RemoveConditionsWithPrefix(mcpv1beta1.ConditionTypeVirtualMCPServerBackendNameConflict, nil)
+		return
+	}
+	skipped := make([]string, 0, len(conflicts))
+	for _, conflict := range conflicts {
+		skipped = append(skipped, fmt.Sprintf("%s %q (name used by %s)", conflict.Skipped, conflict.Name, conflict.Kept))
+	}
+	statusManager.SetCondition(
+		mcpv1beta1.ConditionTypeVirtualMCPServerBackendNameConflict,
+		mcpv1beta1.ConditionReasonVirtualMCPServerBackendNameConflict,
+		fmt.Sprintf("backend names must be unique across MCPServer, MCPRemoteProxy and MCPServerEntry "+
+			"in the group; the first kind in that order is served and these are skipped: %s. "+
+			"Rename a skipped object to serve it.", strings.Join(skipped, ", ")),
+		metav1.ConditionTrue,
+	)
+}
+
+// hasBackendAuthOverride reports whether spec.outgoingAuth.backends holds an
+// entry for backendName that replaces the auth its workload references. An entry
+// of type "discovered" defers to the workload's own auth, so it is not an override.
+func hasBackendAuthOverride(vmcp *mcpv1beta1.VirtualMCPServer, backendName string) bool {
+	if vmcp.Spec.OutgoingAuth == nil {
+		return false
+	}
+	entry, exists := vmcp.Spec.OutgoingAuth.Backends[backendName]
+	return exists && entry.Type != mcpv1beta1.BackendAuthTypeDiscovered
 }
 
 // getExternalAuthConfigNameFromWorkload extracts the ExternalAuthConfigRef name from a workload.
@@ -3026,6 +3046,21 @@ func (r *VirtualMCPServerReconciler) buildOutgoingAuthConfig(
 	// Apply inline overrides (works for all source modes)
 	if vmcp.Spec.OutgoingAuth != nil && vmcp.Spec.OutgoingAuth.Backends != nil {
 		for backendName, backendAuth := range vmcp.Spec.OutgoingAuth.Backends {
+			if backendAuth.Type == mcpv1beta1.BackendAuthTypeDiscovered {
+				// A "discovered" entry keeps the strategy discoverExternalAuthConfigs
+				// resolved from the workload. A workload that references no auth gets
+				// no credential, matching the vMCP's discovered-mode resolution
+				// (vmcpconfig.OutgoingAuthConfig.ApplyToBackend). A workload whose
+				// reference failed to resolve keeps no entry, so the backend stays
+				// excluded instead of falling back to unauthenticated.
+				if _, resolved := outgoing.Backends[backendName]; !resolved &&
+					!slices.Contains(backendsWithAuthConfig, backendName) {
+					outgoing.Backends[backendName] = &authtypes.BackendAuthStrategy{
+						Type: authtypes.StrategyTypeUnauthenticated,
+					}
+				}
+				continue
+			}
 			strategy, err := r.convertBackendAuthConfigToVMCP(ctx, vmcp.Namespace, &backendAuth)
 			if err != nil {
 				// Collect error but continue (degraded mode)

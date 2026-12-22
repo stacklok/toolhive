@@ -452,6 +452,86 @@ func TestBaseOAuth2Provider_RefreshTokens_TokenEndpointAuthMethod(t *testing.T) 
 	assert.Empty(t, gotBodySecret, "client_secret must not also appear in the refresh POST body")
 }
 
+// TestBaseOAuth2Provider_AuthorizationResponseIssuer pins that an OAuth2
+// upstream reports a configured issuer, and requires iss whenever it has one.
+func TestBaseOAuth2Provider_AuthorizationResponseIssuer(t *testing.T) {
+	t.Parallel()
+
+	mock := newMockOAuth2Server()
+	t.Cleanup(mock.Close)
+	newProvider := func(issuer string) (*BaseOAuth2Provider, error) {
+		return NewOAuth2Provider(&OAuth2Config{
+			CommonOAuthConfig: CommonOAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: "http://localhost:8080/callback",
+			},
+			AuthorizationEndpoint: mock.URL + "/authorize",
+			TokenEndpoint:         mock.URL + "/token",
+			Issuer:                issuer,
+		})
+	}
+
+	provider, err := newProvider("")
+	require.NoError(t, err)
+	issuer, required := provider.AuthorizationResponseIssuer()
+	assert.Empty(t, issuer)
+	assert.False(t, required)
+
+	provider, err = newProvider("https://accounts.google.com")
+	require.NoError(t, err)
+	issuer, required = provider.AuthorizationResponseIssuer()
+	assert.Equal(t, "https://accounts.google.com", issuer)
+	assert.True(t, required)
+
+	_, err = newProvider("ftp://accounts.google.com")
+	require.ErrorContains(t, err, "invalid issuer")
+}
+
+// TestOAuth2Config_ValidateIssuer pins the issuer check embedders reach
+// through OAuth2Config.ValidateWithInsecure: the issuer must be an https URL
+// (http with insecureAllowHTTP) without a query or fragment.
+func TestOAuth2Config_ValidateIssuer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		issuer   string
+		insecure bool
+		wantErr  string
+	}{
+		{name: "https issuer passes", issuer: "https://idp.example.com"},
+		{name: "not a URL is rejected", issuer: "not a url", wantErr: "invalid issuer"},
+		{name: "http issuer is rejected", issuer: "http://idp.example.com", wantErr: "invalid issuer"},
+		{name: "http issuer passes with insecureAllowHTTP", issuer: "http://idp.example.com", insecure: true},
+		{name: "query is rejected", issuer: "https://idp.example.com?tenant=a", wantErr: "must not have a query or fragment"},
+		{name: "fragment is rejected", issuer: "https://idp.example.com#a", wantErr: "must not have a query or fragment"},
+		{
+			name: "query is rejected with insecureAllowHTTP", issuer: "http://idp.example.com?", insecure: true,
+			wantErr: "must not have a query or fragment",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &OAuth2Config{
+				CommonOAuthConfig: CommonOAuthConfig{
+					ClientID:    "test-client",
+					RedirectURI: "http://localhost:8080/callback",
+				},
+				AuthorizationEndpoint: "https://idp.example.com/authorize",
+				TokenEndpoint:         "https://idp.example.com/token",
+				Issuer:                tt.issuer,
+			}
+			err := cfg.ValidateWithInsecure(tt.insecure)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
 func TestBaseOAuth2Provider_Type(t *testing.T) {
 	t.Parallel()
 
@@ -1030,6 +1110,76 @@ func TestBaseOAuth2Provider_RefreshTokens(t *testing.T) {
 		_, err = provider.RefreshTokens(ctx, "expired-refresh-token", "")
 		require.ErrorIs(t, err, ErrGrantRejected)
 		assert.Equal(t, "token request failed: invalid_grant - The refresh token has expired", err.Error())
+	})
+
+	// Slack and GitHub answer a refresh with HTTP 200 even when it fails,
+	// carrying the verdict in a non-standard 'error' member.
+	t.Run("200 OK with a provider error body", func(t *testing.T) {
+		t.Parallel()
+
+		slackMapping := &TokenResponseMapping{AccessTokenPath: "authed_user.access_token"}
+		tests := []struct {
+			name         string
+			body         string
+			mapping      *TokenResponseMapping
+			wantRejected bool
+		}{
+			{
+				name:         "invalid_refresh_token is a rejected grant",
+				body:         `{"ok":false,"error":"invalid_refresh_token"}`,
+				wantRejected: true,
+			},
+			{
+				name:         "invalid_refresh_token through a token response mapping is a rejected grant",
+				body:         `{"ok":false,"error":"invalid_refresh_token"}`,
+				mapping:      slackMapping,
+				wantRejected: true,
+			},
+			{
+				name: "internal_error is not a rejected grant",
+				body: `{"ok":false,"error":"internal_error"}`,
+			},
+			{
+				name:         "GitHub bad_refresh_token is a rejected grant",
+				body:         `{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}`,
+				wantRejected: true,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				mock := newMockOAuth2Server()
+				t.Cleanup(mock.Close)
+
+				mock.tokenHandler = func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tt.body))
+				}
+
+				provider, err := NewOAuth2Provider(&OAuth2Config{
+					CommonOAuthConfig: CommonOAuthConfig{
+						ClientID:     "test-client",
+						ClientSecret: "test-secret",
+						RedirectURI:  "http://localhost:8080/callback",
+					},
+					AuthorizationEndpoint: mock.URL + "/authorize",
+					TokenEndpoint:         mock.URL + "/token",
+					TokenResponseMapping:  tt.mapping,
+				})
+				require.NoError(t, err)
+
+				_, err = provider.RefreshTokens(ctx, "refresh-token", "")
+				require.Error(t, err)
+				if tt.wantRejected {
+					require.ErrorIs(t, err, ErrGrantRejected)
+				} else {
+					assert.NotErrorIs(t, err, ErrGrantRejected)
+				}
+			})
+		}
 	})
 
 	t.Run("empty refresh token returns error", func(t *testing.T) {
@@ -2970,6 +3120,59 @@ func TestOAuth2Config_AllowPrivateIPs(t *testing.T) {
 	})
 }
 
+// TestOAuth2Config_TokenEndpointServerSupplied pins that a token endpoint the
+// upstream's metadata named is dialed under the server-supplied policy: its
+// loopback host does not by itself permit the loopback dial; only
+// AllowPrivateIPs does.
+func TestOAuth2Config_TokenEndpointServerSupplied(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		serverSupplied  bool
+		allowPrivateIPs bool
+		wantReached     bool
+	}{
+		"operator-configured loopback endpoint is reached": {wantReached: true},
+		"server-supplied loopback endpoint is refused":     {serverSupplied: true},
+		"server-supplied loopback endpoint with AllowPrivateIPs is reached": {
+			serverSupplied: true, allowPrivateIPs: true, wantReached: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var reached atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				reached.Store(true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"a","token_type":"Bearer"}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			provider, err := NewOAuth2Provider(&OAuth2Config{
+				CommonOAuthConfig: CommonOAuthConfig{
+					ClientID:    "test-client",
+					RedirectURI: "http://localhost:8080/callback",
+				},
+				AuthorizationEndpoint:       srv.URL + "/authorize",
+				TokenEndpoint:               srv.URL + "/token",
+				AllowPrivateIPs:             tc.allowPrivateIPs,
+				TokenEndpointServerSupplied: tc.serverSupplied,
+			})
+			require.NoError(t, err)
+			t.Cleanup(provider.CloseIdleConnections)
+
+			_, err = provider.RefreshTokens(context.Background(), "refresh-token", "")
+			assert.Equal(t, tc.wantReached, reached.Load())
+			if !tc.wantReached {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "private IP address")
+			}
+		})
+	}
+}
+
 // TestOAuth2Config_InsecureAllowHTTPCoversUserInfo verifies that the provider's
 // InsecureAllowHTTP admits a plain-HTTP userinfo endpoint on a non-loopback
 // host, through both OAuth2Config.Validate and NewOAuth2Provider. The mock
@@ -3349,8 +3552,16 @@ func TestFormatOAuth2Error_GrantRejected(t *testing.T) {
 		name             string
 		err              error
 		wantInvalidGrant bool
+		wantMsg          string
 	}{
-		{name: "invalid_grant with 400", err: retrieveErr(http.StatusBadRequest, "invalid_grant"), wantInvalidGrant: true},
+		{name: "invalid_grant with 400", err: retrieveErr(http.StatusBadRequest, "invalid_grant"), wantInvalidGrant: true,
+			wantMsg: "token request failed: invalid_grant - "},
+		{name: "Slack invalid_refresh_token keeps its code in the message",
+			err: retrieveErr(http.StatusOK, "invalid_refresh_token"), wantInvalidGrant: true,
+			wantMsg: "token request failed: invalid_grant (invalid_refresh_token) - "},
+		{name: "GitHub bad_refresh_token keeps its code in the message",
+			err: retrieveErr(http.StatusOK, "bad_refresh_token"), wantInvalidGrant: true,
+			wantMsg: "token request failed: invalid_grant (bad_refresh_token) - "},
 		{name: "invalid_grant with 401", err: retrieveErr(http.StatusUnauthorized, "invalid_grant"), wantInvalidGrant: true},
 		{name: "invalid_grant with 200", err: retrieveErr(http.StatusOK, "invalid_grant"), wantInvalidGrant: true},
 		{name: "invalid_grant without response", err: &oauth2.RetrieveError{ErrorCode: "invalid_grant"}},
@@ -3367,6 +3578,9 @@ func TestFormatOAuth2Error_GrantRejected(t *testing.T) {
 			err := formatOAuth2Error(tt.err)
 			require.Error(t, err)
 			assert.Equal(t, tt.wantInvalidGrant, errors.Is(err, ErrGrantRejected), "err = %v", err)
+			if tt.wantMsg != "" {
+				assert.Equal(t, tt.wantMsg, err.Error())
+			}
 		})
 	}
 }

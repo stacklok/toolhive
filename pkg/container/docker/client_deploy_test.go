@@ -13,7 +13,9 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"os"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/moby/moby/api/types/container"
@@ -50,6 +52,10 @@ type fakeDeployOps struct {
 	gatewayIPs  []netip.Addr
 	errGateways error
 
+	// hostAddrs is returned by hostInterfaceAddrs; errHostAddrs fails it.
+	hostAddrs    []netip.Addr
+	errHostAddrs error
+
 	mcpCalled        bool
 	mcpName          string
 	mcpNetworkName   string
@@ -80,6 +86,8 @@ type fakeDeployOps struct {
 	errCreateNetwork    error
 	errDNS              error
 	errMcp              error
+	// errSubnets, keyed by network name, fails networkSubnets.
+	errSubnets map[string]error
 
 	// onCreateDNS, when set, runs inside createDnsContainer before it returns.
 	onCreateDNS func()
@@ -105,17 +113,31 @@ func (f *fakeDeployOps) createNetwork(_ context.Context, name string, labels map
 	return f.errCreateNetwork
 }
 
-func (f *fakeDeployOps) discoverBridgeGateways(_ context.Context) ([]netip.Addr, error) {
+func (f *fakeDeployOps) discoverBridgeGateways(_ context.Context) ([]netip.Addr, []netip.Prefix, error) {
 	if f.callOrder != nil {
 		*f.callOrder = append(*f.callOrder, "discoverBridgeGateways")
 	}
 	if f.errGateways != nil {
-		return nil, f.errGateways
+		return nil, nil, f.errGateways
 	}
 	if f.gatewayIPs == nil {
-		return []netip.Addr{netip.MustParseAddr("172.17.0.1")}, nil
+		return []netip.Addr{netip.MustParseAddr("172.17.0.1")}, testBridgeSubnets, nil
 	}
-	return f.gatewayIPs, nil
+	return f.gatewayIPs, testBridgeSubnets, nil
+}
+
+func (f *fakeDeployOps) hostInterfaceAddrs() ([]netip.Addr, error) {
+	return f.hostAddrs, f.errHostAddrs
+}
+
+func (f *fakeDeployOps) networkSubnets(_ context.Context, name string) ([]netip.Prefix, error) {
+	if f.callOrder != nil {
+		*f.callOrder = append(*f.callOrder, "networkSubnets "+name)
+	}
+	if err := f.errSubnets[name]; err != nil {
+		return nil, err
+	}
+	return testInternalSubnets, nil
 }
 
 func (f *fakeDeployOps) createDnsContainer(_ context.Context, _ string, _ bool, _ string, _ map[string]*network.EndpointSettings) (string, string, error) {
@@ -370,8 +392,55 @@ func TestDeployWorkload_SSE_IsolatedNetwork_ReturnsIngressPortAndPassesDNS(t *te
 	// The ingress proxy must target the MCP container's IP (not its name) so it
 	// has no DNS dependency to latch on under concurrent startup (see #6063).
 	assert.Equal(t, "172.18.0.21", fproxy.capturedSpec.UpstreamHost)
+	assert.Regexp(t, "^[0-9a-f]{64}$", opts.IngressToken, "DeployWorkload returns the ingress token in options")
+	assert.Equal(t, opts.IngressToken, fproxy.capturedSpec.IngressToken, "the ingress must require the runner's token")
 	require.True(t, fops.mcpCalled)
 	assert.Equal(t, "172.18.0.20", fops.mcpAdditionalDNS, "additionalDNS passed to MCP container should come from DNS container IP")
+}
+
+// TestDeployWorkload_IngressTokenOnlyWithIngress verifies that DeployWorkload
+// hands back an ingress token only when it creates an ingress proxy, so the
+// proxy runner never sends one to an MCP server reached without an ingress.
+func TestDeployWorkload_IngressTokenOnlyWithIngress(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		transport string
+		isolate   bool
+		mode      string
+		wantToken bool
+	}{
+		{name: "isolated sse", transport: "sse", isolate: true, wantToken: true},
+		{name: "isolated streamable-http", transport: "streamable-http", isolate: true, wantToken: true},
+		{name: "isolated stdio", transport: "stdio", isolate: true},
+		{name: "no isolation", transport: "sse"},
+		{name: "host mode drops isolation", transport: "sse", isolate: true, mode: "host"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			fproxy := &fakeNetworkProxy{}
+			c := newClientWithOpsAndProxy(&fakeDeployOps{}, fproxy)
+			opts := runtime.NewDeployWorkloadOptions()
+			opts.ExposedPorts = map[string]struct{}{"8080/tcp": {}}
+			opts.PortBindings = map[string][]runtime.PortBinding{"8080/tcp": {{HostIP: "127.0.0.1", HostPort: ""}}}
+			// A token left from an earlier deployment with options reused must
+			// not survive a deployment without an ingress.
+			opts.IngressToken = "stale"
+
+			_, err := c.DeployWorkload(t.Context(), "ghcr.io/example/mcp:latest", "svc", nil, nil, map[string]string{},
+				&permissions.Profile{Network: &permissions.NetworkPermissions{Mode: tt.mode}}, tt.transport, opts, tt.isolate)
+			require.NoError(t, err)
+			if !tt.wantToken {
+				assert.Empty(t, opts.IngressToken)
+				return
+			}
+			assert.Regexp(t, "^[0-9a-f]{64}$", opts.IngressToken)
+			assert.Equal(t, opts.IngressToken, fproxy.capturedSpec.IngressToken)
+		})
+	}
 }
 
 func TestDeployWorkload_NoIsolation_ReturnsPortFromBindingsAndSkipsAuxContainers(t *testing.T) {
@@ -602,6 +671,27 @@ func TestDeployWorkload_NonBridgeNetwork_DropsIsolation(t *testing.T) {
 	}
 }
 
+// TestDeployWorkload_RefusesToolHiveNetworkMode verifies that a workload whose
+// network mode shares a ToolHive container's namespace is refused before any
+// network or container is created.
+func TestDeployWorkload_RefusesToolHiveNetworkMode(t *testing.T) {
+	t.Parallel()
+
+	fops := &fakeDeployOps{}
+	c := newClientWithOps(fops)
+	c.api = &fakeDockerAPI{inspectFunc: func(_ context.Context, _ string) (container.InspectResponse, error) {
+		return container.InspectResponse{Config: &container.Config{Labels: map[string]string{"toolhive": "true"}}}, nil
+	}}
+
+	_, err := c.DeployWorkload(t.Context(), "ghcr.io/example/mcp:latest", "app", nil, nil, map[string]string{},
+		&permissions.Profile{Network: &permissions.NetworkPermissions{Mode: "container:victim-ingress"}},
+		"stdio", runtime.NewDeployWorkloadOptions(), true)
+	require.ErrorContains(t, err, "is not allowed")
+	assert.False(t, fops.externalNetworksCalled)
+	assert.Empty(t, fops.createNetworkCalls)
+	assert.False(t, fops.mcpCalled)
+}
+
 func TestDeployWorkload_UnsupportedTransport_PropagatesError(t *testing.T) {
 	t.Parallel()
 
@@ -676,8 +766,12 @@ func TestDeployWorkload_IsolatedGatewaySnapshotAndProxyOrdering(t *testing.T) {
 	require.True(t, fops.createNetworkCalls[0].internal, "internal workload network must exist before gateway discovery")
 	require.Equal(t, []netip.Addr{internalGateway, testDockerHostAlias}, fproxy.capturedSpec.GatewayIPs,
 		"the post-create gateway snapshot and the Docker host-gateway address must reach generated proxy policy")
+	require.Equal(t, testInternalSubnets, fproxy.capturedSpec.InternalSubnets)
+	require.Equal(t, testBridgeSubnets, fproxy.capturedSpec.BridgeSubnets,
+		"the bridge subnets snapshotted with the gateways must reach generated proxy policy")
 
-	require.Equal(t, []string{"createExternalNetworks", "createNetwork", "createDnsContainer", "discoverBridgeGateways", "SetupEgress", "createMcpContainer", "SetupIngress"}, callOrder,
+	require.Equal(t, []string{"createExternalNetworks", "createNetwork", "createDnsContainer", "discoverBridgeGateways",
+		"networkSubnets toolhive-app-internal", "SetupEgress", "createMcpContainer", "SetupIngress"}, callOrder,
 		"gateway discovery must snapshot after DNS startup and before proxy setup")
 }
 
@@ -694,6 +788,121 @@ func TestDeployWorkload_GatewayDiscoveryFailsClosed(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "failed to discover Docker bridge gateways")
 	assert.True(t, fops.dnsCalled)
+	assert.False(t, fproxy.setupCalled)
+	assert.False(t, fops.mcpCalled)
+}
+
+// The host's own interface addresses join the gateways and host aliases in
+// the refused set, merged and deduplicated. With --allow-docker-gateway the
+// backends allow that set on any port, so the host addresses are left out and
+// the profile decides about them.
+func TestDeployWorkload_HostInterfaceAddrsProtected(t *testing.T) {
+	t.Parallel()
+	for _, allow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow=%t", allow), func(t *testing.T) {
+			t.Parallel()
+			gateway := netip.MustParseAddr("172.17.0.1")
+			lan := netip.MustParseAddr("192.168.1.20")
+			global := netip.MustParseAddr("2001:db8::20")
+			fops := &fakeDeployOps{
+				dnsIP:      "172.18.0.10",
+				gatewayIPs: []netip.Addr{gateway},
+				// The bridge gateway is also a host interface address.
+				hostAddrs: []netip.Addr{lan, gateway, global},
+			}
+			fproxy := &fakeNetworkProxy{}
+			c := newClientWithOpsAndProxy(fops, fproxy)
+			opts := runtime.NewDeployWorkloadOptions()
+			opts.AllowDockerGateway = allow
+
+			_, err := c.DeployWorkload(t.Context(), "image", "app", nil, nil, map[string]string{},
+				&permissions.Profile{}, "stdio", opts, true)
+			require.NoError(t, err)
+			want := []netip.Addr{gateway, lan, testDockerHostAlias, global}
+			if allow {
+				want = []netip.Addr{gateway, testDockerHostAlias}
+			}
+			require.Equal(t, want, fproxy.capturedSpec.GatewayIPs)
+			require.Equal(t, allow, fproxy.capturedSpec.AllowDockerGateway)
+		})
+	}
+}
+
+// With --allow-docker-gateway and a restrictive profile, both backends keep
+// refusing a host interface address that is not a gateway, on any port, while
+// the gateway itself is allowed on any port.
+func TestHostInterfaceAddrsNotAllowedWithGatewayOptIn(t *testing.T) {
+	t.Parallel()
+	gateway := netip.MustParseAddr("172.17.0.1")
+	lan := netip.MustParseAddr("192.168.1.20")
+	fops := &fakeDeployOps{
+		dnsIP:      "172.18.0.10",
+		gatewayIPs: []netip.Addr{gateway},
+		hostAddrs:  []netip.Addr{lan},
+	}
+	fproxy := &fakeNetworkProxy{}
+	c := newClientWithOpsAndProxy(fops, fproxy)
+	opts := runtime.NewDeployWorkloadOptions()
+	opts.AllowDockerGateway = true
+	profile := &permissions.Profile{Network: &permissions.NetworkPermissions{
+		Outbound: &permissions.OutboundNetworkPermissions{AllowHost: []string{"api.example.com"}, AllowPort: []int{443}},
+	}}
+	_, err := c.DeployWorkload(t.Context(), "image", "app", nil, nil, map[string]string{},
+		profile, "stdio", opts, true)
+	require.NoError(t, err)
+	spec := fproxy.capturedSpec
+	require.True(t, spec.AllowDockerGateway)
+
+	t.Run("envoy", func(t *testing.T) {
+		t.Parallel()
+		listener := buildEgressListener(spec)
+		for _, authority := range []string{"192.168.1.20", "192.168.1.20:443", "192.168.1.20:11434", "[::ffff:192.168.1.20]:5432"} {
+			assert.False(t, listenerAllowsAuthority(listener, authority), "%s stays refused", authority)
+		}
+		for _, authority := range []string{"172.17.0.1", "172.17.0.1:11434", "api.example.com:443"} {
+			assert.True(t, listenerAllowsAuthority(listener, authority), "%s is allowed", authority)
+		}
+	})
+
+	t.Run("squid", func(t *testing.T) {
+		t.Parallel()
+		path, err := createTempEgressSquidConf(spec.Permissions, "server", true, spec.GatewayIPs,
+			testInternalSubnets, spec.blockedDestinations(squidNilProfileAllowsAll))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(path) })
+		contents, err := os.ReadFile(path)
+		require.NoError(t, err)
+		config := string(contents)
+
+		// The gateway acl, allowed on any port, holds the gateway and not the
+		// host address; the profile names neither, and the config ends in a
+		// deny of everything else.
+		var gatewayEntries []string
+		for _, line := range strings.Split(config, "\n") {
+			if rest, ok := strings.CutPrefix(line, "acl docker_gateway_ip dst "); ok {
+				gatewayEntries = append(gatewayEntries, strings.Fields(rest)...)
+			}
+		}
+		assert.Contains(t, gatewayEntries, gateway.String())
+		assert.NotContains(t, gatewayEntries, lan.String())
+		assert.Contains(t, config, "http_access allow docker_gateway_ip\n")
+		assert.NotContains(t, config, lan.String())
+		assert.True(t, strings.HasSuffix(config, "http_access deny all\n"))
+	})
+}
+
+func TestDeployWorkload_HostInterfaceDiscoveryFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	fops := &fakeDeployOps{errHostAddrs: errors.New("unavailable")}
+	fproxy := &fakeNetworkProxy{}
+	client := newClientWithOpsAndProxy(fops, fproxy)
+
+	_, err := client.DeployWorkload(
+		t.Context(), "image", "app", nil, nil, map[string]string{},
+		&permissions.Profile{}, "stdio", runtime.NewDeployWorkloadOptions(), true,
+	)
+	require.ErrorContains(t, err, "failed to discover host interface addresses")
 	assert.False(t, fproxy.setupCalled)
 	assert.False(t, fops.mcpCalled)
 }
@@ -738,6 +947,7 @@ func TestDeployWorkload_SetupFailureCleanup(t *testing.T) {
 	}{
 		{name: "dns container creation fails", fops: &fakeDeployOps{errDNS: errBoom}, fproxy: &fakeNetworkProxy{}, transport: "stdio", isolate: true, wantErr: errBoom, wantCleanup: []string{"dns"}},
 		{name: "gateway discovery fails", fops: &fakeDeployOps{errGateways: errBoom}, fproxy: &fakeNetworkProxy{}, transport: "stdio", isolate: true, wantErr: errBoom, wantCleanup: []string{"dns"}},
+		{name: "internal network inspection fails", fops: &fakeDeployOps{errSubnets: map[string]error{"toolhive-app-internal": errBoom}}, fproxy: &fakeNetworkProxy{}, transport: "stdio", isolate: true, wantErr: errBoom, wantCleanup: []string{"dns"}},
 		{name: "egress setup fails", fops: &fakeDeployOps{}, fproxy: &fakeNetworkProxy{err: errBoom}, transport: "stdio", isolate: true, wantErr: errBoom, wantCleanup: []string{"dns", "egress"}},
 		{name: "port binding is invalid", fops: &fakeDeployOps{}, fproxy: &fakeNetworkProxy{}, transport: "stdio", isolate: true, opts: badPortBinding, wantErr: strconv.ErrSyntax, wantCleanup: []string{"dns", "egress"}},
 		{name: "mcp container creation fails", fops: &fakeDeployOps{errMcp: errBoom}, fproxy: &fakeNetworkProxy{}, transport: "stdio", isolate: true, wantErr: errBoom, wantCleanup: []string{"dns", "egress"}, wantMcp: true},
@@ -872,7 +1082,8 @@ func TestDeployWorkload_RuntimeHostDiscovery(t *testing.T) {
 					}
 					require.NoError(t, err)
 					require.Equal(t, []string{"createExternalNetworks", "createNetwork", "createDnsContainer", "discoverBridgeGateways",
-						"archive", "SetupEgress", "createMcpContainer", "SetupIngress"}, order)
+						"archive", "networkSubnets toolhive-app-internal",
+						"SetupEgress", "createMcpContainer", "SetupIngress"}, order)
 					require.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("192.0.2.9"),
 						netip.MustParseAddr("2001:db8::1")}, proxy.capturedSpec.GatewayIPs)
 					require.Equal(t, allow, proxy.capturedSpec.AllowDockerGateway)

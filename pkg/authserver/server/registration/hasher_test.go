@@ -12,15 +12,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSHA256Hasher(t *testing.T) {
+func TestSHA256ClientSecret(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
 	secret := []byte("dGhpcyBpcyBhIDMyLWJ5dGUgY2xpZW50IHNlY3JldCE") // 43-char base64url shape
 
-	hash, err := SHA256Hasher.Hash(ctx, secret)
-	require.NoError(t, err)
-	require.Len(t, hash, sha256.Size)
+	cs := NewSHA256ClientSecretFromPlaintext(secret)
+	require.NotNil(t, cs)
+	require.True(t, cs.Valid())
+	require.False(t, cs.IsPlainText())
+	_, err := cs.GetPlainTextValue()
+	require.Error(t, err)
+	require.Len(t, cs.Hash(), sha256.Size)
+	assert.Equal(t, cs.Hash(), ClientSecretHash(cs))
 
 	tests := []struct {
 		name    string
@@ -35,7 +40,7 @@ func TestSHA256Hasher(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			err := SHA256Hasher.Compare(ctx, hash, tt.data)
+			err := cs.Compare(ctx, tt.data)
 			if tt.wantErr {
 				assert.Error(t, err)
 			} else {
@@ -46,6 +51,16 @@ func TestSHA256Hasher(t *testing.T) {
 
 	t.Run("rejects truncated hash", func(t *testing.T) {
 		t.Parallel()
-		assert.Error(t, SHA256Hasher.Compare(ctx, hash[:sha256.Size-1], secret))
+		truncated := NewSHA256ClientSecret(cs.Hash()[:sha256.Size-1])
+		assert.False(t, truncated.Valid())
+		assert.Error(t, truncated.Compare(ctx, secret))
+	})
+
+	t.Run("nil on empty hash", func(t *testing.T) {
+		t.Parallel()
+		empty := NewSHA256ClientSecret(nil)
+		assert.Nil(t, empty)
+		assert.True(t, empty == nil, "empty hash must return an untyped nil oauth2.ClientSecret")
+		assert.Nil(t, ClientSecretHash(nil))
 	})
 }

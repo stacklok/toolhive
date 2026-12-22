@@ -12,8 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/opencontainers/go-digest"
+
 	"github.com/stacklok/toolhive-core/httperr"
 	ociartifact "github.com/stacklok/toolhive-core/oci/artifact"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	"github.com/stacklok/toolhive/pkg/skills"
 )
@@ -28,13 +31,8 @@ const maxCompressedLayerSize int64 = 50 * 1024 * 1024 // 50 MB
 
 // GetContent retrieves the .claude-plugin/plugin.json body and file listing
 // from a plugin artifact without installing it. The reference may be:
-//   - A local build tag (e.g. "my-plugin")
-//   - A fully-qualified OCI reference (e.g. "ghcr.io/org/plugin:v1")
-//
-// Phase 2 implements OCI resolution only (local store, then remote pull). Git
-// and registry-name fallback paths are Phase 3 (#5527) and are intentionally
-// not stubbed: a non-OCI, non-local reference returns 400 rather than silently
-// succeeding via a resolver that isn't configured.
+//   - A local build tag or reference (e.g. "my-plugin", "my-plugin:v0.1.0", "org/my-plugin:v0.1.0")
+//   - A registry-qualified OCI reference (e.g. "ghcr.io/org/plugin:v1")
 func (s *service) GetContent(ctx context.Context, opts plugins.ContentOptions) (*plugins.PluginContent, error) {
 	ref := opts.Reference
 	if ref == "" {
@@ -47,12 +45,9 @@ func (s *service) GetContent(ctx context.Context, opts plugins.ContentOptions) (
 	return s.getContentFromOCI(ctx, ref)
 }
 
-// getContentFromOCI resolves a reference from the local OCI store or pulls it
-// from a remote registry, then extracts the plugin.json content. Mirrors
-// skillsvc.getContentFromOCI but WITHOUT git/registry fallback paths. The
-// decompression reuses oci/artifact.DecompressTar and oci/artifact.FileEntry —
-// these are generic tar.gz utilities (the toolhive-core oci/plugins package
-// does not re-export a Decompress helper).
+// getContentFromOCI resolves a reference from the local OCI store or (for
+// registry-qualified references) pulls it from a remote registry, then
+// extracts the plugin.json content. Mirrors skillsvc.getContentFromOCI.
 func (s *service) getContentFromOCI(ctx context.Context, ref string) (*plugins.PluginContent, error) {
 	if s.ociStore == nil {
 		return nil, httperr.WithCode(
@@ -61,53 +56,9 @@ func (s *service) getContentFromOCI(ctx context.Context, ref string) (*plugins.P
 		)
 	}
 
-	// Try the local store first (covers local builds by tag name and
-	// previously pulled remote refs tagged by Pull).
-	d, resolveErr := s.ociStore.Resolve(ctx, ref)
-	if resolveErr != nil {
-		if s.registry == nil {
-			return nil, httperr.WithCode(
-				fmt.Errorf("reference %q not found in local store and OCI registry is not configured", ref),
-				http.StatusBadRequest,
-			)
-		}
-
-		ociRef, isOCI, parseErr := parseOCIReference(ref)
-		if parseErr != nil {
-			return nil, httperr.WithCode(
-				fmt.Errorf("invalid reference %q: %w", ref, parseErr),
-				http.StatusBadRequest,
-			)
-		}
-		if !isOCI {
-			return nil, httperr.WithCode(
-				fmt.Errorf("reference %q not found in local store and is not a valid OCI reference", ref),
-				http.StatusBadRequest,
-			)
-		}
-
-		if err := skills.ValidateOCIRegistryHost(ociRef); err != nil {
-			return nil, err
-		}
-
-		qualifiedRef := qualifiedOCIRef(ociRef)
-		pullCtx, cancel := context.WithTimeout(ctx, ociPullTimeout)
-		defer cancel()
-
-		// Content-preview pulls intentionally do NOT carry the local-build
-		// marker: Registry.Pull tags by digest, which returns a plain
-		// descriptor from the OCI store, so no annotations land on the
-		// root-index entry. The pulled blobs stay in the OCI store as a cache,
-		// but the tag is invisible to ListBuilds so remote plugins browsed via
-		// the content API don't pollute the local builds listing.
-		var pullErr error
-		d, pullErr = s.registry.Pull(pullCtx, s.ociStore, qualifiedRef)
-		if pullErr != nil {
-			return nil, httperr.WithCode(
-				fmt.Errorf("pulling OCI artifact %q: %w", qualifiedRef, pullErr),
-				classifyPullError(pullErr),
-			)
-		}
+	d, err := s.resolveContentDigest(ctx, ref)
+	if err != nil {
+		return nil, err
 	}
 
 	layerData, pluginConfig, err := s.extractPluginOCIContent(ctx, d)
@@ -133,14 +84,88 @@ func (s *service) getContentFromOCI(ctx context.Context, ref string) (*plugins.P
 			Path: entry.Path,
 			Size: len(entry.Content),
 		})
-		// The plugin manifest lives at .claude-plugin/plugin.json
-		// (plugins.ManifestPath == ociplugins.ManifestFileName). Match
-		// case-insensitively on the path for robustness against path-separator
-		// differences in the tar archive.
 		if strings.EqualFold(filepath.ToSlash(entry.Path), plugins.ManifestPath) {
 			content.Manifest = string(entry.Content)
 		}
 	}
 
 	return content, nil
+}
+
+// resolveContentDigest resolves ref from the local OCI store (handling
+// normalized ":latest" tags and legacy bare tags) and falls back to a remote
+// pull only for registry-qualified references.
+func (s *service) resolveContentDigest(ctx context.Context, ref string) (digest.Digest, error) {
+	// Plain name / legacy bare tag (no '/', ':', or '@'). Prefer the scoped
+	// "<name>:latest" build over a legacy bare "<name>" entry, matching Install.
+	if !strings.ContainsAny(ref, "/:@") {
+		for _, candidate := range []string{ref + ":" + oci.DefaultTag, ref} {
+			if d, err := s.ociStore.Resolve(ctx, candidate); err == nil {
+				return d, nil
+			}
+		}
+		return "", httperr.WithCode(
+			fmt.Errorf("reference %q not found in local store and is not a valid OCI reference", ref),
+			http.StatusBadRequest,
+		)
+	}
+
+	parsed, parseErr := oci.ParseRef(ref)
+	if parseErr != nil {
+		if d, err := s.ociStore.Resolve(ctx, ref); err == nil {
+			return d, nil
+		}
+		return "", httperr.WithCode(
+			fmt.Errorf("invalid reference %q: %w", ref, parseErr),
+			http.StatusBadRequest,
+		)
+	}
+
+	if d, ok := s.resolveAnyLocalTag(ctx, parsed); ok {
+		return d, nil
+	}
+
+	if parsed.IsLocal() {
+		return "", localBuildNotFoundError(ref)
+	}
+
+	if s.registry == nil {
+		return "", httperr.WithCode(
+			fmt.Errorf("reference %q not found in local store and OCI registry is not configured", ref),
+			http.StatusBadRequest,
+		)
+	}
+
+	if err := skills.ValidateOCIRegistryHost(parsed.NameRef()); err != nil {
+		return "", err
+	}
+
+	qualifiedRef := parsed.String()
+	pullCtx, cancel := context.WithTimeout(ctx, ociPullTimeout)
+	defer cancel()
+
+	d, pullErr := s.registry.Pull(pullCtx, s.ociStore, qualifiedRef)
+	if pullErr != nil {
+		return "", httperr.WithCode(
+			fmt.Errorf("pulling OCI artifact %q: %w", qualifiedRef, pullErr),
+			classifyPullError(pullErr),
+		)
+	}
+	return d, nil
+}
+
+// resolveAnyLocalTag checks the local OCI store for parsed.String() and, when
+// different, parsed.Raw. Unlike Install and Upgrade, GetContent intentionally
+// does not require LocalBuildAnnotation so previously pulled remote artifacts
+// can be previewed from the local cache without re-pulling.
+func (s *service) resolveAnyLocalTag(ctx context.Context, parsed oci.Reference) (digest.Digest, bool) {
+	if d, err := s.ociStore.Resolve(ctx, parsed.String()); err == nil {
+		return d, true
+	}
+	if parsed.Raw != parsed.String() {
+		if d, err := s.ociStore.Resolve(ctx, parsed.Raw); err == nil {
+			return d, true
+		}
+	}
+	return "", false
 }

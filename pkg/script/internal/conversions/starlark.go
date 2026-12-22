@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"unicode/utf8"
 
 	"go.starlark.net/starlark"
 
@@ -64,8 +65,10 @@ const MaxNestingDepth = 10000 - 16
 const MaxNodes = 1 << 18
 
 // MaxBytes bounds the JSON a converted value encodes to, estimated as two bytes
-// per value plus the length of each string. The estimate never exceeds the real
-// size, so the limit refuses only values too large for one sandbox message.
+// per value plus the length of each string. The estimate is a lower bound of
+// the encoded size, never above it, so the limit refuses only values too large
+// for one sandbox message. It does not count the bytes JSON adds to escape a
+// string, which StarlarkResultToGo does.
 const MaxBytes = sandbox.MaxMessageBytes
 
 // ErrCyclicValue is returned by StarlarkToGo for a value that contains itself,
@@ -84,6 +87,11 @@ var ErrTooManyElements = fmt.Errorf("value has more than %d elements, counting n
 // larger than MaxBytes.
 var ErrValueTooLarge = fmt.Errorf("value is larger than %d MiB as JSON", MaxBytes>>20)
 
+// ErrResultTooLarge is returned by StarlarkResultToGo for a result whose JSON,
+// encoded a second time as the text of a tool result, would be larger than
+// MaxBytes.
+var ErrResultTooLarge = fmt.Errorf("script result is larger than %d MiB when encoded", MaxBytes>>20)
+
 // StarlarkToGo converts a Starlark value to a Go value. A script can build a
 // list or dict that contains itself, nest values arbitrarily deep, or share one
 // value so often that it expands exponentially, so the conversion fails with
@@ -94,6 +102,19 @@ func StarlarkToGo(v starlark.Value) (interface{}, error) {
 	return c.Convert(v)
 }
 
+// StarlarkResultToGo converts a script result as StarlarkToGo does, and also
+// fails with ErrResultTooLarge, before converting anything, if the result would
+// not fit one sandbox message. A result is encoded to JSON text, and that text
+// is encoded again as a string inside the message, so every character JSON
+// escapes costs its escape twice over: a NUL is 6 bytes (\u0000) in the text and
+// 7 in the message, and a quote is 2 and 4. The check counts those bytes for
+// every string and two bytes for every other value, so it is a lower bound of
+// the message size: it never refuses a result that fits.
+func StarlarkResultToGo(v starlark.Value) (interface{}, error) {
+	c := StarlarkConverter{countEncoded: true}
+	return c.Convert(v)
+}
+
 // StarlarkConverter converts Starlark values to Go values as StarlarkToGo does,
 // with one MaxNodes and MaxBytes budget for every value it converts. A caller converting the
 // parts of one message, such as the arguments of a tool call, uses one
@@ -101,6 +122,10 @@ func StarlarkToGo(v starlark.Value) (interface{}, error) {
 type StarlarkConverter struct {
 	// nodes counts the values checked so far, and bytes their estimated JSON.
 	nodes, bytes int
+	// countEncoded makes check also total the bytes of a value encoded twice
+	// in encoded.
+	countEncoded bool
+	encoded      int
 	// onPath holds the lists and dicts between the root and the value being
 	// checked. A value met again while it is on the path is a cycle. Values
 	// shared without a cycle, such as [x, x], count once per reference.
@@ -128,6 +153,11 @@ func (c *StarlarkConverter) check(v starlark.Value, depth int) error {
 	// Two bytes per value: the shortest value and a separator.
 	if c.bytes += 2 + stringLen(v); c.bytes > MaxBytes {
 		return ErrValueTooLarge
+	}
+	if c.countEncoded {
+		if c.encoded += 2 + encodedTwiceLen(v); c.encoded > MaxBytes {
+			return ErrResultTooLarge
+		}
 	}
 	switch v := v.(type) {
 	case starlark.Tuple:
@@ -175,6 +205,49 @@ func stringLen(v starlark.Value) int {
 	default:
 		return len(v.String())
 	}
+}
+
+// encodedTwiceLen returns the bytes the string convert makes of v takes once
+// encoded to JSON and that JSON encoded again as a string, without the quotes.
+// For a value other than a string it is stringLen.
+func encodedTwiceLen(v starlark.Value) int {
+	sv, ok := v.(starlark.String)
+	if !ok {
+		return stringLen(v)
+	}
+	s := string(sv)
+	n := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		n += encodedTwiceRuneLen(r, size)
+		i += size
+	}
+	return n
+}
+
+// encodedTwiceRuneLen returns the bytes the rune r, which took size bytes in
+// the source string, takes once encoded twice as encodedTwiceLen describes.
+func encodedTwiceRuneLen(r rune, size int) int {
+	if r == utf8.RuneError && size == 1 {
+		// Encoded as \ufffd, then the backslash is escaped.
+		return 7
+	}
+	switch r {
+	case '"', '\\':
+		return 4
+	case '\b', '\f', '\n', '\r', '\t':
+		// \n then \\n. Go before 1.22 wrote \b and \f as \u0008 and \u000c,
+		// which only makes them longer.
+		return 3
+	case '<', '>', '&', '\u2028', '\u2029':
+		// Encoded as a \uXXXX escape, then the backslash is escaped.
+		return 7
+	}
+	if r < 0x20 {
+		// \u00XX, then the backslash is escaped.
+		return 7
+	}
+	return size
 }
 
 func (c *StarlarkConverter) checkElems(seq starlark.Indexable, depth int) error {

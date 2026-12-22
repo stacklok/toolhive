@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -125,7 +125,7 @@ func TestIDJAGRedemptionRefusals(t *testing.T) {
 			handler := newTestIDJAGHandler(t, testIssuanceDeps(validator, refusalPolicies(t)))
 			req := newIDJAGRequest(t, newTestJWKS(t), refusalClientID)
 			req.Form.Set("resource", refusalResource)
-			req.Client = &fosite.DefaultClient{ID: refusalClientID, Audience: []string{refusalResource, unboundRefusalResource}}
+			req.Client = &oauth2.DefaultClient{ID: refusalClientID, Audience: []string{refusalResource, unboundRefusalResource}}
 			if tt.form != nil {
 				tt.form(req.Form)
 			}
@@ -161,8 +161,8 @@ func TestJWTBearerRedemptionRefusals(t *testing.T) {
 			deps := testIssuanceDeps(validator, refusalPolicies(t))
 			deps.consumer = &recordingAssertionConsumer{}
 			handler := newTestJWTBearerHandler(t, deps)
-			req := fosite.NewAccessRequest(&session.Session{})
-			req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeJWTBearer}
+			req := oauth2.NewAccessRequest(&session.Session{})
+			req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 			req.Form = map[string][]string{
 				"assertion": {signAssertionWithType(t, newTestJWKS(t), nil)},
 				"resource":  {refusalResource},
@@ -221,7 +221,7 @@ func TestAssertionValidationRefusal(t *testing.T) {
 			t.Parallel()
 			err := assertionValidationRefusal(tt.err, "A hint.")
 
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			require.True(t, errors.As(err, &rfcErr))
 			assert.Equal(t, tt.wantCode, rfcErr.ErrorField)
 			assert.Equal(t, tt.wantStatus, rfcErr.CodeField)
@@ -240,7 +240,7 @@ func TestIssuerUnavailable_Refusal(t *testing.T) {
 	cause := fmt.Errorf("%w: failed to fetch JWKS for issuer %s", errIssuerKeysUnavailable, refusalIssuer)
 	err := assertionValidationRefusal(cause, "A hint.")
 
-	var rfcErr *fosite.RFC6749Error
+	var rfcErr *oauth2.RFC6749Error
 	require.True(t, errors.As(err, &rfcErr))
 	assert.Equal(t, "temporarily_unavailable", rfcErr.ErrorField)
 	assert.Equal(t, http.StatusServiceUnavailable, rfcErr.CodeField)

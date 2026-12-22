@@ -593,6 +593,36 @@ func TestValidator_ValidateOutgoingAuth(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "discovered marker accepted per backend in discovered mode",
+			auth: &OutgoingAuthConfig{
+				Source: "discovered",
+				Backends: map[string]*authtypes.BackendAuthStrategy{
+					"github": {Type: authtypes.StrategyTypeDiscovered},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "discovered marker rejected in inline mode",
+			auth: &OutgoingAuthConfig{
+				Source: "inline",
+				Backends: map[string]*authtypes.BackendAuthStrategy{
+					"github": {Type: authtypes.StrategyTypeDiscovered},
+				},
+			},
+			wantErr: true,
+			errMsg:  `requires outgoingAuth.source "discovered"`,
+		},
+		{
+			name: "discovered marker rejected as default",
+			auth: &OutgoingAuthConfig{
+				Source:  "discovered",
+				Default: &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeDiscovered},
+			},
+			wantErr: true,
+			errMsg:  "outgoingAuth.default: type must be one of",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1713,6 +1743,34 @@ func TestValidateAuthServerIntegration(t *testing.T) {
 			errMsg:  "not found in auth server upstreams",
 		},
 		{
+			name: "upstream_callback_route_with_trailing_slash",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{
+					Type: IncomingAuthTypeOIDC,
+					OIDC: &OIDCConfig{
+						Issuer:   "http://localhost:9090",
+						Audience: "https://my-vmcp",
+					},
+				},
+				OutgoingAuth: &OutgoingAuthConfig{
+					Source: "inline",
+				},
+			},
+			rc: &authserver.RunConfig{
+				Issuer: "http://localhost:9090",
+				Upstreams: []authserver.UpstreamRunConfig{
+					{Name: "corp", Type: authserver.UpstreamProviderTypeOIDC},
+					{Name: "github", Type: authserver.UpstreamProviderTypeOAuth2,
+						OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+							RedirectURI: "http://localhost:9090/oauth/callback/github/",
+						}},
+				},
+				AllowedAudiences: []string{"https://my-vmcp"},
+			},
+			wantErr: true,
+			errMsg:  `upstream "github": the redirect URI`,
+		},
+		{
 			name: "valid_mode_b_config",
 			cfg: &Config{
 				IncomingAuth: &IncomingAuthConfig{
@@ -2028,4 +2086,112 @@ func TestValidator_ValidateStaticBackends(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	cfgWith := func(tokenHeader, introspectionURL string, headers ...string) *Config {
+		return &Config{
+			IncomingAuth: &IncomingAuthConfig{
+				Type: IncomingAuthTypeOIDC,
+				OIDC: &OIDCConfig{
+					Issuer:           "https://team.example.com",
+					Audience:         "app-audience",
+					IntrospectionURL: introspectionURL,
+					TokenHeader:      tokenHeader,
+				},
+			},
+			PassthroughHeaders: headers,
+		}
+	}
+
+	tests := []struct {
+		name    string
+		cfg     *Config
+		wantErr string
+	}{
+		{
+			name:    "the proxy token header carries the credential, so it is not forwarded",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "", "Cf-Access-Jwt-Assertion"),
+			wantErr: "cannot be forwarded",
+		},
+		{
+			name:    "the passthrough comparison ignores case",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "", "cf-access-jwt-assertion"),
+			wantErr: "cannot be forwarded",
+		},
+		{
+			name:    "introspection cannot be combined with a proxy header",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "https://team.example.com/introspect"),
+			wantErr: "introspectionUrl cannot be used with tokenHeader",
+		},
+		{
+			name:    "an invalid header name is refused",
+			cfg:     cfgWith("Bad Header", ""),
+			wantErr: "not a valid HTTP header name",
+		},
+		{
+			name: "other headers are still forwarded",
+			cfg:  cfgWith("Cf-Access-Jwt-Assertion", "", "X-Env"),
+		},
+		{
+			name: "without a token header the same name is an ordinary header",
+			cfg:  cfgWith("", "", "Cf-Access-Jwt-Assertion"),
+		},
+		{
+			name: "Authorization keeps introspection available",
+			cfg:  cfgWith("Authorization", "https://team.example.com/introspect"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateProxyTokenHeader(tt.cfg)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestValidateAuthServerIntegration_ProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	rc := &authserver.RunConfig{
+		Issuer: "http://localhost:9090",
+		Upstreams: []authserver.UpstreamRunConfig{
+			{Name: "entra", Type: authserver.UpstreamProviderTypeOIDC},
+		},
+		AllowedAudiences: []string{"https://my-vmcp"},
+	}
+	cfgWith := func(tokenHeader string) *Config {
+		return &Config{
+			IncomingAuth: &IncomingAuthConfig{
+				Type: IncomingAuthTypeOIDC,
+				OIDC: &OIDCConfig{
+					Issuer:      "http://localhost:9090",
+					Audience:    "https://my-vmcp",
+					TokenHeader: tokenHeader,
+				},
+			},
+		}
+	}
+
+	err := ValidateAuthServerIntegration(cfgWith("Cf-Access-Jwt-Assertion"), rc)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot be used with the embedded auth server")
+
+	require.NoError(t, ValidateAuthServerIntegration(cfgWith("Authorization"), rc),
+		"an explicit Authorization header keeps the default behaviour")
+	require.NoError(t, ValidateAuthServerIntegration(cfgWith("Cf-Access-Jwt-Assertion"), nil),
+		"without the embedded auth server the token header is allowed")
+
+	// Standalone vmcp serve calls the token-header check on its own.
+	require.Error(t, ValidateAuthServerTokenHeader(cfgWith("Cf-Access-Jwt-Assertion"), rc))
+	require.NoError(t, ValidateAuthServerTokenHeader(cfgWith("Cf-Access-Jwt-Assertion"), nil))
 }

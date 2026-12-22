@@ -14,11 +14,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers/cedar"
 	httpauthz "github.com/stacklok/toolhive/pkg/authz/authorizers/http"
@@ -84,6 +82,8 @@ func (b *pagedBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			result(listDupe)
 		case "ghost":
 			result(listGhost)
+		case "read-only":
+			result(readOnlyList)
 		default:
 			switch req.Params.Cursor {
 			case "":
@@ -150,18 +150,24 @@ func (p *proxy) send(t *testing.T, user, method, params string) *httptest.Respon
 	return sendThrough(t, p.handler, user, method, params)
 }
 
+// sendThrough sends one request from user in that user's own MCP session.
 func sendThrough(t *testing.T, h http.Handler, user, method, params string) *httptest.ResponseRecorder {
+	t.Helper()
+	return sendInSession(t, h, user, "session-"+user, method, params)
+}
+
+// sendInSession sends one request from user, carrying sessionID in the
+// Mcp-Session-Id header. An empty sessionID sends no header.
+func sendInSession(t *testing.T, h http.Handler, user, sessionID, method, params string) *httptest.ResponseRecorder {
 	t.Helper()
 	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":%s}`, method, params)
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
-		Subject: user,
-		Claims:  jwt.MapClaims{"sub": user},
-	}}
-	req = req.WithContext(auth.WithIdentity(req.Context(), identity))
+	if sessionID != "" {
+		req.Header.Set("Mcp-Session-Id", sessionID)
+	}
 	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
+	h.ServeHTTP(rr, withTestIdentity(req, user))
 	return rr
 }
 

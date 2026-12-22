@@ -25,6 +25,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	keysmocks "github.com/stacklok/toolhive/pkg/authserver/server/keys/mocks"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 )
 
 // hiddenUserKeyedReader wraps a TokenReader without forwarding
@@ -95,7 +96,7 @@ func TestUserKeyedUpstreamLoadEndToEnd(t *testing.T) {
 			mr := miniredis.RunT(t)
 			client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 			t.Cleanup(func() { _ = client.Close() })
-			return storage.NewRedisStorageWithClient(client, "test:auth:")
+			return storageredis.NewRedisStorageWithClient(client, "test:auth:")
 		},
 	}
 

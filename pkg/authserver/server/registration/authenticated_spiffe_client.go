@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 
 	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
@@ -63,4 +63,4 @@ func (c *AuthenticatedSPIFFEClient) AuthenticationMethod() spiffeauth.SPIFFEAuth
 // CredentialExpiry returns when the verified SVID stops being valid.
 func (c *AuthenticatedSPIFFEClient) CredentialExpiry() time.Time { return c.credentialExpiry }
 
-var _ fosite.Client = (*AuthenticatedSPIFFEClient)(nil)
+var _ oauth2.Client = (*AuthenticatedSPIFFEClient)(nil)

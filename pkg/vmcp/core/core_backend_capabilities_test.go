@@ -18,6 +18,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
+	"github.com/stacklok/toolhive/pkg/vmcp/composer"
 )
 
 // twoBackendView is an aggregated view of b1 and b2 with one item of every
@@ -520,4 +521,98 @@ func TestLookupBackendCapabilities_PaddingStopsWhenCancelled(t *testing.T) {
 	require.ErrorIs(t, err, vmcp.ErrNotFound, "the refusal is unchanged")
 	assert.Equal(t, []string{"t1"}, resourceIDs(decided(authorizer)),
 		"nothing after the item the request went away on is checked")
+}
+
+// TestLookupBackendCapabilities_CompositeNameShadowing proves the per-backend
+// answer offers a backend tool only when tools/list does: a tool named like a
+// configured composite is left out, whether or not the composite is served.
+func TestLookupBackendCapabilities_CompositeNameShadowing(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		wrapStep string
+		want     []string
+	}{
+		{name: "served composite hides the backend tool", wrapStep: "keep", want: []string{"keep"}},
+		{name: "withheld composite still hides the backend tool", wrapStep: "missing.tool", want: []string{"keep"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			backends := []vmcp.Backend{{ID: "b1", HealthStatus: vmcp.BackendHealthy}}
+			c, m, _ := newBackendCapabilitiesCore(t, backends, "keep", "shared")
+			c.workflowDefs = map[string]*composer.WorkflowDefinition{
+				"shared": {Name: "shared", Steps: []composer.WorkflowStep{
+					{ID: "s1", Type: composer.StepTypeTool, Tool: tt.wrapStep},
+				}},
+			}
+			target := &vmcp.BackendTarget{WorkloadID: "b1", BaseURL: "http://b1:8080"}
+			m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(
+				&aggregator.AggregatedCapabilities{
+					Tools: []vmcp.Tool{toolOn("keep", "b1"), toolOn("shared", "b1")},
+					RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
+						"keep": target, "shared": target,
+					}},
+				}, nil).AnyTimes()
+
+			caps, err := c.LookupBackendCapabilities(context.Background(), cedarIdentity(), "b1")
+			require.NoError(t, err)
+			got := make([]string, 0, len(caps.Tools))
+			for i := range caps.Tools {
+				got = append(got, caps.Tools[i].Name)
+			}
+			slices.Sort(got)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// backendScopedAuthorizer allows a tool only when the admission seam names a
+// backend for it, like a Cedar permit scoped to one backend: a composite carries
+// no backend, so it is refused.
+type backendScopedAuthorizer struct{}
+
+func (backendScopedAuthorizer) AuthorizeWithJWTClaims(
+	ctx context.Context, _ authorizers.MCPFeature, _ authorizers.MCPOperation, _ string, _ map[string]interface{},
+) (bool, error) {
+	metadata, ok := authorizers.ResourceMetadataFromContext(ctx)
+	return ok && metadata.BackendID != "", nil
+}
+
+// TestCompositeNameShadowing_DeniedComposite pins the trade-off of shadowing by
+// configuration rather than per caller: a configured composite hides the
+// backend tool of the same name for every caller, so a caller that admission refuses
+// the composite gets neither under that name. The call is refused and never
+// reaches the backend tool.
+func TestCompositeNameShadowing_DeniedComposite(t *testing.T) {
+	t.Parallel()
+	backends := []vmcp.Backend{{ID: "b1", HealthStatus: vmcp.BackendHealthy}}
+	c, m, _ := newBackendCapabilitiesCore(t, backends)
+	c.admission = newCedarAdmission(backendScopedAuthorizer{})
+	c.workflowDefs = map[string]*composer.WorkflowDefinition{
+		"shared": {Name: "shared", Steps: []composer.WorkflowStep{
+			{ID: "s1", Type: composer.StepTypeTool, Tool: "keep"},
+		}},
+	}
+	target := &vmcp.BackendTarget{WorkloadID: "b1", BaseURL: "http://b1:8080"}
+	m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(
+		&aggregator.AggregatedCapabilities{
+			Tools: []vmcp.Tool{toolOn("keep", "b1"), toolOn("shared", "b1")},
+			RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
+				"keep": target, "shared": target,
+			}},
+		}, nil).AnyTimes()
+
+	tools, err := c.ListTools(context.Background(), cedarIdentity())
+	require.NoError(t, err)
+	got := make([]string, 0, len(tools))
+	for i := range tools {
+		got = append(got, tools[i].Name+"@"+tools[i].BackendID)
+	}
+	assert.Equal(t, []string{"keep@b1"}, got,
+		"the composite is refused for this identity and the backend tool stays hidden")
+
+	_, err = c.CallTool(context.Background(), cedarIdentity(), "shared", nil, nil)
+	require.ErrorIs(t, err, vmcp.ErrAuthorizationFailed,
+		"the name runs the composite, which this identity may not call")
 }

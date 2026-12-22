@@ -135,7 +135,7 @@ func TestConnectCallback_IdentityLeg(t *testing.T) {
 			identitiesBefore := len(state.providerIdentities)
 
 			rec := httptest.NewRecorder()
-			h.CallbackHandler(rec, newCallbackRequest("code=idp-code&state=connect-state", cookie))
+			h.CallbackHandler(rec, newLegCallbackRequest(t, h, state.pendingAuths["connect-state"].UpstreamProviderName, "code=idp-code&state=connect-state", cookie))
 
 			assert.Equal(t, http.StatusOK, rec.Code)
 			assert.Contains(t, rec.Body.String(), notConnectedMessage)
@@ -288,7 +288,7 @@ func TestConnectCallback_SingleLegWithoutConnectKeepsClientPath(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        "pin-state",
@@ -304,7 +304,7 @@ func TestConnectCallback_SingleLegWithoutConnectKeepsClientPath(t *testing.T) {
 	require.Equal(t, storage.ConsentStageApproved, pending.ConsentStage)
 
 	rec := httptest.NewRecorder()
-	h.CallbackHandler(rec, newCallbackRequest("code=idp-code&state=pin-state", cookie))
+	h.CallbackHandler(rec, newLegCallbackRequest(t, h, "provider-2", "code=idp-code&state=pin-state", cookie))
 
 	require.Equal(t, http.StatusSeeOther, rec.Code)
 	assert.Contains(t, rec.Header().Get("Location"), testAuthRedirectURI)

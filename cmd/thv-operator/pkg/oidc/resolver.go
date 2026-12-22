@@ -47,6 +47,8 @@ type OIDCConfig struct { //nolint:revive // Keeping OIDCConfig name for backward
 	RequiredSubject string
 	// RequiredSubjectPrefix, when non-empty, is a prefix the token's "sub" claim must start with.
 	RequiredSubjectPrefix string
+	// TokenHeader, when non-empty, is the request header a proxy forwards the signed JWT in.
+	TokenHeader string
 }
 
 //go:generate mockgen -destination=mocks/mock_resolver.go -package=mocks -source=resolver.go Resolver
@@ -97,14 +99,22 @@ func (r *resolver) ResolveFromConfigRef(
 		resourceURL = createServiceURL(serverName, namespace, proxyPort)
 	}
 
-	switch oidcCfg.Spec.Type {
-	case mcpv1beta1.MCPOIDCConfigTypeKubernetesServiceAccount:
-		return r.resolveFromK8sServiceAccountConfig(ctx, oidcCfg.Spec.KubernetesServiceAccount, ref, resourceURL, namespace)
-	case mcpv1beta1.MCPOIDCConfigTypeInline:
-		return r.resolveFromInlineSharedConfig(oidcCfg.Spec.Inline, ref, resourceURL)
-	default:
-		return nil, fmt.Errorf("unknown MCPOIDCConfig type: %s", oidcCfg.Spec.Type)
+	result, err := func() (*OIDCConfig, error) {
+		switch oidcCfg.Spec.Type {
+		case mcpv1beta1.MCPOIDCConfigTypeKubernetesServiceAccount:
+			return r.resolveFromK8sServiceAccountConfig(ctx, oidcCfg.Spec.KubernetesServiceAccount, ref, resourceURL, namespace)
+		case mcpv1beta1.MCPOIDCConfigTypeInline:
+			return r.resolveFromInlineSharedConfig(oidcCfg.Spec.Inline, ref, resourceURL)
+		default:
+			return nil, fmt.Errorf("unknown MCPOIDCConfig type: %s", oidcCfg.Spec.Type)
+		}
+	}()
+	if err != nil || result == nil {
+		return result, err
 	}
+	// The token header is a per-server setting on the reference, like audience.
+	result.TokenHeader = ref.TokenHeader
+	return result, nil
 }
 
 // resolveFromK8sServiceAccountConfig resolves OIDC config from a shared KubernetesServiceAccount config

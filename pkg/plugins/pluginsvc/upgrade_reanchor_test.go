@@ -17,6 +17,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/httperr"
 	ociplugins "github.com/stacklok/toolhive-core/oci/plugins"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
 	"github.com/stacklok/toolhive/pkg/skills/verifier"
@@ -404,7 +405,7 @@ func TestUpgrade_PublicKeyRejectsNonRegistrySources(t *testing.T) {
 		require.True(t, ok)
 
 		d2 := buildTestPlugin(t, ociStore, "my-plugin", "2.0.0")
-		require.NoError(t, ociStore.Tag(t.Context(), d2, "my-plugin"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "my-plugin"))
 		outcome := upgradePlugins(t, inner, plugins.UpgradeOptions{
 			ProjectRoot: projectRoot, AllowSignerChange: true, PublicKey: reanchorPublicKeyB64,
 		})

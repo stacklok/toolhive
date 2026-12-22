@@ -230,6 +230,7 @@ const SessionStorageProviderRedis = "redis"
 // +kubebuilder:validation:XValidation:rule="!has(self.rateLimiting) || (has(self.sessionStorage) && self.sessionStorage.provider == 'redis')",message="rateLimiting requires sessionStorage with provider 'redis'"
 // +kubebuilder:validation:XValidation:rule="!(has(self.rateLimiting) && has(self.rateLimiting.perUser)) || has(self.oidcConfigRef) || has(self.externalAuthConfigRef)",message="rateLimiting.perUser requires authentication (oidcConfigRef or externalAuthConfigRef)"
 // +kubebuilder:validation:XValidation:rule="!has(self.rateLimiting) || !has(self.rateLimiting.tools) || self.rateLimiting.tools.all(t, !has(t.perUser)) || has(self.oidcConfigRef) || has(self.externalAuthConfigRef)",message="per-tool perUser rate limiting requires authentication (oidcConfigRef or externalAuthConfigRef)"
+// +kubebuilder:validation:XValidation:rule="!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader) || size(self.oidcConfigRef.tokenHeader) == 0",message="oidcConfigRef.tokenHeader is only supported on VirtualMCPServer"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type MCPServerSpec struct {
@@ -425,6 +426,7 @@ type MCPServerSpec struct {
 	// When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
 	// management to an HPA or other external controller.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 
@@ -434,6 +436,7 @@ type MCPServerSpec struct {
 	// When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
 	// management to an HPA or other external controller.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	BackendReplicas *int32 `json:"backendReplicas,omitempty"`
 
@@ -451,7 +454,7 @@ type MCPServerSpec struct {
 	// (headers + body), mitigating slow-upload connection exhaustion. Applies to
 	// all transports. Defaults to 30s if not specified. Example: "1m".
 	// +kubebuilder:validation:Type=string
-	// +kubebuilder:validation:Format=duration
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="proxyReadTimeout must be non-negative"
 	// +optional
 	ProxyReadTimeout *metav1.Duration `json:"proxyReadTimeout,omitempty"`
@@ -469,6 +472,8 @@ type ResourceOverrides struct {
 }
 
 // ProxyDeploymentOverrides defines overrides specific to the proxy deployment
+//
+//nolint:lll // CEL validation rules exceed line length limit
 type ProxyDeploymentOverrides struct {
 	// ResourceMetadataOverrides is embedded to inherit annotations and labels fields
 	ResourceMetadataOverrides `json:",inline"` // nolint:revive
@@ -509,6 +514,10 @@ type ProxyDeploymentOverrides struct {
 	// Affinity sets node/pod affinity and anti-affinity for the proxy pod.
 	// On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two
 	// are merged per sub-field, and podTemplateSpec wins on sub-fields set in both.
+	// The schema does not enforce int32 on the embedded weights, so these rules do.
+	// +kubebuilder:validation:XValidation:rule="!has(self.nodeAffinity) || !has(self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution) || self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t, t.weight >= -2147483648 && t.weight <= 2147483647)",message="nodeAffinity preferred term weights must fit in int32"
+	// +kubebuilder:validation:XValidation:rule="!has(self.podAffinity) || !has(self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution) || self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t, t.weight >= -2147483648 && t.weight <= 2147483647)",message="podAffinity preferred term weights must fit in int32"
+	// +kubebuilder:validation:XValidation:rule="!has(self.podAntiAffinity) || !has(self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution) || self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t, t.weight >= -2147483648 && t.weight <= 2147483647)",message="podAntiAffinity preferred term weights must fit in int32"
 	// +optional
 	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 }
@@ -621,10 +630,24 @@ type SessionStorageConfig struct {
 	// DB is the Redis database number
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:default=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	DB int32 `json:"db,omitempty"`
 
-	// KeyPrefix is an optional prefix for all Redis keys used by ToolHive
+	// KeyPrefix is an optional prefix for all Redis keys used by ToolHive.
+	//
+	// The operator appends a per-resource segment "{<kind>:<namespace>:<name>}:"
+	// to this prefix (default "thv:proxy:session:" for MCPServer and
+	// MCPRemoteProxy, "thv:vmcp:session:" for VirtualMCPServer), so replicas of
+	// one resource share sessions while resources that exist at the same time
+	// never read each other's. A prefix set here gets the segment too, so
+	// upgrading from a version without it changes every session key once:
+	// existing sessions are reset, including while the Deployment rolls. The
+	// prefix must not contain '{' or '}', because the segment is the Redis
+	// Cluster hash tag. The segment does not include the resource UID: a
+	// resource deleted and recreated under the same kind, namespace and name
+	// reaches the old sessions still inside their TTL. Clusters that share one
+	// Redis server must each use their own prefix or database.
 	// +optional
 	KeyPrefix string `json:"keyPrefix,omitempty"`
 
@@ -1060,6 +1083,8 @@ type MCPServerStatus struct {
 	Message string `json:"message,omitempty"`
 
 	// ReadyReplicas is the number of ready proxy replicas
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
 }

@@ -19,6 +19,10 @@ import (
 // between the two separate HTTP requests: annotations are visible in the
 // tools/list response but absent from the tools/call request body.
 //
+// One cache holds the hints of one MCP session: the authorization middleware
+// keeps a cache per session (see sessionAnnotations), and code that builds its
+// own cache must scope it the same way.
+//
 // Each tools/list response is merged into the cache; nothing is evicted. A
 // tool is recorded even if it declares no hints, so a Lookup miss means only
 // that this cache has never seen the tool in a tools/list response. The cache

@@ -70,3 +70,54 @@ func TestNewCapabilityListFromMCP_ResourceTemplateBounds(t *testing.T) {
 		})
 	}
 }
+
+// TestNewCapabilityListFromMCP_ResourceTemplateCount pins the per-backend cap
+// on resource templates: templates past the cap are dropped, while templates
+// rejected for their own size do not count toward it.
+func TestNewCapabilityListFromMCP_ResourceTemplateCount(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		valid   int
+		invalid int
+		want    int
+	}{
+		{name: "under the cap", valid: 3, want: 3},
+		{name: "exactly at the cap", valid: maxResourceTemplatesPerBackend, want: maxResourceTemplatesPerBackend},
+		{name: "over the cap", valid: maxResourceTemplatesPerBackend + 5, want: maxResourceTemplatesPerBackend},
+		{
+			name:    "rejected templates do not count toward the cap",
+			invalid: 10, valid: maxResourceTemplatesPerBackend,
+			want: maxResourceTemplatesPerBackend,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			templates := make([]mcp.ResourceTemplate, 0, tt.invalid+tt.valid)
+			for i := range tt.invalid {
+				templates = append(templates, mcp.ResourceTemplate{
+					Name:        fmt.Sprintf("invalid-%d", i),
+					URITemplate: "x" + strings.Repeat("y", maxResourceTemplateLength),
+				})
+			}
+			for i := range tt.valid {
+				templates = append(templates, mcp.ResourceTemplate{
+					Name:        fmt.Sprintf("t-%d", i),
+					URITemplate: fmt.Sprintf("file:///t%d/{path}", i),
+				})
+			}
+
+			caps := newCapabilityListFromMCP("backend-1", nil, nil, templates, nil)
+
+			assert.Len(t, caps.ResourceTemplates, tt.want)
+			// The kept templates are the first ones the backend advertised.
+			for i, got := range caps.ResourceTemplates {
+				assert.Equal(t, fmt.Sprintf("t-%d", i), got.Name)
+			}
+		})
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 )
 
 const (
@@ -67,7 +68,7 @@ func newRedisResolveBackend(t *testing.T) resolveBackend {
 		return n
 	}
 	return resolveBackend{
-		store:     storage.NewRedisStorageWithClient(client, redisTestPrefix),
+		store:     storageredis.NewRedisStorageWithClient(client, redisTestPrefix),
 		userCount: func(*testing.T) int { return count(redisTestPrefix+storage.KeyTypeUser+":", true) },
 		linkCount: func(*testing.T) int { return count(redisTestPrefix+storage.KeyTypeProvider+":", false) },
 	}
@@ -94,16 +95,18 @@ func TestUserResolver_ConcurrentFirstLogins_OneUser(t *testing.T) {
 				start := make(chan struct{})
 				ids := make([]string, resolveRaceGoroutines)
 				errs := make([]error, resolveRaceGoroutines)
+				created := make([]bool, resolveRaceGoroutines)
 				var wg sync.WaitGroup
 				for i := range resolveRaceGoroutines {
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
 						<-start
-						user, err := resolver.ResolveUser(ctx, "upstream", subject)
+						user, wasCreated, err := resolver.resolveOrCreateUser(ctx, "upstream", subject)
 						errs[i] = err
 						if err == nil {
 							ids[i] = user.ID
+							created[i] = wasCreated
 						}
 					}()
 				}
@@ -116,11 +119,16 @@ func TestUserResolver_ConcurrentFirstLogins_OneUser(t *testing.T) {
 					t.Fatal("timeout waiting for concurrent callers")
 				}
 
+				creators := 0
 				for i := range ids {
 					require.NoError(t, errs[i], "round %d caller %d", round, i)
 					require.NotEmpty(t, ids[i])
 					require.Equal(t, ids[0], ids[i], "round %d: callers resolved different users", round)
+					if created[i] {
+						creators++
+					}
 				}
+				require.Equal(t, 1, creators, "round %d: exactly one caller reports that it created the user", round)
 
 				identities, err := b.store.GetUserProviderIdentities(ctx, ids[0])
 				require.NoError(t, err)

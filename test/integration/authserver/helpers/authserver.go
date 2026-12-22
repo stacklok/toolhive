@@ -56,8 +56,10 @@ func WithBaselineClientScopes(scopes []string) AuthServerOption {
 
 // WithCIMD enables Client ID Metadata Document (CIMD) support on the test
 // auth server. When cfg is non-nil and cfg.Enabled is true, the auth server
-// accepts HTTPS (and http://localhost) URLs as client_id values and resolves
-// them on the fly without requiring prior DCR registration.
+// accepts HTTPS URLs as client_id values and resolves them on the fly without
+// requiring prior DCR registration. Because the test server's issuer is a
+// plain-http loopback URL, http://localhost and http://127.0.0.1 client_ids
+// (served by httptest) are fetched too.
 func WithCIMD(cfg *authserver.CIMDRunConfig) AuthServerOption {
 	return func(c *authServerConfig) {
 		c.cimd = cfg
@@ -75,7 +77,8 @@ func WithUpstreams(upstreams []authserver.UpstreamRunConfig) AuthServerOption {
 
 // NewOAuth2Upstream builds an OAuth2 upstream run config pointing at the given
 // mock upstream base URL. It has no userinfo endpoint, so the auth server resolves
-// a synthetic identity for it — sufficient for exercising chain traversal.
+// a synthetic identity for it — sufficient for exercising chain traversal. Its
+// redirect URI is left empty; NewTestAuthServerConfig fills in the default.
 func NewOAuth2Upstream(name, upstreamURL string) authserver.UpstreamRunConfig {
 	return authserver.UpstreamRunConfig{
 		Name: name,
@@ -84,7 +87,6 @@ func NewOAuth2Upstream(name, upstreamURL string) authserver.UpstreamRunConfig {
 			AuthorizationEndpoint: upstreamURL + "/authorize",
 			TokenEndpoint:         upstreamURL + "/token",
 			ClientID:              "test-client-id",
-			RedirectURI:           upstreamURL + "/callback",
 		},
 	}
 }
@@ -136,6 +138,17 @@ func NewTestAuthServerConfig(tb testing.TB, upstreamURL string, opts ...AuthServ
 					RedirectURI:           cfg.issuer + "/oauth/callback",
 				},
 			},
+		}
+	}
+
+	// A pre-provisioned upstream that leaves its redirect URI empty gets the
+	// default the operator gives it on the resource URL: the auth server's own
+	// /oauth/callback.
+	for i := range cfg.upstreams {
+		if oa := cfg.upstreams[i].OAuth2Config; oa != nil && oa.RedirectURI == "" {
+			withDefault := *oa
+			withDefault.RedirectURI = cfg.issuer + "/oauth/callback"
+			cfg.upstreams[i].OAuth2Config = &withDefault
 		}
 	}
 

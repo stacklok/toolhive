@@ -47,6 +47,10 @@ func TestBinding(t *testing.T) {
 		{"no downgrade", UnauthenticatedSentinel, &auth.Identity{}, false},
 		{"no upgrade", UnauthenticatedSentinel, identity("issuer", "subject", "token"), false},
 		{"synthetic identity", owner, identity("issuer", "subject", ""), true},
+		{"hand-set direct caller", owner, &auth.Identity{
+			Token: "token", AdmissionRoute: auth.AdmissionRouteDirect,
+			PrincipalInfo: auth.PrincipalInfo{Claims: map[string]any{"iss": "issuer", "sub": "subject"}},
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -141,6 +145,31 @@ func TestFromIdentityRoutes(t *testing.T) {
 	}
 }
 
+func TestFromIdentityDirect(t *testing.T) {
+	t.Parallel()
+
+	id := identity("private-issuer", "private-subject", "test-token")
+	id.Claims["client_id"] = "private-client"
+	id.Claims["act"] = "private-malformed-actor"
+	id.DelegationChain = audit.ParseDelegationChain(id.Claims["act"], auth.DefaultMaxDelegationDepth)
+	unspecified, err := FromIdentity(id)
+	require.NoError(t, err)
+
+	require.NoError(t, id.AdmitDirect("direct-idp"))
+	got, err := FromIdentity(id)
+	require.NoError(t, err)
+	require.Equal(t, standardBinding, got)
+	require.Equal(t, unspecified, got)
+	legacy, err := fromIdentityV069(id)
+	require.NoError(t, err)
+	require.Equal(t, legacy, got)
+	iss, sub, ok := Parse(got)
+	require.True(t, ok)
+	require.Equal(t, "private-issuer", iss)
+	require.Equal(t, "private-subject", sub)
+	require.NoError(t, Validate(unspecified, id))
+}
+
 func TestFromIdentityRejectsInvalidBinding(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -177,6 +206,7 @@ func TestFromIdentityRejectsInvalidBinding(t *testing.T) {
 		{"NUL in actor issuer", func(id *auth.Identity) { id.DelegationChain.Chain[0].Issuer += "\x00tail" }},
 		{"NUL in actor subject", func(id *auth.Identity) { id.DelegationChain.Chain[0].Subject += "\x00tail" }},
 		{"unknown route", func(id *auth.Identity) { id.AdmissionRoute = auth.AdmissionRoute("future") }},
+		{"hand-set direct", func(id *auth.Identity) { id.AdmissionRoute = auth.AdmissionRouteDirect }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -457,4 +487,67 @@ func TestRequestID(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveRequestID(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, query string
+		headers     []string
+		want        string
+		valid       bool
+	}{
+		{"no carrier", "", nil, "", true},
+		{"header", "", []string{"id"}, "id", true},
+		{"sessionId", "?sessionId=id", nil, "id", true},
+		{"sessionid", "?sessionid=id", nil, "id", true},
+		{"session_id", "?session_id=id", nil, "id", true},
+		{"spellings agree", "?sessionId=id&session_id=id", []string{"id"}, "id", true},
+		{"spellings conflict", "?sessionId=id&session_id=other", nil, "", false},
+		{"header conflicts with a spelling", "?session_id=other", []string{"id"}, "", false},
+		{"case variant beside a spelling", "?session_id=id&SessionId=other", nil, "", false},
+		{"case variant alone", "?SESSION_ID=id", nil, "", false},
+		{"unrelated key", "?session=other&sessionId=id", nil, "id", true},
+		{"unrelated keys with separators", "?session_ids=a&my-session=b&session.x=c", nil, "", true},
+		{"empty name naming a spelling", "?=sessionId=id", nil, "", false},
+		{"empty name", "?=id", nil, "", false},
+		{"empty name beside a spelling", "?sessionId=id&=other", nil, "", false},
+		{"array suffix", "?sessionId[]=id", nil, "", false},
+		{"indexed array", "?sessionId[0]=id", nil, "", false},
+		{"bracketed name", "?[sessionId]=id", nil, "", false},
+		{"nested bracket", "?session_id[x]=id", nil, "", false},
+		{"dotted name", "?sessionId.x=id", nil, "", false},
+		{"separator variant", "?session-id=id", nil, "", false},
+		{"separator variant of a spelling", "?Session_Id=id", nil, "", false},
+		{"NUL suffix", "?sessionId%00=id", nil, "", false},
+		{"trailing space", "?sessionId+=id", nil, "", false},
+		{"lookalike beside the same value", "?sessionId=id&sessionId[]=id", nil, "", false},
+		{"dot inside the name", "?session.id=id", nil, "", false},
+		{"space inside the name", "?session+id=id", nil, "", false},
+		{"unmatched bracket inside the name", "?session[id=id", nil, "", false},
+		{"dotless i", "?sess%C4%B1onId=id", nil, "", false},
+		{"dotted capital I", "?SESS%C4%B0ONID=id", nil, "", false},
+		{"unrelated keys PHP reads apart", "?session.ids=a&my[session]=b", nil, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodPost, "/messages"+tc.query, nil)
+			req.Header[http.CanonicalHeaderKey("Mcp-Session-Id")] = tc.headers
+			got, err := ResolveRequestID(req)
+			if !tc.valid {
+				require.ErrorIs(t, err, ErrNotFound)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestQueryKeysReturnsACopy(t *testing.T) {
+	t.Parallel()
+	got := QueryKeys()
+	require.Equal(t, []string{"sessionId", "sessionid", "session_id"}, got)
+	got[0] = "changed"
+	require.Equal(t, "sessionId", QueryKeys()[0])
 }

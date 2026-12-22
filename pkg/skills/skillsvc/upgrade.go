@@ -12,9 +12,8 @@ import (
 	"strings"
 	"time"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
-
 	"github.com/stacklok/toolhive-core/httperr"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
@@ -156,12 +155,13 @@ func (s *service) upgradeOne(
 // upgradePlan is entry's resolved outcome before any install happens: either
 // a terminal status (not-upgradable, up-to-date, ref-change-blocked, or a
 // resolution failure) that needs no further action, or the pinned reference
-// to install when the upgrade is applied.
+// (and optional local layer bytes) to install when the upgrade is applied.
 type upgradePlan struct {
 	entry       lockfile.Entry
 	outcome     skills.UpgradeOutcome
 	pinnedRef   string // set only when the upgrade needs installing
 	resolvedRef string // the resolved reference to record as ResolvedReference; set alongside pinnedRef
+	layerData   []byte // set when the new content was resolved from the local OCI store
 	// allowSignerChange is the project-wide override narrowed to THIS entry:
 	// true only when dropping the entry's recorded anchor is justified. See
 	// resolveSignerPolicy.
@@ -170,6 +170,15 @@ type upgradePlan struct {
 	// planning. Content apply consumes it without another registry request;
 	// a trust-only plan persists only its bundle and lock trust fields.
 	trustDecision *provenanceDecision
+}
+
+// resolvedLatest is the current state of a lock entry's Source, before any
+// install. layerData is set only for local-store hits so apply can install
+// those bytes without reinterpreting a local tag as a remote reference.
+type resolvedLatest struct {
+	ref       string
+	digest    string
+	layerData []byte
 }
 
 // planUpgrade resolves entry's current state and determines its outcome,
@@ -188,15 +197,41 @@ func (s *service) planUpgrade(ctx context.Context, opts skills.UpgradeOptions, e
 		return upgradePlan{entry: entry, outcome: outcome}
 	}
 
-	newRef, newDigest, err := s.resolveUpgradeCandidate(ctx, entry, immutable)
+	latest, err := s.resolveUpgradeCandidate(ctx, entry, immutable)
 	if err != nil {
 		outcome.Status = skills.UpgradeStatusFailed
 		outcome.Reason = classifySyncFailure(err)
 		outcome.Error = err.Error()
 		return upgradePlan{entry: entry, outcome: outcome}
 	}
-	outcome.NewDigest = newDigest
-	digestChanged := newDigest != entry.Digest
+	outcome.NewDigest = latest.digest
+	digestChanged := latest.digest != entry.Digest
+
+	if len(latest.layerData) > 0 {
+		if opts.PublicKey != "" {
+			return unsupportedPublicKeyUpgrade(entry, outcome, "local-store")
+		}
+		if !digestChanged {
+			outcome.Status = skills.UpgradeStatusUpToDate
+			return upgradePlan{entry: entry, outcome: outcome}
+		}
+		// Local-store hit: carry the exact artifact. buildPinnedReference
+		// would parse a bare or local tag as index.docker.io. resolvedRef is
+		// the local tag for the DB; the lock leaves resolvedReference empty
+		// so sync can restore by digest from the local store (never retain an
+		// unrelated remote pin beside the new local digest).
+		outcome.Status = skills.UpgradeStatusUpgraded
+		return upgradePlan{
+			entry:             entry,
+			outcome:           outcome,
+			pinnedRef:         entry.Name,
+			resolvedRef:       latest.ref,
+			layerData:         latest.layerData,
+			allowSignerChange: opts.AllowSignerChange,
+		}
+	}
+
+	newRef, newDigest := latest.ref, latest.digest
 	resolvedReferenceChanged := newRef != entry.ResolvedReference
 
 	if repositoryChangeBlocksUpgrade(opts, entry, newRef, &outcome) {
@@ -237,7 +272,7 @@ func (s *service) planUpgrade(ctx context.Context, opts skills.UpgradeOptions, e
 
 func (s *service) resolveUpgradeCandidate(
 	ctx context.Context, entry lockfile.Entry, immutable bool,
-) (string, string, error) {
+) (resolvedLatest, error) {
 	if !immutable {
 		return s.resolveLatestState(ctx, entry.Source)
 	}
@@ -245,7 +280,21 @@ func (s *service) resolveUpgradeCandidate(
 	if resolvedRef == "" {
 		resolvedRef = entry.Source
 	}
-	return resolvedRef, entry.Digest, nil
+	return resolvedLatest{ref: resolvedRef, digest: entry.Digest}, nil
+}
+
+func unsupportedPublicKeyUpgrade(
+	entry lockfile.Entry, outcome skills.UpgradeOutcome, sourceKind string,
+) upgradePlan {
+	err := httperr.WithCode(
+		fmt.Errorf("skill %q uses a %s source; public_key re-anchoring applies only to OCI registry artifacts",
+			entry.Name, sourceKind),
+		http.StatusBadRequest,
+	)
+	outcome.Status = skills.UpgradeStatusFailed
+	outcome.Reason = skills.FailureReasonValidationRejected
+	outcome.Error = err.Error()
+	return upgradePlan{entry: entry, outcome: outcome}
 }
 
 func repositoryChangeBlocksUpgrade(
@@ -260,7 +309,7 @@ func repositoryChangeBlocksUpgrade(
 	outcome.NewResolvedReference = newRef
 	// Only a move to a different repository is a supply-chain event. A tag
 	// moving within one repository is how a mutable source advances.
-	if repositoryMoved(entry.ResolvedReference, newRef) && !opts.AllowRefChange {
+	if entry.ResolvedReference != "" && repositoryMoved(entry.ResolvedReference, newRef) && !opts.AllowRefChange {
 		outcome.Status = skills.UpgradeStatusRefChangeBlocked
 		return true
 	}
@@ -943,16 +992,27 @@ func (s *service) applyUpgrade(ctx context.Context, opts skills.UpgradeOptions, 
 		}
 	}
 
+	// Local-store upgrades deliberately leave resolvedReference empty so
+	// sync can restore by digest. Do not fall back to a previous remote pin
+	// that no longer describes the installed artifact.
+	lockResolved := lockableResolvedReference(plan.resolvedRef)
+	if lockResolved == "" && len(plan.layerData) == 0 {
+		lockResolved = plan.entry.ResolvedReference
+	}
+
 	installOpts := skills.InstallOptions{
 		Name:                  plan.pinnedRef,
+		Reference:             plan.resolvedRef,
+		LayerData:             plan.layerData,
+		Digest:                plan.outcome.NewDigest,
 		Scope:                 skills.ScopeProject,
 		ProjectRoot:           opts.ProjectRoot,
 		Clients:               clients,
 		LockSource:            plan.entry.Source,
-		LockResolvedReference: plan.resolvedRef,
+		LockResolvedReference: lockResolved,
 		AllowSignerChange:     plan.allowSignerChange,
 		ExpectedCanonicalName: plan.entry.Name,
-		RefreshMetadata:       plan.entry.ResolvedReference != plan.resolvedRef,
+		RefreshMetadata:       plan.entry.ResolvedReference != lockResolved,
 	}
 	constraints := &installConstraints{expectedLockEntry: &plan.entry}
 	if plan.trustDecision != nil {
@@ -1046,35 +1106,82 @@ func (s *service) persistTrustOnlyUpgrade(
 }
 
 // resolveLatestState re-resolves source (a lock entry's original Source
-// value) to its current resolvedReference and digest, using the same
-// dispatch order as Install (git, direct OCI with registry fallback,
-// registry name), but stopping short of extraction or any DB/lock write.
-// For OCI sources this still pulls the artifact into the local store —
-// there is no lighter "digest only" primitive in RegistryClient — matching
-// the RFC's "preview is not side-effect-free" note; git sources resolve
-// without touching disk.
-func (s *service) resolveLatestState(ctx context.Context, source string) (resolvedRef, digestStr string, err error) {
-	// resolvedState carries the two return values through the shared
-	// source-dispatch skeleton, which routes exactly like Install does
-	// (git, direct OCI with registry fallback, plain registry name) so the
-	// two can never drift again.
-	type resolvedState struct{ ref, digest string }
-
-	state, err := dispatchSource(ctx, s, source, sourceOps[resolvedState]{
-		git: func(ctx context.Context, gitURL string) (resolvedState, error) {
+// value) to its current resolvedReference, digest, and (for local-store hits)
+// layer bytes, using the same dispatch order as Install (git, local/OCI with
+// registry fallback, plain name via local store then registry), but stopping
+// short of extraction or any DB/lock write. For OCI sources this still pulls
+// the artifact into the local store — there is no lighter "digest only"
+// primitive in RegistryClient — matching the RFC's "preview is not
+// side-effect-free" note; git sources resolve without touching disk.
+func (s *service) resolveLatestState(ctx context.Context, source string) (resolvedLatest, error) {
+	return dispatchSource(ctx, s, source, sourceOps[resolvedLatest]{
+		git: func(ctx context.Context, gitURL string) (resolvedLatest, error) {
 			r, d, gitErr := s.resolveGitLatest(ctx, gitURL)
-			return resolvedState{r, d}, gitErr
+			return resolvedLatest{ref: r, digest: d}, gitErr
 		},
-		oci: func(ctx context.Context, ref nameref.Reference) (resolvedState, error) {
+		local: func(ctx context.Context, ref oci.Reference) (resolvedLatest, error) {
+			return s.resolveLocalRefLatest(ctx, ref)
+		},
+		oci: func(ctx context.Context, ref oci.Reference) (resolvedLatest, error) {
 			r, d, ociErr := s.resolveOCILatest(ctx, ref)
-			return resolvedState{r, d}, ociErr
+			return resolvedLatest{ref: r, digest: d}, ociErr
 		},
-		registry: func(ctx context.Context, resolved *registryResolveResult) (resolvedState, error) {
+		registry: func(ctx context.Context, resolved *registryResolveResult) (resolvedLatest, error) {
 			r, d, regErr := s.resolveRegistryLatest(ctx, source, resolved)
-			return resolvedState{r, d}, regErr
+			return resolvedLatest{ref: r, digest: d}, regErr
+		},
+		plainName: func(ctx context.Context, name string) (resolvedLatest, error) {
+			return s.resolvePlainNameLatest(ctx, name)
 		},
 	})
-	return state.ref, state.digest, err
+}
+
+// resolveLocalRefLatest resolves a registry-less local reference from the
+// local OCI store for upgrade, returning its extracted layer so apply
+// installs the local build directly instead of hitting a remote registry.
+func (s *service) resolveLocalRefLatest(ctx context.Context, ref oci.Reference) (resolvedLatest, error) {
+	if s.ociStore == nil {
+		return resolvedLatest{}, localBuildNotFoundError(ref.Raw)
+	}
+	matchedTag, d, found := s.resolveLocalBuildRef(ctx, ref)
+	if !found {
+		return resolvedLatest{}, localBuildNotFoundError(ref.Raw)
+	}
+	layerData, _, err := s.extractOCIContent(ctx, d)
+	if err != nil {
+		return resolvedLatest{}, err
+	}
+	return resolvedLatest{ref: matchedTag, digest: d.String(), layerData: layerData}, nil
+}
+
+// resolvePlainNameLatest mirrors installByName: local OCI store first, then
+// the registry catalog lookup. A lock entry whose Source is a bare skill name
+// can therefore pick up a rebuilt local artifact without hitting a remote
+// registry, while remote registry-sourced entries still resolve normally when
+// no local build exists.
+func (s *service) resolvePlainNameLatest(ctx context.Context, name string) (resolvedLatest, error) {
+	if s.ociStore != nil {
+		opts := skills.InstallOptions{Name: name}
+		resolved, err := s.resolveFromLocalStore(ctx, &opts)
+		if err != nil {
+			return resolvedLatest{}, err
+		}
+		if resolved {
+			return resolvedLatest{ref: opts.Reference, digest: opts.Digest, layerData: opts.LayerData}, nil
+		}
+	}
+	resolved, regErr := s.resolveFromRegistry(name)
+	if regErr != nil {
+		return resolvedLatest{}, regErr
+	}
+	if resolved == nil {
+		return resolvedLatest{}, httperr.WithCode(
+			fmt.Errorf("skill %q not found in registry", name),
+			http.StatusNotFound,
+		)
+	}
+	r, d, err := s.resolveRegistryLatest(ctx, name, resolved)
+	return resolvedLatest{ref: r, digest: d}, err
 }
 
 // resolveRegistryLatest resolves the latest state of a registry catalogue
@@ -1084,7 +1191,7 @@ func (s *service) resolveRegistryLatest(
 ) (string, string, error) {
 	switch {
 	case resolved.OCIRef != nil:
-		return s.resolveOCILatest(ctx, resolved.OCIRef)
+		return s.resolveOCILatest(ctx, *resolved.OCIRef)
 	case resolved.GitURL != "":
 		return s.resolveGitLatest(ctx, resolved.GitURL)
 	}
@@ -1109,21 +1216,20 @@ func (s *service) resolveGitLatest(ctx context.Context, gitURL string) (string, 
 	return gitURL, resolved.CommitHash, nil
 }
 
-func (s *service) resolveOCILatest(ctx context.Context, ref nameref.Reference) (string, string, error) {
+func (s *service) resolveOCILatest(ctx context.Context, ref oci.Reference) (string, string, error) {
 	if s.registry == nil || s.ociStore == nil {
 		return "", "", httperr.WithCode(errors.New("OCI registry is not configured"), http.StatusInternalServerError)
 	}
-	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
+	if err := skills.ValidateOCIRegistryHost(ref.NameRef()); err != nil {
 		return "", "", err
 	}
-	d, err := s.registry.Pull(ctx, s.ociStore, ref.String())
+	qualified := ref.String()
+	d, err := s.registry.Pull(ctx, s.ociStore, qualified)
 	if err != nil {
-		return "", "", httperr.WithCode(fmt.Errorf("pulling %q: %w", ref.String(), err), classifyPullError(err))
+		return "", "", httperr.WithCode(fmt.Errorf("pulling %q: %w", qualified, err), classifyPullError(err))
 	}
-	// qualifiedOCIRef, not ref.String(): install records the qualified form
-	// (implicit ":latest" made explicit) in ResolvedReference, and this value
-	// is compared against it for the ref-change guard. The unqualified form
-	// would misreport every digest change on a tag-less source as a blocked
-	// reference change.
-	return qualifiedOCIRef(ref), d.String(), nil
+	// Return the qualified form (implicit ":latest" made explicit) because
+	// install records it in ResolvedReference and this value is compared
+	// against it for the ref-change guard.
+	return qualified, d.String(), nil
 }

@@ -1306,16 +1306,6 @@ func TestResolveDCRCredentials_RejectsInvalidInputs(t *testing.T) {
 			wantErrSub: "must set either discovery_url or registration_endpoint",
 		},
 		{
-			name: "both discovery_url and registration_endpoint set",
-			req: &Request{
-				Issuer:               "https://example.com",
-				DiscoveryURL:         "https://example.com/.well-known/oauth-authorization-server",
-				RegistrationEndpoint: "https://example.com/register",
-			},
-			cache:      newMemoryDCRStore(t),
-			wantErrSub: "mutually exclusive",
-		},
-		{
 			name: "nil cache",
 			req: &Request{
 				Issuer:               "https://example.com",
@@ -1973,7 +1963,7 @@ func TestEndpointsFromMetadata_RejectsInsecureDiscoveredEndpoints(t *testing.T) 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := endpointsFromMetadata(tc.metadata, nil, "https://idp.example.com")
+			_, err := endpointsFromMetadata(tc.metadata, nil, "https://idp.example.com", "")
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErrSub)
 		})
@@ -2059,7 +2049,7 @@ func TestResolveDCRCredentials_CachePutFailureWrapped(t *testing.T) {
 // durable claim. PutIfAbsent returns winner regardless of the resolution the
 // caller tried to store, exactly as a real "someone else already claimed
 // this key" response would. With an expired winner it mirrors
-// dcrClaimOrReturnWinner (pkg/authserver/storage/redis.go) when both the
+// dcrClaimOrReturnWinner (pkg/authserver/storage/redisstore/redis.go) when both the
 // existing stored row and the incoming registration are already expired: it
 // deliberately returns the existing row without error rather than retrying
 // forever.
@@ -2553,7 +2543,7 @@ func TestSanitizeErrorForLog(t *testing.T) {
 			expected: "GET https://as.example.com/register failed",
 		},
 		// Redis scheme coverage — the embedded-authserver DCR path
-		// persists through pkg/authserver/storage/redis.go, and a
+		// persists through pkg/authserver/storage/redisstore/redis.go, and a
 		// redis-go error chain on the Get/Put critical path can embed a
 		// sentinel/cluster URL with credentials. Without these the
 		// sanitiser would leave the password in the slog.Error attribute.

@@ -5,6 +5,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"maps"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1/v1beta1test"
@@ -40,6 +42,7 @@ import (
 	thvjson "github.com/stacklok/toolhive/pkg/json"
 	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/workloads"
 )
@@ -61,6 +64,105 @@ func newTestConverter(t *testing.T, resolver *oidcmocks.MockResolver, options ..
 	converter, err := vmcpconfigconv.NewConverter(resolver, fakeClient, options...)
 	require.NoError(t, err)
 	return converter
+}
+
+func TestEnsureVmcpConfigConfigMap_ScopeAuthorization(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		resource    string
+		header      string
+		noPolicy    bool
+		optimizer   bool
+		wantFailure bool
+	}{
+		{name: "explicit gateway resource", resource: "https://gateway.example.com/mcp"},
+		{name: "operator default resource rejected with policy", wantFailure: true},
+		{name: "blank explicit resource", resource: " \t", wantFailure: true},
+		{name: "explicit internal gateway resource", resource: "http://scope-vmcp.default.svc.cluster.local:8080/mcp"},
+		{name: "legacy default resource without policy", noPolicy: true},
+		{name: "custom header with policy", resource: "https://gateway.example.com/mcp", header: "Cf-Access-Jwt-Assertion", wantFailure: true},
+		{name: "mixed case authorization header", resource: "https://gateway.example.com/mcp", header: "aUtHoRiZaTiOn"},
+		{name: "custom header without policy", noPolicy: true, header: "Cf-Access-Jwt-Assertion"},
+		{name: "invalid resolved gateway resource", resource: "ftp://gateway.example.com", wantFailure: true},
+		{name: "materialized optimizer", resource: "https://gateway.example.com/mcp", optimizer: true, wantFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			server := v1beta1test.NewVirtualMCPServer("scope-vmcp", "default",
+				v1beta1test.WithVMCPGroupRef("test-group"),
+				v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{
+					Type: "oidc",
+					OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
+						Name: "test-oidc", Audience: "gateway", ResourceURL: tc.resource, TokenHeader: tc.header,
+					},
+					ScopeAuthorization: &vmcpconfig.ScopeAuthorizationConfig{
+						ScopeAuthorizationConfig: vmcp.ScopeAuthorizationConfig{
+							Tools: map[string]vmcp.OAuthScopeSet{"backend_write": {"write"}},
+						},
+						ResponseMode: "http",
+					},
+				}),
+			)
+			if tc.noPolicy {
+				server.Spec.IncomingAuth.ScopeAuthorization = nil
+			}
+			server.Generation = 3
+			objects := []client.Object{
+				&mcpv1beta1.MCPGroup{ObjectMeta: metav1.ObjectMeta{Name: "test-group", Namespace: "default"}},
+				&mcpv1beta1.MCPOIDCConfig{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-oidc", Namespace: "default"},
+					Spec: mcpv1beta1.MCPOIDCConfigSpec{
+						Type: mcpv1beta1.MCPOIDCConfigTypeInline,
+						Inline: &mcpv1beta1.InlineOIDCSharedConfig{
+							Issuer: "https://issuer.example.com",
+						},
+					},
+				},
+			}
+			if tc.optimizer {
+				server.Spec.EmbeddingServerRef = &mcpv1beta1.EmbeddingServerRef{Name: "embedding"}
+				server.ApplyDefaults()
+				objects = append(objects, v1beta1test.NewEmbeddingServer("embedding", "default",
+					v1beta1test.WithEmbeddingStatus(mcpv1beta1.EmbeddingServerStatus{
+						URL: "http://embedding.default.svc.cluster.local:8080",
+					})))
+			}
+			scheme := testutil.NewScheme(t)
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+			reconciler := &VirtualMCPServerReconciler{Client: fakeClient, Scheme: scheme}
+			status := virtualmcpserverstatus.NewStatusManager(server)
+			err := reconciler.ensureVmcpConfigConfigMap(ctx, server, nil, nil, status)
+			configMap := &corev1.ConfigMap{}
+			key := types.NamespacedName{Name: vmcpConfigMapName(server.Name), Namespace: server.Namespace}
+			if tc.wantFailure {
+				var specErr *SpecValidationError
+				require.ErrorAs(t, err, &specErr)
+				assert.Contains(t, specErr.Message, "invalid scope authorization configuration")
+				status.UpdateStatus(ctx, &server.Status)
+				assert.Equal(t, mcpv1beta1.VirtualMCPServerPhaseFailed, server.Status.Phase)
+				assert.Equal(t, server.Generation, server.Status.ObservedGeneration)
+				condition := meta.FindStatusCondition(server.Status.Conditions, mcpv1beta1.ConditionTypeAuthConfigured)
+				require.NotNil(t, condition)
+				assert.Equal(t, metav1.ConditionFalse, condition.Status)
+				assert.Equal(t, mcpv1beta1.ConditionReasonAuthInvalid, condition.Reason)
+				assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, key, configMap)))
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, fakeClient.Get(ctx, key, configMap))
+			var config vmcpconfig.Config
+			require.NoError(t, yaml.Unmarshal([]byte(configMap.Data["config.yaml"]), &config))
+			assert.Equal(t, server.Spec.IncomingAuth.ScopeAuthorization, config.IncomingAuth.ScopeAuthorization)
+			if tc.resource != "" {
+				assert.Equal(t, tc.resource, config.IncomingAuth.OIDC.Resource)
+			} else {
+				assert.Contains(t, config.IncomingAuth.OIDC.Resource, "scope-vmcp.default.svc.cluster.local")
+			}
+			assert.NotEmpty(t, configMap.Annotations[checksum.ContentChecksumAnnotation])
+		})
+	}
 }
 
 // TestCreateVmcpConfigFromVirtualMCPServer tests vmcp config generation
@@ -109,6 +211,7 @@ func TestConvertOutgoingAuth(t *testing.T) {
 		expectedSource string
 		hasDefault     bool
 		backendCount   int
+		backendTypes   map[string]string
 	}{
 		{
 			name: "discovered mode",
@@ -144,6 +247,25 @@ func TestConvertOutgoingAuth(t *testing.T) {
 			expectedSource: "discovered",
 			hasDefault:     false,
 			backendCount:   1,
+			// A per-backend "discovered" entry defers to the workload's auth: it
+			// travels as a marker, never as an unauthenticated override.
+			backendTypes: map[string]string{"backend-1": authtypes.StrategyTypeDiscovered},
+		},
+		{
+			name: "per-backend discovered entry in inline mode",
+			outgoingAuth: &mcpv1beta1.OutgoingAuthConfig{
+				Source: "inline",
+				Backends: map[string]mcpv1beta1.BackendAuthConfig{
+					"backend-1": {
+						Type: mcpv1beta1.BackendAuthTypeDiscovered,
+					},
+				},
+			},
+			// The reconciler embeds the workload's strategy in inline mode, so the
+			// converter drops the entry instead of emitting a marker.
+			expectedSource: "inline",
+			hasDefault:     false,
+			backendCount:   0,
 		},
 	}
 
@@ -169,6 +291,10 @@ func TestConvertOutgoingAuth(t *testing.T) {
 			}
 
 			assert.Len(t, config.OutgoingAuth.Backends, tt.backendCount)
+			for name, wantType := range tt.backendTypes {
+				require.Contains(t, config.OutgoingAuth.Backends, name)
+				assert.Equal(t, wantType, config.OutgoingAuth.Backends[name].Type)
+			}
 		})
 	}
 }
@@ -1438,6 +1564,63 @@ func TestVirtualMCPServerReconciler_CompositeToolRefs_NotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), "not found", "error should mention not found")
 }
 
+// TestVirtualMCPServerReconciler_CompositeToolRefs_MalformedNestedOutput checks
+// that a referenced definition whose nested output properties did not decode
+// fails ref validation. Nothing else validates a referenced definition, and the
+// decode error is lost once its spec is copied into the vMCP config.
+func TestVirtualMCPServerReconciler_CompositeToolRefs_MalformedNestedOutput(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	testScheme := testutil.NewScheme(t)
+
+	// The apiserver stores nested output properties without a schema, so it
+	// can return JSON that no typed object can hold; serve it from Get.
+	stored := []byte(`{
+		"apiVersion": "toolhive.stacklok.dev/v1beta1",
+		"kind": "VirtualMCPCompositeToolDefinition",
+		"metadata": {"name": "nested-tool", "namespace": "default"},
+		"spec": {
+			"name": "nested-tool",
+			"description": "d",
+			"steps": [{"id": "s", "tool": "backend.echo"}],
+			"output": {"properties": {"a": {"type": "object", "description": "a", "properties": {"b": "banana"}}}}
+		}
+	}`)
+
+	vmcpServer := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+		v1beta1test.WithVMCPGroupRef("test-group"),
+		v1beta1test.WithVMCPConfig(vmcpconfig.Config{
+			CompositeToolRefs: []vmcpconfig.CompositeToolRef{{Name: "nested-tool"}},
+		}),
+	)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(vmcpServer).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if def, ok := obj.(*mcpv1beta1.VirtualMCPCompositeToolDefinition); ok && key.Name == "nested-tool" {
+					return json.Unmarshal(stored, def)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	reconciler := &VirtualMCPServerReconciler{Client: fakeClient, Scheme: testScheme}
+
+	statusManager := virtualmcpserverstatus.NewStatusManager(vmcpServer)
+	err := reconciler.validateCompositeToolRefs(ctx, vmcpServer, statusManager)
+	require.Error(t, err)
+
+	statusManager.UpdateStatus(ctx, &vmcpServer.Status)
+	cond := meta.FindStatusCondition(vmcpServer.Status.Conditions, mcpv1beta1.ConditionTypeCompositeToolRefsValidated)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, mcpv1beta1.ConditionReasonCompositeToolRefInvalid, cond.Reason)
+	assert.Equal(t, "Referenced VirtualMCPCompositeToolDefinition nested-tool is invalid: "+
+		`spec.output.properties.a.properties is invalid: property "b" must be a JSON object, not a string`, cond.Message)
+}
+
 // TestConfigMapContent_DynamicMode tests that in dynamic mode (discovered),
 // the ConfigMap contains minimal content without backends
 func TestConfigMapContent_DynamicMode(t *testing.T) {
@@ -1604,9 +1787,12 @@ func TestConfigMapContent_StaticMode_InlineOverrides(t *testing.T) {
 	assert.Equal(t, "inline", config.OutgoingAuth.Source, "source should be inline")
 	require.NotEmpty(t, config.OutgoingAuth.Backends, "backends should be present in static mode")
 
-	// Verify the inline backend from spec is present
-	_, exists := config.OutgoingAuth.Backends["test-backend"]
-	assert.True(t, exists, "inline backend from spec should be present in ConfigMap")
+	// Verify the inline backend from spec is present. Its "discovered" entry
+	// defers to the workload, which references no auth, so it resolves to
+	// unauthenticated rather than an unrunnable "discovered" strategy.
+	strategy, exists := config.OutgoingAuth.Backends["test-backend"]
+	require.True(t, exists, "inline backend from spec should be present in ConfigMap")
+	assert.Equal(t, authtypes.StrategyTypeUnauthenticated, strategy.Type)
 
 	t.Log("Static mode ConfigMap preserves inline backend overrides from spec")
 }
@@ -2478,7 +2664,7 @@ func TestConfigMapContent_SessionStorage(t *testing.T) {
 				Provider:  "redis",
 				Address:   "redis.default.svc:6379",
 				DB:        1,
-				KeyPrefix: "thv:",
+				KeyPrefix: "thv:{virtualmcpserver:default:test-vmcp-session}:",
 			},
 		},
 		{
@@ -2490,8 +2676,9 @@ func TestConfigMapContent_SessionStorage(t *testing.T) {
 			name:         "injected global Redis address reaches ConfigMap YAML",
 			defaultRedis: &ctrlutil.DefaultRedisConfig{Addr: "global-redis.default.svc:6379"},
 			expectedStorage: &vmcpconfig.SessionStorageConfig{
-				Provider: "redis",
-				Address:  "global-redis.default.svc:6379",
+				Provider:  "redis",
+				Address:   "global-redis.default.svc:6379",
+				KeyPrefix: "thv:vmcp:session:{virtualmcpserver:default:test-vmcp-session}:",
 			},
 		},
 		{
@@ -2505,9 +2692,10 @@ func TestConfigMapContent_SessionStorage(t *testing.T) {
 				},
 			},
 			expectedStorage: &vmcpconfig.SessionStorageConfig{
-				Provider: "redis",
-				Address:  "global-redis.default.svc:6380",
-				TLS:      &redisconfig.TLSConfig{CACertFile: "/etc/toolhive/session-redis-tls/ca.crt"},
+				Provider:  "redis",
+				Address:   "global-redis.default.svc:6380",
+				KeyPrefix: "thv:vmcp:session:{virtualmcpserver:default:test-vmcp-session}:",
+				TLS:       &redisconfig.TLSConfig{CACertFile: "/etc/toolhive/session-redis-tls/ca.crt"},
 			},
 			noLeakStrings: []string{"global-redis-password", "password-value", "global-redis-ca", "bundle.pem"},
 		},
@@ -2524,8 +2712,9 @@ func TestConfigMapContent_SessionStorage(t *testing.T) {
 				},
 			},
 			expectedStorage: &vmcpconfig.SessionStorageConfig{
-				Provider: "redis",
-				Address:  "local-redis.default.svc:6379",
+				Provider:  "redis",
+				Address:   "local-redis.default.svc:6379",
+				KeyPrefix: "thv:vmcp:session:{virtualmcpserver:default:test-vmcp-session}:",
 			},
 			noLeakStrings: []string{"global-redis.default.svc", "global-redis-ca", "bundle.pem"},
 		},
@@ -2553,7 +2742,7 @@ func TestConfigMapContent_SessionStorage(t *testing.T) {
 				Provider:  "redis",
 				Address:   "redis.default.svc:6379",
 				DB:        1,
-				KeyPrefix: "thv:",
+				KeyPrefix: "thv:{virtualmcpserver:default:test-vmcp-session}:",
 			},
 			noLeakStrings: []string{"redis-secret", "redis-password"},
 		},
@@ -2787,6 +2976,74 @@ func TestEnsureVmcpConfigConfigMap_InvalidOIDCFilePath(t *testing.T) {
 	require.Error(t, getErr, "ConfigMap must not be written for an invalid OIDC file path")
 }
 
+// TestEnsureVmcpConfigConfigMap_InvalidProxyTokenHeader verifies that a proxy
+// token header listed in passthroughHeaders is reported as a terminal spec
+// error on the VirtualMCPServer status and never written to the ConfigMap.
+func TestEnsureVmcpConfigConfigMap_InvalidProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	testVmcp := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+		v1beta1test.WithVMCPGroupRef("test-group"),
+		v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{
+			Type: "oidc",
+			OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
+				Name:        "test-oidc",
+				Audience:    "vmcp",
+				TokenHeader: "Cf-Access-Jwt-Assertion",
+			},
+		}),
+		v1beta1test.MutateVMCP(func(v *mcpv1beta1.VirtualMCPServer) {
+			v.Generation = 4
+			v.Spec.PassthroughHeaders = []string{"Cf-Access-Jwt-Assertion"}
+		}),
+	)
+	mcpGroup := &mcpv1beta1.MCPGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-group", Namespace: "default"},
+	}
+	oidcConfig := &mcpv1beta1.MCPOIDCConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-oidc", Namespace: "default"},
+		Spec: mcpv1beta1.MCPOIDCConfigSpec{
+			Type: mcpv1beta1.MCPOIDCConfigTypeInline,
+			Inline: &mcpv1beta1.InlineOIDCSharedConfig{
+				Issuer: "https://issuer.example.com",
+			},
+		},
+	}
+
+	scheme := testutil.NewScheme(t)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(testVmcp, mcpGroup, oidcConfig).
+		Build()
+	r := &VirtualMCPServerReconciler{Client: fakeClient, Scheme: scheme}
+
+	mockCtrl := gomock.NewController(t)
+	mockStatus := statusmocks.NewMockStatusManager(mockCtrl)
+	mockStatus.EXPECT().SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed).Times(1)
+	mockStatus.EXPECT().SetMessage(gomock.Any()).Times(1).Do(func(message string) {
+		assert.Contains(t, message, "cannot be forwarded")
+	})
+	mockStatus.EXPECT().SetAuthConfiguredCondition(
+		mcpv1beta1.ConditionReasonAuthInvalid,
+		gomock.Any(),
+		metav1.ConditionFalse,
+	).Times(1)
+	mockStatus.EXPECT().SetObservedGeneration(testVmcp.Generation).Times(1)
+
+	ctx := context.Background()
+	err := r.ensureVmcpConfigConfigMap(ctx, testVmcp, nil, nil, mockStatus)
+
+	var specErr *SpecValidationError
+	require.True(t, stderrors.As(err, &specErr), "expected a *SpecValidationError, got %T: %v", err, err)
+	assert.Contains(t, specErr.Message, "cannot be forwarded")
+
+	configMap := &corev1.ConfigMap{}
+	getErr := fakeClient.Get(ctx, types.NamespacedName{
+		Name: vmcpConfigMapName(testVmcp.Name), Namespace: testVmcp.Namespace,
+	}, configMap)
+	require.Error(t, getErr, "ConfigMap must not be written for an unusable proxy token header")
+}
+
 func TestEnsureVmcpConfigConfigMap_DelegateClientValidationError(t *testing.T) {
 	t.Parallel()
 
@@ -2834,12 +3091,93 @@ func TestEnsureVmcpConfigConfigMap_DelegateClientValidationError(t *testing.T) {
 	}))
 	mockStatus.EXPECT().SetAuthServerConfigValidatedCondition(
 		mcpv1beta1.ConditionReasonAuthServerConfigInvalid, gomock.Any(), metav1.ConditionFalse)
+	mockStatus.EXPECT().SetReadyCondition(
+		mcpv1beta1.ConditionReasonAuthServerConfigInvalid, gomock.Any(), metav1.ConditionFalse)
 	mockStatus.EXPECT().SetObservedGeneration(testVmcp.Generation)
 
 	err := r.ensureVmcpConfigConfigMap(context.Background(), testVmcp, nil, nil, mockStatus)
 	var specErr *SpecValidationError
 	require.ErrorAs(t, err, &specErr)
 	assert.Contains(t, specErr.Message, "invalid delegate clients")
+}
+
+// TestEnsureVmcpConfigConfigMap_CallbackConfigError pins that an upstream
+// provider whose redirect URI names a per-provider callback route followed by
+// a slash is a terminal AuthServerConfigInvalid naming that provider, with
+// Ready=False, with or without delegate clients (whose conversion error would
+// otherwise wrap it).
+func TestEnsureVmcpConfigConfigMap_CallbackConfigError(t *testing.T) {
+	t.Parallel()
+
+	const (
+		audience         = "https://api.example.com"
+		authServerIssuer = "https://auth.example.com"
+	)
+	for _, withDelegate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delegate clients %v", withDelegate), func(t *testing.T) {
+			t.Parallel()
+			authServerConfig := &mcpv1beta1.EmbeddedAuthServerConfig{
+				Issuer: authServerIssuer,
+				UpstreamProviders: []mcpv1beta1.UpstreamProviderConfig{
+					{Name: "corp", Type: mcpv1beta1.UpstreamProviderTypeOIDC, OIDCConfig: &mcpv1beta1.OIDCUpstreamConfig{
+						IssuerURL: "https://corp.example.com", ClientID: "corp-client",
+						RedirectURI: audience + "/oauth/callback",
+					}},
+					{Name: "saas", Type: mcpv1beta1.UpstreamProviderTypeOAuth2, OAuth2Config: &mcpv1beta1.OAuth2UpstreamConfig{
+						AuthorizationEndpoint: "https://saas.example.com/authorize",
+						TokenEndpoint:         "https://saas.example.com/token",
+						ClientID:              "saas-client",
+						RedirectURI:           audience + "/oauth/callback/saas/",
+					}},
+				},
+			}
+			if withDelegate {
+				authServerConfig.DelegateClients = []mcpv1beta1.DelegateClientConfig{{
+					ClientID:        "delegate-client",
+					ClientSecretRef: &mcpv1beta1.SecretKeyRef{Name: "delegate-secret", Key: "credential"},
+					Scopes:          []string{"openid"},
+					Audiences:       []string{audience},
+				}}
+			}
+			testVmcp := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+				v1beta1test.WithVMCPGroupRef("test-group"),
+				v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{
+					Type: "oidc", OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
+						Name: "test-oidc", Audience: audience, ResourceURL: audience,
+					},
+				}),
+				v1beta1test.WithVMCPAuthServerConfig(authServerConfig),
+				v1beta1test.MutateVMCP(func(v *mcpv1beta1.VirtualMCPServer) { v.Generation = 3 }),
+			)
+			oidcConfig := &mcpv1beta1.MCPOIDCConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-oidc", Namespace: "default"},
+				Spec: mcpv1beta1.MCPOIDCConfigSpec{Type: mcpv1beta1.MCPOIDCConfigTypeInline,
+					Inline: &mcpv1beta1.InlineOIDCSharedConfig{Issuer: authServerIssuer}},
+			}
+			scheme := testutil.NewScheme(t)
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(testVmcp, oidcConfig).Build()
+			r := &VirtualMCPServerReconciler{Client: fakeClient, Scheme: scheme}
+
+			mentionsBoth := func(message string) bool {
+				return strings.Contains(message, "invalid upstream provider callback settings") &&
+					strings.Contains(message, `upstream "saas"`) && strings.Contains(message, "ends in a slash")
+			}
+			mockCtrl := gomock.NewController(t)
+			mockStatus := statusmocks.NewMockStatusManager(mockCtrl)
+			mockStatus.EXPECT().SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
+			mockStatus.EXPECT().SetMessage(gomock.Cond(mentionsBoth))
+			mockStatus.EXPECT().SetAuthServerConfigValidatedCondition(
+				mcpv1beta1.ConditionReasonAuthServerConfigInvalid, gomock.Cond(mentionsBoth), metav1.ConditionFalse)
+			mockStatus.EXPECT().SetReadyCondition(
+				mcpv1beta1.ConditionReasonAuthServerConfigInvalid, gomock.Cond(mentionsBoth), metav1.ConditionFalse)
+			mockStatus.EXPECT().SetObservedGeneration(testVmcp.Generation)
+
+			err := r.ensureVmcpConfigConfigMap(context.Background(), testVmcp, nil, nil, mockStatus)
+			var specErr *SpecValidationError
+			require.ErrorAs(t, err, &specErr)
+			assert.True(t, mentionsBoth(specErr.Message), specErr.Message)
+		})
+	}
 }
 
 // declaredOutgoingAuthFixtures returns the objects the unresolved-outgoing-auth

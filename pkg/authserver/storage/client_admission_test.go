@@ -9,21 +9,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
+	"github.com/stacklok/toolhive/pkg/authserver/storage/internal/logtest"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 const testClientID = "client-under-test"
 
 var (
-	registeredClient = registration.MarkDCRIssued(&fosite.DefaultClient{ID: testClientID, Public: true})
-	placeholder      = staticClientPlaceholder(&fosite.DefaultClient{ID: testClientID})
+	registeredClient = registration.MarkDCRIssued(&oauth2.DefaultClient{ID: testClientID, Public: true})
+	placeholder      = staticClientPlaceholder(&oauth2.DefaultClient{ID: testClientID})
 	// embedderClient has the connector-gateway shape: public, authorization_code.
-	embedderClient = &fosite.DefaultClient{
+	embedderClient = &oauth2.DefaultClient{
 		ID: testClientID, Public: true,
 		GrantTypes: []string{"authorization_code"}, ResponseTypes: []string{"code"},
 		RedirectURIs: []string{"http://127.0.0.1/cb"},
@@ -32,9 +33,9 @@ var (
 
 // delegateShape returns the exact row shape every released binary wrote for a
 // delegate client; mutate adjusts a copy into a near miss.
-func delegateShape(mutate func(*fosite.DefaultClient)) *fosite.DefaultClient {
-	c := &fosite.DefaultClient{
-		ID: testClientID, Secret: []byte("hashed-secret"),
+func delegateShape(mutate func(*oauth2.DefaultClient)) *oauth2.DefaultClient {
+	c := &oauth2.DefaultClient{
+		ID: testClientID, ClientSecret: registration.NewSHA256ClientSecret([]byte("hashed-secret")),
 		GrantTypes: []string{oauthproto.GrantTypeTokenExchange},
 		Scopes:     []string{"openid"}, Audience: []string{"https://aud.example"},
 	}
@@ -44,13 +45,13 @@ func delegateShape(mutate func(*fosite.DefaultClient)) *fosite.DefaultClient {
 	return c
 }
 
-type admissionSeed func(ctx context.Context, s Storage, c fosite.Client) error
+type admissionSeed func(ctx context.Context, s Storage, c oauth2.Client) error
 
-func seedRegister(ctx context.Context, s Storage, c fosite.Client) error {
+func seedRegister(ctx context.Context, s Storage, c oauth2.Client) error {
 	return s.RegisterClient(ctx, c)
 }
 
-func seedReconcile(ctx context.Context, s Storage, c fosite.Client) error {
+func seedReconcile(ctx context.Context, s Storage, c oauth2.Client) error {
 	return s.ReconcileConfiguredClient(ctx, c)
 }
 
@@ -69,11 +70,11 @@ func TestClientAdmissionStorage_GetClient(t *testing.T) {
 
 	served := func(c clientClass) rowWant { return rowWant{c, true, true} }
 	configured := rowWant{classConfigured, false, true}
-	confidentialOIDCNoMethod := &fosite.DefaultOpenIDConnectClient{DefaultClient: delegateShape(nil)}
+	confidentialOIDCNoMethod := &oauth2.DefaultJARClient{DefaultClient: delegateShape(nil)}
 
 	tests := []struct {
 		name   string
-		client fosite.Client
+		client oauth2.Client
 		seed   admissionSeed
 		want   rowWant
 		// redis overrides want on the Redis backend where it differs.
@@ -82,7 +83,7 @@ func TestClientAdmissionStorage_GetClient(t *testing.T) {
 		{name: "placeholder", client: placeholder, seed: seedReconcile, want: rowWant{class: classPlaceholder}},
 		{
 			// Public, so only the stamp, not the legacy shape, makes it configured.
-			name: "configured stamp", client: delegateShape(func(c *fosite.DefaultClient) { c.Public = true }),
+			name: "configured stamp", client: delegateShape(func(c *oauth2.DefaultClient) { c.Public = true }),
 			seed: seedReconcile, want: configured,
 		},
 		{name: "legacy delegate shape", client: delegateShape(nil), seed: seedRegister, want: configured},
@@ -92,19 +93,19 @@ func TestClientAdmissionStorage_GetClient(t *testing.T) {
 			seed: seedRegister, want: served(classUnmarked),
 		},
 		{
-			name: "near miss: public", client: delegateShape(func(c *fosite.DefaultClient) { c.Public = true }),
+			name: "near miss: public", client: delegateShape(func(c *oauth2.DefaultClient) { c.Public = true }),
 			seed: seedRegister, want: served(classUnmarked),
 		},
 		{
 			name: "near miss: extra grant",
-			client: delegateShape(func(c *fosite.DefaultClient) {
+			client: delegateShape(func(c *oauth2.DefaultClient) {
 				c.GrantTypes = []string{oauthproto.GrantTypeTokenExchange, "refresh_token"}
 			}),
 			seed: seedRegister, want: served(classUnmarked),
 		},
 		{
 			name: "near miss: has auth method",
-			client: &fosite.DefaultOpenIDConnectClient{
+			client: &oauth2.DefaultJARClient{
 				DefaultClient:           delegateShape(nil),
 				TokenEndpointAuthMethod: "client_secret_basic",
 			},
@@ -149,7 +150,7 @@ func TestClientAdmissionStorage_GetClient(t *testing.T) {
 					}
 					assert.Nil(t, got)
 					assert.ErrorIs(t, err, ErrNotFound)
-					assert.ErrorIs(t, err, fosite.ErrNotFound)
+					assert.ErrorIs(t, err, oauth2.ErrNotFound)
 					_, err = base.GetClient(ctx, testClientID)
 					require.NoError(t, err, "hiding a client must not delete its row")
 				})
@@ -185,7 +186,7 @@ func TestClientAdmissionStorage_ConsumeAssertionJWT(t *testing.T) {
 	require.NoError(t, err)
 	exp := time.Now().Add(time.Hour)
 	require.NoError(t, admission.ConsumeAssertionJWT(t.Context(), "purpose", "issuer", "jti-1", exp))
-	assert.ErrorIs(t, admission.ConsumeAssertionJWT(t.Context(), "purpose", "issuer", "jti-1", exp), fosite.ErrJTIKnown)
+	assert.ErrorIs(t, admission.ConsumeAssertionJWT(t.Context(), "purpose", "issuer", "jti-1", exp), oauth2.ErrJTIKnown)
 	require.NoError(t, admission.ConsumeAssertionJWT(t.Context(), "purpose", "issuer", "jti-2", exp))
 }
 
@@ -206,7 +207,7 @@ func TestClassifyClient(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		client fosite.Client
+		client oauth2.Client
 		seed   admissionSeed
 		want   clientClass
 	}{
@@ -230,7 +231,7 @@ func TestClassifyClient(t *testing.T) {
 
 // Not parallel: it swaps the process-wide slog default to observe the log line.
 func TestClientAdmissionStorage_WarnsOncePerDeniedClient(t *testing.T) { //nolint:paralleltest // swaps slog default
-	logs := captureSlog(t)
+	logs := logtest.Capture(t)
 
 	base := configuredClientBackends()[0].new(t)
 	ids := []string{"denied-a", "denied-b"}
@@ -247,7 +248,7 @@ func TestClientAdmissionStorage_WarnsOncePerDeniedClient(t *testing.T) { //nolin
 		}
 	}
 	for _, id := range ids {
-		assert.Len(t, logs.warnsFor(id), 1, "one WARN per denied ID: %s", id)
+		assert.Len(t, logs.WarnsFor(id), 1, "one WARN per denied ID: %s", id)
 	}
 }
 
@@ -256,11 +257,11 @@ func TestIsLegacyDelegateShape(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		client fosite.Client
+		client oauth2.Client
 		want   bool
 	}{
 		{"delegate shape", delegateShape(nil), true},
-		{"no grants", delegateShape(func(c *fosite.DefaultClient) { c.GrantTypes = nil }), false},
+		{"no grants", delegateShape(func(c *oauth2.DefaultClient) { c.GrantTypes = nil }), false},
 		{"DCR-marked", registration.MarkDCRIssued(delegateShape(nil)), false},
 		{"placeholder", placeholder, false},
 	}

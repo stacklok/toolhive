@@ -18,6 +18,7 @@ import (
 	ociplugins "github.com/stacklok/toolhive-core/oci/plugins"
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/git"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
@@ -783,7 +784,7 @@ func TestSync_LocalUpgradeRoundTripRestoresExactDigest(t *testing.T) {
 	require.NoError(t, err)
 
 	d2 := buildTestPlugin(t, ociStore, "my-plugin", "2.0.0")
-	require.NoError(t, ociStore.Tag(t.Context(), d2, "my-plugin"))
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "my-plugin"))
 
 	upgradeResult, err := inner.Upgrade(t.Context(), plugins.UpgradeOptions{ProjectRoot: projectRoot})
 	require.NoError(t, err)
@@ -844,7 +845,7 @@ func TestSync_LocalStorePinDigestMissing(t *testing.T) {
 	require.NoError(t, err)
 
 	d2 := buildTestPlugin(t, ociStore, "my-plugin", "2.0.0")
-	require.NoError(t, ociStore.Tag(t.Context(), d2, "my-plugin"))
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "my-plugin"))
 
 	upgradeResult, err := inner.Upgrade(t.Context(), plugins.UpgradeOptions{ProjectRoot: projectRoot})
 	require.NoError(t, err)

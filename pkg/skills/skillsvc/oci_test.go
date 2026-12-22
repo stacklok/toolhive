@@ -6,42 +6,39 @@ package skillsvc
 import (
 	"testing"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stacklok/toolhive/pkg/oci"
 )
 
-func TestQualifiedOCIRef(t *testing.T) {
+func TestIsAmbiguousCatalogCandidate(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name  string
-		input string
-		want  string
+		name string
+		raw  string
+		want bool
 	}{
+		{name: "org/name without tag is ambiguous", raw: "myorg/my-skill", want: true},
+		{name: "reverse-dns namespace/name without tag is ambiguous", raw: "io.github.stacklok/my-skill", want: true},
+		{name: "name:tag is not ambiguous", raw: "my-skill:v1.0.0", want: false},
+		{name: "org/name:tag is not ambiguous", raw: "myorg/my-skill:v1.0.0", want: false},
+		{name: "multi-segment registry ref without tag is not ambiguous", raw: "ghcr.io/org/my-skill", want: false},
+		{name: "registry ref with tag is not ambiguous", raw: "ghcr.io/org/my-skill:v1.0.0", want: false},
 		{
-			name:  "explicit tag unchanged",
-			input: "ghcr.io/org/my-skill:v1",
-			want:  "ghcr.io/org/my-skill:v1",
-		},
-		{
-			name:  "no tag defaults to latest",
-			input: "ghcr.io/stacklok/toolhive/skills/toolhive-cli-user",
-			want:  "ghcr.io/stacklok/toolhive/skills/toolhive-cli-user:latest",
-		},
-		{
-			name:  "digest unchanged",
-			input: "ghcr.io/org/my-skill@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-			want:  "ghcr.io/org/my-skill@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			name: "digest ref is not ambiguous",
+			raw:  "ghcr.io/my-skill@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+			want: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			ref, err := nameref.ParseReference(tt.input)
+			ref, err := oci.ParseRef(tt.raw)
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, qualifiedOCIRef(ref))
+			assert.Equal(t, tt.want, isAmbiguousCatalogCandidate(ref))
 		})
 	}
 }

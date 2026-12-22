@@ -5,6 +5,7 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"html"
@@ -27,6 +28,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -70,7 +72,7 @@ func TestEmbeddedAuthServer_ChainedDCRRecoversFromEvictedRegistration(t *testing
 	}
 	bootDownstream := func(registerSessionClient bool) *EmbeddedAuthServer {
 		t.Helper()
-		store := storage.NewRedisStorageWithClient(
+		store := storageredis.NewRedisStorageWithClient(
 			redis.NewClient(&redis.Options{Addr: downstreamRedis.Addr()}), "downstream:")
 		t.Cleanup(func() { require.NoError(t, store.Close()) })
 		if registerSessionClient {
@@ -139,7 +141,7 @@ func TestDCRResolver_PublicClientRecoversFromEvictedRegistration(t *testing.T) {
 	upstream, upstreamRedis, upstreamStore := newDCRUpstream(t)
 
 	downstreamRedis := miniredis.RunT(t)
-	store := storage.NewRedisStorageWithClient(
+	store := storageredis.NewRedisStorageWithClient(
 		redis.NewClient(&redis.Options{Addr: downstreamRedis.Addr()}), "downstream:")
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	cache := dcr.NewStorageBackedStore(store)
@@ -195,10 +197,18 @@ func authorizeThroughDownstream(
 	ctx := context.Background()
 	jar, err := cookiejar.New(nil)
 	require.NoError(t, err)
-	noRedirect := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+	// A dedicated transport, not http.DefaultTransport: every httptest.Server.Close
+	// in the package's parallel tests calls CloseIdleConnections on the shared
+	// transport, which can break a connection this flow reuses.
+	transport := &http.Transport{DisableKeepAlives: true}
+	t.Cleanup(transport.CloseIdleConnections)
+	noRedirect := &http.Client{Jar: jar, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	challenge := sha256.Sum256([]byte("session-code-verifier-0123456789abcdefghijklmnop"))
+	var verifier [32]byte
+	_, err = rand.Read(verifier[:])
+	require.NoError(t, err)
+	challenge := sha256.Sum256([]byte(base64.RawURLEncoding.EncodeToString(verifier[:])))
 	query := url.Values{
 		"client_id":             {sessionClientID},
 		"redirect_uri":          {sessionCallback},
@@ -252,12 +262,12 @@ func requireUpstreamAcceptedClient(t *testing.T, resp *http.Response, msg string
 // registration and stores its clients in its own miniredis, so a test can
 // fast-forward past DefaultDCRClientTTL. Its own upstream IdP is never
 // reached by these tests.
-func newDCRUpstream(t *testing.T) (*indirectServer, *miniredis.Miniredis, *storage.RedisStorage) {
+func newDCRUpstream(t *testing.T) (*indirectServer, *miniredis.Miniredis, *storageredis.RedisStorage) {
 	t.Helper()
 	idp, _ := newMockAuthorizationServer(t)
 
 	upstreamRedis := miniredis.RunT(t)
-	upstreamStore := storage.NewRedisStorageWithClient(
+	upstreamStore := storageredis.NewRedisStorageWithClient(
 		redis.NewClient(&redis.Options{Addr: upstreamRedis.Addr()}), "upstream:")
 	t.Cleanup(func() { require.NoError(t, upstreamStore.Close()) })
 	upstream := newIndirectServer(t)

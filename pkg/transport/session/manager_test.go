@@ -275,3 +275,13 @@ func (m *Manager) cleanupExpiredOnce() error {
 	defer cancel()
 	return m.storage.DeleteExpired(ctx, cutoff)
 }
+
+func TestNewManagerUsesLocalStorage(t *testing.T) {
+	t.Parallel()
+
+	m := NewManager(time.Hour, func(id string) Session { return NewProxySession(id) })
+	defer m.Stop()
+
+	_, isLocal := m.storage.(*LocalStorage)
+	assert.True(t, isLocal, "NewManager should use *LocalStorage")
+}

@@ -165,17 +165,17 @@ func TestCallTool_ObserverDoesNotChangeResult(t *testing.T) {
 	}
 }
 
-// errorBackend wraps echoBackend so that the "fail" tool returns err (a plain
+// errorBackend wraps echoBackend so that the "broken" tool returns err (a plain
 // error that does not wrap context errors).
 func errorBackend(err error) *fakeCore {
 	inner := echoBackend()
 	base := inner.callTool
 	inner.listTools = func(_ context.Context, _ *auth.Identity) ([]vmcp.Tool, error) {
-		return []vmcp.Tool{{Name: "echo"}, {Name: "status"}, {Name: "fail"}}, nil
+		return []vmcp.Tool{{Name: "echo"}, {Name: "status"}, {Name: "broken"}}, nil
 	}
 	inner.callTool = func(ctx context.Context, id *auth.Identity, name string,
 		args, meta map[string]any) (*vmcp.ToolCallResult, error) {
-		if name == "fail" {
+		if name == "broken" {
 			return nil, err
 		}
 		return base(ctx, id, name, args, meta)
@@ -233,7 +233,7 @@ return [a, b]`},
 		{
 			name:          "inner tool error",
 			inner:         func() *fakeCore { return errorBackend(errors.New("backend down")) },
-			args:          map[string]any{"script": `echo(value="x")` + "\n" + `return fail()`},
+			args:          map[string]any{"script": `echo(value="x")` + "\n" + `return broken()`},
 			wantOutcome:   OutcomeError,
 			wantToolCalls: 2,
 			wantSteps:     true,

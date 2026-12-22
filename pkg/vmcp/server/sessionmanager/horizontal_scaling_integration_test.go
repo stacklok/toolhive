@@ -20,6 +20,7 @@ import (
 	"github.com/stacklok/toolhive-core/redisconn"
 	"github.com/stacklok/toolhive/pkg/auth"
 	transportsession "github.com/stacklok/toolhive/pkg/transport/session"
+	sessionredis "github.com/stacklok/toolhive/pkg/transport/session/redisstore"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	vmcpauth "github.com/stacklok/toolhive/pkg/vmcp/auth"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
@@ -56,7 +57,7 @@ func newSharedRedisStorage(t *testing.T, mr *miniredis.Miniredis) transportsessi
 // The storage is closed via t.Cleanup.
 func newSharedRedisStorageWithTTL(t *testing.T, mr *miniredis.Miniredis, ttl time.Duration) transportsession.DataStorage {
 	t.Helper()
-	storage, err := transportsession.NewRedisSessionDataStorage(
+	storage, err := sessionredis.NewRedisSessionDataStorage(
 		context.Background(),
 		redisconn.Config{
 			Addr: mr.Addr(),

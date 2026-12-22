@@ -55,7 +55,9 @@ const (
 //  2. If not found (deleted) → Remove from registry
 //  3. If groupRef doesn't match → Remove from registry (moved to different group)
 //  4. Convert to vmcp.Backend using discoverer
-//  5. If conversion fails or returns nil (auth failed) → Remove from registry
+//  5. If conversion fails or returns nil (auth failed, no URL) → Reserve its ID
+//     (removed from the backends, ID still known to composite step resolution);
+//     a Registry that is not a vmcp.ReservingRegistry removes it instead
 //  6. Apply config-level outgoing auth (same semantics as startup discovery)
 //  7. Upsert backend to registry (triggers version increment + cache invalidation)
 type BackendReconciler struct {
@@ -67,7 +69,9 @@ type BackendReconciler struct {
 	// GroupRef is the MCPGroup name to filter workloads (format: "group-name")
 	GroupRef string
 
-	// Registry is the DynamicRegistry to update when backends change
+	// Registry is the DynamicRegistry to update when backends change. When it
+	// is also a vmcp.ReservingRegistry, a group member that cannot be
+	// converted is reserved rather than removed.
 	Registry vmcp.DynamicRegistry
 
 	// Discoverer converts K8s resources to vmcp.Backend (reuses existing code)
@@ -75,7 +79,7 @@ type BackendReconciler struct {
 
 	// OutgoingAuth is the vMCP config-level outgoing auth configuration. It is
 	// applied to every reconciled backend with the same precedence startup
-	// discovery uses (discovered CR-side auth first, then backends[<name>],
+	// discovery uses (backends[<name>] first, then discovered CR-side auth,
 	// then Default), so a reconcile does not strip auth that only exists in
 	// the config. May be nil: backends then keep only their discovered auth.
 	OutgoingAuth *config.OutgoingAuthConfig
@@ -146,10 +150,20 @@ type backendResourceInfo struct {
 	Type     workloads.WorkloadType
 }
 
-// fetchBackendResource attempts to fetch a resource as MCPServer, MCPRemoteProxy, or MCPServerEntry.
+// fetchBackendResource looks the name up as an MCPServer, an MCPRemoteProxy and
+// an MCPServerEntry.
+//
+// Backend IDs are the bare object name, so objects of different kinds can claim
+// the same ID. When more than one of them belongs to the watcher's group, the
+// first in the order MCPServer, MCPRemoteProxy, MCPServerEntry becomes the
+// backend and the others are skipped (workloads.ResolveNameConflicts), matching
+// startup discovery and the operator. A same-named object in another group never
+// shadows one in this group.
 //
 // Returns:
-//   - (*backendResourceInfo, nil) if resource exists (MCPServer, MCPRemoteProxy, or MCPServerEntry)
+//   - (*backendResourceInfo, nil) for the winning object in the watcher's group,
+//     or, when none is in the group, for the first object found (so the caller
+//     removes the backend for a group mismatch)
 //   - (nil, nil) if all resources are NotFound (resource deleted)
 //   - (nil, error) if API error occurs (returns first non-NotFound error)
 func (r *BackendReconciler) fetchBackendResource(
@@ -158,64 +172,60 @@ func (r *BackendReconciler) fetchBackendResource(
 ) (*backendResourceInfo, error) {
 	ctxLogger := log.FromContext(ctx)
 
-	// Try to fetch as MCPServer first
-	mcpServer := &mcpv1beta1.MCPServer{}
-	errServer := r.Get(ctx, namespacedName, mcpServer)
-
-	if errServer == nil {
-		return &backendResourceInfo{
-			Name:     mcpServer.Name,
-			GroupRef: mcpServer.Spec.GroupRef.GetName(),
-			Type:     workloads.WorkloadTypeMCPServer,
-		}, nil
+	var found []backendResourceInfo
+	lookups := []struct {
+		kind  workloads.WorkloadType
+		fetch func() (string, error)
+	}{
+		{workloads.WorkloadTypeMCPServer, func() (string, error) {
+			obj := &mcpv1beta1.MCPServer{}
+			err := r.Get(ctx, namespacedName, obj)
+			return obj.Spec.GroupRef.GetName(), err
+		}},
+		{workloads.WorkloadTypeMCPRemoteProxy, func() (string, error) {
+			obj := &mcpv1beta1.MCPRemoteProxy{}
+			err := r.Get(ctx, namespacedName, obj)
+			return obj.Spec.GroupRef.GetName(), err
+		}},
+		{workloads.WorkloadTypeMCPServerEntry, func() (string, error) {
+			obj := &mcpv1beta1.MCPServerEntry{}
+			err := r.Get(ctx, namespacedName, obj)
+			return obj.Spec.GroupRef.GetName(), err
+		}},
+	}
+	for _, lookup := range lookups {
+		groupRef, err := lookup.fetch()
+		if err != nil {
+			if errors.IsNotFound(err) {
+				continue
+			}
+			// Prioritize real API errors over a partial answer.
+			ctxLogger.Error(err, "Failed to get backend resource", "kind", lookup.kind)
+			return nil, err
+		}
+		found = append(found, backendResourceInfo{Name: namespacedName.Name, GroupRef: groupRef, Type: lookup.kind})
 	}
 
-	// Try to fetch as MCPRemoteProxy
-	mcpRemoteProxy := &mcpv1beta1.MCPRemoteProxy{}
-	errProxy := r.Get(ctx, namespacedName, mcpRemoteProxy)
-
-	if errProxy == nil {
-		return &backendResourceInfo{
-			Name:     mcpRemoteProxy.Name,
-			GroupRef: mcpRemoteProxy.Spec.GroupRef.GetName(),
-			Type:     workloads.WorkloadTypeMCPRemoteProxy,
-		}, nil
-	}
-
-	// Try to fetch as MCPServerEntry
-	mcpServerEntry := &mcpv1beta1.MCPServerEntry{}
-	errEntry := r.Get(ctx, namespacedName, mcpServerEntry)
-
-	if errEntry == nil {
-		return &backendResourceInfo{
-			Name:     mcpServerEntry.Name,
-			GroupRef: mcpServerEntry.Spec.GroupRef.GetName(),
-			Type:     workloads.WorkloadTypeMCPServerEntry,
-		}, nil
-	}
-
-	// All resources not found - resource deleted
-	if errors.IsNotFound(errServer) && errors.IsNotFound(errProxy) && errors.IsNotFound(errEntry) {
+	if len(found) == 0 {
 		return nil, nil
 	}
 
-	// Return first non-NotFound error (prioritize real API errors)
-	if errServer != nil && !errors.IsNotFound(errServer) {
-		ctxLogger.Error(errServer, "Failed to get MCPServer")
-		return nil, errServer
+	inGroup := make([]workloads.TypedWorkload, 0, len(found))
+	for _, info := range found {
+		if info.GroupRef == r.GroupRef {
+			inGroup = append(inGroup, workloads.TypedWorkload{Name: info.Name, Type: info.Type})
+		}
 	}
-	if errProxy != nil && !errors.IsNotFound(errProxy) {
-		ctxLogger.Error(errProxy, "Failed to get MCPRemoteProxy")
-		return nil, errProxy
-	}
-	if errEntry != nil && !errors.IsNotFound(errEntry) {
-		ctxLogger.Error(errEntry, "Failed to get MCPServerEntry")
-		return nil, errEntry
+	if len(inGroup) == 0 {
+		return &found[0], nil
 	}
 
-	// One is NotFound, the other is nil - should not happen in practice
-	// Handle gracefully by treating as deleted
-	return nil, nil
+	kept, conflicts := workloads.ResolveNameConflicts(inGroup)
+	for _, conflict := range conflicts {
+		ctxLogger.Info("Skipping backend whose name is already used by another kind in the group",
+			"name", conflict.Name, "skippedKind", conflict.Skipped, "keptKind", conflict.Kept)
+	}
+	return &backendResourceInfo{Name: kept[0].Name, GroupRef: r.GroupRef, Type: kept[0].Type}, nil
 }
 
 // MapAuthConfigToEntries returns reconcile requests for MCPServerEntries that reference
@@ -259,6 +269,16 @@ func (r *BackendReconciler) removeBackendFromRegistry(ctx context.Context, backe
 	return ctrl.Result{}, nil
 }
 
+// reserveBackend reserves backendID when the registry is a
+// vmcp.ReservingRegistry and otherwise removes it, which is what a registry
+// without reservations did before they existed.
+func (r *BackendReconciler) reserveBackend(backendID string) error {
+	if reserver, ok := r.Registry.(vmcp.ReservingRegistry); ok {
+		return reserver.Reserve(backendID)
+	}
+	return r.Registry.Remove(backendID)
+}
+
 // convertAndUpsertBackend converts a backend resource to vmcp.Backend and upserts to registry.
 func (r *BackendReconciler) convertAndUpsertBackend(
 	ctx context.Context,
@@ -274,13 +294,17 @@ func (r *BackendReconciler) convertAndUpsertBackend(
 	}
 
 	// Convert to vmcp.Backend using discoverer (handles auth resolution, URL discovery)
+	// A group member that cannot be converted stays a member: it is reserved,
+	// not removed, so it is never routed to but its ID stays known and a
+	// composite step naming it is never resolved to another backend's tool
+	// (router.ResolveToolRef).
 	backend, err := r.Discoverer.GetWorkloadAsVMCPBackend(ctx, workload)
 	if err != nil {
 		ctxLogger.Error(err, "Failed to convert workload to backend", "workload", workload.Name)
-		// Remove from registry if conversion fails (could be auth failure)
-		// Ignore removal errors and return the original conversion error for requeue
-		if removeErr := r.Registry.Remove(backendID); removeErr != nil {
-			ctxLogger.Error(removeErr, "Failed to remove backend after conversion error")
+		// Reserve if conversion fails (could be auth failure)
+		// Ignore reservation errors and return the original conversion error for requeue
+		if reserveErr := r.reserveBackend(backendID); reserveErr != nil {
+			ctxLogger.Error(reserveErr, "Failed to reserve backend after conversion error")
 		}
 		return ctrl.Result{}, err
 	}
@@ -288,12 +312,17 @@ func (r *BackendReconciler) convertAndUpsertBackend(
 	// backend is nil if auth resolution failed or workload not accessible
 	// This is a security-critical check - we MUST NOT add backends without valid auth
 	if backend == nil {
-		ctxLogger.Info("Backend conversion returned nil (auth failure or no URL)", "backendID", backendID)
-		return r.removeBackendFromRegistry(ctx, backendID, "Auth failure or no URL")
+		ctxLogger.Info("Backend conversion returned nil (auth failure or no URL), reserving its ID",
+			"backendID", backendID)
+		if err := r.reserveBackend(backendID); err != nil {
+			ctxLogger.Error(err, "Failed to reserve backend in registry")
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
 	}
 
 	// Apply config-level outgoing auth with the same precedence startup discovery
-	// uses (discovered CR-side auth first, then backends[<name>], then Default).
+	// uses (backends[<name>] first, then discovered CR-side auth, then Default).
 	// The discoverer above only resolves auth from the resource's own references,
 	// so without this step a reconcile would strip auth that exists only in the
 	// vMCP config (outgoingAuth.default / outgoingAuth.backends).

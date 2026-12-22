@@ -7,55 +7,48 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"time"
 
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"golang.org/x/time/rate"
 )
 
-// perIPLimiterEvictionThreshold is how many distinct IPs perIPLimiter tracks
-// before it sweeps idle entries on the next call. Kept low deliberately:
-// this limiter only ever guards a low-traffic, human-facing login page, so
-// the map is never expected to hold more than a handful of concurrent
-// callers, and a small threshold keeps the sweep itself cheap.
-const perIPLimiterEvictionThreshold = 256
-
-// perIPLimiterIdleTTL is how long an IP's bucket survives with no requests
-// before eviction reclaims it.
-const perIPLimiterIdleTTL = 10 * time.Minute
+// perIPLimiterMaxEntries is how many distinct IPs perIPLimiter tracks. When it
+// is full, the least recently used IP's bucket is dropped. A bucket that has
+// gone unused for burst/rate seconds is full again, so dropping it changes
+// nothing for that IP; only an IP that is actively spending tokens while
+// 8192 other IPs arrive can get a fresh bucket early, and each of those other
+// IPs has a bucket of its own anyway.
+const perIPLimiterMaxEntries = 8192
 
 // perIPLimiter buckets golang.org/x/time/rate.Limiters by client IP, unlike
-// registerLimiter/deviceAuthorizationLimiter/deviceVerificationLimiter's
-// per-process bucket (see registerLimiter's doc comment in handler.go for
-// why those endpoints are deliberately NOT per-IP). Device flow's
-// verification page is different: it's a human-facing login page a
-// legitimate user retries against (mistyped codes), so a single
-// process-wide bucket lets one caller -- malicious or just persistent --
-// burn the shared burst and starve every other concurrent login on the
-// server. Per-IP scoping bounds that blast radius to one caller's own IP.
+// registerLimiter/deviceAuthorizationLimiter's per-process bucket (see
+// registerLimiter's doc comment in handler.go for why those endpoints are
+// deliberately NOT per-IP). Device flow's verification page is different:
+// it's a human-facing login page a legitimate user retries against (mistyped
+// codes), so a single process-wide bucket lets one caller -- malicious or just
+// persistent -- burn the shared burst and starve every other concurrent login
+// on the server. Per-IP scoping bounds that blast radius to one caller's own
+// IP.
 //
-// Idle entries are swept inline (no background goroutine to manage the
-// lifecycle of) once the map grows past perIPLimiterEvictionThreshold, so
-// long-lived processes don't grow this map unboundedly.
+// The buckets live in a fixed-size LRU, so memory and the cost of each call
+// stay constant however many addresses send requests.
 type perIPLimiter struct {
 	mu       sync.Mutex
-	limiters map[string]*ipLimiterEntry
+	limiters *simplelru.LRU[string, *rate.Limiter]
 	limit    rate.Limit
 	burst    int
-}
-
-type ipLimiterEntry struct {
-	limiter    *rate.Limiter
-	lastSeenAt time.Time
 }
 
 // newPerIPLimiter returns a perIPLimiter granting each distinct IP its own
 // token bucket at the given rate/burst.
 func newPerIPLimiter(limit rate.Limit, burst int) *perIPLimiter {
-	return &perIPLimiter{
-		limiters: make(map[string]*ipLimiterEntry),
-		limit:    limit,
-		burst:    burst,
+	limiters, err := simplelru.NewLRU[string, *rate.Limiter](perIPLimiterMaxEntries, nil)
+	if err != nil {
+		// NewLRU fails only for a non-positive size, and the size is a
+		// positive constant.
+		panic(err)
 	}
+	return &perIPLimiter{limiters: limiters, limit: limit, burst: burst}
 }
 
 // allow reports whether a request from ip may proceed, consuming one token
@@ -64,28 +57,12 @@ func (l *perIPLimiter) allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	now := time.Now()
-	entry, ok := l.limiters[ip]
+	limiter, ok := l.limiters.Get(ip)
 	if !ok {
-		entry = &ipLimiterEntry{limiter: rate.NewLimiter(l.limit, l.burst)}
-		l.limiters[ip] = entry
+		limiter = rate.NewLimiter(l.limit, l.burst)
+		l.limiters.Add(ip, limiter)
 	}
-	entry.lastSeenAt = now
-
-	if len(l.limiters) > perIPLimiterEvictionThreshold {
-		l.evictIdleLocked(now)
-	}
-	return entry.limiter.Allow()
-}
-
-// evictIdleLocked removes buckets untouched for longer than
-// perIPLimiterIdleTTL. Callers must hold l.mu.
-func (l *perIPLimiter) evictIdleLocked(now time.Time) {
-	for ip, entry := range l.limiters {
-		if now.Sub(entry.lastSeenAt) > perIPLimiterIdleTTL {
-			delete(l.limiters, ip)
-		}
-	}
+	return limiter.Allow()
 }
 
 // clientIP extracts the request's client IP from RemoteAddr, deliberately

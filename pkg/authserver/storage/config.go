@@ -57,7 +57,7 @@ const (
 
 	// DefaultMaxDCRClients is the default cap on live clients created by
 	// /oauth/register, on both backends. Only clients counted by
-	// countsTowardDCRCap are counted: operator-configured and CIMD clients
+	// CountsTowardDCRCap are counted: operator-configured and CIMD clients
 	// never are. Clients register once and reuse their client_id, so the cap
 	// sits far above any legitimate count. Zero means unlimited.
 	DefaultMaxDCRClients = 10000

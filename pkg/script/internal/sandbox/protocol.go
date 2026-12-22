@@ -172,9 +172,8 @@ func (c *Conn) Receive() (*Message, error) {
 // gives back the Go types the script engine passes to a tool: integers as
 // int64 and floats as float64,
 // including whole floats such as 1.0, which plain JSON cannot tell apart from
-// integers. Authorization tells them apart (Cedar maps int64 to Long and
-// float64 to Decimal), so a tool argument must cross the boundary unchanged.
-// NaN and infinities have no JSON form and are rejected.
+// integers. A tool therefore gets the same arguments whether or not its script
+// runs in the sandbox. NaN and infinities have no JSON form and are rejected.
 func EncodeValue(v any) (json.RawMessage, error) {
 	marked, err := markFloats(v)
 	if err != nil {

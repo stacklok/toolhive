@@ -17,6 +17,11 @@ Build a skill
 
 Build a skill from a local directory into an OCI artifact that can be pushed to a registry.
 
+Bare tags (e.g. --tag v1.0.0) are automatically scoped to <skill-name>:<tag>.
+Local references (name:tag, org/name[:tag]) and registry-qualified references
+(ghcr.io/org/name[:tag]) are also accepted; omitting --tag defaults to
+<skill-name>:latest.
+
 On success, prints the OCI reference of the built artifact to stdout.
 
 ```
@@ -26,8 +31,9 @@ thv skill build [path] [flags]
 ### Options
 
 ```
-  -h, --help[=true|false]   help for build
-  -t, --tag string          OCI tag for the built artifact
+      --force[=true|false]   Overwrite an existing local tag even if it belongs to a different skill
+  -h, --help[=true|false]    help for build
+  -t, --tag string           Tag or OCI reference (e.g. v1.0.0, my-skill:v1.0.0, ghcr.io/org/my-skill:v1.0.0); bare tags are scoped to <name>:<tag>
 ```
 
 ### Options inherited from parent commands

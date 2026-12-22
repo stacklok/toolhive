@@ -42,7 +42,7 @@ type DeletePluginParams struct {
 
 // DeletePluginBuildParams is parameters of DeletePluginBuild operation.
 type DeletePluginBuildParams struct {
-	// Artifact tag.
+	// Artifact tag or reference (may contain '/').
 	Tag string
 }
 
@@ -64,7 +64,7 @@ type DeleteSkillParams struct {
 
 // DeleteSkillBuildParams is parameters of DeleteSkillBuild operation.
 type DeleteSkillBuildParams struct {
-	// Artifact tag.
+	// Artifact tag or reference (may contain '/').
 	Tag string
 }
 

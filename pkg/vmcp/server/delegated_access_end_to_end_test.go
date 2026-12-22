@@ -20,17 +20,18 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/oauth2-proxy/mockoidc"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver"
@@ -41,6 +42,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	actormocks "github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange/mocks"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	vmcpauth "github.com/stacklok/toolhive/pkg/vmcp/auth"
@@ -142,7 +144,7 @@ func TestDelegatedAccessResolvedUserCallsGitHub(t *testing.T) {
 		mutate(claims)
 		key, err := f.as1.KeyProvider().SigningKey(t.Context())
 		require.NoError(t, err)
-		signer := joseSigner(t, jose.SignatureAlgorithm(key.Algorithm), key.Key, key.KeyID, oauthproto.JWTTypeIDJAG)
+		signer := joseSigner(t, jose.SignatureAlgorithm(key.Algorithm), key.Key, key.KeyID, corejose.JWTTypeIDJAG)
 		return signJWT(t, signer, claims)
 	}
 	t.Run("re-signed ID-JAG with unchanged claims redeems", func(t *testing.T) {
@@ -297,7 +299,7 @@ func TestDelegatedAccessRefreshesExpiredGitHubRow(t *testing.T) {
 							assert.Nil(t, id.UpstreamTokens, "a delegated token must not fill Identity.UpstreamTokens")
 						case auth.AdmissionRouteInteractive:
 							assert.NotEmpty(t, id.UpstreamTokens)
-						case auth.AdmissionRouteUnspecified:
+						case auth.AdmissionRouteUnspecified, auth.AdmissionRouteDirect:
 							t.Errorf("unexpected admission route %q", id.AdmissionRoute)
 						}
 					}
@@ -415,7 +417,7 @@ func startDelegatedFixture(t *testing.T, backend string) *delegatedFixture {
 	other := httptest.NewServer(mux)
 	t.Cleanup(other.Close)
 	f.namespacedIssuer = other.URL
-	f.namespacedSigner = joseSigner(t, jose.ES256, key, "namespaced", oauthproto.JWTTypeIDJAG)
+	f.namespacedSigner = joseSigner(t, jose.ES256, key, "namespaced", corejose.JWTTypeIDJAG)
 
 	company := func(issuer string) authserver.UpstreamRunConfig {
 		return authserver.UpstreamRunConfig{
@@ -456,7 +458,7 @@ func startDelegatedFixture(t *testing.T, backend string) *delegatedFixture {
 
 	cfg2 := chainAS2Config(f.as2Issuer, f.as1Issuer, clientACfg.JWKSFile, "")
 	gh := helpers.NewOAuth2Upstream(delegatedGitHub, f.githubURL)
-	gh.OAuth2Config.RedirectURI = f.as2Issuer + "/oauth/callback"
+	gh.OAuth2Config.RedirectURI = f.as2Issuer + "/oauth/callback/" + delegatedGitHub
 	gh.OAuth2Config.InsecureAllowHTTP, gh.OAuth2Config.AllowPrivateIPs = true, true
 	cfg2.Upstreams = []authserver.UpstreamRunConfig{company(f.as2Issuer), gh}
 	clientBCfg.Audiences = []string{chainResource}
@@ -497,7 +499,7 @@ func newDelegatedStorage(t *testing.T, backend string) storage.Storage {
 	if backend == "redis" {
 		client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 		t.Cleanup(func() { assert.NoError(t, client.Close()) })
-		return storage.NewRedisStorageWithClient(client, "delegated:{as2}:")
+		return storageredis.NewRedisStorageWithClient(client, "delegated:{as2}:")
 	}
 	require.Equal(t, "memory", backend)
 	stor := storage.NewMemoryStorage()
@@ -509,7 +511,7 @@ func newTestAuthServer(
 	t *testing.T, cfg *authserver.RunConfig, audience string, stor storage.Storage, opts ...runner.EmbeddedAuthServerOption,
 ) *runner.EmbeddedAuthServer {
 	t.Helper()
-	require.NoError(t, stor.RegisterClient(t.Context(), &fosite.DefaultClient{
+	require.NoError(t, stor.RegisterClient(t.Context(), &oauth2.DefaultClient{
 		ID: chainSourceApp, Public: true, RedirectURIs: []string{chainRedirect}, ResponseTypes: []string{"code"},
 		GrantTypes: []string{oauthproto.GrantTypeAuthorizationCode},
 		Scopes:     []string{"openid", "profile", "offline_access"}, Audience: []string{audience},
@@ -537,7 +539,7 @@ func startGitHubUpstream(t *testing.T) *githubUpstream {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /authorize", func(w http.ResponseWriter, r *http.Request) {
 		callback, err := url.Parse(r.URL.Query().Get("redirect_uri"))
-		if err != nil || callback.Path != "/oauth/callback" || callback.Hostname() != "127.0.0.1" {
+		if err != nil || callback.Path != "/oauth/callback/"+delegatedGitHub || callback.Hostname() != "127.0.0.1" {
 			http.Error(w, "unexpected callback", http.StatusBadRequest)
 			return
 		}
@@ -628,7 +630,7 @@ func (f *delegatedFixture) login(t *testing.T, issuer, audience, subject string,
 		code, upstreamState := callback.Query().Get("code"), callback.Query().Get("state")
 		require.NotEmpty(t, code, callback.String())
 		require.NotEmpty(t, upstreamState)
-		result, err := browser.Callback(code, upstreamState)
+		result, err := browser.Callback(callback.Path, code, upstreamState)
 		require.NoError(t, err)
 		status := http.StatusFound
 		if i == len(upstreams)-1 {

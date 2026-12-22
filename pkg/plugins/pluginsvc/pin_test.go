@@ -81,6 +81,20 @@ func TestIsLocalStorePin(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "registry-less name:tag source with empty resolvedReference is a local-store pin",
+			entry: lockfile.Entry{
+				Name: "my-plugin", Source: "my-plugin:v0.1.0", Digest: digest,
+			},
+			want: true,
+		},
+		{
+			name: "registry-less org/name:tag source with empty resolvedReference is a local-store pin",
+			entry: lockfile.Entry{
+				Name: "my-plugin", Source: "myorg/my-plugin:v0.1.0", Digest: digest,
+			},
+			want: true,
+		},
+		{
 			name: "a remote resolvedReference is not a local-store pin",
 			entry: lockfile.Entry{
 				Name: "my-plugin", Source: "my-plugin",

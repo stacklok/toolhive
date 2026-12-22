@@ -33,7 +33,7 @@ type ResponseFilteringWriter struct {
 	method           string
 	buffer           *bytes.Buffer
 	statusCode       int
-	annotationCache  *AnnotationCache
+	annotationCache  toolsListRecorder
 	passThroughTools map[string]struct{}
 	// contentEncoding latches the backend's Content-Encoding value the first
 	// time WriteHeader or Write observes one, so FlushAndFilter judges the
@@ -55,6 +55,12 @@ type ResponseFilteringWriter struct {
 	findToolByShape bool
 }
 
+// toolsListRecorder records the hints of the tools in a tools list answer.
+// *AnnotationCache implements it, as does the middleware's per-session recorder.
+type toolsListRecorder interface {
+	SetFromToolsList(tools []mcp.Tool)
+}
+
 // responseMethod returns the list filter for a clean response. A writer with a fixed
 // method answers that method. A writer without one asks selectMethod, so the shape
 // rules are supplied by the caller that set it and applied in one place.
@@ -67,12 +73,14 @@ func (rfw *ResponseFilteringWriter) responseMethod(response *jsonrpc2.Response) 
 
 // NewResponseFilteringWriter creates a new response filtering writer.
 // The annotationCache parameter is optional; pass nil to disable annotation caching.
+// It records the hints of a tools list answer, and must hold the hints of the MCP
+// session r belongs to (see AnnotationCache). *AnnotationCache satisfies it.
 // The passThroughTools parameter is optional; tools whose names appear in this set
 // bypass policy filtering because authorization is enforced elsewhere (e.g., inside
 // the optimizer decorator for find_tool/call_tool).
 func NewResponseFilteringWriter(
 	w http.ResponseWriter, authorizer authorizers.Authorizer, r *http.Request, method string,
-	annotationCache *AnnotationCache, passThroughTools map[string]struct{},
+	annotationCache toolsListRecorder, passThroughTools map[string]struct{},
 ) *ResponseFilteringWriter {
 	return &ResponseFilteringWriter{
 		ResponseWriter:   w,
@@ -319,7 +327,7 @@ func (rfw *ResponseFilteringWriter) Flush() {
 }
 
 // applyResponseCachePolicy prevents a caller-specific tools, prompts,
-// resources, or resource-template view from being reused across authorization
+// resources, resource-template, or events view from being reused across authorization
 // contexts by an HTTP cache. It applies to every filtered list, including a
 // list result that carries no caching hints of its own. FlushAndFilter calls it
 // for every filtered method before any path commits the head, whatever the
@@ -327,7 +335,8 @@ func (rfw *ResponseFilteringWriter) Flush() {
 // delete it.
 func (rfw *ResponseFilteringWriter) applyResponseCachePolicy() {
 	switch responseFilterForMethod(rfw.method) {
-	case responseFilterTools, responseFilterPrompts, responseFilterResources, responseFilterResourceTemplates:
+	case responseFilterTools, responseFilterPrompts, responseFilterResources, responseFilterResourceTemplates,
+		responseFilterEvents:
 		rfw.ResponseWriter.Header().Set("Cache-Control", "private, no-store")
 	case responseFilterNone, responseFilterSkills, responseFilterFindTool:
 		// These filters set no private caching hints in the result.
@@ -761,6 +770,7 @@ const (
 	responseFilterResources
 	responseFilterResourceTemplates
 	responseFilterSkills
+	responseFilterEvents
 	responseFilterFindTool
 )
 
@@ -783,6 +793,7 @@ var listKinds = []listKind{
 	{member: "resources", method: string(mcp.MethodResourcesList), kind: responseFilterResources},
 	{member: "resourceTemplates", method: string(mcp.MethodResourcesTemplatesList), kind: responseFilterResourceTemplates},
 	{member: "skills", method: "skills/list", kind: responseFilterSkills},
+	{member: "events", method: "events/list", kind: responseFilterEvents},
 }
 
 func responseFilterForMethod(method string) responseFilterKind {
@@ -1031,6 +1042,8 @@ func (rfw *ResponseFilteringWriter) filterListResponse(response *jsonrpc2.Respon
 		return rfw.filterResourceTemplatesResponse(response)
 	case responseFilterSkills:
 		return rfw.filterSkillsResponse(response)
+	case responseFilterEvents:
+		return rfw.filterEventsResponse(response)
 	case responseFilterFindTool:
 		return rfw.filterFindToolResponse(response)
 	case responseFilterNone:
@@ -1084,7 +1097,9 @@ func (rfw *ResponseFilteringWriter) filterToolsResponse(response *jsonrpc2.Respo
 	// meta-tools are never authorized through the cache, and caching their hints
 	// would apply them to a backend tool that shares the meta-tool's name when
 	// call_tool authorizes that inner tool_name.
-	rfw.annotationCache.SetFromToolsList(regular)
+	if rfw.annotationCache != nil {
+		rfw.annotationCache.SetFromToolsList(regular)
+	}
 
 	// authorizedToolIndexes checks each tool against the caller's Cedar policies
 	// (injecting annotations into context for when-clause evaluation) and returns
@@ -1562,6 +1577,43 @@ func (rfw *ResponseFilteringWriter) filterSkillsResponse(response *jsonrpc2.Resp
 	return &jsonrpc2.Response{ID: response.ID, Result: json.RawMessage(filteredResult)}, nil
 }
 
+// filterEventsResponse filters events/list entries by subscribe_event
+// authorization. Like the other lists, permitted entries keep their raw
+// descriptors and every other result member is preserved.
+func (rfw *ResponseFilteringWriter) filterEventsResponse(response *jsonrpc2.Response) (*jsonrpc2.Response, error) {
+	members, rawEvents, err := decodeFilterableListResult(response.Result, "events", "name")
+	if err != nil {
+		return nil, fmt.Errorf("validating events list response: %w", err)
+	}
+
+	permitted := make([]json.RawMessage, 0, len(rawEvents))
+	for _, raw := range rawEvents {
+		var event struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(raw, &event); err != nil {
+			return nil, fmt.Errorf("decoding event entry: %w", err)
+		}
+		// An empty name is never authorized: a policy that does not name the
+		// event could otherwise permit it.
+		if event.Name == "" {
+			continue
+		}
+		authorized, err := rfw.authorizer.AuthorizeWithJWTClaims(
+			rfw.request.Context(), authorizers.MCPFeatureEvent, authorizers.MCPOperationSubscribe, event.Name, nil,
+		)
+		if err != nil {
+			slog.Warn("authorization check failed for event, skipping", "event", event.Name, "error", err)
+			continue
+		}
+		if authorized {
+			permitted = append(permitted, raw)
+		}
+	}
+
+	return filteredListResponse(response.ID, members, "events", permitted)
+}
+
 // errorResponseBody logs the full filtering error server-side and encodes a
 // JSON-RPC error response carrying a deliberately generic client-visible
 // message: err can originate in policy evaluation and name tools or resources,
@@ -1671,7 +1723,7 @@ func (rfw *ResponseFilteringWriter) filterFindToolResponse(response *jsonrpc2.Re
 	// (e.g. resource.readOnlyHint). The cache is populated from the unfiltered list so
 	// that annotations are available even for tools that Cedar will deny. An answer
 	// recognized by shape alone may be another tool's output, so it does not write it.
-	if !rfw.findToolByShape {
+	if !rfw.findToolByShape && rfw.annotationCache != nil {
 		rfw.annotationCache.SetFromToolsList(textOutput.output.Tools)
 	}
 

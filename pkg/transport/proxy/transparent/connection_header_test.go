@@ -112,7 +112,7 @@ func TestRegression_ConnectionHeaderThroughProxy(t *testing.T) {
 				req.Header.Add("Connection", v)
 			}
 
-			resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+			resp, err := (&http.Client{Transport: newTestTransport(t), Timeout: 5 * time.Second}).Do(req)
 			require.NoError(t, err)
 			require.NoError(t, resp.Body.Close())
 			require.Equal(t, tt.wantStatus, resp.StatusCode)

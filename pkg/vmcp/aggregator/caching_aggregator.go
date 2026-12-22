@@ -58,12 +58,13 @@ const capabilityCacheMaxEntries = 1024
 // the credential presented to it — so the cache key includes the caller's identity and the
 // forwarded headers, not just the backend set. Both the cache and singleflight use the
 // session binding (which includes the delegated route, client and optional actor), platform
-// user ID, forwarded headers and backend IDs. Requests whose identity cannot be bound bypass
-// both rather than sharing a subject-only key. The key does not include the identity's own
-// tokens (its bearer token and upstream tokens): two requests with the same binding and
-// platform user ID share a view for up to the TTL even if they present different tokens to a
-// backend. The key is a SHA-256 digest, so raw header values are not retained as map keys.
-// The cache is node-local and never persisted.
+// user ID, direct admission status and provider, forwarded headers and backend IDs. Requests
+// whose identity cannot be bound bypass both rather than sharing a subject-only key. The key
+// does not include the identity's own tokens (its bearer token and upstream tokens): two
+// requests with the same binding, platform user ID, and direct-admission inputs share a view
+// for up to the TTL even if they present different tokens to a backend. The key is a SHA-256
+// digest, so raw header values are not retained as map keys. The cache is node-local and
+// never persisted.
 type cachingAggregator struct {
 	// Aggregator is the wrapped aggregator; embedding delegates every method except the
 	// AggregateCapabilities override below.
@@ -111,9 +112,9 @@ func (e *leaderContextError) Unwrap() error { return e.err }
 // with it. Embedders that build the core with core.New and serve it themselves must wrap
 // their aggregator with NewCachingAggregator to get caching and burst deduplication, and
 // must only do so if their aggregator's result depends on nothing in the context beyond the
-// cache key inputs (the session binding, platform user ID, forwarded headers and backend
-// IDs). The cache and the shared sweep hand one caller's result to every other caller with
-// the same key. That rules out three kinds of aggregator:
+// cache key inputs (the session binding, platform user ID, direct admission status and
+// provider, forwarded headers and backend IDs). The cache and the shared sweep hand one
+// caller's result to every other caller with the same key. That rules out three kinds of aggregator:
 //   - one whose result varies with the identity's tokens, which are not in the key;
 //   - one that relies on side effects of running during the call, such as recording names in
 //     the context, because a hit or a joined sweep skips them (bypass the cache for those
@@ -358,7 +359,9 @@ func flightKey(gen uint64, key string) string {
 }
 
 // cacheKey derives a collision-resistant key from the caller's session binding, platform
-// user ID, forwarded headers (passthrough credentials/scopes), and backend ID set.
+// user ID, direct admission status and provider, forwarded headers (passthrough
+// credentials/scopes), and backend ID set. Direct identities do not share a key
+// with non-direct identities or with identities admitted for a different provider.
 // A binding error is returned and makes the request uncacheable. A nil identity binds to
 // the anonymous sentinel, so requests without an identity can still share a key.
 func cacheKey(ctx context.Context, backends []vmcp.Backend) (string, error) {
@@ -367,14 +370,17 @@ func cacheKey(ctx context.Context, backends []vmcp.Backend) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var platformUserID string
+	var platformUserID, directProvider string
+	var isDirect bool
 	if id != nil {
 		platformUserID = id.PlatformUserID
+		directProvider, isDirect = id.DirectProvider()
 	}
 
 	h := sha256.New()
 	// Length framing keeps the fields unambiguous even when the binding contains NULs.
-	_, _ = fmt.Fprintf(h, "%d:%s%d:%s", len(binding), binding, len(platformUserID), platformUserID)
+	_, _ = fmt.Fprintf(h, "%d:%s%d:%s%t:%d:%s",
+		len(binding), binding, len(platformUserID), platformUserID, isDirect, len(directProvider), directProvider)
 	_, _ = h.Write([]byte{0})
 
 	fwd := headerforward.ForwardedHeadersFromContext(ctx)

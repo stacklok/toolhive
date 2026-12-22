@@ -5,6 +5,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -35,6 +36,21 @@ func TestValidateProxyMaxRequestBodySize(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+		})
+	}
+}
+
+// TestBuildRemoteAuthFlowConfig_PrivateTarget pins that an internal target
+// keeps the private-IP exception unless detection reached a public address.
+func TestBuildRemoteAuthFlowConfig_PrivateTarget(t *testing.T) {
+	t.Parallel()
+
+	for _, reachedPublic := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reachedPublicAddress=%t", reachedPublic), func(t *testing.T) {
+			t.Parallel()
+			flags := RemoteAuthFlags{RemoteAuthClientID: "client"}
+			cfg := buildRemoteAuthFlowConfig(context.Background(), &flags, "", "http://10.0.0.5/mcp", "", reachedPublic)
+			assert.Equal(t, !reachedPublic, cfg.AllowPrivateIPs)
 		})
 	}
 }
@@ -78,13 +94,43 @@ func TestBuildRemoteAuthFlowConfig_Trust(t *testing.T) {
 			t.Parallel()
 
 			flags := tt.flags
-			cfg := buildRemoteAuthFlowConfig(context.Background(), &flags, "", tt.targetURI, tt.operatorIssuer)
+			cfg := buildRemoteAuthFlowConfig(context.Background(), &flags, "", tt.targetURI, tt.operatorIssuer, false)
 
 			assert.Equal(t, tt.wantIssuerTrusted, cfg.IssuerTrusted)
 			assert.Equal(t, tt.wantTokenEndpointTrusted, cfg.TokenEndpointTrusted)
 			// Every case here uses a public target, so the discovery guard stays
 			// on regardless of the trust flags above.
 			assert.False(t, cfg.AllowPrivateIPs)
+		})
+	}
+}
+
+func TestCheckAutoDetectClientSecret(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		clientSecret string
+		tokenURL     string
+		wantErr      bool
+	}{
+		{name: "no secret"},
+		{name: "secret with pinned token URL", clientSecret: "s", tokenURL: "https://idp.example.com/token"},
+		{name: "secret without pinned token URL", clientSecret: "s", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := checkAutoDetectClientSecret(tt.clientSecret, tt.tokenURL)
+			if tt.wantErr {
+				require.Error(t, err)
+				// The advice must work when the challenge carries only
+				// resource_metadata, which the auto-detect path cannot follow.
+				assert.Contains(t, err.Error(), "--remote-auth with --remote-auth-issuer")
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }

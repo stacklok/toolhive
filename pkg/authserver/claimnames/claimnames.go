@@ -24,7 +24,9 @@ const TokenSessionIDKey = "tsid"
 // with upstream credentials" — states that are otherwise indistinguishable, as
 // both leave Identity.UpstreamTokens nil. pkg/authz/authorizers/cedar reads it
 // to decide whether request-token claims may drive policy. The RFC 8693
-// delegation grant needs no marker: its "act" claim already says so.
+// delegation grant needs no marker when it writes an "act" claim, since that
+// says so. A workload exchanging its own token has no one to act for and gets no
+// "act" hop, so the exchange copies the marker from the subject token instead.
 //
 // The name is collision-resistant per RFC 7519 Section 4.2, so a JWT from
 // another issuer the deployment trusts cannot assert it by accident. It is a
@@ -37,11 +39,11 @@ const NoUpstreamSessionKey = "https://toolhive.dev/no_upstream_session"
 // user's stored upstream credentials may read them for such a token and for no
 // other token without an upstream session.
 //
-// Consumers check that the claim is present and never read its value; the
-// value may name the issuer for diagnostics. Presence is honoured only on a
-// token the embedded authorization server issued and the consumer validated
-// against that server's own keys. The same claim on a token from any other
-// issuer means nothing.
+// Delegated admission needs the value to be the boolean true; a validator
+// bound to this issuer refuses a marked token with any other value. Presence is
+// honoured only on a token the embedded authorization server issued and the
+// consumer validated against that server's own keys. The same claim on a token
+// from any other issuer means nothing.
 //
 // The marker is terminal. A marked token is refused as the subject or actor
 // token of every exchange, so it cannot be turned into a token that lives

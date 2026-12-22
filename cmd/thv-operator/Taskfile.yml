@@ -155,6 +155,7 @@ tasks:
         --set operator.vmcpImage={{.VMCP_IMAGE}} \
         --set operator.features.experimental={{.ENABLE_EXPERIMENTAL_FEATURES}} \
         --set registryAPI.image={{.REGISTRY_API_IMAGE}} \
+        --set-json 'operator.env=[{"name":"TOOLHIVE_SKIP_UPDATE_CHECK","value":"true"}]' \
         --namespace toolhive-system \
         --create-namespace \
         --kubeconfig kconfig.yaml \
@@ -198,9 +199,19 @@ tasks:
       - go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.17.3
       - $(go env GOPATH)/bin/controller-gen rbac:roleName=toolhive-operator-manager-role paths="{{.CONTROLLER_GEN_PATHS}}" output:rbac:artifacts:config={{.PROJECT_ROOT}}/deploy/charts/operator/templates/clusterrole
       - $(go env GOPATH)/bin/controller-gen crd webhook paths="{{.CONTROLLER_GEN_PATHS}}" output:crd:artifacts:config={{.PROJECT_ROOT}}/deploy/charts/operator-crds/files/crds
-      # Wrap CRDs with Helm templates for conditional installation.
+      # Wrap CRDs with Helm templates for conditional installation. files/crds
+      # keeps the full descriptions (release tarball, api-compat). The chart
+      # templates are built from a copy with descriptions removed from the
+      # deprecated versions other than the preferred version, to keep the Helm
+      # release under the 1 MiB Secret limit (see
+      # cmd/thv-operator/crd-strip-descriptions).
       - go install github.com/stacklok/helm-crd-wrapper@v0.0.1
-      - $(go env GOPATH)/bin/helm-crd-wrapper -source {{.PROJECT_ROOT}}/deploy/charts/operator-crds/files/crds -target {{.PROJECT_ROOT}}/deploy/charts/operator-crds/templates
+      - |
+        set -e
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        go run {{.PROJECT_ROOT}}/cmd/thv-operator/crd-strip-descriptions -source {{.PROJECT_ROOT}}/deploy/charts/operator-crds/files/crds -target "$tmp"
+        $(go env GOPATH)/bin/helm-crd-wrapper -source "$tmp" -target {{.PROJECT_ROOT}}/deploy/charts/operator-crds/templates
 
   operator-test:
     desc: Run tests for the operator
@@ -215,7 +226,9 @@ tasks:
     cmds:
       # Pinned to the release-0.22 head; branch queries for this nested module can fail on the Go proxy.
       - go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.0.0-20260125163108-a19ec76a3c5d
-      - go install github.com/onsi/ginkgo/v2/ginkgo@latest
+      # Install the Ginkgo CLI at the version go.mod pins: a CLI that differs
+      # from the library can hang parallel runs without output (v2.37.0 did).
+      - go install github.com/onsi/ginkgo/v2/ginkgo
       # Run tests in parallel using ginkgo -p flag (uses number of CPU cores by default)
       - KUBEBUILDER_ASSETS="$($(go env GOPATH)/bin/setup-envtest use 1.31.0 -p path)" $(go env GOPATH)/bin/ginkgo --succinct -v -p ./cmd/thv-operator/test-integration/...
 
@@ -271,7 +284,7 @@ tasks:
     cmds:
       - task: build-load-spiffe-e2e-client-image
       - echo "Running Ginkgo E2E tests..."
-      - go install github.com/onsi/ginkgo/v2/ginkgo@latest
+      - go install github.com/onsi/ginkgo/v2/ginkgo # version from go.mod, see operator-test-integration
       # The last --label-filter wins, so a GINKGO_ARGS filter replaces this
       # exclusion: write it as e.g. --label-filter='mcpserver && !entra-live'.
       - |
@@ -307,7 +320,7 @@ tasks:
             exit 1
           fi
         silent: true
-      - go install github.com/onsi/ginkgo/v2/ginkgo@latest
+      - go install github.com/onsi/ginkgo/v2/ginkgo # version from go.mod, see operator-test-integration
       - |
         KUBECONFIG="{{.ROOT_DIR}}/kconfig.yaml" $(go env GOPATH)/bin/ginkgo -v \
           --procs=1 \

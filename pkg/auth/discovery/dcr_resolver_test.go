@@ -63,6 +63,9 @@ type dcrTestServerConfig struct {
 	// S256 gate.
 	codeChallengeMethodsSupported []string
 
+	// scopesSupported is the upstream's advertised scopes_supported value.
+	scopesSupported []string
+
 	// registrationStatusCode overrides the registration endpoint's
 	// response status. When zero, the endpoint returns 201 Created with a
 	// well-formed RFC 7591 response.
@@ -86,6 +89,7 @@ type dcrTestServerConfig struct {
 	clientSecretExpiresAt   int64
 	registrationAccessToken string
 	registrationClientURI   string
+	registrationRespScopes  []string
 }
 
 // newDCRDiscoveryServer mounts /.well-known/openid-configuration and a
@@ -106,6 +110,7 @@ func newDCRDiscoveryServer(t *testing.T, cfg dcrTestServerConfig) *httptest.Serv
 				JWKSURI:                           server.URL + "/jwks",
 				RegistrationEndpoint:              server.URL + "/register",
 				CodeChallengeMethodsSupported:     cfg.codeChallengeMethodsSupported,
+				ScopesSupported:                   cfg.scopesSupported,
 				TokenEndpointAuthMethodsSupported: []string{"none"},
 				ResponseTypesSupported:            []string{"code"},
 			},
@@ -139,6 +144,7 @@ func newDCRDiscoveryServer(t *testing.T, cfg dcrTestServerConfig) *httptest.Serv
 			RegistrationAccessToken: cfg.registrationAccessToken,
 			RegistrationClientURI:   cfg.registrationClientURI,
 			TokenEndpointAuthMethod: "none",
+			Scopes:                  cfg.registrationRespScopes,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
@@ -564,10 +570,17 @@ func TestHandleDynamicRegistration_PopulatesEndpointsAndRenewalMetadata(t *testi
 		Scopes:          []string{"openid", "profile"},
 		CallbackPort:    callbackPort,
 		AllowPrivateIPs: true, // loopback test server; guard would otherwise refuse to dial it
+		// Left by earlier, unverified discovery; replaced with the endpoints.
+		ResponseIssuer:         "https://metadata-host.example",
+		ResponseIssuerRequired: true,
 	}
 
 	err := handleDynamicRegistration(context.Background(), server.URL, config)
 	require.NoError(t, err)
+	assert.Equal(t, server.URL, config.ResponseIssuer,
+		"endpoints taken from the issuer's verified metadata must be checked against that issuer (RFC 9207)")
+	assert.False(t, config.ResponseIssuerRequired,
+		"the verified metadata does not advertise authorization_response_iss_parameter_supported")
 	assert.Equal(t, "cli-registered-client", config.ClientID,
 		"handleDynamicRegistration must populate OAuthFlowConfig.ClientID")
 	assert.Equal(t, server.URL+"/authorize", config.AuthorizeURL,
@@ -579,4 +592,248 @@ func TestHandleDynamicRegistration_PopulatesEndpointsAndRenewalMetadata(t *testi
 	assert.Equal(t, registrationClientURI, config.RegistrationClientURI)
 	assert.Equal(t, "none", config.TokenEndpointAuthMethod)
 	assert.Equal(t, callbackPort, config.RegisteredCallbackPort)
+}
+
+// TestHandleDynamicRegistration_KeepsPinnedEndpoints pins that registering a
+// client never replaces an endpoint the operator pinned. Without a
+// pre-discovered registration endpoint the flow re-discovers the issuer's
+// metadata, and the resolver's endpoints are written back over the flow config.
+func TestHandleDynamicRegistration_KeepsPinnedEndpoints(t *testing.T) {
+	t.Parallel()
+
+	const (
+		pinnedAuthorize = "https://idp.example.com/authorize"
+		pinnedToken     = "https://idp.example.com/token"
+	)
+
+	tests := []struct {
+		name          string
+		authorizeURL  string
+		tokenURL      string
+		wantAuthorize func(issuer string) string
+		wantToken     func(issuer string) string
+	}{
+		{
+			name:          "pinned token URL",
+			tokenURL:      pinnedToken,
+			wantAuthorize: func(issuer string) string { return issuer + "/authorize" },
+			wantToken:     func(string) string { return pinnedToken },
+		},
+		{
+			name:          "pinned authorize URL",
+			authorizeURL:  pinnedAuthorize,
+			wantAuthorize: func(string) string { return pinnedAuthorize },
+			wantToken:     func(issuer string) string { return issuer + "/token" },
+		},
+		{
+			name:          "both pinned",
+			authorizeURL:  pinnedAuthorize,
+			tokenURL:      pinnedToken,
+			wantAuthorize: func(string) string { return pinnedAuthorize },
+			wantToken:     func(string) string { return pinnedToken },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := newDCRDiscoveryServer(t, dcrTestServerConfig{
+				codeChallengeMethodsSupported: []string{"S256"},
+			})
+			config := &OAuthFlowConfig{
+				AuthorizeURL:    tt.authorizeURL,
+				TokenURL:        tt.tokenURL,
+				CallbackPort:    8765,
+				AllowPrivateIPs: true, // loopback test server
+			}
+
+			err := handleDynamicRegistration(context.Background(), server.URL, config)
+			require.NoError(t, err)
+			assert.Equal(t, "cli-registered-client", config.ClientID)
+			assert.Equal(t, tt.wantAuthorize(server.URL), config.AuthorizeURL)
+			assert.Equal(t, tt.wantToken(server.URL), config.TokenURL)
+		})
+	}
+}
+
+// TestHandleDynamicRegistration_ScopeForwarding verifies that resolveDCRCredentials
+// forwards caller-supplied scopes verbatim to DCR /register and oauth.Config, and
+// does not inject AS scopes_supported when caller scopes are empty (scope resolution
+// lives exclusively in pkg/auth/remote).
+func TestHandleDynamicRegistration_ScopeForwarding(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                   string
+		initialScopes          []string
+		autoAddedOfflineAccess bool
+		asScopesSupported      []string
+		dcrRespScopes          []string
+		preDiscovered          bool
+		wantDCRScopeHeader     string
+		wantFinalScopes        []string
+	}{
+		{
+			name:               "empty caller scopes stays empty even when AS advertises scopes_supported",
+			initialScopes:      nil,
+			asScopesSupported:  []string{"openid", "profile", "email", "offline_access", "okta.users.manage"},
+			wantDCRScopeHeader: "",
+			wantFinalScopes:    nil,
+		},
+		{
+			name:               "pre-discovered path with empty caller scopes stays empty",
+			initialScopes:      nil,
+			asScopesSupported:  []string{"openid", "profile", "email", "offline_access"},
+			preDiscovered:      true,
+			wantDCRScopeHeader: "",
+			wantFinalScopes:    nil,
+		},
+		{
+			name:               "caller scopes with offline_access forwarded verbatim to DCR and OAuth config",
+			initialScopes:      []string{"openid", "offline_access"},
+			asScopesSupported:  []string{"openid", "profile", "email", "offline_access"},
+			preDiscovered:      true,
+			wantDCRScopeHeader: "openid offline_access",
+			wantFinalScopes:    []string{"openid", "offline_access"},
+		},
+		{
+			name:                   "DCR server omits auto-added offline_access - drops only offline_access and preserves other scopes",
+			initialScopes:          []string{"openid", "mcp:read", "offline_access"},
+			autoAddedOfflineAccess: true,
+			asScopesSupported:      []string{"openid", "profile", "email", "offline_access"},
+			dcrRespScopes:          []string{"openid"},
+			preDiscovered:          true,
+			wantDCRScopeHeader:     "openid mcp:read offline_access",
+			wantFinalScopes:        []string{"openid", "mcp:read"},
+		},
+		{
+			name:                   "DCR server echoes default scopes only - explicit or non-auto-added scopes preserved verbatim",
+			initialScopes:          []string{"openid", "mcp:read", "offline_access"},
+			autoAddedOfflineAccess: false,
+			asScopesSupported:      []string{"openid", "profile", "email", "offline_access"},
+			dcrRespScopes:          []string{"openid"},
+			preDiscovered:          true,
+			wantDCRScopeHeader:     "openid mcp:read offline_access",
+			wantFinalScopes:        []string{"openid", "mcp:read", "offline_access"},
+		},
+		{
+			name:                   "DCR server keeps auto-added offline_access in registered scopes - preserved",
+			initialScopes:          []string{"openid", "offline_access"},
+			autoAddedOfflineAccess: true,
+			asScopesSupported:      []string{"openid", "profile", "offline_access"},
+			dcrRespScopes:          []string{"openid", "offline_access"},
+			preDiscovered:          true,
+			wantDCRScopeHeader:     "openid offline_access",
+			wantFinalScopes:        []string{"openid", "offline_access"},
+		},
+		{
+			name:               "DCR server returns broader scope than requested - authorize does not widen",
+			initialScopes:      []string{"openid"},
+			asScopesSupported:  []string{"openid", "profile", "admin"},
+			dcrRespScopes:      []string{"openid", "profile", "admin"},
+			preDiscovered:      true,
+			wantDCRScopeHeader: "openid",
+			wantFinalScopes:    []string{"openid"},
+		},
+		{
+			name:               "explicit caller scopes without offline_access preserved verbatim",
+			initialScopes:      []string{"custom:read"},
+			asScopesSupported:  []string{"openid", "profile", "offline_access"},
+			wantDCRScopeHeader: "custom:read",
+			wantFinalScopes:    []string{"custom:read"},
+		},
+		{
+			name:               "neither caller nor AS provides scopes keeps scopes empty",
+			initialScopes:      nil,
+			asScopesSupported:  nil,
+			wantDCRScopeHeader: "",
+			wantFinalScopes:    nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				mu         sync.Mutex
+				gotRegBody map[string]any
+			)
+			server := newDCRDiscoveryServer(t, dcrTestServerConfig{
+				codeChallengeMethodsSupported: []string{"S256"},
+				scopesSupported:               tc.asScopesSupported,
+				registrationRespScopes:        tc.dcrRespScopes,
+				onRegistration: func(_ *http.Request, body []byte) {
+					var parsed map[string]any
+					_ = json.Unmarshal(body, &parsed)
+					mu.Lock()
+					gotRegBody = parsed
+					mu.Unlock()
+				},
+			})
+
+			config := &OAuthFlowConfig{
+				Scopes:                 tc.initialScopes,
+				AutoAddedOfflineAccess: tc.autoAddedOfflineAccess,
+				CallbackPort:           8765,
+				AllowPrivateIPs:        true,
+			}
+			if tc.preDiscovered {
+				config.AuthorizeURL = server.URL + "/authorize"
+				config.TokenURL = server.URL + "/token"
+				config.RegistrationEndpoint = server.URL + "/register"
+			}
+
+			err := handleDynamicRegistration(context.Background(), server.URL, config)
+			require.NoError(t, err)
+
+			mu.Lock()
+			gotScope, _ := gotRegBody["scope"].(string)
+			mu.Unlock()
+			assert.Equal(t, tc.wantDCRScopeHeader, gotScope, "DCR registration scope mismatch")
+			assert.Equal(t, tc.wantFinalScopes, config.Scopes, "OAuthFlowConfig.Scopes mismatch")
+
+			// Verify createOAuthConfig forwards the scopes that /oauth/authorize will request.
+			oauthCfg, err := createOAuthConfig(context.Background(), server.URL, config)
+			require.NoError(t, err)
+			if len(tc.wantFinalScopes) == 0 {
+				assert.Empty(t, oauthCfg.Scopes, "oauth.Config.Scopes mismatch")
+			} else {
+				assert.Equal(t, tc.wantFinalScopes, oauthCfg.Scopes, "oauth.Config.Scopes mismatch")
+			}
+		})
+	}
+}
+
+// TestHandleDynamicRegistration_ServerSuppliedLoopbackBlocked pins that when
+// IssuerTrusted=false and AllowPrivateIPs=false (server-supplied discovery on a
+// public target), resolveDCRCredentials uses the strict server-supplied client
+// policy and refuses loopback metadata fetches even though localhost is normally
+// exempted for operator-configured issuers.
+func TestHandleDynamicRegistration_ServerSuppliedLoopbackBlocked(t *testing.T) {
+	t.Parallel()
+
+	var metadataHits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&metadataHits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	config := &OAuthFlowConfig{
+		Scopes:               []string{"openid", "offline_access"},
+		CallbackPort:         8765,
+		IssuerTrusted:        false,
+		AllowPrivateIPs:      false,
+		AuthorizeURL:         server.URL + "/authorize",
+		TokenURL:             server.URL + "/token",
+		RegistrationEndpoint: server.URL + "/register",
+	}
+
+	err := handleDynamicRegistration(context.Background(), server.URL, config)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, networking.ErrPrivateIpAddress)
+	assert.EqualValues(t, 0, atomic.LoadInt32(&metadataHits),
+		"loopback metadata endpoint must not be contacted when IssuerTrusted=false and AllowPrivateIPs=false")
 }

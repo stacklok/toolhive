@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
@@ -158,7 +159,7 @@ func assertIDJAGResponse(t *testing.T, res tokenResult, want idJAGWant) map[stri
 	assert.Equal(t, "no-store", res.header.Get("Cache-Control"))
 
 	header, claims := decodeIDJAG(t, res.str(t, "access_token"))
-	assert.Equal(t, oauthproto.JWTTypeIDJAG, header["typ"])
+	assert.Equal(t, jose.JWTTypeIDJAG, header["typ"])
 	assert.Equal(t, want.Issuer, claims["iss"])
 	assert.Equal(t, want.Subject, claims["sub"])
 	assert.Equal(t, want.Target, claims["aud"])
@@ -324,7 +325,7 @@ func realLoginAccessTokenAt(t *testing.T, baseURL, audience string) string {
 	require.NoError(t, err)
 	upstreamCallback := locationOf(upstreamResponse, http.StatusFound)
 
-	callback, err := browser.Callback(upstreamCallback.Query().Get("code"), upstreamCallback.Query().Get("state"))
+	callback, err := browser.Callback(upstreamCallback.Path, upstreamCallback.Query().Get("code"), upstreamCallback.Query().Get("state"))
 	require.NoError(t, err)
 	done := locationOf(callback, http.StatusSeeOther)
 	require.Equal(t, "login-state", done.Query().Get("state"))

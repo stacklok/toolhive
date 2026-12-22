@@ -2596,6 +2596,12 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.Issuer.Set {
+			e.FieldStart("issuer")
+			s.Issuer.Encode(e)
+		}
+	}
+	{
 		if s.OmitScopeOnRefresh.Set {
 			e.FieldStart("omit_scope_on_refresh")
 			s.OmitScopeOnRefresh.Encode(e)
@@ -2643,7 +2649,7 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfAuthenticationOAuth2UpstreamRunConfig = [18]string{
+var jsonFieldsNameOfAuthenticationOAuth2UpstreamRunConfig = [19]string{
 	0:  "additional_authorization_params",
 	1:  "additional_token_params",
 	2:  "allow_private_ips",
@@ -2655,13 +2661,14 @@ var jsonFieldsNameOfAuthenticationOAuth2UpstreamRunConfig = [18]string{
 	8:  "dcr_config",
 	9:  "identity_from_token",
 	10: "insecure_allow_http",
-	11: "omit_scope_on_refresh",
-	12: "redirect_uri",
-	13: "scopes",
-	14: "token_endpoint",
-	15: "token_endpoint_auth_method",
-	16: "token_response_mapping",
-	17: "userinfo",
+	11: "issuer",
+	12: "omit_scope_on_refresh",
+	13: "redirect_uri",
+	14: "scopes",
+	15: "token_endpoint",
+	16: "token_endpoint_auth_method",
+	17: "token_response_mapping",
+	18: "userinfo",
 }
 
 // Decode decodes AuthenticationOAuth2UpstreamRunConfig from json.
@@ -2781,6 +2788,16 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"insecure_allow_http\"")
+			}
+		case "issuer":
+			if err := func() error {
+				s.Issuer.Reset()
+				if err := s.Issuer.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"issuer\"")
 			}
 		case "omit_scope_on_refresh":
 			if err := func() error {
@@ -4942,6 +4959,16 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) encodeFields(
 		}
 	}
 	{
+		if s.Scopes != nil {
+			e.FieldStart("scopes")
+			e.ArrStart()
+			for _, elem := range s.Scopes {
+				e.Str(elem)
+			}
+			e.ArrEnd()
+		}
+	}
+	{
 		if s.Subject.Set {
 			e.FieldStart("subject")
 			s.Subject.Encode(e)
@@ -4949,10 +4976,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) encodeFields(
 	}
 }
 
-var jsonFieldsNameOfAuthenticationServerTokenExchangeJWTBearerSubjectBinding = [3]string{
+var jsonFieldsNameOfAuthenticationServerTokenExchangeJWTBearerSubjectBinding = [4]string{
 	0: "allowed_resources",
 	1: "claim",
-	2: "subject",
+	2: "scopes",
+	3: "subject",
 }
 
 // Decode decodes AuthenticationServerTokenExchangeJWTBearerSubjectBinding from json.
@@ -4991,6 +5019,25 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) Decode(d *jx.
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"claim\"")
+			}
+		case "scopes":
+			if err := func() error {
+				s.Scopes = make([]string, 0)
+				if err := d.Arr(func(d *jx.Decoder) error {
+					var elem string
+					v, err := d.Str()
+					elem = string(v)
+					if err != nil {
+						return err
+					}
+					s.Scopes = append(s.Scopes, elem)
+					return nil
+				}); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"scopes\"")
 			}
 		case "subject":
 			if err := func() error {
@@ -5754,6 +5801,12 @@ func (s *AuthenticationUpstreamRunConfig) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.Required.Set {
+			e.FieldStart("required")
+			s.Required.Encode(e)
+		}
+	}
+	{
 		if s.Type.Set {
 			e.FieldStart("type")
 			s.Type.Encode(e)
@@ -5761,12 +5814,13 @@ func (s *AuthenticationUpstreamRunConfig) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfAuthenticationUpstreamRunConfig = [5]string{
+var jsonFieldsNameOfAuthenticationUpstreamRunConfig = [6]string{
 	0: "display_name",
 	1: "name",
 	2: "oauth2_config",
 	3: "oidc_config",
-	4: "type",
+	4: "required",
+	5: "type",
 }
 
 // Decode decodes AuthenticationUpstreamRunConfig from json.
@@ -5816,6 +5870,16 @@ func (s *AuthenticationUpstreamRunConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"oidc_config\"")
+			}
+		case "required":
+			if err := func() error {
+				s.Required.Reset()
+				if err := s.Required.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"required\"")
 			}
 		case "type":
 			if err := func() error {
@@ -6351,6 +6415,46 @@ func (s *BuildPluginBadRequestApplicationJSON) UnmarshalJSON(data []byte) error 
 	return s.Decode(d)
 }
 
+// Encode encodes BuildPluginConflictApplicationJSON as json.
+func (s BuildPluginConflictApplicationJSON) Encode(e *jx.Encoder) {
+	unwrapped := string(s)
+
+	e.Str(unwrapped)
+}
+
+// Decode decodes BuildPluginConflictApplicationJSON from json.
+func (s *BuildPluginConflictApplicationJSON) Decode(d *jx.Decoder) error {
+	if s == nil {
+		return errors.New("invalid: unable to decode BuildPluginConflictApplicationJSON to nil")
+	}
+	var unwrapped string
+	if err := func() error {
+		v, err := d.Str()
+		unwrapped = string(v)
+		if err != nil {
+			return err
+		}
+		return nil
+	}(); err != nil {
+		return errors.Wrap(err, "alias")
+	}
+	*s = BuildPluginConflictApplicationJSON(unwrapped)
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s BuildPluginConflictApplicationJSON) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *BuildPluginConflictApplicationJSON) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
 // Encode encodes BuildPluginInternalServerErrorApplicationJSON as json.
 func (s BuildPluginInternalServerErrorApplicationJSON) Encode(e *jx.Encoder) {
 	unwrapped := string(s)
@@ -6401,6 +6505,12 @@ func (s *BuildPluginRequest) Encode(e *jx.Encoder) {
 // encodeFields encodes fields.
 func (s *BuildPluginRequest) encodeFields(e *jx.Encoder) {
 	{
+		if s.Force.Set {
+			e.FieldStart("force")
+			s.Force.Encode(e)
+		}
+	}
+	{
 		e.FieldStart("path")
 		e.Str(s.Path)
 	}
@@ -6412,9 +6522,10 @@ func (s *BuildPluginRequest) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfBuildPluginRequest = [2]string{
-	0: "path",
-	1: "tag",
+var jsonFieldsNameOfBuildPluginRequest = [3]string{
+	0: "force",
+	1: "path",
+	2: "tag",
 }
 
 // Decode decodes BuildPluginRequest from json.
@@ -6426,8 +6537,18 @@ func (s *BuildPluginRequest) Decode(d *jx.Decoder) error {
 
 	if err := d.ObjBytes(func(d *jx.Decoder, k []byte) error {
 		switch string(k) {
+		case "force":
+			if err := func() error {
+				s.Force.Reset()
+				if err := s.Force.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"force\"")
+			}
 		case "path":
-			requiredBitSet[0] |= 1 << 0
+			requiredBitSet[0] |= 1 << 1
 			if err := func() error {
 				v, err := d.Str()
 				s.Path = string(v)
@@ -6458,7 +6579,7 @@ func (s *BuildPluginRequest) Decode(d *jx.Decoder) error {
 	// Validate required fields.
 	var failures []validate.FieldError
 	for i, mask := range [1]uint8{
-		0b00000001,
+		0b00000010,
 	} {
 		if result := (requiredBitSet[i] & mask) ^ mask; result != 0 {
 			// Mask only required fields and check equality to mask using XOR.
@@ -6544,6 +6665,46 @@ func (s *BuildSkillBadRequestApplicationJSON) UnmarshalJSON(data []byte) error {
 	return s.Decode(d)
 }
 
+// Encode encodes BuildSkillConflictApplicationJSON as json.
+func (s BuildSkillConflictApplicationJSON) Encode(e *jx.Encoder) {
+	unwrapped := string(s)
+
+	e.Str(unwrapped)
+}
+
+// Decode decodes BuildSkillConflictApplicationJSON from json.
+func (s *BuildSkillConflictApplicationJSON) Decode(d *jx.Decoder) error {
+	if s == nil {
+		return errors.New("invalid: unable to decode BuildSkillConflictApplicationJSON to nil")
+	}
+	var unwrapped string
+	if err := func() error {
+		v, err := d.Str()
+		unwrapped = string(v)
+		if err != nil {
+			return err
+		}
+		return nil
+	}(); err != nil {
+		return errors.Wrap(err, "alias")
+	}
+	*s = BuildSkillConflictApplicationJSON(unwrapped)
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s BuildSkillConflictApplicationJSON) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *BuildSkillConflictApplicationJSON) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
 // Encode encodes BuildSkillInternalServerErrorApplicationJSON as json.
 func (s BuildSkillInternalServerErrorApplicationJSON) Encode(e *jx.Encoder) {
 	unwrapped := string(s)
@@ -6594,6 +6755,12 @@ func (s *BuildSkillRequest) Encode(e *jx.Encoder) {
 // encodeFields encodes fields.
 func (s *BuildSkillRequest) encodeFields(e *jx.Encoder) {
 	{
+		if s.Force.Set {
+			e.FieldStart("force")
+			s.Force.Encode(e)
+		}
+	}
+	{
 		e.FieldStart("path")
 		e.Str(s.Path)
 	}
@@ -6605,9 +6772,10 @@ func (s *BuildSkillRequest) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfBuildSkillRequest = [2]string{
-	0: "path",
-	1: "tag",
+var jsonFieldsNameOfBuildSkillRequest = [3]string{
+	0: "force",
+	1: "path",
+	2: "tag",
 }
 
 // Decode decodes BuildSkillRequest from json.
@@ -6619,8 +6787,18 @@ func (s *BuildSkillRequest) Decode(d *jx.Decoder) error {
 
 	if err := d.ObjBytes(func(d *jx.Decoder, k []byte) error {
 		switch string(k) {
+		case "force":
+			if err := func() error {
+				s.Force.Reset()
+				if err := s.Force.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"force\"")
+			}
 		case "path":
-			requiredBitSet[0] |= 1 << 0
+			requiredBitSet[0] |= 1 << 1
 			if err := func() error {
 				v, err := d.Str()
 				s.Path = string(v)
@@ -6651,7 +6829,7 @@ func (s *BuildSkillRequest) Decode(d *jx.Decoder) error {
 	// Validate required fields.
 	var failures []validate.FieldError
 	for i, mask := range [1]uint8{
-		0b00000001,
+		0b00000010,
 	} {
 		if result := (requiredBitSet[i] & mask) ^ mask; result != 0 {
 			// Mask only required fields and check equality to mask using XOR.
@@ -7154,6 +7332,8 @@ func (s *ClientClientApp) Decode(d *jx.Decoder) error {
 		*s = ClientClientAppQoder
 	case ClientClientAppPi:
 		*s = ClientClientAppPi
+	case ClientClientAppT3Code:
+		*s = ClientClientAppT3Code
 	default:
 		*s = ClientClientApp(v)
 	}
@@ -10103,6 +10283,46 @@ func (s *DeletePluginBadRequestApplicationJSON) UnmarshalJSON(data []byte) error
 	return s.Decode(d)
 }
 
+// Encode encodes DeletePluginBuildBadRequestApplicationJSON as json.
+func (s DeletePluginBuildBadRequestApplicationJSON) Encode(e *jx.Encoder) {
+	unwrapped := string(s)
+
+	e.Str(unwrapped)
+}
+
+// Decode decodes DeletePluginBuildBadRequestApplicationJSON from json.
+func (s *DeletePluginBuildBadRequestApplicationJSON) Decode(d *jx.Decoder) error {
+	if s == nil {
+		return errors.New("invalid: unable to decode DeletePluginBuildBadRequestApplicationJSON to nil")
+	}
+	var unwrapped string
+	if err := func() error {
+		v, err := d.Str()
+		unwrapped = string(v)
+		if err != nil {
+			return err
+		}
+		return nil
+	}(); err != nil {
+		return errors.Wrap(err, "alias")
+	}
+	*s = DeletePluginBuildBadRequestApplicationJSON(unwrapped)
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s DeletePluginBuildBadRequestApplicationJSON) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *DeletePluginBuildBadRequestApplicationJSON) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
 // Encode encodes DeletePluginBuildInternalServerErrorApplicationJSON as json.
 func (s DeletePluginBuildInternalServerErrorApplicationJSON) Encode(e *jx.Encoder) {
 	unwrapped := string(s)
@@ -10499,6 +10719,46 @@ func (s DeleteSkillBadRequestApplicationJSON) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *DeleteSkillBadRequestApplicationJSON) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
+// Encode encodes DeleteSkillBuildBadRequestApplicationJSON as json.
+func (s DeleteSkillBuildBadRequestApplicationJSON) Encode(e *jx.Encoder) {
+	unwrapped := string(s)
+
+	e.Str(unwrapped)
+}
+
+// Decode decodes DeleteSkillBuildBadRequestApplicationJSON from json.
+func (s *DeleteSkillBuildBadRequestApplicationJSON) Decode(d *jx.Decoder) error {
+	if s == nil {
+		return errors.New("invalid: unable to decode DeleteSkillBuildBadRequestApplicationJSON to nil")
+	}
+	var unwrapped string
+	if err := func() error {
+		v, err := d.Str()
+		unwrapped = string(v)
+		if err != nil {
+			return err
+		}
+		return nil
+	}(); err != nil {
+		return errors.Wrap(err, "alias")
+	}
+	*s = DeleteSkillBuildBadRequestApplicationJSON(unwrapped)
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s DeleteSkillBuildBadRequestApplicationJSON) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *DeleteSkillBuildBadRequestApplicationJSON) UnmarshalJSON(data []byte) error {
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -14892,6 +15152,46 @@ func (s InstallSkillUnauthorizedApplicationJSON) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *InstallSkillUnauthorizedApplicationJSON) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
+// Encode encodes InstallSkillUnprocessableEntityApplicationJSON as json.
+func (s InstallSkillUnprocessableEntityApplicationJSON) Encode(e *jx.Encoder) {
+	unwrapped := string(s)
+
+	e.Str(unwrapped)
+}
+
+// Decode decodes InstallSkillUnprocessableEntityApplicationJSON from json.
+func (s *InstallSkillUnprocessableEntityApplicationJSON) Decode(d *jx.Decoder) error {
+	if s == nil {
+		return errors.New("invalid: unable to decode InstallSkillUnprocessableEntityApplicationJSON to nil")
+	}
+	var unwrapped string
+	if err := func() error {
+		v, err := d.Str()
+		unwrapped = string(v)
+		if err != nil {
+			return err
+		}
+		return nil
+	}(); err != nil {
+		return errors.Wrap(err, "alias")
+	}
+	*s = InstallSkillUnprocessableEntityApplicationJSON(unwrapped)
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s InstallSkillUnprocessableEntityApplicationJSON) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *InstallSkillUnprocessableEntityApplicationJSON) UnmarshalJSON(data []byte) error {
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -40039,6 +40339,16 @@ func (s *TokenExchangeJWTBearerSubjectBinding) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.Scopes != nil {
+			e.FieldStart("scopes")
+			e.ArrStart()
+			for _, elem := range s.Scopes {
+				e.Str(elem)
+			}
+			e.ArrEnd()
+		}
+	}
+	{
 		if s.Subject.Set {
 			e.FieldStart("subject")
 			s.Subject.Encode(e)
@@ -40046,10 +40356,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfTokenExchangeJWTBearerSubjectBinding = [3]string{
+var jsonFieldsNameOfTokenExchangeJWTBearerSubjectBinding = [4]string{
 	0: "allowed_resources",
 	1: "claim",
-	2: "subject",
+	2: "scopes",
+	3: "subject",
 }
 
 // Decode decodes TokenExchangeJWTBearerSubjectBinding from json.
@@ -40088,6 +40399,25 @@ func (s *TokenExchangeJWTBearerSubjectBinding) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"claim\"")
+			}
+		case "scopes":
+			if err := func() error {
+				s.Scopes = make([]string, 0)
+				if err := d.Arr(func(d *jx.Decoder) error {
+					var elem string
+					v, err := d.Str()
+					elem = string(v)
+					if err != nil {
+						return err
+					}
+					s.Scopes = append(s.Scopes, elem)
+					return nil
+				}); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"scopes\"")
 			}
 		case "subject":
 			if err := func() error {

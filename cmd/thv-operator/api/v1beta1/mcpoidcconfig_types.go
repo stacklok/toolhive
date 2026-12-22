@@ -265,6 +265,19 @@ type MCPOIDCConfigReference struct {
 	// Kubernetes service URL.
 	// +optional
 	ResourceURL string `json:"resourceUrl,omitempty"`
+
+	// The tokenHeader pattern is RFC 9110's token grammar without the backtick,
+	// which no real header uses; the runtime check accepts a backtick. The
+	// difference is deliberate. "*" lets an explicit empty value mean the default.
+
+	// TokenHeader is the request header to read the token from when behind an
+	// identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
+	// "Authorization: Bearer". Requires audience. Supported on VirtualMCPServer
+	// only: MCPServer and MCPRemoteProxy reject it.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9!#$%&'*+.^_|~-]*$`
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	TokenHeader string `json:"tokenHeader,omitempty"`
 }
 
 // Validate performs validation on the MCPOIDCConfig spec.

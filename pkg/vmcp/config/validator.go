@@ -11,7 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
+
 	httpval "github.com/stacklok/toolhive-core/validation/http"
+	pkgauth "github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/transport/middleware"
 	"github.com/stacklok/toolhive/pkg/vmcp"
@@ -56,6 +59,15 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 	if err := v.validateIncomingAuth(cfg.IncomingAuth); err != nil {
 		errors = append(errors, err.Error())
 	}
+	if err := ValidateScopeAuthorization(cfg); err != nil {
+		errors = append(errors, err.Error())
+	}
+
+	// The proxy token header rules also read passthroughHeaders, so they take
+	// the whole config.
+	if err := ValidateProxyTokenHeader(cfg); err != nil {
+		errors = append(errors, err.Error())
+	}
 
 	// Validate outgoing authentication
 	if err := v.validateOutgoingAuth(cfg.OutgoingAuth); err != nil {
@@ -72,8 +84,9 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 		errors = append(errors, err.Error())
 	}
 
-	if cfg.SessionStorage != nil && cfg.SessionStorage.TLS != nil && cfg.SessionStorage.Provider != "redis" {
-		errors = append(errors, "session storage TLS requires provider redis")
+	// Validate session storage
+	if err := v.validateSessionStorage(cfg.SessionStorage); err != nil {
+		errors = append(errors, err.Error())
 	}
 
 	// Validate static backends
@@ -243,6 +256,16 @@ func (v *DefaultValidator) validateOutgoingAuth(auth *OutgoingAuthConfig) error 
 
 	// Validate per-backend strategies
 	for backendName, strategy := range auth.Backends {
+		// The discovered marker defers to the backend workload's own auth, which
+		// only exists when backends are discovered from Kubernetes. It is accepted
+		// per backend in that mode and nowhere else (never as the default).
+		if strategy != nil && strategy.Type == authtypes.StrategyTypeDiscovered {
+			if auth.Source != "discovered" {
+				return fmt.Errorf("outgoingAuth.backends.%s: type %q requires outgoingAuth.source \"discovered\"",
+					backendName, authtypes.StrategyTypeDiscovered)
+			}
+			continue
+		}
 		if err := v.validateBackendAuthStrategy(backendName, strategy); err != nil {
 			return fmt.Errorf("outgoingAuth.backends.%s: %w", backendName, err)
 		}
@@ -476,6 +499,14 @@ func (*DefaultValidator) validateToolOverrides(overrides map[string]*ToolOverrid
 	return nil
 }
 
+// validateSessionStorage checks that TLS is only configured for the redis provider.
+func (*DefaultValidator) validateSessionStorage(storage *SessionStorageConfig) error {
+	if storage != nil && storage.TLS != nil && storage.Provider != "redis" {
+		return fmt.Errorf("session storage TLS requires provider redis")
+	}
+	return nil
+}
+
 func (v *DefaultValidator) validateOperational(ops *OperationalConfig) error {
 	if ops == nil {
 		return nil // Operational config is optional (defaults apply)
@@ -657,6 +688,42 @@ func (*DefaultValidator) validatePassthroughHeaders(cfg *Config) error {
 	return nil
 }
 
+// ValidateProxyTokenHeader refuses incomingAuth.oidc.tokenHeader settings that
+// cannot work: an invalid header name, token introspection (the proxy forwards
+// a signed JWT that is validated locally), and listing the header in
+// passthroughHeaders (it carries the caller's credential, like Authorization
+// does by default). The operator also runs it before writing the ConfigMap,
+// because a failure at vMCP startup shows up only as a crash loop.
+func ValidateProxyTokenHeader(cfg *Config) error {
+	tokenHeader := proxyTokenHeader(cfg)
+	if tokenHeader == "" {
+		return nil
+	}
+	if !httpguts.ValidHeaderFieldName(tokenHeader) {
+		return fmt.Errorf("incomingAuth.oidc.tokenHeader %q is not a valid HTTP header name", tokenHeader)
+	}
+	if cfg.IncomingAuth.OIDC.IntrospectionURL != "" {
+		return fmt.Errorf("incomingAuth.oidc.introspectionUrl cannot be used with tokenHeader %q: "+
+			"the proxy forwards a signed JWT, which is validated locally", tokenHeader)
+	}
+	for i, name := range cfg.PassthroughHeaders {
+		if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(tokenHeader) {
+			return fmt.Errorf("passthroughHeaders[%d]: %q is incomingAuth.oidc.tokenHeader, which carries the caller's "+
+				"credential, and cannot be forwarded", i, http.CanonicalHeaderKey(name))
+		}
+	}
+	return nil
+}
+
+// proxyTokenHeader returns incomingAuth.oidc.tokenHeader when OIDC incoming
+// auth reads tokens from a header other than Authorization, and "" otherwise.
+func proxyTokenHeader(cfg *Config) string {
+	if !hasOIDCIncoming(cfg) || pkgauth.IsAuthorizationHeader(cfg.IncomingAuth.OIDC.TokenHeader) {
+		return ""
+	}
+	return cfg.IncomingAuth.OIDC.TokenHeader
+}
+
 // Note: Workflow step validation is now handled by the shared ValidateWorkflowSteps function
 // in composite_validation.go, which is called by ValidateCompositeToolConfig.
 
@@ -688,6 +755,12 @@ func ValidateAuthServerIntegration(cfg *Config, rc *authserver.RunConfig) error 
 		return err
 	}
 
+	// Clients send the auth server's tokens in Authorization, which a proxy
+	// token header makes the middleware ignore.
+	if err := ValidateAuthServerTokenHeader(cfg, rc); err != nil {
+		return err
+	}
+
 	// Every upstream_inject providerName must reference an existing upstream.
 	if err := validateUpstreamInjectProviders(rc, strategies); err != nil {
 		return err
@@ -702,7 +775,9 @@ func ValidateAuthServerIntegration(cfg *Config, rc *authserver.RunConfig) error 
 // upstreams must have delegate clients, SPIFFE client associations or a JWT
 // bearer issuer policy, judged on the normalized inbound grants, so errors from
 // NormalizeInboundGrants, such as conflicting legacy and canonical grants, are
-// returned here too.
+// returned here too. It also runs RunConfig.ValidateUpstreamCallbacks, so a
+// redirect URI or OAuth 2.0 issuer the callback cannot use fails validation,
+// not only startup.
 func validateAuthServerRunConfig(rc *authserver.RunConfig) error {
 	if rc == nil {
 		return nil
@@ -730,7 +805,7 @@ func validateAuthServerRunConfig(rc *authserver.RunConfig) error {
 	if len(rc.AllowedAudiences) == 0 {
 		return fmt.Errorf("auth server requires at least one allowed audience (MCP clients must send RFC 8707 resource parameter)")
 	}
-	return nil
+	return rc.ValidateUpstreamCallbacks()
 }
 
 // validateUpstreamInjectProviders checks that every upstream_inject strategy
@@ -795,6 +870,22 @@ func validateAuthServerIncomingAuthConsistency(cfg *Config, rc *authserver.RunCo
 		)
 	}
 
+	return nil
+}
+
+// ValidateAuthServerTokenHeader refuses incomingAuth.oidc.tokenHeader together
+// with the embedded auth server. Clients send the tokens the auth server issues
+// in Authorization, but with a proxy token header the OIDC middleware reads
+// only that header, so every request would be refused. Standalone vmcp serve
+// calls it directly because it does not run ValidateAuthServerIntegration.
+func ValidateAuthServerTokenHeader(cfg *Config, rc *authserver.RunConfig) error {
+	if rc == nil {
+		return nil
+	}
+	if tokenHeader := proxyTokenHeader(cfg); tokenHeader != "" {
+		return fmt.Errorf("incomingAuth.oidc.tokenHeader %q cannot be used with the embedded auth server: "+
+			"its clients send tokens in Authorization, which tokenHeader makes vMCP ignore", tokenHeader)
+	}
 	return nil
 }
 

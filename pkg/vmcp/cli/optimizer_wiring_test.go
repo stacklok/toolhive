@@ -49,8 +49,9 @@ func TestInjectOptimizerConfig_NeitherTierEnabled(t *testing.T) {
 func TestInjectOptimizerConfig_Tier1Only(t *testing.T) {
 	t.Parallel()
 
-	vmcpCfg := &vmcpconfig.Config{}
-	cfg := ServeConfig{EnableOptimizer: true, EnableEmbedding: false}
+	cfg := ServeConfig{GroupRef: "backends", EnableOptimizer: true, EnableEmbedding: false}
+	vmcpCfg, err := loadAndValidateConfig(cfg)
+	require.NoError(t, err)
 
 	cleanup, err := injectOptimizerConfig(context.Background(), cfg, vmcpCfg, nil)
 
@@ -77,8 +78,9 @@ func TestInjectOptimizerConfig_Tier2_SetsEmbeddingURL(t *testing.T) {
 	t.Parallel()
 
 	stub := &stubEmbeddingManager{startURL: "http://127.0.0.1:8080"}
-	vmcpCfg := &vmcpconfig.Config{}
-	cfg := ServeConfig{EnableEmbedding: true}
+	cfg := ServeConfig{GroupRef: "backends", EnableEmbedding: true}
+	vmcpCfg, err := loadAndValidateConfig(cfg)
+	require.NoError(t, err)
 
 	cleanup, err := injectOptimizerConfig(context.Background(), cfg, vmcpCfg, stub)
 
@@ -89,18 +91,21 @@ func TestInjectOptimizerConfig_Tier2_SetsEmbeddingURL(t *testing.T) {
 	assert.Equal(t, "http://127.0.0.1:8080", vmcpCfg.Optimizer.EmbeddingService)
 }
 
-func TestInjectOptimizerConfig_Tier2_ImpliesOptimizer(t *testing.T) {
+func TestInjectOptimizerConfig_Tier2_PreservesLoaderResolvedOptimizer(t *testing.T) {
 	t.Parallel()
 
 	stub := &stubEmbeddingManager{startURL: "http://127.0.0.1:8080"}
-	vmcpCfg := &vmcpconfig.Config{}
-	// EnableOptimizer is false — EnableEmbedding alone must activate the optimizer.
-	cfg := ServeConfig{EnableOptimizer: false, EnableEmbedding: true}
+	// The loader resolves the optimizer when embedding is enabled on its own.
+	cfg := ServeConfig{GroupRef: "backends", EnableOptimizer: false, EnableEmbedding: true}
+	vmcpCfg, err := loadAndValidateConfig(cfg)
+	require.NoError(t, err)
+	existing := vmcpCfg.Optimizer
+	require.NotNil(t, existing)
 
-	_, err := injectOptimizerConfig(context.Background(), cfg, vmcpCfg, stub)
+	_, err = injectOptimizerConfig(context.Background(), cfg, vmcpCfg, stub)
 
 	require.NoError(t, err)
-	assert.NotNil(t, vmcpCfg.Optimizer, "Tier 2 must activate optimizer even without --optimizer flag")
+	assert.Same(t, existing, vmcpCfg.Optimizer, "Injection must preserve the loader-resolved optimizer")
 }
 
 func TestInjectOptimizerConfig_Tier2_StartError(t *testing.T) {
@@ -108,8 +113,9 @@ func TestInjectOptimizerConfig_Tier2_StartError(t *testing.T) {
 
 	startErr := errors.New("docker daemon unavailable")
 	stub := &stubEmbeddingManager{startErr: startErr}
-	vmcpCfg := &vmcpconfig.Config{}
-	cfg := ServeConfig{EnableEmbedding: true}
+	cfg := ServeConfig{GroupRef: "backends", EnableEmbedding: true}
+	vmcpCfg, err := loadAndValidateConfig(cfg)
+	require.NoError(t, err)
 
 	cleanup, err := injectOptimizerConfig(context.Background(), cfg, vmcpCfg, stub)
 
@@ -121,8 +127,9 @@ func TestInjectOptimizerConfig_Tier2_StartError(t *testing.T) {
 func TestInjectOptimizerConfig_Tier2_NilManagerReturnsError(t *testing.T) {
 	t.Parallel()
 
-	vmcpCfg := &vmcpconfig.Config{}
-	cfg := ServeConfig{EnableEmbedding: true}
+	cfg := ServeConfig{GroupRef: "backends", EnableEmbedding: true}
+	vmcpCfg, err := loadAndValidateConfig(cfg)
+	require.NoError(t, err)
 
 	cleanup, err := injectOptimizerConfig(context.Background(), cfg, vmcpCfg, nil)
 
@@ -135,8 +142,9 @@ func TestInjectOptimizerConfig_Tier2_CleanupCallsStop(t *testing.T) {
 	t.Parallel()
 
 	stub := &stubEmbeddingManager{startURL: "http://127.0.0.1:9999"}
-	vmcpCfg := &vmcpconfig.Config{}
-	cfg := ServeConfig{EnableEmbedding: true}
+	cfg := ServeConfig{GroupRef: "backends", EnableEmbedding: true}
+	vmcpCfg, err := loadAndValidateConfig(cfg)
+	require.NoError(t, err)
 
 	cleanup, err := injectOptimizerConfig(context.Background(), cfg, vmcpCfg, stub)
 	require.NoError(t, err)

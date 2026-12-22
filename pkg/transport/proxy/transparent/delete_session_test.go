@@ -121,7 +121,7 @@ func TestDeleteRoutesValidatedSnapshotAndRejectsRacedCleanup(t *testing.T) {
 	require.NoError(t, p.sessionManager.AddSession(original))
 	targetURL, err := url.Parse(originalTarget.URL)
 	require.NoError(t, err)
-	proxy := createBasicProxy(p, targetURL)
+	proxy := createBasicProxy(t, p, targetURL)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodDelete, originalTarget.URL, nil)
 	req.Header.Set("Mcp-Session-Id", id)
@@ -164,7 +164,7 @@ func TestDeleteStorageFailureReplacesUpstreamSuccess(t *testing.T) {
 	req := httptest.NewRequest(http.MethodDelete, target.URL, nil)
 	req.Header.Set("Mcp-Session-Id", id)
 
-	createBasicProxy(p, targetURL).ServeHTTP(rec, req)
+	createBasicProxy(t, p, targetURL).ServeHTTP(rec, req)
 
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
@@ -242,7 +242,7 @@ func TestDeleteSessionCleanup(t *testing.T) {
 			defer target.Close()
 
 			targetURL, _ := url.Parse(target.URL)
-			proxy := createBasicProxy(p, targetURL)
+			proxy := createBasicProxy(t, p, targetURL)
 
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodDelete, target.URL, nil)

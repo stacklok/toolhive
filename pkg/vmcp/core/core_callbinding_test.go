@@ -16,7 +16,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/mcp/toolcalldetails"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
-	"github.com/stacklok/toolhive/pkg/vmcp/composer"
 )
 
 // callBoundIdentity is the identity of an access token bound to one call of
@@ -38,67 +37,45 @@ func callBoundIdentity(server, tool string, details any) *auth.Identity {
 
 // TestCallTool_CallBindingHoldsAtDispatch changes the route between the
 // lookup the call-binding middleware makes and the dispatch: the backend the
-// token names drops out of the view, so the name moves to another backend or
-// to the composite it shadowed. CallTool must refuse the call and reach no
-// backend.
+// token names drops out of the view, so the name moves to another backend.
+// CallTool must refuse the call and reach no backend. A configured composite
+// always owns its name, so the name cannot move between a backend tool and a
+// composite.
 func TestCallTool_CallBindingHoldsAtDispatch(t *testing.T) {
 	t.Parallel()
 
 	bound := &vmcp.BackendTarget{WorkloadID: "github", BaseURL: "http://github:8080"}
 	other := &vmcp.BackendTarget{WorkloadID: "other", BaseURL: "http://other:8080"}
 	atLookup := &aggregator.AggregatedCapabilities{
-		Tools: []vmcp.Tool{{Name: "read", BackendID: "github"}, {Name: "other.echo", BackendID: "other"}},
-		RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
-			"read": bound, "other.echo": other,
-		}},
+		Tools:        []vmcp.Tool{{Name: "read", BackendID: "github"}, {Name: "other.echo", BackendID: "other"}},
+		RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"read": bound, "other.echo": other}},
 	}
-	tests := []struct {
-		name       string
-		atDispatch *aggregator.AggregatedCapabilities
-	}{
-		{name: "name moves to another backend", atDispatch: &aggregator.AggregatedCapabilities{
-			Tools:        []vmcp.Tool{{Name: "read", BackendID: "other"}, {Name: "other.echo", BackendID: "other"}},
-			RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"read": other, "other.echo": other}},
-		}},
-		{name: "name moves to the composite it shadowed", atDispatch: &aggregator.AggregatedCapabilities{
-			Tools:        []vmcp.Tool{{Name: "other.echo", BackendID: "other"}},
-			RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"other.echo": other}},
-		}},
+	atDispatch := &aggregator.AggregatedCapabilities{
+		Tools:        []vmcp.Tool{{Name: "read", BackendID: "other"}, {Name: "other.echo", BackendID: "other"}},
+		RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"read": other, "other.echo": other}},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			cfg, m := baseConfig(t)
-			// A composite named like the bound tool, shadowed while the bound
-			// backend serves that name. Its step runs on another backend.
-			cfg.WorkflowDefs = map[string]*composer.WorkflowDefinition{
-				"read": {Name: "read", Steps: []composer.WorkflowStep{
-					{ID: "s1", Type: composer.StepTypeTool, Tool: "other.echo"},
-				}},
-			}
-			m.reg.EXPECT().List(gomock.Any()).Return(nil).Times(2)
-			gomock.InOrder(
-				m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(atLookup, nil),
-				m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(tc.atDispatch, nil),
-			)
-			m.client.EXPECT().
-				CallTool(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-				Times(0)
+	cfg, m := baseConfig(t)
+	m.reg.EXPECT().List(gomock.Any()).Return(nil).Times(2)
+	gomock.InOrder(
+		m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(atLookup, nil),
+		m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(atDispatch, nil),
+	)
+	m.client.EXPECT().
+		CallTool(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Times(0)
 
-			c, err := New(cfg)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = c.Close() })
+	c, err := New(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
 
-			identity := callBoundIdentity("github", "read", nil)
-			tool, err := c.LookupTool(context.Background(), identity, "read")
-			require.NoError(t, err)
-			require.Equal(t, "github", tool.BackendID, "the middleware's lookup sees the bound backend")
+	identity := callBoundIdentity("github", "read", nil)
+	tool, err := c.LookupTool(context.Background(), identity, "read")
+	require.NoError(t, err)
+	require.Equal(t, "github", tool.BackendID, "the middleware's lookup sees the bound backend")
 
-			_, err = c.CallTool(context.Background(), identity, "read", nil, nil)
-			require.ErrorIs(t, err, vmcp.ErrAuthorizationFailed)
-			assert.NotErrorIs(t, err, vmcp.ErrNotFound)
-		})
-	}
+	_, err = c.CallTool(context.Background(), identity, "read", nil, nil)
+	require.ErrorIs(t, err, vmcp.ErrAuthorizationFailed)
+	assert.NotErrorIs(t, err, vmcp.ErrNotFound)
 }
 
 func TestCallTool_CallBindingAtDispatch(t *testing.T) {

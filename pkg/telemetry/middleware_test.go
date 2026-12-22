@@ -435,6 +435,39 @@ func TestHTTPMiddleware_SanitizeArguments(t *testing.T) {
 			expected: "long_text=" + strings.Repeat("a", 100) + "...",
 		},
 		{
+			name: "sensitive key in nested map",
+			arguments: map[string]interface{}{
+				"config": map[string]interface{}{
+					"api_key": "secret123",
+					"region":  "us",
+				},
+			},
+			expected: "config=map[api_key:[REDACTED] region:us]",
+		},
+		{
+			name: "sensitive key inside array",
+			arguments: map[string]interface{}{
+				"items": []interface{}{
+					map[string]interface{}{"token": "bearer-token"},
+					"plain",
+				},
+			},
+			expected: "items=[map[token:[REDACTED]] plain]",
+		},
+		{
+			name: "sensitive key deeply nested",
+			arguments: map[string]interface{}{
+				"a": map[string]interface{}{
+					"b": []interface{}{
+						[]interface{}{
+							map[string]interface{}{"password": "mysecret"},
+						},
+					},
+				},
+			},
+			expected: "a=map[b:[[map[password:[REDACTED]]]]]",
+		},
+		{
 			name: "very long result truncation",
 			arguments: map[string]interface{}{
 				"field1": strings.Repeat("a", 80),
@@ -1831,7 +1864,7 @@ func TestHTTPMiddleware_LegacyAttributes_Disabled(t *testing.T) {
 				t.Helper()
 				rw := &responseWriter{statusCode: 200, bytesWritten: 1024}
 
-				middleware.finalizeSpan(span, rw, 100*time.Millisecond)
+				middleware.finalizeSpan(span, rw, 100*time.Millisecond, false)
 
 				// New names should be present
 				assert.Contains(t, span.attributes, "http.response.status_code")
@@ -1852,7 +1885,7 @@ func TestHTTPMiddleware_LegacyAttributes_Disabled(t *testing.T) {
 				t.Helper()
 				rw := &responseWriter{statusCode: 500, bytesWritten: 128}
 
-				middleware.finalizeSpan(span, rw, 50*time.Millisecond)
+				middleware.finalizeSpan(span, rw, 50*time.Millisecond, false)
 
 				// Status should be set to Error for 5xx
 				assert.Equal(t, codes.Error, span.statusCode)
@@ -1867,7 +1900,7 @@ func TestHTTPMiddleware_LegacyAttributes_Disabled(t *testing.T) {
 				t.Helper()
 				rw := &responseWriter{statusCode: 404, bytesWritten: 64}
 
-				middleware.finalizeSpan(span, rw, 30*time.Millisecond)
+				middleware.finalizeSpan(span, rw, 30*time.Millisecond, false)
 
 				// 4xx: Client errors leave span status Unset (not server errors)
 				assert.Equal(t, codes.Unset, span.statusCode)
@@ -2109,7 +2142,7 @@ func TestHTTPMiddleware_LegacyAttributes_Enabled(t *testing.T) {
 				rw := &responseWriter{statusCode: 201, bytesWritten: 2048}
 				duration := 250 * time.Millisecond
 
-				middleware.finalizeSpan(span, rw, duration)
+				middleware.finalizeSpan(span, rw, duration, false)
 
 				// New names
 				assert.Equal(t, int64(201), span.attributes["http.response.status_code"])
@@ -2679,6 +2712,22 @@ func dataPointAttributes(m metricdata.Metrics) []map[string]any {
 		}
 	}
 	return out
+}
+
+func TestHTTPMiddleware_SanitizeArguments_DoesNotMutateInput(t *testing.T) {
+	t.Parallel()
+
+	middleware := &HTTPMiddleware{}
+	nested := map[string]interface{}{"api_key": "secret123"}
+	list := []interface{}{map[string]interface{}{"token": "bearer-token"}}
+
+	middleware.sanitizeArguments(map[string]interface{}{
+		"config": nested,
+		"items":  list,
+	})
+
+	require.Equal(t, "secret123", nested["api_key"])
+	require.Equal(t, map[string]interface{}{"token": "bearer-token"}, list[0])
 }
 
 func TestHTTPMiddleware_SanitizeArguments_MultiByteTruncation(t *testing.T) {

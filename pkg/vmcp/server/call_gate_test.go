@@ -141,7 +141,9 @@ func TestAuthzCallGate(t *testing.T) {
 
 			// Build the context per-subtest from t.Context() (our test convention),
 			// injecting the parsed request as the parsing middleware would.
-			ctx := t.Context()
+			// The audit middleware wraps the gate and injects a denial marker.
+			marker := &mcpparser.AuthzDenialMarker{}
+			ctx := mcpparser.WithAuthzDenialMarker(t.Context(), marker)
 			if tt.parsed != nil {
 				ctx = context.WithValue(ctx, mcpparser.MCPRequestContextKey, tt.parsed)
 			}
@@ -151,6 +153,12 @@ func TestAuthzCallGate(t *testing.T) {
 
 			denial := gate(ctx, nil)
 
+			if tt.wantDenial {
+				assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker,
+					"a policy denial is marked for the audit middleware")
+			} else {
+				assert.False(t, marker.Denied, "an admitted request is not marked")
+			}
 			if tt.wantDenial {
 				require.NotNil(t, denial, "expected a denial")
 				assert.Equal(t, mcpparser.JSONRPCCodeDenied, denial.Code, "denial code must be 403")

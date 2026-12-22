@@ -24,11 +24,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive/pkg/audit"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
@@ -158,6 +160,88 @@ func TestNew(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNew_ServerWideInsecureAllowHTTP(t *testing.T) {
+	t.Parallel()
+
+	t.Run("oauth2 default factory inherits server-wide InsecureAllowHTTP", func(t *testing.T) {
+		t.Parallel()
+
+		stor := storage.NewMemoryStorage()
+		t.Cleanup(func() { _ = stor.Close() })
+
+		oauth2Cfg := &upstream.OAuth2Config{
+			CommonOAuthConfig: upstream.CommonOAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: "http://localhost:8080/oauth/callback",
+			},
+			AuthorizationEndpoint: "http://idp.default.svc.cluster.local/auth",
+			TokenEndpoint:         "http://idp.default.svc.cluster.local/token",
+		}
+		cfg := Config{
+			Issuer:            "http://localhost:8080",
+			KeyProvider:       keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+			HMACSecrets:       &servercrypto.HMACSecrets{Current: validHMACSecret()},
+			Upstreams:         []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: oauth2Cfg}},
+			AllowedAudiences:  []string{"http://mcp.default.svc.cluster.local"},
+			InsecureAllowHTTP: true,
+		}
+
+		srv, err := New(context.Background(), cfg, stor)
+		if err != nil {
+			t.Fatalf("New() unexpected error = %v", err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+
+		if cfg.Upstreams[0].OAuth2Config.InsecureAllowHTTP {
+			t.Error("New() mutated caller's OAuth2Config.InsecureAllowHTTP to true")
+		}
+	})
+
+	t.Run("oidc factory receives server-wide InsecureAllowHTTP without mutating caller", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		stor := storage.NewMemoryStorage()
+		t.Cleanup(func() { _ = stor.Close() })
+
+		oidcCfg := &upstream.OIDCConfig{
+			CommonOAuthConfig: upstream.CommonOAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: "http://localhost:8080/oauth/callback",
+			},
+			Issuer: "http://idp.default.svc.cluster.local",
+		}
+		var seenInsecure bool
+		cfg := Config{
+			Issuer:            "http://localhost:8080",
+			KeyProvider:       keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+			HMACSecrets:       &servercrypto.HMACSecrets{Current: validHMACSecret()},
+			Upstreams:         []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOIDC, OIDCConfig: oidcCfg}},
+			AllowedAudiences:  []string{"http://mcp.default.svc.cluster.local"},
+			InsecureAllowHTTP: true,
+			UpstreamFactory: func(_ context.Context, up *UpstreamConfig) (upstream.OAuth2Provider, error) {
+				seenInsecure = up.OIDCConfig != nil && up.OIDCConfig.InsecureAllowHTTP
+				return upstreammocks.NewMockOAuth2Provider(ctrl), nil
+			},
+		}
+
+		srv, err := New(context.Background(), cfg, stor)
+		if err != nil {
+			t.Fatalf("New() unexpected error = %v", err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+
+		if !seenInsecure {
+			t.Error("factory did not receive OIDCConfig.InsecureAllowHTTP = true")
+		}
+		if cfg.Upstreams[0].OIDCConfig.InsecureAllowHTTP {
+			t.Error("New() mutated caller's OIDCConfig.InsecureAllowHTTP to true")
+		}
+	})
 }
 
 // TestNewServer_Success tests the success path with mocked dependencies.
@@ -724,6 +808,83 @@ func TestNewServer_AllowConfidentialClientRegistration_Logs(t *testing.T) {
 	}
 }
 
+// TestNewServer_LogsCallbackRoutes pins that newServer logs, once at startup,
+// the redirect URI of every upstream (INFO redirect_uris) and a WARN for each
+// upstream whose responses the callback cannot tell apart from another's.
+// corp and github share /oauth/callback; corp promises iss and is not listed,
+// github sends none, so exactly one WARN names github.
+//
+//nolint:paralleltest // swaps the process-global slog default handler
+func TestNewServer_LogsCallbackRoutes(t *testing.T) {
+	// Not parallel: swaps the process-global slog default handler.
+	capture := newCapturingSlogHandler()
+	prev := slog.Default()
+	slog.SetDefault(slog.New(capture))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	const (
+		corpIssuer  = "https://corp.example.com"
+		redirectURI = "https://example.com/oauth/callback"
+	)
+	ctrl := gomock.NewController(t)
+	factory := func(_ context.Context, cfg *UpstreamConfig) (upstream.OAuth2Provider, error) {
+		p := upstreammocks.NewMockOAuth2Provider(ctrl)
+		if cfg.Name == "corp" {
+			return issuerProvider{OAuth2Provider: p, issuer: corpIssuer, promised: true}, nil
+		}
+		return p, nil
+	}
+	oauth2Config := func(issuer string) *upstream.OAuth2Config {
+		c := validUpstreamConfig()
+		c.RedirectURI = redirectURI
+		c.Issuer = issuer
+		return c
+	}
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = stor.Close() })
+
+	srv, err := newServer(context.Background(), Config{
+		Issuer:      "https://example.com",
+		KeyProvider: keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+		HMACSecrets: &servercrypto.HMACSecrets{Current: validHMACSecret()},
+		Upstreams: []UpstreamConfig{
+			{Name: "corp", Type: UpstreamProviderTypeOAuth2, OAuth2Config: oauth2Config(corpIssuer)},
+			{Name: "github", Type: UpstreamProviderTypeOAuth2, OAuth2Config: oauth2Config("")},
+		},
+		AllowedAudiences: []string{"https://mcp.example.com"},
+		UpstreamFactory:  factory,
+	}, stor)
+	require.NoError(t, err)
+	require.NotNil(t, srv)
+
+	attrsOf := func(r slog.Record) map[string]any {
+		attrs := map[string]any{}
+		r.Attrs(func(a slog.Attr) bool {
+			attrs[a.Key] = a.Value.Any()
+			return true
+		})
+		return attrs
+	}
+	var warns, redirectURIs []map[string]any
+	capture.sink.mu.Lock()
+	for _, r := range capture.sink.records {
+		attrs := attrsOf(r)
+		if r.Level == slog.LevelWarn && strings.Contains(r.Message, "sign-in responses apart") {
+			warns = append(warns, attrs)
+		}
+		if _, ok := attrs["redirect_uris"]; ok && r.Level == slog.LevelInfo {
+			redirectURIs = append(redirectURIs, attrs)
+		}
+	}
+	capture.sink.mu.Unlock()
+
+	require.Len(t, warns, 1, "only github is exposed")
+	assert.Equal(t, "github", warns[0]["upstream"])
+	assert.Equal(t, []string{"corp"}, warns[0]["shares_route_with"])
+	require.Len(t, redirectURIs, 1)
+	assert.Equal(t, []string{"corp=" + redirectURI, "github=" + redirectURI}, redirectURIs[0]["redirect_uris"])
+}
+
 // TestConfig_Validate_RejectsConfidentialClientOverInsecureHTTP pins the
 // rejection of allow_confidential_client_registration combined with insecure_allow_http:
 // issuing client secrets over cleartext HTTP on an unauthenticated
@@ -783,6 +944,91 @@ func TestNewServer_CIMDEnabled_WrapsStorage(t *testing.T) {
 	}
 }
 
+// TestServer_CIMDPlainHTTPLoopbackClientIDFollowsIssuer pins that a
+// plain-http loopback client_id is fetched only by a server whose own issuer
+// is a plain-http loopback URL. On any other server neither /oauth/token nor
+// /oauth/authorize may connect to the loopback host the client_id names.
+func TestServer_CIMDPlainHTTPLoopbackClientIDFollowsIssuer(t *testing.T) {
+	t.Parallel()
+
+	endpoints := []struct {
+		name    string
+		request func(clientID string) *http.Request
+	}{
+		{
+			name: "token",
+			request: func(clientID string) *http.Request {
+				form := url.Values{"grant_type": {"authorization_code"}, "code": {"x"}, "client_id": {clientID}}
+				req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				return req
+			},
+		},
+		{
+			name: "authorize",
+			request: func(clientID string) *http.Request {
+				q := url.Values{"client_id": {clientID}, "response_type": {"code"}}
+				return httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
+			},
+		},
+	}
+	issuers := []struct {
+		name         string
+		issuer       string
+		insecureHTTP bool
+		wantFetch    bool
+	}{
+		{name: "https issuer", issuer: "https://example.com"},
+		{name: "http issuer on a non-loopback host", issuer: "http://auth.example.com", insecureHTTP: true},
+		{name: "http loopback issuer", issuer: "http://localhost:8080", wantFetch: true},
+	}
+
+	for _, iss := range issuers {
+		for _, ep := range endpoints {
+			t.Run(iss.name+"/"+ep.name, func(t *testing.T) {
+				t.Parallel()
+
+				var requests atomic.Int32
+				loopback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					http.NotFound(w, r)
+				}))
+				t.Cleanup(loopback.Close)
+
+				stor := storage.NewMemoryStorage()
+				t.Cleanup(func() { _ = stor.Close() })
+				cfg := Config{
+					Issuer:               iss.issuer,
+					InsecureAllowHTTP:    iss.insecureHTTP,
+					KeyProvider:          keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+					HMACSecrets:          &servercrypto.HMACSecrets{Current: validHMACSecret()},
+					Upstreams:            []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()}},
+					AllowedAudiences:     []string{"https://mcp.example.com"},
+					CIMDEnabled:          true,
+					CIMDCacheMaxSize:     16,
+					CIMDCacheFallbackTTL: 5 * time.Minute,
+					UpstreamFactory: func(_ context.Context, _ *UpstreamConfig) (upstream.OAuth2Provider, error) {
+						return upstreammocks.NewMockOAuth2Provider(gomock.NewController(t)), nil
+					},
+				}
+				srv, err := newServer(context.Background(), cfg, stor)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, srv.Close()) })
+
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, ep.request(loopback.URL+"/admin?action=probe"))
+				assert.NotEqual(t, http.StatusOK, rec.Code, "an unresolvable client must not be accepted")
+
+				if iss.wantFetch {
+					assert.Greater(t, requests.Load(), int32(0), "the client_id must be fetched")
+				} else {
+					assert.Zero(t, requests.Load(), "the loopback host must not be contacted")
+				}
+			})
+		}
+	}
+}
+
 // TestServer_TokenEndpoint_CIMDFetchesAreRateLimited is the regression test for
 // GHSA-cmf3-r76g-m472: POST /oauth/token resolves the client_id before it
 // picks a grant handler, so every distinct CIMD URL it carries (form body or
@@ -792,11 +1038,15 @@ func TestServer_TokenEndpoint_CIMDFetchesAreRateLimited(t *testing.T) {
 	t.Parallel()
 
 	const requests = 20
+	// A plain-http loopback issuer lets CIMD fetch the httptest host's
+	// http://127.0.0.1 client_ids, so the limiter is exercised against real
+	// fetches.
+	const issuer = "http://localhost:8080"
 
 	unsignedAssertion := func(sub string) string {
 		enc := base64.RawURLEncoding
 		header := enc.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
-		claims, err := json.Marshal(map[string]any{"iss": sub, "sub": sub, "aud": "https://example.com", "jti": "j", "exp": time.Now().Add(time.Hour).Unix()})
+		claims, err := json.Marshal(map[string]any{"iss": sub, "sub": sub, "aud": issuer, "jti": "j", "exp": time.Now().Add(time.Hour).Unix()})
 		require.NoError(t, err)
 		return header + "." + enc.EncodeToString(claims) + "." + enc.EncodeToString([]byte("sig"))
 	}
@@ -838,7 +1088,7 @@ func TestServer_TokenEndpoint_CIMDFetchesAreRateLimited(t *testing.T) {
 			stor := storage.NewMemoryStorage()
 			t.Cleanup(func() { _ = stor.Close() })
 			cfg := Config{
-				Issuer:               "https://example.com",
+				Issuer:               issuer,
 				KeyProvider:          keys.NewGeneratingProvider(keys.DefaultAlgorithm),
 				HMACSecrets:          &servercrypto.HMACSecrets{Current: validHMACSecret()},
 				Upstreams:            []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()}},
@@ -872,6 +1122,7 @@ func TestServer_TokenEndpoint_CIMDFetchesAreRateLimited(t *testing.T) {
 				}
 			}
 
+			assert.Greater(t, int(fetches.Load()), 0, "requests within the burst must reach the document host")
 			assert.LessOrEqual(t, int(fetches.Load()), 6, "outbound CIMD fetches must be bounded by the limiter")
 			assert.Equal(t, requests, unauthorized+limited)
 			assert.Greater(t, limited, 0, "requests past the burst must be answered 429")
@@ -967,6 +1218,56 @@ func TestNewServer_UpstreamRefresherSharedInstance(t *testing.T) {
 	// value wired into the handler via WithUpstreamRefresher in newServer.
 	assert.Same(t, srv.upstreamRefresher, first,
 		"accessor must return the stored instance shared with the handler")
+}
+
+// TestNewServer_UpstreamRefreshFailuresAreBounded pins that newServer gives
+// the shared refresher the failure bound: through the server's refresher, a
+// failure that repeats inside the window writes one event.
+func TestNewServer_UpstreamRefreshFailuresAreBounded(t *testing.T) {
+	t.Parallel()
+
+	mockUpstream := upstreammocks.NewMockOAuth2Provider(gomock.NewController(t))
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = stor.Close() })
+	auditor, log := newBufferedAuditAuditor(t)
+
+	cfg := Config{
+		Issuer:           "https://example.com",
+		KeyProvider:      keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+		HMACSecrets:      &servercrypto.HMACSecrets{Current: validHMACSecret()},
+		Upstreams:        []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()}},
+		AllowedAudiences: []string{"https://mcp.example.com"},
+		Auditor:          auditor,
+		UpstreamFactory: func(_ context.Context, _ *UpstreamConfig) (upstream.OAuth2Provider, error) {
+			return mockUpstream, nil
+		},
+	}
+	srv, err := newServer(context.Background(), cfg, stor)
+	require.NoError(t, err)
+	require.NotNil(t, srv.upstreamRefresher)
+
+	row := &storage.UpstreamTokens{
+		ProviderID:       "default",
+		AccessToken:      "old-access-token-value",
+		RefreshToken:     "old-refresh-token-value",
+		ExpiresAt:        time.Now().Add(-time.Minute),
+		SessionExpiresAt: time.Now().Add(time.Hour),
+		UserID:           "user-1",
+		UpstreamSubject:  "upstream-subject",
+	}
+	require.NoError(t, stor.StoreUpstreamTokens(context.Background(), "session-1", "default", row))
+	mockUpstream.EXPECT().RefreshTokens(gomock.Any(), row.RefreshToken, row.UpstreamSubject).
+		Return(nil, fmt.Errorf("upstream %q: %w", "default", upstream.ErrUpstreamUnavailable)).Times(3)
+
+	ctx := coreaudit.ContextWithRequestID(context.Background(), "refresh-request")
+	for range 3 {
+		_, err := srv.upstreamRefresher.RefreshAndStore(ctx, "session-1", row)
+		require.Error(t, err)
+	}
+	events := log.events(t)
+	require.Len(t, events, 1, "the server's refresher writes a repeated failure once per window")
+	assert.Equal(t, audit.EventTypeAuthServerUpstreamTokenRefresh, events[0]["type"])
+	assert.Equal(t, audit.OutcomeFailure, events[0]["outcome"])
 }
 
 // TestNewUpstreamTokenRefresher_NilWhenNoUpstreams verifies that with no
@@ -1247,7 +1548,7 @@ func TestNew_BorrowsSharedStorage(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, second.Close()) })
 	require.NoError(t, first.Close())
-	require.NoError(t, stor.RegisterClient(t.Context(), &fosite.DefaultClient{ID: "shared-client"}))
+	require.NoError(t, stor.RegisterClient(t.Context(), &oauth2.DefaultClient{ID: "shared-client"}))
 	_, err = second.(*server).storage.GetClient(t.Context(), "shared-client")
 	require.NoError(t, err)
 
@@ -1420,11 +1721,13 @@ func TestBuildUpstreams_DrainsAlreadyBuiltProvidersOnFailure(t *testing.T) {
 // the handler's NamedUpstream alongside the name it never replaces.
 func TestBuildUpstreams_CopiesDisplayName(t *testing.T) {
 	t.Parallel()
+	githubRoute := validUpstreamConfig()
+	githubRoute.RedirectURI = "https://example.com/oauth/callback/github"
 
 	cfg := Config{
 		Upstreams: []UpstreamConfig{
 			{Name: "okta", DisplayName: "Acme Okta", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()},
-			{Name: "github", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()},
+			{Name: "github", Type: UpstreamProviderTypeOAuth2, OAuth2Config: githubRoute},
 		},
 		UpstreamFactory: func(context.Context, *UpstreamConfig) (upstream.OAuth2Provider, error) {
 			return &closeCountingProvider{}, nil
@@ -1438,6 +1741,9 @@ func TestBuildUpstreams_CopiesDisplayName(t *testing.T) {
 	assert.Equal(t, "Acme Okta", upstreams[0].DisplayName)
 	assert.Equal(t, "github", upstreams[1].Name)
 	assert.Empty(t, upstreams[1].DisplayName)
+	// Each entry carries the callback route its redirect_uri points at.
+	assert.Equal(t, "/oauth/callback", upstreams[0].CallbackRoute)
+	assert.Equal(t, "/oauth/callback/github", upstreams[1].CallbackRoute)
 }
 
 // TestBuildUpstreams_RejectsNilProvider pins that a custom
@@ -1623,10 +1929,10 @@ func TestStaticSPIFFEClientServedByRegistryIsSecretlessAndNonPublic(t *testing.T
 	clients := registry.staticClients()
 	served := clients["client"]
 	require.NotNil(t, served)
-	_, isOIDC := served.(fosite.OpenIDConnectClient)
+	_, isOIDC := served.(oauth2.AuthenticationMethodClient)
 	assert.False(t, isOIDC)
 	assert.False(t, served.IsPublic())
-	assert.Nil(t, served.GetHashedSecret())
+	assert.Nil(t, registration.ClientSecretHash(served.GetClientSecret()))
 }
 
 func TestUpstreamIdentityBinding(t *testing.T) {

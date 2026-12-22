@@ -13,6 +13,7 @@ import (
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1/v1beta1test"
+	vmcptypes "github.com/stacklok/toolhive/pkg/vmcp"
 )
 
 func TestStatusCollector_SetPhase(t *testing.T) {
@@ -373,6 +374,8 @@ func TestStatusCollector_ProjectsRuntimeStatus(t *testing.T) {
 		Status: mcpv1beta1.VirtualMCPServerStatus{
 			Conditions: []metav1.Condition{
 				{Type: "Degraded", Status: metav1.ConditionTrue},
+				// Left over from optional upstreams the runtime no longer reports.
+				{Type: vmcptypes.ConditionTypeUpstreamDiscoveryFailed, Status: metav1.ConditionTrue},
 				{Type: mcpv1beta1.ConditionTypeValid, Status: metav1.ConditionTrue},
 			},
 			Runtime: &mcpv1beta1.VirtualMCPServerRuntimeStatus{
@@ -401,6 +404,8 @@ func TestStatusCollector_ProjectsRuntimeStatus(t *testing.T) {
 		return meta.FindStatusCondition(status.Conditions, "Ready") != nil
 	})
 	assert.Nil(t, meta.FindStatusCondition(status.Conditions, "Degraded"))
+	assert.Nil(t, meta.FindStatusCondition(status.Conditions, vmcptypes.ConditionTypeUpstreamDiscoveryFailed),
+		"a runtime condition that is no longer reported is removed")
 	assert.NotNil(t, meta.FindStatusCondition(status.Conditions, mcpv1beta1.ConditionTypeValid))
 }
 

@@ -166,17 +166,24 @@ Skills are discovered through the registry system:
 Build a local skill directory into an OCI artifact:
 
 ```bash
-thv skill build ./my-skill/         # Build with auto-detected tag
-thv skill build ./my-skill/ --tag v1.0.0
+thv skill build ./my-skill/                                     # Stored as my-skill:latest
+thv skill build ./my-skill/ --tag v1.0.0                        # Bare tag scoped to my-skill:v1.0.0
+thv skill build ./my-skill/ --tag my-skill:v1.0.0               # Local name:tag reference
+thv skill build ./my-skill/ --tag org/my-skill:v1.0.0           # Local org/name:tag reference
+thv skill build ./my-skill/ --tag ghcr.io/org/my-skill:v1.0.0   # Registry-qualified reference
 ```
 
 **Build process:**
-1. Load and parse `SKILL.md` from the directory
-2. Validate the skill definition (name, frontmatter, filesystem safety)
+1. Validate the local path and `--tag` syntax fail-fast via `pkg/oci` (digest references are rejected on build)
+2. Load and parse `SKILL.md` from the directory and validate the skill definition (name, frontmatter, filesystem safety)
 3. Package all files into a tar.gz OCI layer
-4. Store in the local OCI store with the specified tag
+4. Resolve the target tag via `pkg/oci`: omitted `--tag` defaults to `<skill-name>:latest`, bare tags scope to `<skill-name>:<tag>`, and tag-less references with `/` default to `:latest`
+5. Guard against cross-skill collisions: retagging the same skill overwrites silently (including over an unmarked pull-cache entry at a registry-qualified reference), while overwriting a tag belonging to a different skill, an unknown/non-skill artifact, or an unmarked non-registry tag fails with HTTP `409 Conflict` unless `--force` is passed
+6. Store in the local OCI store stamped with `dev.stacklok.toolhive.local-build`
 
-**Implementation:** `pkg/skills/skillsvc/build.go` (Build), `toolhive-core/oci/skills` (SkillPackager)
+> **Legacy bare-tag migration note:** Previously, bare tags (such as `--tag v1.0.0` or an omitted `--tag`) were stored unscoped as `v1.0.0` or `my-skill` in the shared local store. Existing legacy bare-tagged builds remain listable in `thv skill builds`, removable via `thv skill builds remove`, and resolvable via fallback lookup during plain-name `thv skill install`; all new builds are written in the scoped `<name>:<tag>` format.
+
+**Implementation:** `pkg/oci` (`ref.go`, `local_build.go`), `pkg/skills/skillsvc/build.go` (Build), `toolhive-core/oci/skills` (SkillPackager)
 
 ### 3. Publishing
 
@@ -185,6 +192,8 @@ Push a locally-built artifact to a remote OCI registry:
 ```bash
 thv skill push ghcr.io/org/my-skill:v1.0.0
 ```
+
+`push` requires a registry-qualified reference (with an explicit registry host); bare tags and registry-less local references (`my-skill:v1.0.0`, `org/my-skill:v1.0.0`) are rejected with HTTP `400` rather than implicitly targeting Docker Hub.
 
 **Implementation:** `pkg/skills/skillsvc/build.go` (Push), `toolhive-core/oci/skills` (RegistryClient)
 
@@ -293,8 +302,10 @@ reach; to exercise it on a branch, dispatch the "Main build" workflow there.
 ### 4. Installation
 
 ```bash
-thv skill install code-review                          # By name (registry lookup)
-thv skill install ghcr.io/org/skill:v1.0.0             # By OCI reference
+thv skill install code-review                                   # By name (local store, then registry)
+thv skill install my-skill:v1.0.0                               # Local build by name:tag
+thv skill install org/my-skill:v1.0.0                           # Local build by org/name:tag
+thv skill install ghcr.io/org/skill:v1.0.0                      # By registry-qualified OCI reference
 thv skill install git://github.com/org/repo@v1#skills/my-skill  # From git
 ```
 
@@ -304,14 +315,15 @@ thv skill install git://github.com/org/repo@v1#skills/my-skill  # From git
 flowchart TD
     A[Install Request] --> B{Reference Type?}
     B -->|git://| C[Git Resolver]
-    B -->|OCI ref| D[OCI Pull]
-    B -->|Plain name| E[Registry Lookup]
+    B -->|Local ref| I[Use local artifact]
+    B -->|Registry OCI ref| D[OCI Pull]
+    B -->|Plain name| E[Local Store / Registry Lookup]
 
     C --> F[Clone repo with timeout]
     F --> G[Extract skill files]
 
     E --> H{Found in local store?}
-    H -->|Yes| I[Use local artifact]
+    H -->|Yes| I
     H -->|No| J[Query registry/index]
     J --> D
 
@@ -338,10 +350,13 @@ flowchart TD
 
 **Key details:**
 
-1. **Reference parsing**: The service determines the source type from the reference format:
+1. **Reference parsing (`pkg/oci`)**: The service classifies the source string into four forms:
    - Starts with `git://` -> git resolver
-   - Contains `/`, `:`, or `@` -> OCI reference
-   - Otherwise -> plain name (registry lookup)
+   - Registry-less OCI reference (`name:tag`, `org/name[:tag]`, first `/`-segment has no `.` or `:` and is not `localhost`) -> local OCI store only (returns `404` on miss; tag-less `org/name` falls back to the registry catalog when absent locally)
+   - Registry-qualified OCI reference (`ghcr.io/org/skill:v1`, `localhost:5000/skill:v1`, `@sha256:...`) -> remote OCI pull (never shadowed by local builds)
+   - Plain name -> local OCI store (`<name>:latest`, legacy bare `<name>`, or local-build scan), then registry catalog lookup
+
+   > **Explicit registry host requirement:** References without an explicit registry host (such as `org/skill:v1`) are no longer expanded implicitly to Docker Hub (`index.docker.io`). To pull from Docker Hub, specify the host explicitly (`docker.io/org/skill:v1` or `index.docker.io/org/skill:v1`). Registry catalog entries whose OCI package identifier omits a registry host are rejected with HTTP `422`. Pre-existing lockfile entries with an unqualified `resolvedReference` still restore via `sync`, while `upgrade` re-resolves unqualified `source` values locally instead of pulling from Docker Hub.
 
 2. **Mutation locking**: User-scoped operations use a per-skill mutex.
    Project-scoped `install`, `uninstall`, `sync`, and `upgrade` operations share
@@ -351,9 +366,11 @@ flowchart TD
    state. The transaction covers resolution, extraction, persistence,
    dependency changes, and compensation.
 
-3. **Supply chain validation**: For OCI installs, the skill name in the artifact must match the repository name in the reference.
+3. **Supply chain validation**: For OCI installs, the skill name in the artifact must match the repository name in the reference. Git installs have no such check for a new skill, so a repository may declare a `SKILL.md` name that differs from its own name. When a git install would replace an installed skill whose record has no recorded source (so the source rule below has nothing to compare), the `name` in `SKILL.md` must match the last segment of the `#path` fragment, or the repository name when there is no fragment, compared case-insensitively; a skill resolved from the registry catalog must instead match the catalog entry's name. A mismatch fails with HTTP `422` unless `--force` is set.
 
-4. **Client targeting**: When no `--clients` flag is provided, all skill-supporting clients detected on the host are targeted by default. Specify `--clients claude-code` to target a particular client.
+4. **Replacing an installed skill**: Installing a skill that is already installed with different content is an upgrade only when the new content comes from the source the skill was installed from: the same git repository and path (any branch, tag, or commit), the same OCI registry and repository (any tag or digest), or the local OCI store. A local build (a registry-less tag, or a registry-qualified tag the store marks as a local build) may replace any skill installed from OCI, since it is the user's own build; a skill installed from a registry-less local tag is replaced only by another local build. Content from any other source, including a `toolhive.requires` dependency, fails with HTTP `409 Conflict` and leaves the installed skill untouched; pass `--force` to replace it. This holds even when the content is identical (the same git commit or OCI digest, as a fork or mirror would serve), so adding clients or reinstalling cannot change the source a skill was installed from. A forced replacement rewrites the skill in every client directory and records the new source, even when the content is identical. `--force` on a parent does not apply to its dependencies: a dependency installed from another source must be replaced by installing it on its own with `--force`, and two skills in one install that require the same dependency name from different sources also fail with `409`. `sync` and `upgrade` follow the lock file instead, and `upgrade` applies its own repository-change check (`--allow-ref-change`).
+
+5. **Client targeting**: When no `--clients` flag is provided, all skill-supporting clients detected on the host are targeted by default. Specify `--clients claude-code` to target a particular client.
 
 **Implementation:** `pkg/skills/skillsvc/install.go` (Install)
 
@@ -585,7 +602,7 @@ By default each `toolhive.requires` dependency is installed as a separate skill 
 - **Versions follow the requiring skill.** In project scope, embedded dependencies move only with a new release of the requiring skill: a reinstall or upgrade that finds the same release keeps them at the digests the lock pins, and an intact copy is not fetched again, so `upgrade` reports a skill up to date even when a dependency's source has newer content. A new release re-resolves the references its `SKILL.md` declares, and a skill that pins its dependencies by version or digest gets reproducible content. A user-scoped install has no lock to pin them in, so it re-resolves them on every install.
 - **Sync, uninstall, failures.** `sync` restores embedded dependencies at their pinned digests, and restores an entry recorded without `embedded` (by a release that installed the dependencies as siblings) as it is recorded: it never embeds behind the user's back, and the lock stays at version 1. Switching such a project to embedded mode takes an explicit install; an intact copy is checked by `contentDigest`, and a restored one is verified against its recorded signer as it is fetched. Uninstalling the requiring skill removes its embedded copies with it. A failed embed restores the dependency directories it wrote; a later failure on a reinstall of the same release (writing the lock entry, releasing siblings) leaves the new copies in place, which `sync` reports and repairs. A skill that moves from sibling to embedded mode releases its former sibling dependencies, which are removed when nothing else requires them.
 - **Limits.** An embedded dependency may not itself declare `toolhive.requires`, and embedded dependencies count against the same `skills.MaxDependencies` budget as the rest of the install's dependency tree. Embedded copies are never shared: two skills that embed the same dependency each get their own copy, and an embedded copy neither satisfies nor conflicts with a sibling install of the same skill. A dependency whose name matches a file or directory the requiring skill already ships is refused. Only an earlier embedded copy is replaced: it must carry the `SKILL.embedded.md` marker, and a project-scoped install also requires the lock to record the dependency as embedded, so a new release that ships its own directory of that name is not overwritten. A user-scoped install relies on the marker alone. Because of the marker check, a project-scoped reinstall of the same release whose embedded copy lost its `SKILL.embedded.md` is refused with a conflict; `thv skill sync` repairs it.
-- **Compatibility.** A ToolHive release without this mode ignores the `SKILL.md` key and installs the dependencies as siblings. A lock file with `embedded` entries is written at schema version 2, which such a release refuses to load: ignoring the list would report the skill as modified on every sync and drop the list on its next write. A project that embeds nothing keeps version 1. Such a release also leaves the requiring skill's links to `<dep>/SKILL.embedded.md` unresolved, since the dependency is installed next to it with its own `SKILL.md`: a skill author who relies on embedded mode needs every consumer on a release that supports it. In a source repository, before install, `thv skill validate` reports those links as `ref-unresolved`, because the embedded copy does not exist yet.
+- **Compatibility.** A ToolHive release without this mode ignores the `SKILL.md` key and installs the dependencies as siblings. A lock file with `embedded` entries is written at schema version 2, which such a release refuses to load: ignoring the list would report the skill as modified on every sync and drop the list on its next write. A project that embeds nothing keeps version 1. Such a release also leaves the requiring skill's links to `<dep>/SKILL.embedded.md` unresolved, since the dependency is installed next to it with its own `SKILL.md`: a skill author who relies on embedded mode needs every consumer on a release that supports it. In a source repository, before install, the embedded copies do not exist yet, so `thv skill validate` does not report a missing link target inside a dependency's directory while that directory is absent from the source tree; it cannot be checked offline. The directory name is the last segment of an OCI reference's repository, or for a `git://` reference the last segment of the in-repo skill path, else the repository name. A link to `<dep>/SKILL.md` is still reported as `ref-unresolved`, naming `<dep>/SKILL.embedded.md` as the fix, because install renames that file. A skill bundled in a plugin gets no such allowance, since a plugin install does not embed dependencies.
 
 **Implementation:** `pkg/skills/skillsvc/embed.go`, `pkg/skills/skillsvc/lock.go` (`embedForProject`, `embedForUser`), `pkg/skills/lockfile/lockfile.go` (`EmbeddedEntry`)
 
@@ -758,6 +775,8 @@ The skills system applies defense-in-depth across multiple layers:
 
 ### Supply Chain
 - OCI artifact skill name must match the last path component of the OCI repository
+- Replacing a skill record that has no recorded source from git requires the `SKILL.md` name to match the git reference (path or repository name), or the catalog entry name for a registry-resolved install
+- An install from a different source than the installed skill's fails with `409 Conflict` unless `--force` is set, even when the content is identical
 - Git authentication is host-scoped (GitHub token only sent to github.com; `GIT_TOKEN` scoped by `GIT_TOKEN_HOSTS`)
 - SSRF prevention: rejects localhost, literal private IPs and numeric host names (`127.1`, `0x7f.1`, `2130706433`, which system resolvers read as IPv4 addresses) in git references and in OCI registry hosts (install, content preview and upgrade), shared with the plugin service through `skills.ValidateOCIRegistryHost`
 - Content preview refuses cross-site browser requests (`Sec-Fetch-Site`)

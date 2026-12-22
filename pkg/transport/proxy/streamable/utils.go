@@ -159,10 +159,6 @@ func extractStringParam(params json.RawMessage, key string) (string, bool) {
 	return s, ok
 }
 
-// methodCancelled is the notification a client sends to cancel one of its
-// in-flight requests; its params.requestId names that request.
-const methodCancelled = "notifications/cancelled"
-
 // cancelledRequestID returns the requestId of a notifications/cancelled as a
 // JSON-RPC id, and whether params carried one. Integer ids are decoded with
 // UseNumber so they stay exact above 2^53. Absent or non-object params, or a

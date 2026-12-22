@@ -11,11 +11,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -24,11 +26,14 @@ import (
 
 	"github.com/stacklok/toolhive-core/env"
 	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	authserverconfig "github.com/stacklok/toolhive/pkg/authserver"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
+	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore" // registers Redis auth server storage
 	"github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/groups"
@@ -43,12 +48,16 @@ import (
 	vmcpclient "github.com/stacklok/toolhive/pkg/vmcp/client"
 	"github.com/stacklok/toolhive/pkg/vmcp/codemode"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
+	"github.com/stacklok/toolhive/pkg/vmcp/discovery"
+	_ "github.com/stacklok/toolhive/pkg/vmcp/discovery/environment" // registers runtime workload discovery
 	"github.com/stacklok/toolhive/pkg/vmcp/health"
 	"github.com/stacklok/toolhive/pkg/vmcp/k8s"
 	"github.com/stacklok/toolhive/pkg/vmcp/optimizer"
+	_ "github.com/stacklok/toolhive/pkg/vmcp/optimizer/sqlitestore" // registers the optimizer tool store
 	ratelimitfactory "github.com/stacklok/toolhive/pkg/vmcp/ratelimit/factory"
 	vmcprouter "github.com/stacklok/toolhive/pkg/vmcp/router"
 	vmcpserver "github.com/stacklok/toolhive/pkg/vmcp/server"
+	_ "github.com/stacklok/toolhive/pkg/vmcp/server/redisstorage" // registers Redis session storage
 	vmcpsession "github.com/stacklok/toolhive/pkg/vmcp/session"
 	"github.com/stacklok/toolhive/pkg/vmcp/session/optimizerdec"
 	vmcpstatus "github.com/stacklok/toolhive/pkg/vmcp/status"
@@ -126,19 +135,11 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	}
 
 	// Load and validate configuration — file path takes precedence over group quick mode.
-	vmcpCfg, err := func() (*config.Config, error) {
-		switch {
-		case cfg.ConfigPath != "":
-			return loadAndValidateConfig(cfg.ConfigPath)
-		case cfg.GroupRef != "":
-			return generateQuickModeConfig(cfg.GroupRef)
-		default:
-			return nil, fmt.Errorf("either --config or --group must be specified")
-		}
-	}()
+	vmcpCfg, err := loadAndValidateConfig(cfg)
 	if err != nil {
 		return err
 	}
+	scopePolicy, scopeChallenge := scopeServerConfig(vmcpCfg)
 
 	// Apply --enable-audit flag when the config has no audit section.
 	if cfg.EnableAudit && vmcpCfg.Audit == nil {
@@ -156,6 +157,9 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 			return err
 		}
 	}
+	if err := config.ValidateAuthServerTokenHeader(vmcpCfg, authServerRC); err != nil {
+		return err
+	}
 
 	// Auto-populate SubjectProviderName on backend auth strategies that
 	// omitted it when an embedded auth server is active.
@@ -170,15 +174,18 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 		if err := validateAuthServerListenerPorts(cfg.Port, vmcpCfg.Telemetry, authServerRC); err != nil {
 			return err
 		}
-		embeddedAuthServer, err = authserverrunner.NewEmbeddedAuthServer(
-			ctx, authServerRC, authserverrunner.WithListenerHost(authServerListenerHost(cfg.Host)),
-		)
+		var authServerAuditor *audit.AuthServerAuditor
+		embeddedAuthServer, authServerAuditor, err = newEmbeddedAuthServer(
+			ctx, authServerRC, authServerListenerHost(cfg.Host), vmcpCfg.Audit)
 		if err != nil {
-			return fmt.Errorf("failed to create embedded auth server: %w", err)
+			return err
 		}
 		defer func() {
 			if closeErr := embeddedAuthServer.Close(); closeErr != nil {
 				slog.Error(fmt.Sprintf("failed to close embedded auth server: %v", closeErr))
+			}
+			if closeErr := authServerAuditor.Close(); closeErr != nil {
+				slog.Error(fmt.Sprintf("failed to close embedded auth server auditor: %v", closeErr))
 			}
 		}()
 		if err := embeddedAuthServer.Start(); err != nil {
@@ -188,9 +195,16 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	}
 
 	// Discover backends and create client.
-	backends, backendClient, outgoingRegistry, err := discoverBackends(ctx, vmcpCfg)
+	backends, unregistered, backendClient, outgoingRegistry, oboAuditCloser, err := discoverBackends(ctx, vmcpCfg)
 	if err != nil {
 		return err
+	}
+	if oboAuditCloser != nil {
+		defer func() {
+			if closeErr := oboAuditCloser.Close(); closeErr != nil {
+				slog.Error(fmt.Sprintf("failed to close the OBO audit log: %v", closeErr))
+			}
+		}()
 	}
 
 	// Create conflict resolver based on configuration.
@@ -222,6 +236,11 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 
 	// DynamicRegistry tracks backends for dynamic discovery in Kubernetes mode.
 	dynamicRegistry := vmcp.NewDynamicRegistry(backends)
+	for _, id := range unregistered {
+		if err := dynamicRegistry.Reserve(id); err != nil {
+			return fmt.Errorf("failed to reserve group member %q: %w", id, err)
+		}
+	}
 	backendRegistry := vmcp.BackendRegistry(dynamicRegistry)
 	slog.Info("dynamic backend registry enabled for Kubernetes environment")
 
@@ -469,6 +488,8 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 		AuthMiddleware:          authMiddleware,
 		AuthzMiddleware:         authzMiddleware,
 		AuthInfoHandler:         authInfoHandler,
+		ScopeAuthorization:      scopePolicy,
+		ScopeChallenge:          scopeChallenge,
 		PassthroughHeaders:      vmcpCfg.PassthroughHeaders,
 		Instructions:            vmcpCfg.Instructions,
 		RateLimiter:             rateLimiter,
@@ -518,6 +539,21 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	return srv.Start(ctx)
 }
 
+// scopeServerConfig copies scope settings from the validated effective configuration.
+func scopeServerConfig(vmcpCfg *config.Config) (
+	*vmcp.ScopeAuthorizationConfig, *vmcpserver.ScopeChallengeConfig,
+) {
+	if vmcpCfg == nil || vmcpCfg.IncomingAuth == nil || vmcpCfg.IncomingAuth.ScopeAuthorization == nil {
+		return nil, nil
+	}
+	policy := vmcpCfg.IncomingAuth.ScopeAuthorization
+	return policy.ScopeAuthorizationConfig.DeepCopy(), &vmcpserver.ScopeChallengeConfig{
+		ResourceURL:       vmcpCfg.IncomingAuth.OIDC.Resource,
+		ResponseMode:      policy.ResponseMode,
+		ToolResultClients: slices.Clone(policy.ToolResultClients),
+	}
+}
+
 // embeddingManager is the minimal interface over *EmbeddingServiceManager needed
 // by the Serve lifecycle. Defined here to allow stub injection in unit tests;
 // production code passes a *EmbeddingServiceManager.
@@ -526,17 +562,11 @@ type embeddingManager interface {
 	Stop(ctx context.Context) error
 }
 
-// injectOptimizerConfig ensures vmcpCfg.Optimizer is non-nil when flag-driven
-// optimizer tiers are active, and starts the TEI container when EnableEmbedding
-// is true. Returns a non-nil cleanup func only when a TEI container was started;
-// the caller must defer it. mgr must be non-nil when cfg.EnableEmbedding is true.
+// injectOptimizerConfig starts TEI when EnableEmbedding is true, using optimizer
+// configuration already resolved by loadAndValidateConfig. It returns cleanup
+// only when TEI starts; callers must defer it. mgr must be non-nil when
+// cfg.EnableEmbedding is true.
 func injectOptimizerConfig(ctx context.Context, cfg ServeConfig, vmcpCfg *config.Config, mgr embeddingManager) (func(), error) {
-	if !cfg.EnableOptimizer && !cfg.EnableEmbedding {
-		return nil, nil
-	}
-	if vmcpCfg.Optimizer == nil {
-		vmcpCfg.Optimizer = &config.OptimizerConfig{}
-	}
 	if !cfg.EnableEmbedding {
 		return nil, nil
 	}
@@ -652,31 +682,32 @@ func listChangedFilter(cfg *config.Config) func(workloadID string) bool {
 	}
 }
 
-// loadAndValidateConfig loads and validates the vMCP configuration file.
-func loadAndValidateConfig(configPath string) (*config.Config, error) {
-	slog.Info(fmt.Sprintf("Loading configuration from: %s", configPath))
-
-	envReader := &env.OSReader{}
-	loader := config.NewYAMLLoader(configPath, envReader)
-	cfg, err := loader.Load()
+// loadAndValidateConfig resolves flag-implied features before validating the
+// effective configuration, without starting any dependent services.
+func loadAndValidateConfig(flags ServeConfig) (*config.Config, error) {
+	cfg, err := func() (*config.Config, error) {
+		switch {
+		case flags.ConfigPath != "":
+			return config.NewYAMLLoader(flags.ConfigPath, &env.OSReader{}).Load()
+		case flags.GroupRef != "":
+			return generateQuickModeConfig(flags.GroupRef)
+		default:
+			return nil, fmt.Errorf("either --config or --group must be specified")
+		}
+	}()
 	if err != nil {
-		slog.Error(fmt.Sprintf("Failed to load configuration: %v", err))
 		return nil, fmt.Errorf("configuration loading failed: %w", err)
+	}
+	if (flags.EnableOptimizer || flags.EnableEmbedding) && cfg.Optimizer == nil {
+		cfg.Optimizer = &config.OptimizerConfig{}
 	}
 
 	validator := config.NewValidator()
 	if err := validator.Validate(cfg); err != nil {
-		slog.Error(fmt.Sprintf("Configuration validation failed: %v", err))
 		return nil, fmt.Errorf("validation failed: %w", err)
 	}
 
-	slog.Info("configuration loaded and validated successfully")
-	slog.Info(fmt.Sprintf("  Name: %s", cfg.Name))
-	slog.Info(fmt.Sprintf("  Group: %s", cfg.Group))
-	slog.Info(fmt.Sprintf("  Conflict Resolution: %s", cfg.Aggregation.ConflictResolution))
-	if len(cfg.CompositeTools) > 0 {
-		slog.Info(fmt.Sprintf("  Composite Tools: %d defined", len(cfg.CompositeTools)))
-	}
+	slog.Debug("configuration loaded and validated successfully", "path", flags.ConfigPath, "name", cfg.Name, "group", cfg.Group)
 
 	return cfg, nil
 }
@@ -684,8 +715,8 @@ func loadAndValidateConfig(configPath string) (*config.Config, error) {
 // generateQuickModeConfig constructs a minimal in-memory config for zero-config
 // quick mode (thv vmcp serve --group <name>). It sets groupRef from groupRef,
 // incomingAuth to anonymous, and outgoingAuth.source to "inline" so no
-// Kubernetes API access is required. The generated config is validated before
-// being returned; returns an error if groupRef is empty or validation fails.
+// Kubernetes API access is required. loadAndValidateConfig validates it after
+// resolving flag-implied features; an empty groupRef is rejected here.
 func generateQuickModeConfig(groupRef string) (*config.Config, error) {
 	if groupRef == "" {
 		return nil, fmt.Errorf("--group must not be empty")
@@ -706,9 +737,6 @@ func generateQuickModeConfig(groupRef string) (*config.Config, error) {
 			},
 		},
 	}
-	if err := config.NewValidator().Validate(cfg); err != nil {
-		return nil, fmt.Errorf("quick-mode config validation failed: %w", err)
-	}
 	return cfg, nil
 }
 
@@ -725,6 +753,38 @@ func vmcpNamespace() string {
 // vmcpserver.WithDefaults so the two cannot drift apart.
 func authServerListenerHost(host string) string {
 	return vmcpserver.WithDefaults(&vmcpserver.Config{Host: host}).Host
+}
+
+// newEmbeddedAuthServer builds the embedded authorization server from rc,
+// with its TLS listener on listenerHost. When auditConfig is set, the server
+// writes its audit events through an auth server auditor built from it, so
+// they reach the same log as the vMCP's MCP events; the auditor is returned
+// so the caller can close it after the server. It is nil when audit is off.
+func newEmbeddedAuthServer(
+	ctx context.Context, rc *authserverconfig.RunConfig, listenerHost string, auditConfig *audit.Config,
+) (*authserverrunner.EmbeddedAuthServer, *audit.AuthServerAuditor, error) {
+	var auditor *audit.AuthServerAuditor
+	if auditConfig != nil {
+		var err error
+		auditor, err = audit.NewAuthServerAuditor(auditConfig)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to create embedded auth server auditor: %w", err)
+		}
+	}
+	opts := []authserverrunner.EmbeddedAuthServerOption{authserverrunner.WithListenerHost(listenerHost)}
+	// Passed only when set: a nil *AuthServerAuditor in the auditor interface
+	// would not compare equal to nil.
+	if auditor != nil {
+		opts = append(opts, authserverrunner.WithAuditor(auditor))
+	}
+	server, err := authserverrunner.NewEmbeddedAuthServer(ctx, rc, opts...)
+	if err != nil {
+		if closeErr := auditor.Close(); closeErr != nil {
+			slog.Warn("failed to close embedded auth server auditor", "error", closeErr)
+		}
+		return nil, nil, fmt.Errorf("failed to create embedded auth server: %w", err)
+	}
+	return server, auditor, nil
 }
 
 // validateAuthServerListenerPorts rejects a vMCP or diagnostics port that
@@ -773,15 +833,64 @@ func loadAuthServerConfig(configPath string) (*authserverconfig.RunConfig, error
 // discoverBackends initializes managers, discovers backends, and creates the
 // backend client. Returns an empty backends list (with no error) when
 // discovery succeeds but finds no backends (static or dynamic mode).
+//
+// In dynamic mode it also returns the IDs of the group's members that
+// discovery left out (no URL yet, conversion failed), for the caller to
+// reserve in the registry: they stay unroutable, but a composite step naming
+// one is never resolved to another backend's tool. Static mode lists every
+// configured backend, so it returns none.
+//
+// It also returns a closer for the audit log file the OBO audit event is
+// written to, nil when there is none, which the caller releases once the
+// registry is no longer used. discoverBackends releases it itself when it fails.
 func discoverBackends(
 	ctx context.Context,
 	cfg *config.Config,
-) ([]vmcp.Backend, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
+) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, io.Closer, error) {
+	return discoverBackendsUsing(ctx, cfg, discoverBackendsWithAudit)
+}
+
+// discoverBackendsUsing is discoverBackends with the discovery given. It opens
+// the audit log the OBO audit event is written to (see obo.OpenAudit), which
+// validates the audit configuration first, so an invalid one opens no file. The
+// event follows the audit block the vMCP audit middleware follows. It releases
+// the log when discover fails.
+func discoverBackendsUsing(
+	ctx context.Context,
+	cfg *config.Config,
+	discover func(context.Context, *config.Config, *slog.Logger, bool) (
+		[]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error),
+) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, io.Closer, error) {
+	oboAuditLogger, oboAuditCloser, oboAuditEnabled, err := obo.OpenAudit(cfg.Audit)
+	if err != nil {
+		return nil, nil, nil, nil, nil, fmt.Errorf("failed to set up the OBO audit event: %w", err)
+	}
+	backends, unregistered, backendClient, outgoingRegistry, err := discover(ctx, cfg, oboAuditLogger, oboAuditEnabled)
+	if err != nil {
+		if oboAuditCloser != nil {
+			if closeErr := oboAuditCloser.Close(); closeErr != nil {
+				slog.Error(fmt.Sprintf("failed to close the OBO audit log: %v", closeErr))
+			}
+		}
+		return nil, nil, nil, nil, nil, err
+	}
+	return backends, unregistered, backendClient, outgoingRegistry, oboAuditCloser, nil
+}
+
+// discoverBackendsWithAudit is discoverBackends with the OBO audit logger and
+// its setting given.
+func discoverBackendsWithAudit(
+	ctx context.Context,
+	cfg *config.Config,
+	oboAuditLogger *slog.Logger,
+	oboAuditEnabled bool,
+) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
 	slog.Info("initializing outgoing authentication")
 	envReader := &env.OSReader{}
-	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(ctx, envReader)
+	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(
+		ctx, envReader, authfactory.WithAudit(oboAuditLogger, oboAuditEnabled))
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to create outgoing authentication registry: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to create outgoing authentication registry: %w", err)
 	}
 
 	backendClient, err := vmcpclient.NewHTTPBackendClient(
@@ -789,10 +898,11 @@ func discoverBackends(
 		vmcpclient.WithRequestTimeoutResolver(backendRequestTimeoutResolver(cfg)),
 	)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to create backend client: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to create backend client: %w", err)
 	}
 
 	var discoverer aggregator.BackendDiscoverer
+	var members discovery.Discoverer
 	if len(cfg.Backends) > 0 {
 		// Static mode: use pre-configured backends from config.
 		slog.Info(fmt.Sprintf("Static mode: using %d pre-configured backends", len(cfg.Backends)))
@@ -819,20 +929,52 @@ func discoverBackends(
 		// create permission on MCPGroup CRDs). If the group does not exist,
 		// Discover returns ErrGroupNotFound which is handled below.
 		if err := migration.EnsureDefaultGroupExists(); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to ensure default group exists: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("failed to ensure default group exists: %w", err)
 		}
 		groupsManager, err := groups.NewManager()
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to create groups manager: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("failed to create groups manager: %w", err)
 		}
 
-		discoverer, err = aggregator.NewBackendDiscoverer(ctx, groupsManager, cfg.OutgoingAuth)
+		members, err = discovery.NewRuntimeDiscoverer(ctx)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to create backend discoverer: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("failed to create backend discoverer: %w", err)
 		}
+		discoverer = aggregator.NewUnifiedBackendDiscoverer(members, groupsManager, cfg.OutgoingAuth)
 	}
 
-	return runDiscovery(ctx, cfg.Group, discoverer, backendClient, outgoingRegistry)
+	backends, backendClient, outgoingRegistry, err := runDiscovery(
+		ctx, cfg.Group, discoverer, backendClient, outgoingRegistry)
+	if err != nil || members == nil {
+		return backends, nil, backendClient, outgoingRegistry, err
+	}
+	unregistered, err := unregisteredMembers(ctx, members, cfg.Group, backends)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return backends, unregistered, backendClient, outgoingRegistry, nil
+}
+
+// unregisteredMembers returns the names of the workloads in group that have
+// no backend in backends. A workload's name is its backend ID.
+func unregisteredMembers(
+	ctx context.Context, members discovery.Discoverer, group string, backends []vmcp.Backend,
+) ([]string, error) {
+	workloads, err := members.ListWorkloadsInGroup(ctx, group)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list workloads in group %s: %w", group, err)
+	}
+	registered := make(map[string]struct{}, len(backends))
+	for i := range backends {
+		registered[backends[i].ID] = struct{}{}
+	}
+	var unregistered []string
+	for _, w := range workloads {
+		if _, ok := registered[w.Name]; !ok {
+			unregistered = append(unregistered, w.Name)
+		}
+	}
+	return unregistered, nil
 }
 
 // runDiscovery calls Discover on the provided discoverer and handles the zero-backends

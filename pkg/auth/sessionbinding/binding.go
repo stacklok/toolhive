@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package sessionbinding binds sessions to the validated issuer and subject, plus
-// the client and optional outermost actor for delegated identities. It never binds
-// to a bearer token. Authentication must run before ownership enforcement.
+// the client and optional outermost actor for delegated identities. Direct
+// identities require an admitted provider but bind only issuer and subject.
+// It never binds to a bearer token. Authentication must run before ownership
+// enforcement.
 package sessionbinding
 
 import (
@@ -11,8 +13,10 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/stacklok/toolhive-core/audit"
@@ -54,11 +58,18 @@ func Parse(value string) (iss, sub string, ok bool) {
 //
 // The binding depends on the admission route. Interactive and unspecified
 // identities, including sessionless grants without the delegated-access marker,
-// bind two fields: issuer and subject. A delegated identity binds four fields
-// (issuer, subject, route, client_id), or six when it carries an actor (plus
-// the outermost act issuer and subject). A delegated identity with a missing or
-// invalid client_id, a malformed, incomplete or explicitly null act, or an
-// unknown route returns ErrInvalidBinding. An absent act is not an error.
+// bind two fields: issuer and subject. Direct identities deliberately share the
+// same two-field iss/sub binding (same principal, avoiding a new parseBinding
+// shape) while returning ErrInvalidBinding if DirectProvider does not report a
+// provider; outgoing auth resolves per request from the current identity rather
+// than from the session, and the vMCP discovery cache key frames direct status
+// and provider separately, so resuming a session across routes still applies the
+// current route's rules. A delegated identity binds four fields (issuer,
+// subject, route, client_id), or six when it carries an actor (plus the
+// outermost act issuer and subject). A missing or invalid client_id or a
+// malformed, incomplete or explicitly null act returns ErrInvalidBinding for
+// delegated identities. An absent act is not an error. An unknown admission
+// route always returns ErrInvalidBinding.
 func FromIdentity(identity *auth.Identity) (string, error) {
 	if identity == nil {
 		return UnauthenticatedSentinel, nil
@@ -68,6 +79,11 @@ func FromIdentity(identity *auth.Identity) (string, error) {
 	b := parsedBinding{iss: iss, sub: sub}
 	switch identity.AdmissionRoute {
 	case auth.AdmissionRouteUnspecified, auth.AdmissionRouteInteractive:
+		return formatBinding(b)
+	case auth.AdmissionRouteDirect:
+		if _, ok := identity.DirectProvider(); !ok {
+			return "", fmt.Errorf("%w: direct identity missing provider", ErrInvalidBinding)
+		}
 		return formatBinding(b)
 	case auth.AdmissionRouteDelegated:
 		b.route = string(auth.AdmissionRouteDelegated)
@@ -137,6 +153,115 @@ func RequestID(r *http.Request, queryKey string) (string, error) {
 		id = values[0]
 	}
 	return id, nil
+}
+
+// queryKeys are the query parameter names an MCP SSE server may use to carry the
+// session id in its endpoint event. The proxy does not get to choose the name, and
+// the spellings in the wild genuinely differ:
+//
+//   - "sessionId"  the TypeScript SDK and mcp-go
+//   - "sessionid"  mark3labs/mcp-go servers such as the yardstick test server,
+//     whose endpoint event reads `data: /sse?sessionid=...`
+//   - "session_id" ToolHive's own SSE proxy (pkg/transport/proxy/httpsse)
+//
+// Every site that reads, enforces or rewrites a session carrier must use this same
+// list. A carrier bound under one spelling and checked under another is how a
+// request gets authorized as one session and executed as another.
+var queryKeys = []string{"sessionId", "sessionid", "session_id"}
+
+// QueryKeys returns the query parameter names that carry an MCP session id, in a
+// new slice the caller may keep.
+func QueryKeys() []string {
+	return slices.Clone(queryKeys)
+}
+
+// ResolveRequestID resolves a request's session id from the Mcp-Session-Id header
+// or any query spelling in QueryKeys.
+//
+// Two carriers with different values are refused with ErrNotFound rather than
+// resolved to one of them: a proxy and the backend could pick differently, and a
+// disagreement there is a session-confusion bug. A query key that is not a known
+// spelling, but that a backend's query parser may still read as one (see
+// mayNameSession), is refused the same way. An empty id is not an error; it means
+// the request names no session, which callers handle separately.
+func ResolveRequestID(r *http.Request) (string, error) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return "", ErrNotFound
+	}
+	for key := range query {
+		if !slices.Contains(queryKeys, key) && mayNameSession(key) {
+			slog.Debug("query parameter may name a session; treating the session as unknown",
+				"parameter", truncateKey(key))
+			return "", ErrNotFound
+		}
+	}
+	var found string
+	for _, key := range queryKeys {
+		id, err := RequestID(r, key)
+		if err != nil {
+			return "", err
+		}
+		if id == "" {
+			continue
+		}
+		if found != "" && found != id {
+			return "", ErrNotFound
+		}
+		found = id
+	}
+	return found, nil
+}
+
+// mayNameSession reports whether a backend's query parser may read key as one of
+// queryKeys. Query parsers disagree on what a name is:
+//
+//   - some match names regardless of case (SessionId), or ignore "_" and "-";
+//   - some read brackets as arrays or nesting and keep the leading name
+//     (sessionId[], sessionId[0], [sessionId]), or do the same with dots
+//     (sessionId.x);
+//   - some cut a name at NUL or trim the spaces around it;
+//   - PHP turns ".", " " and an unmatched "[" into "_" (session.id, session+id
+//     and session[id all read as session_id);
+//   - some fold case through Unicode upper or lower case, where the dotless
+//     "ı" and the dotted "İ" match "i";
+//   - Go reads "=sessionId=V" as an empty name with the value "sessionId=V",
+//     which another parser may read as sessionId=V.
+//
+// An empty name has no legitimate use, so it is always reported.
+func mayNameSession(key string) bool {
+	if key == "" {
+		return true
+	}
+	name := strings.TrimLeft(key, "[ ")
+	if i := strings.IndexAny(name, "[].\x00"); i >= 0 {
+		name = name[:i]
+	}
+	name = strings.TrimSpace(name)
+	return reducesToSessionID(sessionNameSeparators.Replace(name)) ||
+		reducesToSessionID(phpNameSeparators.Replace(key))
+}
+
+var (
+	sessionNameSeparators = strings.NewReplacer("_", "", "-", "")
+	phpNameSeparators     = strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "[", "")
+)
+
+// reducesToSessionID compares name with "sessionid" under every case rule a
+// backend's parser may use.
+func reducesToSessionID(name string) bool {
+	return strings.EqualFold(name, "sessionid") ||
+		strings.ToUpper(name) == "SESSIONID" ||
+		strings.ToLower(name) == "sessionid"
+}
+
+// truncateKey bounds a client-supplied query key for logging.
+func truncateKey(key string) string {
+	const maxLen = 64
+	if len(key) <= maxLen {
+		return key
+	}
+	return key[:maxLen] + "..."
 }
 
 // Lookup reads authoritative owner metadata only, without restoring SDK sessions

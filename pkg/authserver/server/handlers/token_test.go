@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	josejwt "github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -63,19 +63,19 @@ func TestLogAccessError(t *testing.T) {
 	}{
 		{
 			name:      "5xx error logs at Error",
-			err:       fosite.ErrServerError,
+			err:       oauth2.ErrServerError,
 			wantLevel: slog.LevelError,
 		},
 		{
 			name:      "4xx error logs at Debug",
-			err:       fosite.ErrInvalidRequest,
+			err:       oauth2.ErrInvalidRequest,
 			wantLevel: slog.LevelDebug,
 		},
 		{
 			// The issuer-unavailable refusal is a 503 that an unauthenticated
 			// caller can trigger on every request; the validator logs the cause.
 			name:      "503 issuer-unavailable refusal logs at Debug",
-			err:       fosite.ErrTemporarilyUnavailable,
+			err:       oauth2.ErrTemporarilyUnavailable,
 			wantLevel: slog.LevelDebug,
 		},
 	}
@@ -101,7 +101,7 @@ func TestLogAccessError(t *testing.T) {
 // traffic on the unauthenticated /oauth/authorize endpoint and must stay at
 // Debug, while any other storage error (a genuine backend problem) logs at
 // Warn. Both storage.ErrNotFound (opaque DCR-issued client_id) and
-// fosite.ErrNotFound (a CIMD client_id -- an https:// URL -- that fails to
+// oauth2.ErrNotFound (a CIMD client_id -- an https:// URL -- that fails to
 // resolve) count as not-found; either can be triggered by an unauthenticated
 // caller sending garbage, so both must stay quiet at Debug.
 //
@@ -119,7 +119,7 @@ func TestLogClientLookupFailure(t *testing.T) {
 		},
 		{
 			name:      "unresolvable CIMD client_id logs at Debug",
-			err:       fosite.ErrNotFound.WithHint("CIMD fetch failed").WithWrap(errors.New("connection refused")),
+			err:       oauth2.ErrNotFound.WithHint("CIMD fetch failed").WithWrap(errors.New("connection refused")),
 			wantLevel: slog.LevelDebug,
 		},
 		{
@@ -173,9 +173,9 @@ func TestTokenHandler_UnsupportedGrantType(t *testing.T) {
 
 	handler.TokenHandler(rec, req)
 
-	// fosite returns invalid_request for unsupported grant types when the handler isn't registered
+	// Per RFC 6749 §5.2, an unregistered grant type returns unsupported_grant_type.
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
-	assert.Contains(t, rec.Body.String(), "invalid_request")
+	assert.Contains(t, rec.Body.String(), "unsupported_grant_type")
 }
 
 func TestTokenHandler_MissingCode(t *testing.T) {
@@ -550,7 +550,7 @@ func simulateAuthorizeFlow(t *testing.T, handler *Handler, storState *testStorag
 func TestTokenHandler_CIMDRateLimited(t *testing.T) {
 	t.Parallel()
 	handler, _, _ := handlerTestSetup(t,
-		withGetClientErrorAfterCalls(0, fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)))
+		withGetClientErrorAfterCalls(0, oauth2.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)))
 
 	form := url.Values{
 		"grant_type": {"authorization_code"},
@@ -574,11 +574,11 @@ type markRecordingStorage struct {
 	seen []bool
 }
 
-func (s *markRecordingStorage) GetClient(ctx context.Context, _ string) (fosite.Client, error) {
+func (s *markRecordingStorage) GetClient(ctx context.Context, _ string) (oauth2.Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seen = append(s.seen, storage.PersistedClientFallbackAllowed(ctx))
-	return nil, fosite.ErrNotFound
+	return nil, oauth2.ErrNotFound
 }
 
 func (s *markRecordingStorage) recorded() []bool {
@@ -633,9 +633,8 @@ func TestPersistedClientFallbackMark_OnlyTokenEndpointSetsIt(t *testing.T) {
 			mem := storage.NewMemoryStorage()
 			t.Cleanup(func() { _ = mem.Close() })
 			stor := &markRecordingStorage{MemoryStorage: mem}
-			fositeConfig := &fosite.Config{}
-			provider := fosite.NewOAuth2Provider(stor, fositeConfig)
-			fositeConfig.GetSecretsHasher(context.Background())
+			fositeConfig := &oauth2.Config{}
+			provider := oauth2.New(stor, fositeConfig)
 			h, err := NewHandler(provider, &server.AuthorizationServerConfig{
 				Config:            fositeConfig,
 				ScopesSupported:   []string{"openid"},

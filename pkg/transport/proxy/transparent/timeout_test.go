@@ -123,7 +123,7 @@ func TestTransparentProxy_SlowBodyUploadTerminatedByReadTimeout(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = int64(body.total)
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Transport: newTestTransport(t), Timeout: 10 * time.Second}
 	start := time.Now()
 	resp, err := client.Do(req)
 	elapsed := time.Since(start)

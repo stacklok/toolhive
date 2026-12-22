@@ -21,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	upstreammocks "github.com/stacklok/toolhive/pkg/authserver/upstream/mocks"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -56,7 +57,7 @@ func TestNewServer_BackfillsDCRClientIndex(t *testing.T) {
 	t.Parallel()
 
 	mr := miniredis.RunT(t)
-	stor := storage.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}),
+	stor := storageredis.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}),
 		storage.DeriveKeyPrefix("ns", "server"))
 
 	client, err := registration.New(registration.Config{
@@ -85,7 +86,7 @@ func TestNewServer_StartsWhenBackfillFails(t *testing.T) {
 
 	mr := miniredis.RunT(t)
 	prefix := storage.DeriveKeyPrefix("ns", "server")
-	stor := storage.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), prefix)
+	stor := storageredis.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), prefix)
 
 	client, err := registration.New(registration.Config{
 		ID:                      "legacy",

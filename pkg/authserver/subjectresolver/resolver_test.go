@@ -21,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/handlers"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/storage/mocks"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/authserver/subject"
 	"github.com/stacklok/toolhive/pkg/authserver/subjectresolver"
 )
@@ -366,7 +367,7 @@ func TestResolveAndSignIn_BackendAcceptance(t *testing.T) {
 			mr := miniredis.RunT(t)
 			client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 			t.Cleanup(func() { require.NoError(t, client.Close()) })
-			return storage.NewRedisStorageWithClient(client, "thv:auth:{ns:accept}:")
+			return storageredis.NewRedisStorageWithClient(client, "thv:auth:{ns:accept}:")
 		},
 	}
 

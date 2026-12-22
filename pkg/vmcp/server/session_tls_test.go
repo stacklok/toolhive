@@ -49,10 +49,12 @@ func TestBuildSessionDataStorageTLS(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, storage.Close()) })
 			metadata := map[string]string{"backend": "test-backend"}
-			created, err := storage.Create(ctx, "tls-session", metadata)
+			// The Redis store only accepts canonical UUIDs, which is all vMCP mints.
+			const sessionID = "0b6f2a4e-1c3d-4e5f-8a7b-9c0d1e2f3a4b"
+			created, err := storage.Create(ctx, sessionID, metadata)
 			require.NoError(t, err)
 			assert.True(t, created)
-			stored, err := storage.Load(ctx, "tls-session")
+			stored, err := storage.Load(ctx, sessionID)
 			require.NoError(t, err)
 			assert.Equal(t, metadata, stored)
 		})

@@ -9,23 +9,24 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // TestJWTBearerHandler_RedisBacked drives the full JWT-bearer grant —
 // HandleTokenEndpointRequest then PopulateTokenEndpointResponse — against a
-// real *storage.RedisStorage (backed by miniredis) rather than a mock. This
+// real *storageredis.RedisStorage (backed by miniredis) rather than a mock. This
 // is the exact path that used to panic: the grant skips client
 // authentication, so fosite never attaches a client to the access request,
-// and storage.RedisStorage.CreateAccessTokenSession's marshalRequester used
+// and storageredis.RedisStorage.CreateAccessTokenSession's marshalRequester used
 // to dereference that nil client unconditionally. Round-tripping through
 // GetAccessTokenSession also proves the synthetic client is retrievable
 // without ever being registered via RegisterClient.
@@ -34,7 +35,7 @@ func TestJWTBearerHandler_RedisBacked(t *testing.T) {
 
 	mr := miniredis.RunT(t)
 	redisClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	stor := storage.NewRedisStorageWithClient(redisClient, "test:jwt-bearer:")
+	stor := storageredis.NewRedisStorageWithClient(redisClient, "test:jwt-bearer:")
 	t.Cleanup(func() { _ = stor.Close() })
 
 	const (
@@ -78,8 +79,8 @@ func TestJWTBearerHandler_RedisBacked(t *testing.T) {
 	// classifyAssertionType still parses it as a real signed JWT before the
 	// stub even runs, so it must be syntactically valid.
 	tj := newTestJWKS(t)
-	req := fosite.NewAccessRequest(&session.Session{})
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeJWTBearer}
+	req := oauth2.NewAccessRequest(&session.Session{})
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 	req.Form = map[string][]string{
 		"assertion": {signAssertionWithType(t, tj, nil)},
 		"resource":  {resource},
@@ -88,7 +89,7 @@ func TestJWTBearerHandler_RedisBacked(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, handler.HandleTokenEndpointRequest(ctx, req))
 
-	responder := fosite.NewAccessResponse()
+	responder := oauth2.NewAccessResponse()
 	require.NoError(t, handler.PopulateTokenEndpointResponse(ctx, req, responder))
 
 	// mockAccessTokenStrategy always returns the fixed signature
@@ -109,7 +110,7 @@ func TestIDJAGHandler_RedisBackedDetails(t *testing.T) {
 
 	mr := miniredis.RunT(t)
 	redisClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	stor := storage.NewRedisStorageWithClient(redisClient, "test:id-jag:")
+	stor := storageredis.NewRedisStorageWithClient(redisClient, "test:id-jag:")
 	t.Cleanup(func() { _ = stor.Close() })
 
 	deps := testIssuanceDeps(&testJWTBearerAssertionValidator{claims: detailsClaims(t, "["+bigEntry+"]")},
@@ -123,7 +124,7 @@ func TestIDJAGHandler_RedisBackedDetails(t *testing.T) {
 	req := newIDJAGRequest(t, newTestJWKS(t), idJAGTestClientID)
 	require.NoError(t, stor.RegisterClient(ctx, req.Client))
 	require.NoError(t, handler.HandleTokenEndpointRequest(ctx, req))
-	require.NoError(t, handler.PopulateTokenEndpointResponse(ctx, req, fosite.NewAccessResponse()))
+	require.NoError(t, handler.PopulateTokenEndpointResponse(ctx, req, oauth2.NewAccessResponse()))
 
 	retrieved, err := stor.GetAccessTokenSession(ctx, "test-signature", &session.Session{})
 	require.NoError(t, err)

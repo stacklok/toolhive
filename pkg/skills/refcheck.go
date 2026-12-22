@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -63,7 +64,15 @@ type refChecker struct {
 	statRoot  string // code paths are only stat'ed below this: the root's grandparent
 	rootLabel string // "skill" or "plugin", for messages
 	checkExec bool
-	md        parser.Parser
+	// embedded holds the names of the skill's embedded dependencies, which
+	// are installed in subdirectories of skillDir of the same name.
+	embedded map[string]bool
+	md       parser.Parser
+	// rootFS confines the stat and read of skill files (link targets, scanned
+	// markdown, scripts checked for direct execution) to root, so that a
+	// symlinked directory inside the tree cannot lead them outside it. It is
+	// open for the whole checkReferences run; no check runs without it.
+	rootFS *os.Root
 
 	visited  map[string]bool
 	queue    []string
@@ -71,7 +80,10 @@ type refChecker struct {
 	capped   map[string]bool // truncation reasons already reported
 }
 
-func newRefChecker(skillDir, root string, checkExec bool) *refChecker {
+// newRefChecker returns a checker for the skill at skillDir. embedded names
+// the skill's embedded dependencies (nil when it has none): a link into one of
+// them cannot be checked before install, see checkLink.
+func newRefChecker(skillDir, root string, checkExec bool, embedded map[string]bool) *refChecker {
 	rootLabel := "skill"
 	if root != skillDir {
 		rootLabel = "plugin"
@@ -82,6 +94,7 @@ func newRefChecker(skillDir, root string, checkExec bool) *refChecker {
 		statRoot:  filepath.Dir(filepath.Dir(root)),
 		rootLabel: rootLabel,
 		checkExec: checkExec,
+		embedded:  embedded,
 		md:        goldmark.DefaultParser(),
 		visited:   map[string]bool{},
 		capped:    map[string]bool{},
@@ -91,6 +104,16 @@ func newRefChecker(skillDir, root string, checkExec bool) *refChecker {
 // checkReferences runs the reference checks starting from SKILL.md, whose
 // body starts on line bodyLine, and returns the findings.
 func (c *refChecker) checkReferences(body []byte, bodyLine int) []Finding {
+	rootFS, err := os.OpenRoot(c.root)
+	if err != nil {
+		// Without the root, no path can be checked safely. Say so once rather
+		// than report every link as missing.
+		c.truncate("root", fmt.Sprintf("reference checks skipped: cannot open the %s directory: %v",
+			c.rootLabel, err))
+		return c.findings
+	}
+	c.rootFS = rootFS
+	defer func() { _ = c.rootFS.Close() }() // read-only; a close error changes nothing
 	skillMD := filepath.Join(c.skillDir, SkillMDFile)
 	c.visited[skillMD] = true
 	c.scan(skillMD, body, bodyLine)
@@ -98,7 +121,7 @@ func (c *refChecker) checkReferences(body []byte, bodyLine int) []Finding {
 	for len(c.queue) > 0 {
 		file := c.queue[0]
 		c.queue = c.queue[1:]
-		content, err := os.ReadFile(file) //#nosec G304 -- file is inside skillDir, checked when queued
+		content, err := c.readFile(file)
 		if err != nil {
 			continue // unreadable files are skipped, as in CheckFilesystem
 		}
@@ -149,6 +172,10 @@ func (c *refChecker) scan(file string, src []byte, firstLine int) {
 
 // checkLink checks a link, image or link reference definition destination.
 // Relative markdown targets inside the skill directory are queued for scanning.
+// A missing target inside an embedded dependency's directory is not reported
+// when that directory is absent from the source tree: it only exists once the
+// skill is installed. A link to the dependency's SKILL.md is the exception,
+// since install renames that file to EmbeddedSkillMDFileName.
 func (c *refChecker) checkLink(file, rel, dest string, line int) {
 	target, ok := refTarget(dest, true)
 	if !ok {
@@ -160,9 +187,17 @@ func (c *refChecker) checkLink(file, rel, dest string, line int) {
 			fmt.Sprintf("link %q points outside the %s directory", dest, c.rootLabel))
 		return
 	}
-	info, err := os.Lstat(p)
+	info, err := c.lstat(p)
 	if err != nil {
-		c.add(RuleRefUnresolved, rel, line, fmt.Sprintf("link %q does not exist", dest))
+		dep, inDep := c.embeddedDependency(p)
+		switch {
+		case !inDep:
+			c.add(RuleRefUnresolved, rel, line, fmt.Sprintf("link %q does not exist", dest))
+		case p == filepath.Join(c.skillDir, dep, SkillMDFile):
+			c.add(RuleRefUnresolved, rel, line, fmt.Sprintf(
+				"link %q points at the %s of embedded dependency %q, which install renames; link to %q instead",
+				dest, SkillMDFile, dep, embeddedSkillMDLink(file, filepath.Join(c.skillDir, dep))))
+		}
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(p))
@@ -177,6 +212,34 @@ func (c *refChecker) checkLink(file, rel, dest string, line int) {
 	}
 	c.visited[p] = true
 	c.queue = append(c.queue, p)
+}
+
+// lstat returns the FileInfo of p, which must be clean, resolved inside root:
+// a path that leaves root, also through a symlink, is reported as an error.
+func (c *refChecker) lstat(p string) (fs.FileInfo, error) {
+	rel, err := c.rootRel(p)
+	if err != nil {
+		return nil, err
+	}
+	return c.rootFS.Lstat(rel)
+}
+
+// readFile reads p, which must be clean, resolved inside root like lstat.
+func (c *refChecker) readFile(p string) ([]byte, error) {
+	rel, err := c.rootRel(p)
+	if err != nil {
+		return nil, err
+	}
+	return c.rootFS.ReadFile(rel)
+}
+
+// rootRel returns p relative to root, or an error when p is outside root.
+func (c *refChecker) rootRel(p string) (string, error) {
+	rel, ok := relWithin(c.root, p)
+	if !ok {
+		return "", fs.ErrNotExist
+	}
+	return rel, nil
 }
 
 // checkCodeSpan checks an inline code span. A span is checked for escaping
@@ -285,10 +348,11 @@ func (c *refChecker) checkExecWord(file, rel, cmd string, line int) {
 	}
 	for _, base := range c.bases(file) {
 		p := filepath.Join(base, filepath.FromSlash(target))
-		if !within(c.root, p) {
+		name, err := c.rootRel(p)
+		if err != nil {
 			continue
 		}
-		if interp, ok := scriptInterpreter(p); ok {
+		if interp, ok := scriptInterpreter(c.rootFS, name); ok {
 			hint := "run it through its interpreter"
 			if interp != "" {
 				hint = fmt.Sprintf("run it through an interpreter (for example %q)",
@@ -299,6 +363,41 @@ func (c *refChecker) checkExecWord(file, rel, cmd string, line int) {
 			return
 		}
 	}
+}
+
+// embeddedDependency returns the embedded dependency whose directory contains
+// p, and whether there is one whose directory is absent from the source tree.
+// p must be clean.
+func (c *refChecker) embeddedDependency(p string) (string, bool) {
+	if len(c.embedded) == 0 {
+		return "", false
+	}
+	rel, ok := relWithin(c.skillDir, p)
+	if !ok {
+		return "", false
+	}
+	dep, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	if !c.embedded[dep] {
+		return "", false
+	}
+	// dep is one of the embedded dependency names, each a valid skill name
+	// (no separators or dots), so the path is a direct child of skillDir.
+	if _, err := c.lstat(filepath.Join(c.skillDir, dep)); err == nil {
+		return "", false
+	}
+	return dep, true
+}
+
+// embeddedSkillMDLink returns the link that file should use for the renamed
+// SKILL.md of the embedded dependency installed at depDir, relative to file's
+// directory as markdown links are resolved.
+func embeddedSkillMDLink(file, depDir string) string {
+	target := filepath.Join(depDir, EmbeddedSkillMDFileName)
+	link, err := filepath.Rel(filepath.Dir(file), target)
+	if err != nil {
+		return filepath.ToSlash(target)
+	}
+	return filepath.ToSlash(link)
 }
 
 // bases returns the directories that code paths in file are resolved against.
@@ -384,25 +483,26 @@ func refTarget(raw string, isLink bool) (string, bool) {
 	return s, true
 }
 
-// scriptInterpreter reports whether p is a regular file that looks
-// executable: it starts with "#!", has a script extension, or has no
-// extension. It also returns the interpreter to suggest, or "" if unknown.
-func scriptInterpreter(p string) (string, bool) {
-	info, err := os.Lstat(p)
+// scriptInterpreter reports whether name, resolved inside root, is a regular
+// file that looks executable: it starts with "#!", has a script extension, or
+// has no extension. It also returns the interpreter to suggest, or "" if
+// unknown. A path that leaves root, also through a symlink, is not a script.
+func scriptInterpreter(root *os.Root, name string) (string, bool) {
+	info, err := root.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", false
 	}
-	if interp, ok := shebangInterpreter(p); ok {
+	if interp, ok := shebangInterpreter(root, name); ok {
 		return interp, true
 	}
-	interp, ok := scriptExtensions[strings.ToLower(filepath.Ext(p))]
+	interp, ok := scriptExtensions[strings.ToLower(filepath.Ext(name))]
 	return interp, ok
 }
 
-// shebangInterpreter returns the program named by p's "#!" line, skipping
-// env and its flags, and whether p has one.
-func shebangInterpreter(p string) (string, bool) {
-	f, err := os.Open(p) //#nosec G304 -- p is inside the containment root
+// shebangInterpreter returns the program named by the "#!" line of name,
+// resolved inside root, skipping env and its flags, and whether it has one.
+func shebangInterpreter(root *os.Root, name string) (string, bool) {
+	f, err := root.Open(name)
 	if err != nil {
 		return "", false
 	}

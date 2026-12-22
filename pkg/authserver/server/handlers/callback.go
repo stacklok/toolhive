@@ -10,10 +10,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
+	"strings"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
@@ -48,9 +50,10 @@ const (
 	// deviceLoginStorageError means the lookup failed for a reason other than
 	// not-found/expired; a response has already been written.
 	deviceLoginStorageError
-	// deviceLoginRejected means the device login was found but the calling
-	// browser did not present its binding cookie; the login has been consumed
-	// and a 400 response has already been written.
+	// deviceLoginRejected means the device login was found but the response
+	// arrived on the wrong callback route (the login is left in place) or the
+	// calling browser did not present its binding cookie (the login has been
+	// consumed); a 400 response has already been written either way.
 	deviceLoginRejected
 )
 
@@ -60,7 +63,7 @@ const (
 // AuthorizeRequester. The upstream IDP's redirect_uri is fixed per upstream
 // at construction (see upstream.OAuth2Config.RedirectURI / AuthCodeURL), so
 // the device flow's verification-page login (DeviceVerificationSubmitHandler)
-// reuses this same /oauth/callback endpoint rather than a distinct one --
+// reuses the upstream's callback route rather than a distinct one --
 // there is no way to register a second redirect_uri per call. Accordingly,
 // when internalState genuinely does not match a pending OAuth-client
 // authorization (not found/expired -- never a backend error, see
@@ -73,18 +76,25 @@ const (
 // check runs only after the record loads, so the device-flow fallback, whose
 // browser never visited /oauth/authorize, is unaffected.
 //
+// Before anything else touches a loaded record, of either flow, req must be a
+// response from the upstream the record was sent to: it must arrive on that
+// upstream's callback route and carry a matching iss where one is due (see
+// callbackFromPendingUpstream). Any other response is refused with a 400 and
+// leaves the record in place.
+//
 // The bool return is false whenever a response has already been written
 // (either the connect callback, the device-login completion, a storage error,
-// a browser-binding failure, a not-found/corrupted error, or a failed lookup of
-// the pending authorization's client) and the caller must return immediately
-// without doing anything further.
+// a response from another upstream, a browser-binding failure, a
+// not-found/corrupted error, or a failed lookup of the pending authorization's
+// client) and the caller must return immediately without doing anything
+// further.
 //
 // A connect record (pending.Connect != nil) has no client and no consent stage.
 // It is checked for binding and deadline, consumed, and handed to
 // connectCallback here, before any client-facing code runs.
 func (h *Handler) loadPendingOrCompleteDeviceLogin(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, internalState, code string,
-) (*storage.PendingAuthorization, fosite.AuthorizeRequester, bool) {
+) (*storage.PendingAuthorization, oauth2.AuthorizeRequester, bool) {
 	pending, err := h.storage.LoadPendingAuthorization(ctx, internalState)
 	if err != nil {
 		if !isNotFoundOrExpired(err) {
@@ -101,21 +111,26 @@ func (h *Handler) loadPendingOrCompleteDeviceLogin(
 		case deviceLoginNotFound:
 			slog.Warn("pending authorization not found", "error", err)
 			http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
+			h.auditLoginRefusal(req, "", "", reasonStateMismatch)
 			return nil, nil, false
 		}
+	}
+
+	if !h.callbackFromPendingUpstream(w, req, pending.UpstreamProviderName, pendingFlow(pending)) {
+		return nil, nil, false
 	}
 
 	if pending.Connect != nil {
 		// A connect record has no client and no consent stage: keep the binding,
 		// deadline and single-use checks, then hand it to connectCallback, which
 		// writes the response. Nothing client-facing runs for it.
-		if h.consumeBoundPending(ctx, w, req, internalState, pending) {
+		if h.consumeBoundPending(ctx, w, req, internalState, pending) == "" {
 			h.connectCallback(ctx, w, req, pending, code)
 		}
 		return nil, nil, false
 	}
 
-	if !h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) {
+	if h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) != "" {
 		return nil, nil, false
 	}
 
@@ -134,52 +149,60 @@ func (h *Handler) loadPendingOrCompleteDeviceLogin(
 
 // validateAndConsumePending checks the required consent stage, browser binding
 // and absolute deadline before consuming the flow. Unbound or unapproved
-// requests never invalidate the owner's state.
+// requests never invalidate the owner's state. It returns "" when it consumed
+// the record, and otherwise, having written the response, the reason it
+// refused it: see consumeBoundPending, and reasonInvalidRequest for a record
+// at another consent stage.
 func (h *Handler) validateAndConsumePending(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, state string, pending *storage.PendingAuthorization, stage string,
-) bool {
+) string {
 	if pending.ConsentStage != stage {
 		http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
-		return false
+		return reasonInvalidRequest
 	}
 	return h.consumeBoundPending(ctx, w, req, state, pending)
 }
 
 // consumeBoundPending checks browser binding and the absolute deadline, then
 // consumes the pending record exactly once. It does not look at the consent
-// stage; validateAndConsumePending checks that first.
+// stage; validateAndConsumePending checks that first. It returns "" when it
+// consumed the record, and otherwise, having written the response, the reason
+// it refused it: reasonStateMismatch for a browser that did not start the
+// flow, reasonInvalidRequest for an expired or already consumed record, and
+// reasonServerError when the record could not be deleted.
 func (h *Handler) consumeBoundPending(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, state string, pending *storage.PendingAuthorization,
-) bool {
+) string {
 	if bindErr := h.verifyBrowserBinding(req, state, pending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr,
-			"flow", func() string {
-				if pending.Connect != nil {
-					return "connect"
-				}
-				return "authorization_code"
-			}(),
+			"flow", pendingFlow(pending),
 			"client_id", pending.ClientID,
 			"upstream_provider", pending.UpstreamProviderName,
 		)
-		return false
+		// A record still awaiting consent is checked by the consent form, not
+		// by an upstream callback, so only a callback's mismatch is audited
+		// here; the consent handler audits its own.
+		if pending.ConsentStage != storage.ConsentStageAwaiting {
+			h.auditLoginRefusal(req, pending.ClientID, pending.UpstreamProviderName, reasonStateMismatch)
+		}
+		return reasonStateMismatch
 	}
 	if pending.CreatedAt.IsZero() || !time.Now().Before(pending.CreatedAt.Add(storage.DefaultPendingAuthorizationTTL)) {
 		http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
-		return false
+		return reasonInvalidRequest
 	}
 	if err := h.storage.DeletePendingAuthorization(ctx, state); err != nil {
 		if isNotFoundOrExpired(err) {
 			// A concurrent request consumed the record first; single use held.
 			slog.Debug("pending authorization already consumed", "error", err)
 			http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
-			return false
+			return reasonInvalidRequest
 		}
 		slog.Error("failed to delete pending authorization", "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return false
+		return reasonServerError
 	}
-	return true
+	return ""
 }
 
 // writeUnboundCallbackRejection logs and answers a browser-binding failure for
@@ -199,10 +222,291 @@ func writeUnboundCallbackRejection(w http.ResponseWriter, bindErr error, attrs .
 		http.StatusBadRequest)
 }
 
-// CallbackHandler handles GET /oauth/callback requests.
+// CallbackPath is the callback route an upstream's redirect_uri points at
+// unless it names a per-upstream route, CallbackPath+"/{name}".
+const CallbackPath = "/oauth/callback"
+
+// CallbackRoute returns the callback route that redirectURI points at, the
+// value NamedUpstream.CallbackRoute takes: CallbackPath+"/"+seg when the URI's
+// path, as RoutingPath reads it, ends in /oauth/callback/{seg}, otherwise
+// CallbackPath. Only the tail of the path counts, so a redirect_uri under an
+// issuer path prefix that a reverse proxy strips resolves to the route the
+// handler serves. A path that names no callback route (one a reverse proxy
+// rewrites) resolves to CallbackPath, the only route such a URI could reach
+// before per-upstream routes existed. The path is read as for the request in
+// callbackRouteMatches, so an encoded slash stays inside its segment.
+func CallbackRoute(redirectURI string) string {
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		return CallbackPath
+	}
+	if route, ok := callbackRouteOf(RoutingPath(u)); ok {
+		return route
+	}
+	return CallbackPath
+}
+
+// CallbackRouteWithTrailingSlash reports whether the path of redirectURI is a
+// per-upstream callback route followed by a slash (.../oauth/callback/{seg}/).
+// The router does not serve it, and the URI resolves to CallbackPath (see
+// CallbackRoute), so a browser sent there never reaches the route it names.
+// A plain .../oauth/callback/ is not reported: it resolves to CallbackPath,
+// which a proxy that strips the slash reaches.
+func CallbackRouteWithTrailingSlash(redirectURI string) bool {
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		return false
+	}
+	p := RoutingPath(u)
+	if !strings.HasSuffix(p, "/") {
+		return false
+	}
+	route, ok := callbackRouteOf(strings.TrimSuffix(p, "/"))
+	return ok && route != CallbackPath
+}
+
+// RoutingPath returns the path of u as the router matches routes against it:
+// u.RawPath when it is set, otherwise u.EscapedPath(). chi matches on RawPath
+// whenever the request carries one. EscapedPath alone is not enough: it drops
+// a RawPath that holds a byte it would escape (such as | or ^) and re-escapes
+// the decoded Path, turning each %2F back into a slash. The decoded Path is
+// never used, because an encoded slash would then split a segment the router
+// treats as one, and a route such as /oauth/callback/my%20saas would no
+// longer match its redirect URI.
+func RoutingPath(u *url.URL) string {
+	if u.RawPath != "" {
+		return u.RawPath
+	}
+	return u.EscapedPath()
+}
+
+// callbackRouteOf returns the callback route that the URL path p ends in:
+// CallbackPath when p ends in /oauth/callback, CallbackPath+"/"+seg when it
+// ends in /oauth/callback/{seg}, and false otherwise. Only the tail counts, so
+// a handler mounted under a path prefix sees the same route as one mounted at
+// the root. p must be read with RoutingPath: in the decoded path an encoded
+// slash would split a segment the router treats as one.
+func callbackRouteOf(p string) (string, bool) {
+	if strings.HasSuffix(p, CallbackPath) {
+		return CallbackPath, true
+	}
+	dir, seg := path.Split(p)
+	if seg != "" && strings.HasSuffix(dir, CallbackPath+"/") {
+		return CallbackPath + "/" + seg, true
+	}
+	return "", false
+}
+
+// pendingFlow names the flow of a pending authorization for log lines.
+func pendingFlow(pending *storage.PendingAuthorization) string {
+	if pending.Connect != nil {
+		return "connect"
+	}
+	return "authorization_code"
+}
+
+// callbackFromPendingUpstream reports whether req is a response from
+// upstreamName, the upstream the pending record sent the browser to. The
+// pending record says only where ToolHive sent the browser, not which upstream
+// answered. Without this check a code one upstream issued, delivered with the
+// state of a leg sent to another upstream, is redeemed at that other upstream
+// (RFC 9700 section 4.4). Two things identify the upstream that
+// answered: the callback route the response arrived on (callbackRouteMatches)
+// and, for an upstream that sends it, the RFC 9207 iss parameter
+// (callbackIssuerMatches). The route alone is not enough when upstreams share
+// it, or when an upstream accepts a wildcard or subpath redirect_uri: it can
+// then be made to send its response to another upstream's route, but its iss,
+// when it sends one, still names it. Upstreams that share a route and send no
+// iss cannot be told apart; the auth server logs such layouts at startup.
+//
+// The route check assumes each identity provider matches redirect_uri exactly
+// against the URI registered with it. One that matches by string prefix
+// (accepting .../oauth/callback/corp2 for .../oauth/callback/corp) or by
+// subdirectory, as GitHub does (accepting .../oauth/callback/corp/../saas,
+// which the browser resolves before sending it), can deliver its response to
+// another upstream's route. Nothing in the request shows that, so only iss
+// can catch it: the response is refused when the upstream that owns that
+// route promises iss, and accepted otherwise.
+//
+// On a mismatch it logs the cause at WARN, writes a plain 400 and returns
+// false; the caller must then return without consuming the pending record or
+// contacting any upstream. The log line names the pending upstream, never the
+// code, the state or any other value the request carries.
+//
+// With fewer than two upstreams there is no other upstream to mix up with, so
+// both checks are skipped and the callback behaves exactly as before
+// per-upstream routes existed. That keeps a single upstream whose redirect_uri
+// a reverse proxy rewrites to /oauth/callback (say .../oauth/callback/mcp)
+// working, and keeps the existing answers for a pending record naming an
+// upstream that is no longer configured.
+func (h *Handler) callbackFromPendingUpstream(
+	w http.ResponseWriter, req *http.Request, upstreamName, flow string,
+) bool {
+	if len(h.upstreams) < 2 {
+		return true
+	}
+	return h.callbackRouteMatches(w, req, upstreamName, flow) &&
+		h.callbackIssuerMatches(w, req, upstreamName, flow)
+}
+
+// callbackRouteMatches accepts req only when the route the request path ends
+// in (see callbackRouteOf) is the callback route of upstreamName. An honest
+// upstream redirects only to its registered redirect_uri, so the route says
+// which upstream answered, or, when upstreams share it, narrows it to them;
+// callbackIssuerMatches then requires iss. See callbackFromPendingUpstream
+// for what a mismatch does.
+func (h *Handler) callbackRouteMatches(w http.ResponseWriter, req *http.Request, upstreamName, flow string) bool {
+	// The router matches {upstream} on the raw path when the request carries
+	// one, so the route is read the same way (RoutingPath): a segment such as
+	// corp%2Foauth%2Fcallback%2Fsaas, or corp|%2Foauth%2Fcallback%2Fsaas, is
+	// one segment to both, owned by nobody.
+	route, isCallback := callbackRouteOf(RoutingPath(req.URL))
+	var owners []string
+	expectedRoute := ""
+	for i := range h.upstreams {
+		if isCallback && h.upstreams[i].callbackRoute() == route {
+			owners = append(owners, h.upstreams[i].Name)
+		}
+		if h.upstreams[i].Name == upstreamName {
+			expectedRoute = h.upstreams[i].callbackRoute()
+		}
+	}
+	if slices.Contains(owners, upstreamName) {
+		return true
+	}
+	reason := "the route belongs to a different upstream"
+	if len(owners) == 0 {
+		reason = "no upstream's redirect_uri points at this route"
+	}
+	// The request path is not logged: it is caller-controlled and unbounded.
+	// The pending upstream's route and the upstreams owning the request's
+	// route say the same within the configuration.
+	slog.Warn("rejected upstream callback: route does not match the upstream the sign-in was sent to",
+		"reason", reason,
+		"flow", flow,
+		"pending_upstream", upstreamName,
+		"pending_upstream_route", expectedRoute,
+		"route_upstreams", owners,
+	)
+	http.Error(w, "sign-in response arrived on the wrong callback route", http.StatusBadRequest)
+	return false
+}
+
+// callbackIssuerMatches checks the RFC 9207 iss parameter of req against
+// upstreamName, the upstream the pending record sent the browser to. It
+// refuses a response that
+//   - carries a code but no iss although that upstream promises iss (see
+//     upstream.ResponseIssuerReporter);
+//   - carries more than one iss;
+//   - carries an iss that differs (simple string comparison, RFC 9207 section
+//     2.4) from the issuer that upstream reports;
+//   - carries an iss equal to the issuer of another upstream, unless that is
+//     also the pending upstream's issuer, or both upstreams redeem codes at
+//     the same token endpoint (two clients at one authorization server: a
+//     code is bound to the client it was issued to).
+//
+// An error response (error set) without iss is not refused: it redeems no
+// code, and ends only the leg whose state it carries, which the upstream that
+// leg was sent to could end just the same. Any other response passes,
+// including one without iss from an upstream that does not promise iss, and
+// one whose iss cannot be compared because no configured upstream reports
+// that issuer. See callbackFromPendingUpstream for what a mismatch does.
+func (h *Handler) callbackIssuerMatches(w http.ResponseWriter, req *http.Request, upstreamName, flow string) bool {
+	query := req.URL.Query()
+	values, present := query["iss"]
+	expected, promised := "", false
+	if provider, ok := h.upstreamByName(upstreamName); ok {
+		if reporter, ok := provider.(upstream.ResponseIssuerReporter); ok {
+			expected, promised = reporter.AuthorizationResponseIssuer()
+		}
+	}
+	if !present {
+		if !promised || query.Get("error") != "" {
+			return true
+		}
+		slog.Warn("rejected upstream callback: iss is missing",
+			"reason", "the upstream promises iss (authorization_response_iss_parameter_supported, "+
+				"or a configured issuer) but the response has no iss",
+			"flow", flow,
+			"pending_upstream", upstreamName,
+		)
+		http.Error(w, "sign-in response is missing the iss parameter its identity provider is configured to send",
+			http.StatusBadRequest)
+		return false
+	}
+	reason := ""
+	switch {
+	case len(values) != 1:
+		reason = "the response has more than one iss"
+	case expected != "" && values[0] != expected:
+		reason = "iss is not the issuer of the upstream the sign-in was sent to"
+	case h.isOtherUpstreamIssuer(upstreamName, expected, values[0]):
+		reason = "iss is the issuer of a different upstream"
+	}
+	if reason == "" {
+		return true
+	}
+	slog.Warn("rejected upstream callback: iss does not match the upstream the sign-in was sent to",
+		"reason", reason,
+		"flow", flow,
+		"pending_upstream", upstreamName,
+	)
+	http.Error(w, "sign-in response came from a different identity provider", http.StatusBadRequest)
+	return false
+}
+
+// isOtherUpstreamIssuer reports whether iss is the issuer that an upstream
+// other than upstreamName reports (see upstream.ResponseIssuerReporter).
+// Upstreams that are clients at the same authorization server as upstreamName
+// are skipped, because the code goes back to the server that issued it, which
+// binds it to the client it was issued to. Two upstreams count as clients at
+// one authorization server when the other upstream reports pendingIssuer, the
+// issuer of upstreamName, or when both report the same non-empty token
+// endpoint (upstream.TokenEndpointReporter): an OIDC upstream and an OAuth 2.0
+// upstream without issuer at one authorization server, whose responses both
+// carry the OIDC upstream's issuer. The token endpoint is compared, not the
+// issuer's or the authorization endpoint's origin, because it is where the
+// code is redeemed.
+func (h *Handler) isOtherUpstreamIssuer(upstreamName, pendingIssuer, iss string) bool {
+	pendingTokenEndpoint := ""
+	if provider, ok := h.upstreamByName(upstreamName); ok {
+		pendingTokenEndpoint = tokenEndpointOf(provider)
+	}
+	for i := range h.upstreams {
+		if h.upstreams[i].Name == upstreamName {
+			continue
+		}
+		reporter, ok := h.upstreams[i].Provider.(upstream.ResponseIssuerReporter)
+		if !ok {
+			continue
+		}
+		issuer, _ := reporter.AuthorizationResponseIssuer()
+		if issuer == "" || issuer == pendingIssuer || issuer != iss {
+			continue
+		}
+		if pendingTokenEndpoint != "" && tokenEndpointOf(h.upstreams[i].Provider) == pendingTokenEndpoint {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// tokenEndpointOf returns the token endpoint provider reports through
+// upstream.TokenEndpointReporter, or "" when it does not implement it.
+func tokenEndpointOf(provider upstream.OAuth2Provider) string {
+	if reporter, ok := provider.(upstream.TokenEndpointReporter); ok {
+		return reporter.TokenEndpointURL()
+	}
+	return ""
+}
+
+// CallbackHandler handles GET /oauth/callback and GET /oauth/callback/{upstream}.
 // It exchanges the upstream authorization code and issues our own authorization
-// code. The request must carry the browser-binding cookie set when the flow
-// started; see loadPendingOrCompleteDeviceLogin and browser_binding.go.
+// code. The request must come from the upstream the leg was sent to (see
+// callbackFromPendingUpstream) and carry the browser-binding cookie
+// set when the flow started; see loadPendingOrCompleteDeviceLogin and
+// browser_binding.go.
 // A connect record is handed to connectCallback there and never reaches the
 // code below.
 func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
@@ -244,13 +548,14 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Look up the upstream provider that was used for this authorization leg.
-	// Validating against pending.UpstreamProviderName (set during authorize) provides
-	// IDP mix-up defense: we only accept callbacks for the provider we redirected to.
+	// Look up the upstream provider this leg was sent to. pending.UpstreamProviderName
+	// records only where the browser was sent, not which upstream answered; the check
+	// that the right upstream answered is callbackFromPendingUpstream, which
+	// loadPendingOrCompleteDeviceLogin ran before consuming the pending record.
 	upstreamProvider, ok := h.upstreamByName(pending.UpstreamProviderName)
 	if !ok {
 		slog.Error("upstream provider not found", "provider", pending.UpstreamProviderName)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("upstream provider not configured"))
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("upstream provider not configured"))
 		return
 	}
 
@@ -258,19 +563,7 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	// This ensures OIDC nonce validation cannot be accidentally skipped.
 	result, err := upstreamProvider.ExchangeCodeForIdentity(ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
 	if err != nil {
-		if h.canSkipCallbackLeg(pending) {
-			// The detail may echo the upstream's response, so it stays at DEBUG; the
-			// skip itself is the operator-visible WARN, and its failure class says
-			// whether the token request or the identity check failed.
-			slog.Debug("skippable chain leg failed to exchange code or resolve identity",
-				"provider", pending.UpstreamProviderName, "error", err)
-			h.skipFailedCallbackLeg(ctx, w, req, ar, pending, exchangeFailureClass(err))
-			return
-		}
-		slog.Error("failed to exchange code or resolve identity",
-			"error", err,
-		)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to exchange authorization code"))
+		h.handleExchangeFailure(ctx, w, req, ar, pending, err)
 		return
 	}
 
@@ -297,16 +590,22 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	// directly as an ephemeral session key and skip the LastAuthenticated
 	// update (no provider_identities row to bump).
 	var subject, userName, userEmail string
+	leg := legConnect
 	if pending.ResolvedUserID == "" {
 		// First leg — this is the identity provider
+		leg = legSignIn
 		if result.Synthetic {
 			subject = result.Subject
 		} else {
-			user, ok := h.resolveFirstLegUser(ctx, w, ar, providerID, providerSubject, rememberedUser)
+			user, created, ok := h.resolveFirstLegUser(ctx, w, req, ar, pending.ClientID, providerID, providerSubject,
+				rememberedUser)
 			if !ok {
 				return
 			}
 			subject = user.ID
+			if created {
+				h.auditUserCreate(req, user.ID, pending.ClientID, providerID)
+			}
 			if pending.RememberConsent {
 				clone := *pending
 				clone.FirstProviderSubject = providerSubject
@@ -321,8 +620,8 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		subject = pending.ResolvedUserID
 		userName = pending.ResolvedUserName
 		userEmail = pending.ResolvedUserEmail
-		if !result.Synthetic {
-			h.userResolver.UpdateLastAuthenticated(ctx, providerID, providerSubject)
+		if !h.acceptCarriedUserLogin(ctx, w, ar, providerID, result, subject) {
+			return
 		}
 	}
 
@@ -368,9 +667,10 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		// authorization (e.g. a re-connect whose fresh store failed), and deleting it would
 		// disconnect that already-connected account. Earlier legs are likewise the user's
 		// own valid tokens. Leave them all; the pending is single-use and errors out below.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to store session"))
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("failed to store session"))
 		return
 	}
+	h.auditUpstreamLogin(req, subject, pending.ClientID, providerID, leg)
 
 	// Build the credential-free principal for the optional upstream filter, keyed on
 	// the identity the first leg just established. providerSubject is the claim-mapped
@@ -388,6 +688,44 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	h.continueChainOrComplete(ctx, w, req, ar, pending, sessionID, principal, nil)
 }
 
+// acceptCarriedUserLogin checks a later leg's login before any token write and,
+// when it is accepted, updates the login's last-authenticated time. A synthetic
+// login has no linked account and is accepted as is.
+//
+// nextMissingUpstream sends the browser back to the first upstream when its
+// stored token expired and could not be refreshed. That leg carries the user
+// the first leg resolved, so the account that signed in there must be linked to
+// that user. Only the first upstream links accounts to users, so logins at other
+// upstreams are not checked. The lookup never creates or replaces a user or a
+// link. On refusal it has already answered the request: access_denied for an
+// unlinked account or one linked to another user, server_error for a storage
+// failure.
+func (h *Handler) acceptCarriedUserLogin(ctx context.Context, w http.ResponseWriter,
+	ar oauth2.AuthorizeRequester, providerID string, result *upstream.Identity, subject string) bool {
+	if result.Synthetic {
+		return true
+	}
+	if providerID == h.upstreams[0].Name {
+		user, err := h.userResolver.LookupUser(ctx, providerID, result.Subject)
+		switch {
+		case err == nil && user.ID == subject:
+			// The carried user's own account.
+		case err == nil || errors.Is(err, ErrNoLinkedUser):
+			slog.Warn("refused chain leg: the account at the first upstream is not linked to the carried user",
+				"provider_id", providerID)
+			h.provider.WriteAuthorizeError(ctx, w, ar,
+				oauth2.ErrAccessDenied.WithHint("signed in with a different account than the one this authorization started with"))
+			return false
+		default:
+			slog.Error("failed to look up the linked user for a chain leg", "error", err)
+			h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError)
+			return false
+		}
+	}
+	h.userResolver.UpdateLastAuthenticated(ctx, providerID, result.Subject)
+	return true
+}
+
 // resolveRememberedUser handles a remembered approval before any token write. It
 // reads the provider identity once, through a lookup that never creates or
 // replaces a user or a link, and returns the expected user. It returns nil user
@@ -396,20 +734,20 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 // the request: access_denied (the consent session deleted) for a changed
 // account, server_error for a storage failure or an inconsistent pending
 // authorization.
-func (h *Handler) resolveRememberedUser(ctx context.Context, w http.ResponseWriter, ar fosite.AuthorizeRequester,
+func (h *Handler) resolveRememberedUser(ctx context.Context, w http.ResponseWriter, ar oauth2.AuthorizeRequester,
 	pending *storage.PendingAuthorization, result *upstream.Identity, providerID string) (user *storage.User, rejected bool) {
 	if pending.ResolvedUserID != "" {
 		return nil, false
 	}
 	if pending.ExpectedUserID == "" {
 		if pending.ConsentSessionDigest != "" {
-			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
+			h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError)
 			return nil, true
 		}
 		return nil, false
 	}
 	if pending.ConsentSessionDigest == "" || h.rememberedStorage == nil {
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError)
 		return nil, true
 	}
 	if result.Synthetic || result.Subject != pending.ExpectedProviderSubject {
@@ -424,7 +762,7 @@ func (h *Handler) resolveRememberedUser(ctx context.Context, w http.ResponseWrit
 		h.revokeRememberedSession(ctx, w, ar, pending.ConsentSessionDigest)
 	default:
 		slog.Error("failed to verify remembered identity", "error", err)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError)
 	}
 	return nil, true
 }
@@ -432,13 +770,13 @@ func (h *Handler) resolveRememberedUser(ctx context.Context, w http.ResponseWrit
 // revokeRememberedSession deletes the originating consent session and answers
 // access_denied, or server_error when the revocation itself fails.
 func (h *Handler) revokeRememberedSession(ctx context.Context, w http.ResponseWriter,
-	ar fosite.AuthorizeRequester, digest string) {
+	ar oauth2.AuthorizeRequester, digest string) {
 	if err := h.rememberedStorage.DeleteConsentSession(ctx, digest); err != nil {
 		slog.Error("failed to revoke mismatched consent session", "error", err)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError)
 		return
 	}
-	h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrAccessDenied)
+	h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrAccessDenied)
 }
 
 // maybeCarryForwardRefreshToken preserves a prior refresh token when the upstream IdP
@@ -764,7 +1102,7 @@ func (h *Handler) resolveLostWrite(
 // guard used when CIMD is disabled returns plain not-found and never
 // ErrCIMDRateLimited, so it cannot be bypassed this way. The base lookup's
 // error is returned as-is.
-func (h *Handler) callbackClient(ctx context.Context, id string) (fosite.Client, error) {
+func (h *Handler) callbackClient(ctx context.Context, id string) (oauth2.Client, error) {
 	client, err := h.storage.GetClient(ctx, id)
 	if errors.Is(err, storage.ErrCIMDRateLimited) {
 		return h.continuationFallback.GetClient(ctx, id)
@@ -773,8 +1111,10 @@ func (h *Handler) callbackClient(ctx context.Context, id string) (fosite.Client,
 }
 
 // resolveFirstLegUser resolves the local user for the first-leg login through
-// providerID. A non-nil remembered user, already verified by resolveRememberedUser,
-// is returned as is. On failure it writes the authorize error and returns false.
+// providerID, for the authorization request ar of the client clientID. A non-nil
+// remembered user, already verified by resolveRememberedUser, is returned as is.
+// On failure it writes the authorize error and its audit event, and returns
+// false.
 //
 // Only the first upstream creates users and identity links (see WithCreateOnlyFor).
 // A pending authorization that reaches user resolution through any other upstream,
@@ -784,14 +1124,15 @@ func (h *Handler) callbackClient(ctx context.Context, id string) (fosite.Client,
 func (h *Handler) resolveFirstLegUser(
 	ctx context.Context,
 	w http.ResponseWriter,
-	ar fosite.AuthorizeRequester,
-	providerID, providerSubject string,
+	req *http.Request,
+	ar oauth2.AuthorizeRequester,
+	clientID, providerID, providerSubject string,
 	remembered *storage.User,
-) (*storage.User, bool) {
+) (user *storage.User, created, ok bool) {
 	if remembered != nil {
-		return remembered, true
+		return remembered, false, true
 	}
-	user, err := h.userResolver.ResolveUser(ctx, providerID, providerSubject)
+	user, created, err := h.userResolver.resolveOrCreateUser(ctx, providerID, providerSubject)
 	if err != nil {
 		// A refused later upstream is a deliberate denial, not a server fault.
 		switch {
@@ -807,20 +1148,21 @@ func (h *Handler) resolveFirstLegUser(
 		// identity (e.g. SCIM-only provisioning), or a later upstream that may
 		// not create users, is a client-facing denial, not a server fault —
 		// every other resolution failure keeps the generic server_error mapping.
-		resolveErr := fosite.ErrServerError.WithHint("failed to resolve user")
+		resolveErr := oauth2.ErrServerError.WithHint("failed to resolve user")
 		switch {
 		case errors.Is(err, storage.ErrUserNotProvisioned):
-			resolveErr = fosite.ErrAccessDenied.WithHint("user not provisioned")
+			resolveErr = oauth2.ErrAccessDenied.WithHint("user not provisioned")
 		case errors.Is(err, ErrUpstreamCannotCreateUsers):
-			resolveErr = fosite.ErrAccessDenied.WithHint("this upstream cannot create users")
+			resolveErr = oauth2.ErrAccessDenied.WithHint("this upstream cannot create users")
 		case errors.Is(err, ErrIdentityBindingMismatch):
-			resolveErr = fosite.ErrAccessDenied.WithHint(
+			resolveErr = oauth2.ErrAccessDenied.WithHint(
 				"the account's identity link was created under a different issuer or subject claim")
 		}
 		h.provider.WriteAuthorizeError(ctx, w, ar, resolveErr)
-		return nil, false
+		h.auditUserResolveFailure(req, clientID, providerID, err)
+		return nil, false, false
 	}
-	return user, true
+	return user, created, true
 }
 
 // carryFirstUpstreamIdentity stores provenance only when this callback establishes the local user.
@@ -877,6 +1219,7 @@ func verifiedUpstreamIdentity(identity *upstream.Identity) session.UpstreamSubje
 func (h *Handler) writeAuthorizationResponse(
 	ctx context.Context,
 	w http.ResponseWriter,
+	req *http.Request,
 	pending *storage.PendingAuthorization,
 	sessionID string,
 	subject string,
@@ -901,9 +1244,9 @@ func (h *Handler) writeAuthorizationResponse(
 
 	// Set expiration times
 	now := time.Now()
-	sess.SetExpiresAt(fosite.AuthorizeCode, now.Add(h.config.AuthorizeCodeLifespan))
-	sess.SetExpiresAt(fosite.AccessToken, now.Add(h.config.AccessTokenLifespan))
-	sess.SetExpiresAt(fosite.RefreshToken, now.Add(h.config.RefreshTokenLifespan))
+	sess.SetExpiresAt(oauth2.AuthorizeCode, now.Add(h.config.AuthorizeCodeLifespan))
+	sess.SetExpiresAt(oauth2.AccessToken, now.Add(h.config.AccessTokenLifespan))
+	sess.SetExpiresAt(oauth2.RefreshToken, now.Add(h.config.RefreshTokenLifespan))
 
 	// Build the authorization request form
 	form := url.Values{
@@ -912,20 +1255,20 @@ func (h *Handler) writeAuthorizationResponse(
 		"code_challenge_method": {pending.PKCEMethod},
 	}
 
-	// Create an authorize request using fosite
-	authorizeRequest := fosite.NewAuthorizeRequest()
+	// Create an authorize request using oauth2
+	authorizeRequest := oauth2.NewAuthorizeRequest()
 	authorizeRequest.Form = form
 	authorizeRequest.Client = fositeClient
 	authorizeRequest.Session = sess
 	authorizeRequest.RequestedAt = now
-	authorizeRequest.ResponseTypes = fosite.Arguments{"code"}
+	authorizeRequest.ResponseTypes = oauth2.Arguments{"code"}
 	authorizeRequest.State = pending.State // Set state for inclusion in redirect
 	if pending.Resource != "" {
-		authorizeRequest.SetRequestedAudience(fosite.Arguments{pending.Resource})
+		authorizeRequest.SetRequestedAudience(oauth2.Arguments{pending.Resource})
 		authorizeRequest.GrantAudience(pending.Resource)
 	}
 
-	// Parse the redirect URI - this was validated by fosite during authorization,
+	// Parse the redirect URI - this was validated during authorization,
 	// so a parse error here indicates storage corruption
 	redirectURI, err := url.Parse(pending.RedirectURI)
 	if err != nil {
@@ -938,7 +1281,7 @@ func (h *Handler) writeAuthorizationResponse(
 	// into the pending authorization.
 	clientScopes := fositeClient.GetScopes()
 	for _, scope := range pending.Scopes {
-		if fosite.ExactScopeStrategy(clientScopes, scope) {
+		if oauth2.ExactScopeStrategy(clientScopes, scope) {
 			authorizeRequest.RequestedScope = append(authorizeRequest.RequestedScope, scope)
 			authorizeRequest.GrantedScope = append(authorizeRequest.GrantedScope, scope)
 		} else {
@@ -949,7 +1292,7 @@ func (h *Handler) writeAuthorizationResponse(
 		}
 	}
 
-	// Generate the authorization response using fosite
+	// Generate the authorization response
 	response, err := h.provider.NewAuthorizeResponse(ctx, authorizeRequest, sess)
 	if err != nil {
 		return err
@@ -958,19 +1301,20 @@ func (h *Handler) writeAuthorizationResponse(
 	// Only a successfully generated response may create a remembered browser session.
 	h.maybeRememberConsent(ctx, w, pending, subject)
 
-	// Write the redirect response using fosite's RFC 6749 compliant handler
+	// Write the redirect response using the provider's RFC 6749 compliant handler
 	// This handles status code (303), cache headers, and URL building
 	h.provider.WriteAuthorizeResponse(ctx, w, authorizeRequest, response)
+	h.auditAuthCodeIssue(req, authorizeRequest, subject)
 	return nil
 }
 
 // isUnresolvedClient reports whether a client lookup failed because the client
 // could not be resolved, as opposed to a storage or transport failure. A
-// transient CIMD fetch failure also surfaces as fosite.ErrNotFound, so this does
+// transient CIMD fetch failure also surfaces as oauth2.ErrNotFound, so this does
 // not mean the client was removed.
 func isUnresolvedClient(err error) bool {
-	return errors.Is(err, storage.ErrNotFound) || errors.Is(err, fosite.ErrNotFound) ||
-		errors.Is(err, fosite.ErrInvalidClient)
+	return errors.Is(err, storage.ErrNotFound) || errors.Is(err, oauth2.ErrNotFound) ||
+		errors.Is(err, oauth2.ErrInvalidClient)
 }
 
 // writePendingClientError answers a failed client lookup for a pending
@@ -995,12 +1339,12 @@ func writePendingClientError(w http.ResponseWriter, clientID string, err error) 
 func (h *Handler) buildAuthorizeRequesterFromPending(
 	ctx context.Context,
 	pending *storage.PendingAuthorization,
-) (fosite.AuthorizeRequester, error) {
+) (oauth2.AuthorizeRequester, error) {
 	client, err := h.callbackClient(ctx, pending.ClientID)
 	if err != nil {
 		return nil, err
 	}
-	ar := fosite.NewAuthorizeRequest()
+	ar := oauth2.NewAuthorizeRequest()
 	ar.State = pending.State
 
 	// Parse redirect URI - this was validated during authorization,
@@ -1053,11 +1397,17 @@ func (h *Handler) handleUpstreamError(
 	if internalState != "" {
 		pending, err := h.storage.LoadPendingAuthorization(ctx, internalState)
 		switch {
+		case err == nil && !h.callbackFromPendingUpstream(w, req, pending.UpstreamProviderName, pendingFlow(pending)):
+			// An error response from another upstream must not end, or
+			// consume, the leg of the upstream it was sent to (RFC 9207
+			// section 2.4: do not assume it comes from the intended one).
+			return
 		case err == nil && pending.Connect != nil:
 			// A connect ends on its own page, whatever the upstream said. Stored
 			// tokens stay untouched, as for any other record.
-			if h.consumeBoundPending(ctx, w, req, internalState, pending) {
+			if h.consumeBoundPending(ctx, w, req, internalState, pending) == "" {
 				slog.Debug("connect: upstream returned an error")
+				h.auditPendingLoginFailure(req, pending, reasonUpstreamError)
 				h.endConnect(w, req, false)
 			}
 			return
@@ -1069,9 +1419,10 @@ func (h *Handler) handleUpstreamError(
 			// successful authorization — e.g. canceling a re-connect (error=access_denied)
 			// would otherwise disconnect the already-connected account — and earlier legs
 			// are likewise the user's own valid tokens. Leave them all intact.
-			if !h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) {
+			if h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) != "" {
 				return
 			}
+			h.auditPendingLoginFailure(req, pending, reasonUpstreamError)
 			ar, clientErr := h.buildAuthorizeRequesterFromPending(ctx, pending)
 			if clientErr != nil {
 				writePendingClientError(w, pending.ClientID, clientErr)
@@ -1084,7 +1435,7 @@ func (h *Handler) handleUpstreamError(
 			if ar != nil {
 				// Use generic error hint to avoid exposing upstream IDP details to clients.
 				// Detailed error information is logged above for server-side diagnostics.
-				h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrAccessDenied.WithHint("upstream authentication failed"))
+				h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrAccessDenied.WithHint("upstream authentication failed"))
 				return
 			}
 			// ar is nil means stored redirect URI was corrupt - fall through to error page
@@ -1168,7 +1519,7 @@ func (h *Handler) continueChainOrComplete(
 	ctx context.Context,
 	w http.ResponseWriter,
 	req *http.Request,
-	ar fosite.AuthorizeRequester,
+	ar oauth2.AuthorizeRequester,
 	pending *storage.PendingAuthorization,
 	sessionID string,
 	principal FilterPrincipal,
@@ -1189,14 +1540,14 @@ func (h *Handler) continueChainOrComplete(
 	// On failure we deliberately do NOT delete the stored upstream tokens. The
 	// leg's token was already fetched and stored validly before we got here; the
 	// errors writeAuthorizationResponse can return are all server-side and
-	// unrelated to that credential (client lookup, redirect-URI parse, or fosite
+	// unrelated to that credential (client lookup, redirect-URI parse, or the provider
 	// failing to mint the authorization code). Wiping a good upstream token would
 	// force a needless re-auth on what is a retryable error, so we keep it and
 	// just surface the failure to the client.
 	if pending.SingleLeg {
-		if err := h.writeAuthorizationResponse(ctx, w, pending, sessionID, subject, name, email); err != nil {
+		if err := h.writeAuthorizationResponse(ctx, w, req, pending, sessionID, subject, name, email); err != nil {
 			slog.Error("failed to create authorization response", "error", err)
-			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to create authorization code"))
+			h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("failed to create authorization code"))
 		}
 		return
 	}
@@ -1212,7 +1563,7 @@ func (h *Handler) continueChainOrComplete(
 		// Preserve upstream tokens: a chain-resolution failure (a transient filter/Directory
 		// blip, or a stale pending) does not invalidate the credentials collected so far, and
 		// this is the issue's most-reachable trigger. Fail authorization without deleting.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to determine authorization chain"))
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("failed to determine authorization chain"))
 		return
 	}
 	if skip != nil {
@@ -1229,11 +1580,11 @@ func (h *Handler) continueChainOrComplete(
 			slog.Error("failed to determine next upstream", "error", err)
 			// Preserve upstream tokens: a transient chain-state read failure does not
 			// invalidate the credentials collected so far. Fail authorization without deleting.
-			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to check authorization chain state"))
+			h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("failed to check authorization chain state"))
 			return
 		}
 		if nextProvider == "" {
-			h.completeChain(ctx, w, ar, pending, sessionID, chain, subject, name, email)
+			h.completeChain(ctx, w, req, ar, pending, sessionID, chain, subject, name, email)
 			return
 		}
 		if h.redirectToNextLeg(ctx, w, req, ar, pending, nextLeg{
@@ -1257,7 +1608,8 @@ func (h *Handler) continueChainOrComplete(
 func (h *Handler) completeChain(
 	ctx context.Context,
 	w http.ResponseWriter,
-	ar fosite.AuthorizeRequester,
+	req *http.Request,
+	ar oauth2.AuthorizeRequester,
 	pending *storage.PendingAuthorization,
 	sessionID string,
 	chain []string,
@@ -1274,19 +1626,19 @@ func (h *Handler) completeChain(
 		if errors.Is(err, errChainIdentityMismatch) {
 			h.cleanupUpstreamTokens(ctx, sessionID, chain)
 		}
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("identity verification failed"))
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("identity verification failed"))
 		return
 	}
 
 	// Every leg is satisfied or skipped — issue authorization code
-	if err := h.writeAuthorizationResponse(ctx, w, pending, sessionID, subject, name, email); err != nil {
+	if err := h.writeAuthorizationResponse(ctx, w, req, pending, sessionID, subject, name, email); err != nil {
 		slog.Error("failed to create authorization response", "error", err)
 		// Preserve upstream tokens: every leg is satisfied or skipped and the chain is
 		// identity-verified, so the stored credentials are valid. Only the downstream
 		// response write failed (client lookup / redirect parse / code generation),
 		// which does not invalidate them —
 		// matching the SingleLeg branch, which preserves tokens for this same class.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to create authorization code"))
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("failed to create authorization code"))
 	}
 }
 
@@ -1311,7 +1663,7 @@ func (h *Handler) redirectToNextLeg(
 	ctx context.Context,
 	w http.ResponseWriter,
 	req *http.Request,
-	ar fosite.AuthorizeRequester,
+	ar oauth2.AuthorizeRequester,
 	pending *storage.PendingAuthorization,
 	next nextLeg,
 ) bool {
@@ -1360,7 +1712,7 @@ func (h *Handler) redirectToNextLeg(
 		slog.Error("failed to store next chain leg", "error", err)
 		// Preserve upstream tokens: failing to persist the next leg's pending does not
 		// invalidate the credentials collected so far. Fail authorization without deleting.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to continue authorization chain"))
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("failed to continue authorization chain"))
 		return true
 	}
 
@@ -1377,7 +1729,7 @@ func (h *Handler) redirectToNextLeg(
 		_ = h.storage.DeletePendingAuthorization(ctx, secrets.State)
 		// Preserve upstream tokens: a next-provider configuration error does not invalidate
 		// the credentials collected so far. Fail authorization without deleting.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("upstream provider configuration error"))
+		h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("upstream provider configuration error"))
 		return true
 	}
 	nextURL, err := nextUpstream.AuthorizationURL(secrets.State, secrets.PKCEChallenge, authOpts...)
@@ -1390,10 +1742,10 @@ func (h *Handler) redirectToNextLeg(
 				"provider", next.provider, "error", err)
 			return false
 		}
-		slog.Error("failed to build next upstream authorization URL", "error", err)
 		// Preserve upstream tokens: failing to build the next leg's authorization URL does
-		// not invalidate the credentials collected so far. Fail authorization without deleting.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to build authorization URL"))
+		// not invalidate the credentials collected so far, also when the next upstream is
+		// an optional one that is still unavailable. Fail authorization without deleting.
+		h.provider.WriteAuthorizeError(ctx, w, ar, authorizationURLError(next.provider, err))
 		return true
 	}
 
@@ -1429,6 +1781,40 @@ func exchangeFailureClass(err error) string {
 	return legFailureCodeExchange
 }
 
+// handleExchangeFailure answers a failed ExchangeCodeForIdentity on the
+// callback for pending's leg: it skips the leg when canSkipCallbackLeg allows
+// it, answers temporarily_unavailable when the leg's upstream is an optional
+// one this replica has not resolved yet, and server_error otherwise.
+func (h *Handler) handleExchangeFailure(
+	ctx context.Context,
+	w http.ResponseWriter,
+	req *http.Request,
+	ar oauth2.AuthorizeRequester,
+	pending *storage.PendingAuthorization,
+	err error,
+) {
+	h.auditPendingLoginFailure(req, pending, reasonExchangeFailed)
+	if h.canSkipCallbackLeg(pending) {
+		// The detail may echo the upstream's response, so it stays at DEBUG; the
+		// skip itself is the operator-visible WARN, and its failure class says
+		// whether the token request or the identity check failed.
+		slog.Debug("skippable chain leg failed to exchange code or resolve identity",
+			"provider", pending.UpstreamProviderName, "error", err)
+		h.skipFailedCallbackLeg(ctx, w, req, ar, pending, exchangeFailureClass(err))
+		return
+	}
+	// With shared storage, another replica may have sent the user to an
+	// optional upstream that this replica has not resolved yet.
+	if errors.Is(err, upstream.ErrUpstreamUnavailable) {
+		h.provider.WriteAuthorizeError(ctx, w, ar, unavailableUpstreamError(pending.UpstreamProviderName))
+		return
+	}
+	slog.Error("failed to exchange code or resolve identity",
+		"error", err,
+	)
+	h.provider.WriteAuthorizeError(ctx, w, ar, oauth2.ErrServerError.WithHint("failed to exchange authorization code"))
+}
+
 // canSkipLeg reports whether a failure of provider may be skipped in the walk
 // pending belongs to: NonFatalSecondaryLegs is set, the authorization is a chain
 // walk rather than a SingleLeg one, and provider is not the first (identity)
@@ -1453,7 +1839,7 @@ func (h *Handler) skipFailedCallbackLeg(
 	ctx context.Context,
 	w http.ResponseWriter,
 	req *http.Request,
-	ar fosite.AuthorizeRequester,
+	ar oauth2.AuthorizeRequester,
 	pending *storage.PendingAuthorization,
 	failureClass string,
 ) {

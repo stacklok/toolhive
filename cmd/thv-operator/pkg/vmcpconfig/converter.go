@@ -21,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/spectoconfig"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
+	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/converters"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
@@ -181,15 +182,12 @@ func (c *Converter) Convert(
 	normalizedTelemetry := c.normalizeTelemetry(ctx, vmcp, telemetryCfg)
 	config.Telemetry = normalizedTelemetry
 
-	if vmcp.Spec.Config.Audit != nil && vmcp.Spec.Config.Audit.Enabled {
-		config.Audit = vmcp.Spec.Config.Audit
-	}
+	applyAudit(config, vmcp)
 
-	if config.Audit != nil && config.Audit.Component == "" {
-		config.Audit.Component = vmcp.Name
+	config.SessionStorage, err = convertSessionStorage(vmcp, c.defaultRedis)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to convert session storage: %w", err)
 	}
-
-	config.SessionStorage = convertSessionStorage(vmcp, c.defaultRedis)
 
 	// Apply operational defaults (fills missing values)
 	config.EnsureOperationalDefaults()
@@ -221,8 +219,9 @@ func (c *Converter) convertIncomingAuth(
 	}
 
 	incoming := &vmcpconfig.IncomingAuthConfig{
-		Type: vmcp.Spec.IncomingAuth.Type,
-		OIDC: oidcConfig,
+		Type:               vmcp.Spec.IncomingAuth.Type,
+		OIDC:               oidcConfig,
+		ScopeAuthorization: vmcp.Spec.IncomingAuth.ScopeAuthorization.DeepCopy(),
 	}
 
 	// Convert authorization configuration. The inline/configMap authzConfig and
@@ -514,6 +513,7 @@ func mapResolvedOIDCToVmcpConfigFromRef(
 		Scopes:                          resolved.Scopes,
 		CABundlePath:                    resolved.ThvCABundlePath,
 		JWKSAuthTokenPath:               resolved.JWKSAuthTokenPath,
+		TokenHeader:                     resolved.TokenHeader,
 	}
 
 	// MCPOIDCConfig inline type may have a client secret
@@ -543,36 +543,63 @@ func (*Converter) normalizeTelemetry(
 	return nil
 }
 
+// applyAudit takes the audit config from spec.config when it is enabled and
+// defaults its component to the VirtualMCPServer name.
+func applyAudit(config *vmcpconfig.Config, vmcp *mcpv1beta1.VirtualMCPServer) {
+	if vmcp.Spec.Config.Audit != nil && vmcp.Spec.Config.Audit.Enabled {
+		config.Audit = vmcp.Spec.Config.Audit
+	}
+
+	if config.Audit != nil && config.Audit.Component == "" {
+		config.Audit.Component = vmcp.Name
+	}
+}
+
 // convertSessionStorage populates SessionStorage from the VirtualMCPServer spec.
 // Uses the injected global Redis default for absent or non-Redis storage,
 // preserving the existing VirtualMCPServer fallback policy.
+// The key prefix is always scoped to this VirtualMCPServer, so vMCPs that share
+// a Redis never resume, rewrite or delete each other's session records.
 // PasswordRef is K8s-specific and is resolved separately; the password is injected
 // as the THV_SESSION_REDIS_PASSWORD environment variable by the deployment builder.
 func convertSessionStorage(
 	vmcp *mcpv1beta1.VirtualMCPServer, defaults *controllerutil.DefaultRedisConfig,
-) *vmcpconfig.SessionStorageConfig {
+) (*vmcpconfig.SessionStorageConfig, error) {
+	keyPrefix := func(base string) (string, error) {
+		return runner.ScopedSessionKeyPrefix(cmp.Or(base, vmcpconfig.DefaultSessionKeyPrefix),
+			runner.SessionKeyKindVirtualMCPServer, vmcp.Namespace, vmcp.Name)
+	}
 	if vmcp.Spec.SessionStorage != nil &&
 		vmcp.Spec.SessionStorage.Provider == mcpv1beta1.SessionStorageProviderRedis {
+		prefix, err := keyPrefix(vmcp.Spec.SessionStorage.KeyPrefix)
+		if err != nil {
+			return nil, err
+		}
 		return &vmcpconfig.SessionStorageConfig{
 			Provider:  vmcp.Spec.SessionStorage.Provider,
 			Address:   vmcp.Spec.SessionStorage.Address,
 			DB:        vmcp.Spec.SessionStorage.DB,
-			KeyPrefix: vmcp.Spec.SessionStorage.KeyPrefix,
+			KeyPrefix: prefix,
 			// Explicit spec.sessionStorage.tls overrides global defaults (CEL rejects
 			// spec.config.sessionStorage.tls); CACertFile points at the CA bundle
 			// the deployment builder mounts from caCertSecretRef.
 			TLS: controllerutil.SessionRedisTLSConfig(vmcp.Spec.SessionStorage),
-		}
+		}, nil
 	}
 
 	if def := defaults; def != nil {
-		return &vmcpconfig.SessionStorageConfig{
-			Provider: mcpv1beta1.SessionStorageProviderRedis,
-			Address:  def.Addr,
-			TLS:      controllerutil.SessionRedisTLSConfig(def.SessionStorage()),
+		prefix, err := keyPrefix("")
+		if err != nil {
+			return nil, err
 		}
+		return &vmcpconfig.SessionStorageConfig{
+			Provider:  mcpv1beta1.SessionStorageProviderRedis,
+			Address:   def.Addr,
+			KeyPrefix: prefix,
+			TLS:       controllerutil.SessionRedisTLSConfig(def.SessionStorage()),
+		}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // convertAuthServerConfig converts the inline EmbeddedAuthServerConfig from the
@@ -726,8 +753,21 @@ func (c *Converter) convertOutgoingAuth(
 		outgoing.Default = defaultStrategy
 	}
 
-	// Convert per-backend overrides
+	// Convert per-backend overrides. An explicit entry wins over the auth the
+	// backend's workload references (see vmcpconfig.OutgoingAuthConfig.ApplyToBackend).
 	for backendName, backendAuth := range vmcp.Spec.OutgoingAuth.Backends {
+		if backendAuth.Type == mcpv1beta1.BackendAuthTypeDiscovered {
+			// A "discovered" entry asks for the workload's own auth, so it must not
+			// become an override. In discovered mode it travels as a marker the vMCP
+			// resolves against the auth it discovers; in inline mode the reconciler
+			// embeds the workload's strategy itself, so the entry is dropped here.
+			if outgoing.Source == "discovered" {
+				outgoing.Backends[backendName] = &authtypes.BackendAuthStrategy{
+					Type: authtypes.StrategyTypeDiscovered,
+				}
+			}
+			continue
+		}
 		strategy, err := c.convertBackendAuthConfig(ctx, vmcp, backendName, &backendAuth)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert backend auth for %s: %w", backendName, err)
@@ -745,7 +785,9 @@ func (c *Converter) convertBackendAuthConfig(
 	backendName string,
 	crdConfig *mcpv1beta1.BackendAuthConfig,
 ) (*authtypes.BackendAuthStrategy, error) {
-	// If type is "discovered", return unauthenticated strategy
+	// If type is "discovered", return unauthenticated strategy. Only the default
+	// reaches this: per-backend "discovered" entries are handled in
+	// convertOutgoingAuth so they defer to the workload's auth.
 	if crdConfig.Type == mcpv1beta1.BackendAuthTypeDiscovered {
 		return &authtypes.BackendAuthStrategy{
 			Type: authtypes.StrategyTypeUnauthenticated,
@@ -797,23 +839,10 @@ func (*Converter) convertExternalAuthConfigToStrategy(
 		return nil, fmt.Errorf("failed to convert external auth config to strategy: %w", err)
 	}
 
-	// Enrich with unique env var names per ExternalAuthConfig to avoid conflicts
-	// when multiple configs of the same type reference different secrets
-	if strategy.TokenExchange != nil &&
-		externalAuthConfig.Spec.TokenExchange != nil &&
-		externalAuthConfig.Spec.TokenExchange.ClientSecretRef != nil {
-		strategy.TokenExchange.ClientSecretEnv = controllerutil.GenerateUniqueTokenExchangeEnvVarName(externalAuthConfig.Name)
-	}
-	if strategy.HeaderInjection != nil &&
-		externalAuthConfig.Spec.HeaderInjection != nil &&
-		externalAuthConfig.Spec.HeaderInjection.ValueSecretRef != nil {
-		strategy.HeaderInjection.HeaderValueEnv = controllerutil.GenerateUniqueHeaderInjectionEnvVarName(externalAuthConfig.Name)
-	}
-	if strategy.OBO != nil &&
-		externalAuthConfig.Spec.OBO != nil &&
-		externalAuthConfig.Spec.OBO.ClientSecretRef != nil {
-		strategy.OBO.ClientSecretEnv = controllerutil.GenerateUniqueOBOSecretEnvVarName(externalAuthConfig.Name)
-	}
+	// Point secret-bearing fields at the env vars the Deployment mounts, using
+	// the same helper as the reconciler so every strategy type (including xaa)
+	// names a secret that is actually mounted.
+	controllerutil.SetUniqueSecretEnvNames(strategy, externalAuthConfig)
 
 	return strategy, nil
 }

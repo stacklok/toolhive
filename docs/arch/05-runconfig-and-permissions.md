@@ -575,9 +575,10 @@ server through the proxy runner's URL (`thv list`). Profiles that still set
 When `isolate_network: true` in RunConfig:
 
 1. Container runs in isolated network
-2. No internet access by default
+2. No direct internet access by default; HTTP(S) leaves only through the egress proxy
 3. Egress proxy enforces whitelist
-4. Only allowed hosts/ports reachable
+4. Only allowed hosts/ports reachable for HTTP(S) sent through the proxy (DNS is not
+   restricted, see [below](#dns-is-not-restricted-by-the-permission-profile))
 
 **Egress proxy implementation:**
 - Standard HTTP/HTTPS forward proxy (Squid)
@@ -597,7 +598,9 @@ reads `permissionProfile.Network`. As a result, `--permission-profile none`, a
 custom profile, and a registry entry's `allow_host` list restrict HTTP(S)
 egress through the proxy but not DNS. The workload can still resolve arbitrary
 names, and DNS queries can carry data to an outside name server (DNS
-tunnelling). These queries do not pass through the egress proxy and do not
+tunnelling). Resolving a name does not let the workload connect to it:
+connections still go through the egress proxy and its rules. What leaks is the
+lookups themselves and anything encoded in the queried names. These queries do not pass through the egress proxy and do not
 appear in its access log. See
 [#7537](https://github.com/stacklok/toolhive/issues/7537).
 
@@ -1171,8 +1174,9 @@ Custom permission profiles can be defined in JSON files for reusable security po
 1. RunConfig `isolate_network` flag triggers isolated network creation
 2. Container placed in custom network with no default egress
 3. Egress proxy deployed to enforce permission profile rules
-4. DNS resolution controlled by proxy
-5. Only whitelisted hosts/ports reachable
+4. The DNS sidecar answers the workload's queries without applying the permission
+   profile (see [DNS is not restricted by the permission profile](#dns-is-not-restricted-by-the-permission-profile))
+5. Only whitelisted hosts/ports reachable for HTTP(S) sent through the egress proxy
 
 **Network policy enforcement:**
 ```json

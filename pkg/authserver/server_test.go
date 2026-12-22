@@ -197,6 +197,17 @@ func TestNew_ServerWideInsecureAllowHTTP(t *testing.T) {
 		if cfg.Upstreams[0].OAuth2Config.InsecureAllowHTTP {
 			t.Error("New() mutated caller's OAuth2Config.InsecureAllowHTTP to true")
 		}
+
+		// The caller's own config does not allow HTTP, so the default factory
+		// rejects it. New() can only have succeeded because the provider was
+		// built from a config that inherited the server-wide setting.
+		_, err = DefaultUpstreamFactory(context.Background(), &cfg.Upstreams[0])
+		require.Error(t, err, "caller's config must not accept http:// endpoints on its own")
+
+		effective := effectiveUpstreamConfig(&cfg.Upstreams[0], cfg.InsecureAllowHTTP)
+		require.True(t, effective.OAuth2Config.InsecureAllowHTTP)
+		_, err = DefaultUpstreamFactory(context.Background(), effective)
+		require.NoError(t, err, "provider must accept the http:// endpoints")
 	})
 
 	t.Run("oidc factory receives server-wide InsecureAllowHTTP without mutating caller", func(t *testing.T) {

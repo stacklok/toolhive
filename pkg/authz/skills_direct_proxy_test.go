@@ -160,6 +160,14 @@ func TestMiddlewareDeniesTargetedMethodsWithoutResourceID(t *testing.T) {
 		{"prompts_get_non_string_name", "prompts/get", `{"name":42}`},
 		{"resources_read_empty_object", "resources/read", `{}`},
 		{"resources_read_non_string_uri", "resources/read", `{"uri":42}`},
+		{"events_poll_empty_object", "events/poll", `{}`},
+		{"events_poll_empty_name", "events/poll", `{"name":"","arguments":{"zone":"UTC"}}`},
+		{"events_stream_empty_object", "events/stream", `{}`},
+		{"events_stream_non_string_name", "events/stream", `{"name":42}`},
+		{"events_subscribe_empty_name", "events/subscribe", `{"name":""}`},
+		{"events_subscribe_non_string_name", "events/subscribe", `{"name":["clock-tick"]}`},
+		{"events_unsubscribe_empty_object", "events/unsubscribe", `{}`},
+		{"events_unsubscribe_null_name", "events/unsubscribe", `{"name":null}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

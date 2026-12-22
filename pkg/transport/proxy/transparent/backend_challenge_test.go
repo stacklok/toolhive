@@ -93,7 +93,7 @@ func TestBackendChallengeWithClientAuth(t *testing.T) {
 				req.Header.Set("Content-Type", "application/json")
 			}
 
-			resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+			resp, err := (&http.Client{Transport: newTestTransport(t), Timeout: 5 * time.Second}).Do(req)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = resp.Body.Close() })
 
@@ -267,7 +267,7 @@ func TestBackendUnauthorizedGetsProxyChallenge(t *testing.T) {
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
 
-			resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+			resp, err := (&http.Client{Transport: newTestTransport(t), Timeout: 5 * time.Second}).Do(req)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = resp.Body.Close() })
 

@@ -296,6 +296,7 @@ This order is critical because:
 - Extract MCP method names (e.g., `tools/call`, `resources/read`)
 - Extract resource IDs and arguments based on method type
 - Store parsed data in request context
+- On a workload that strips client credentials (the strip-auth middleware, which runs before the parser and marks the request), answer `events/subscribe` and `events/unsubscribe` with JSON-RPC error `-32024` (Forbidden) instead of forwarding them, with HTTP 200 for a request and 400 for a notification. The server cannot tell callers apart there, and the MCP Events extension requires it to refuse webhook subscriptions then (see [Events](authz.md#events-mcp-events-extension)). The parse is still published, so audit records the method and event name, as a denial with reason `events_webhook_refused`. Because the parser runs before Telemetry and Rate Limit, this refusal is not counted in telemetry and spends no Events rate-limit token; the refusals of Header Forward and token injection come after them. On a `stdio` workload the parser, Header Forward and token injection leave the refusal to the stdio proxy, which refuses every webhook request itself, after authorization and its own session checks. On the default streamable proxy, a Legacy (session-based) request naming an unknown session still gets 404, while a Modern (2026-07-28) request ignores any `Mcp-Session-Id` it carries and gets the refusal. With `--proxy-mode sse`, a missing or foreign `session_id` gets 404 from the ownership check, as on any POST; otherwise the proxy sends the refusal on the session's event stream with HTTP 202 for the POST, since a legacy SSE client reads every response from its stream, or HTTP 503 when this instance does not hold the session's live stream or its queue is full, so the client does not wait for an answer that was never queued. A workload on `--transport sse` behind the transparent proxy, container or remote, gets the refusal as the body of the POST, which a legacy SSE client does not read (see the limits in [Events](authz.md#events-mcp-events-extension)).
 
 **POST compatibility**: Every transparent proxy POST routed to the backend-forwarding MCP handler requires an MCP envelope, regardless of path or Content-Type. Locally handled routes sit outside that handler's MCP admission and middleware chain and retain their own method, body, and authentication behavior. See [POST compatibility in the transport architecture](arch/03-transport-architecture.md#post-compatibility) for the full contract and local route scope. Where it forwards to the backend (innermost, so the middleware see the result), the transparent proxy also checks the backend's `200 application/json` answer to an id-bearing request and replaces a structurally invalid one with `502 Bad Gateway` and a JSON-RPC error; see [Upstream response validation](arch/03-transport-architecture.md#upstream-response-validation).
 
@@ -530,6 +531,12 @@ spec:
 - Record request metrics (duration, status codes, etc.)
 - Export telemetry data to configured backends
 
+**Behavior**:
+- Names the span and records the metrics in a `defer`, so a request that ends in a panic is still named `"<method> <target>"`, attributed and counted. That includes the `http.ErrAbortHandler` panic `httputil.ReverseProxy` raises when the client goes away, which is how every HTTP push stream (`events/stream`) ends. The panic is re-raised afterwards
+- Marks a request the client abandoned with the span attribute `mcp.request.client_aborted=true`: that panic with the request context canceled (the client is gone), or a request context canceled before the response started (nothing written, or only what the handler wrote after the client left, such as the transparent proxy's 502). The same panic with the client still connected, as when the upstream body fails mid-copy or a wrapping middleware refuses the write, is a server fault recorded as HTTP 500, like any other panic
+- Leaves the span status `Unset` for an abandoned request that got no response, or whose response started only after the client left, and for a 5xx answer to an abandoned request; otherwise the status follows the HTTP status
+- Leaves long-lived streams out of the request-duration histograms and counts them in the request counter only: push streams (`events/stream`, `subscriptions/listen`) and a standalone `GET` answered with `text/event-stream` (media type compared case-insensitively, parameters ignored); see [Observability](./observability.md)
+
 **Configuration**:
 - OTLP endpoint
 - Service name and version
@@ -688,6 +695,8 @@ request fails with 403 and the decision is audited.
 - `mcp_resources_list` - Resource listing events
 - `mcp_prompt_get` - Prompt retrieval events
 - `mcp_prompts_list` - Prompt listing events
+- `mcp_event_subscribe` - MCP Events requests that receive an event type (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`); `target.name` is the event name
+- `mcp_events_list` - MCP Events listing events (`events/list`)
 - `mcp_notification` - Notification message events
 - `mcp_ping` - Ping events
 - `mcp_logging` - Logging level change events
@@ -796,8 +805,10 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 - `excludeEventTypes` takes precedence over `eventTypes`
 - Requests rejected before the MCP parser runs (e.g. authentication failures) are typed `http_request`, not `mcp_*`. An `eventTypes` allowlist containing only `mcp_*` types will drop those rejection events — include `http_request` to keep them.
 - The `auth_server.*` events of the embedded auth server follow the same filter, and `Validate` accepts their types in both lists. An `eventTypes` allowlist that omits them drops them.
+- **Upgrade note:** MCP Events requests (`events/*`) used to be typed `mcp_request`. They are now `mcp_event_subscribe` (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`) and `mcp_events_list` (`events/list`). An `eventTypes` allowlist that relies on `mcp_request` to keep them now drops them; add the new types to keep auditing Events, including webhook subscriptions.
 - The `obo_token_exchange` events of the On-Behalf-Of exchange follow the same filter. An `eventTypes` allowlist that omits `obo_token_exchange` drops them; list it in `eventTypes` to keep them, or in `excludeEventTypes` to drop them.
 - When `includeRequestData` or `includeResponseData` is enabled, **`maxDataSize` must be set** (non-zero) for data capture to work
+- A webhook signing secret is not recorded: in a captured request body, `params.delivery.secret`, which an `events/subscribe` or `events/unsubscribe` request carries, is replaced with `"[REDACTED]"` in `data.request`. Member names are matched ignoring letter case, and every request is checked, whatever its method. A body that does not decode as JSON (the MCP parser rejects it before it reaches the server) and contains a `{` is recorded as `"[OMITTED: request body is not valid JSON]"` instead of its text, for every method, because a secret inside it cannot be redacted; a leading UTF-8 byte order mark is accepted, as the parser accepts it. Other bodies that are not JSON are still recorded as a string unchanged
 - The limit applies separately to each logged body. A body exactly at the limit is captured. If it exceeds the limit, audit omits the entire body and records the reason in `metadata.extra`. For example, an oversized request with a small response produces these event fields:
 
   ```json
@@ -978,6 +989,27 @@ mode writes the differences described in
   `defer` — with outcome `failure` for `http.ErrAbortHandler` and `error` for
   any other panic — before re-panicking so `net/http` or an outer recovery
   middleware handles it as usual.
+  An `events/stream` request answered with a `text/event-stream` push stream
+  is the exception: it is recorded once, at the first complete SSE event with
+  a non-empty `data:` payload, because the stream lasts until the client closes
+  it. Headers, flushes, comments and priming events (an id with empty data) do
+  not count, and are not kept in memory: lines other than `data:`, such as
+  comments and `id:` or `event:` fields, are dropped as they arrive, however
+  long. Lines may end with CRLF, LF or a lone CR, and an event split across
+  writes is read whole; one whose data, or unfinished `data:` line, passes 512
+  bytes before it completes is recorded as it stands, with the error detection
+  reading the data received so far. A stream that ends before its first event
+  completes is recorded when it ends, with the error
+  detection reading that event's data, not the SSE framing. By then authentication
+  and authorization have decided, so the record carries the caller's identity
+  and the event name, and a first event that is a JSON-RPC error is recorded as
+  an `application_error`. Closing the stream writes no second record, and in
+  particular no `failure`. The duration and response size are those at the
+  moment the stream opened. The request is
+  identified by its parsed JSON-RPC method, not by the `Mcp-Method` header. Any
+  other answer to `events/stream`, such as a 403 denial or a JSON-RPC error
+  sent as `application/json`, is recorded when it completes, like any other
+  request.
 - `component`: Service/component that generated the event
 - `source`: Information about the request source
   - `type`: Source type (`network` for HTTP requests)
@@ -1082,13 +1114,15 @@ mode writes the differences described in
   - `denial_reason`: Why an inner check refused the request, when it names a reason. A fixed string that never carries request data. Present only on denied events, including the `sse_connection` event of a refused stream-opening GET. The values are:
     - `invalid_token`: the token validator answered 401, for a missing token, a token it did not accept, or a token session whose upstream credentials are unusable. Recorded when the audit middleware wraps the authentication middleware, as in the vMCP
     - `policy_denied`: the authorization middleware, or the vMCP's authorization gate, refused the request with 403. A request the authorization middleware refuses with 400, because it carries no parsed MCP message or because the arguments it would authorize hold a number a float64 round trip changes, is denied with no reason, and so is a vMCP insufficient-scope refusal (the scope challenge), including the tool-result rendering that answers HTTP 200
+    - `unsupported_method`: the authorization middleware refused the request with 403 because its method has no authorization rule (methods not listed in its method table are denied by default), before any policy was consulted
+    - `events_webhook_refused`: ToolHive refused an MCP Events `events/subscribe` or `events/unsubscribe` itself, answering `-32024`, because the MCP server cannot see which caller sent it (see [Events](authz.md#events-mcp-events-extension)). On the legacy SSE proxy it is recorded also when the refusal could not be queued on the session's stream and the POST got 503; `events_push_unsupported`: the legacy SSE proxy refused an `events/stream`, answering `-32026`, because it cannot deliver its notifications
     - a vMCP call-binding refusal: `token_reused` or `token_expired`, answered with 401, or `arguments_mismatch`, answered with 403
 
     The vMCP loopback Host guard's 403 is denied with no reason too. A 401 or 403 that a backend returned has no `denial_reason`: the call reached the backend.
   - `admitted_after_expiry`: `true` when the token validator accepted the request's access token after it expired, as a message of a vMCP call that outlived its token. Present only on such events, whether the vMCP then admitted or refused the request, including the stream-open (`sse_connection`) event of a GET
   - `operation_id`: on an `admitted_after_expiry` event, the operation ID from the token's `mcp_tool_call` entry, which names the call the message belongs to
 - `data`: Captured request/response data (only present if enabled)
-  - `request`: Request body (parsed as JSON if possible, otherwise string)
+  - `request`: Request body (parsed as JSON if possible; otherwise the string, or `"[OMITTED: request body is not valid JSON]"` when it contains a `{`)
   - `response`: Response body (parsed as JSON if possible, otherwise string)
 
 #### Embedder-supplied subjects
@@ -1215,7 +1249,10 @@ checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
   `denial_reason`.
 - A request that a check inside the audit middleware refused and marked (the
   token validator's 401s, `invalid_token`; the authorization middleware's and
-  the vMCP gate's policy denials, `policy_denied`; the vMCP call binding's
+  the vMCP gate's policy denials, `policy_denied`; the authorization
+  middleware's refusal of a method it has no rule for, `unsupported_method`;
+  the proxy's own refusals of MCP Events webhook and push requests,
+  `events_webhook_refused` and `events_push_unsupported`; the vMCP call binding's
   refusals; the vMCP scope challenge and loopback Host guard, with no reason)
   is a **refusal**: one
   event with outcome `denied`, the marked reason in `metadata.extra.reason`
@@ -1366,6 +1403,7 @@ thv run --transport sse --name my-server --audit-config <(echo '{"component":"my
 - Inject configured headers into outgoing requests to remote MCP servers
 - Validate headers against a security blocklist
 - Pre-canonicalize header names at creation time for efficiency
+- When it forwards a fixed `Authorization`, answer `events/subscribe` and `events/unsubscribe` from an authenticated caller with JSON-RPC error `-32024` (Forbidden) instead of forwarding them: every caller reaches the server as the same principal, so their webhook subscriptions would not be kept apart. The token injection of `--remote-auth` does the same (see [Events](authz.md#events-mcp-events-extension)). An authenticated caller is one whose identity carries a token, which every authenticator that identifies callers sets today; one that identified callers without a token would count as unauthenticated here and not be refused. Both refuse by the parsed method and the caller's identity, so a RunConfig whose pre-built middleware chain has `auth` and shares a credential this way is refused at startup unless `auth` and `mcp-parser` both come before it; the chains ToolHive builds always have them. A chain with no `auth` starts and forwards these methods under the shared credential, as every caller is then unauthenticated (see the limits in [Events](authz.md#events-mcp-events-extension))
 
 **Configuration**:
 - `AddHeaders`: Map of header names to values to inject into requests
@@ -1843,7 +1881,7 @@ The middleware chain execution order is critical and controlled by the order in 
 7. **MCP Parser Middleware** (always present) - Parses JSON-RPC MCP requests
 8. **Instructions Middleware** (if configured) - Sets the instructions of `initialize` and `server/discover` results
 9. **Telemetry Middleware** (if enabled) - Starts the request span; finalizes MCP identity after the inner chain returns
-10. **Rate Limit Middleware** (if configured) - Enforces per-identity/tool limits using the parsed request
+10. **Rate Limit Middleware** (if configured) - Enforces per-identity/tool limits using the parsed request; see [Rate-limited methods](#rate-limited-methods)
 11. **Mutating Webhook Middleware** (if configured) - Patches the parsed MCP request and republishes the parse
 12. **Validating Webhook Middleware** (if configured) - Approves or denies the (possibly mutated) request
 13. **Usage Metrics Middleware** (if enabled) - Tracks tool call counts
@@ -1870,6 +1908,19 @@ The middleware chain execution order is critical and controlled by the order in 
 - Recovery is always last in config, making it the innermost wrapper (the chain wraps in reverse config order, so the first entry is the outermost and runs first)
 - Body-size limit and Origin validation stay OUTSIDE audit: oversized bodies must be rejected before audit buffers request data, and origin validation is a pre-auth DNS-rebind guard. The transparent proxy's `Connection` header check (see [Client `Connection` header](#client-connection-header)) runs before all of them. Their rejections (400/413/403) are the only ones not audited.
 - The list above (steps 1-17) describes the operator/proxyrunner path (`PopulateMiddlewareConfigs` in `pkg/runner/middleware.go`). The CLI flag path (`WithMiddlewareFromFlags` in `pkg/runner/config_builder.go`) has no rate limiting at all, and orders Usage Metrics before the webhooks rather than after (see the comment in `WithMiddlewareFromFlags`) — both paths still run Mutating before Validating webhooks and both before Authorization.
+
+### Rate-limited methods
+
+The rate limit middleware (`pkg/ratelimit/middleware.go`) applies the configured `rateLimiting` buckets to these MCP methods only:
+
+| Method | Limited as |
+|--------|------------|
+| `tools/call` | the tool `params.name` |
+| `events/poll`, `events/stream` (each stream open), `events/subscribe` (refreshes included) | the event `params.name` |
+
+Every other method, including `tools/list`, `events/list` and `events/unsubscribe`, is never limited. Unsubscribing is cleanup and must not be blockable. A limited request over its budget gets HTTP 429 with a `Retry-After` header and a JSON-RPC error with code `429`, whatever its method.
+
+Events have server-level `shared` and `perUser` buckets of their own, with the limits configured for `shared` and `perUser`, kept in separate Redis keys (`shared:events`, `user-event:<user>`). So a client polling at the pace the server sets with `nextPollMs` cannot spend the budget of tool calls, and tool calls cannot starve events; the total a server admits is up to the configured limit for tools plus the same limit for events. A `rateLimiting.tools[]` entry never matches an event, even one with the same name as the tool. Inside the limiter, each request has a key that tells the two apart: an event is keyed `event:<name>`, a tool whose name starts with `event:` or `tool:` is keyed `tool:<name>`, and any other tool is keyed by its name. So a tool literally named `event:x` keeps its own `tools[]` entry and is never mistaken for the event `x`. This key is internal: the Redis buckets of a `tools[]` entry are still named after the tool (`shared:tool:<name>`, `user-tool:<name>:<user>`), so every tool, including one named `event:x` or `tool:x`, keeps the Redis keys it had before events were limited. There is no per-event limit yet.
 
 ### Origin validation
 

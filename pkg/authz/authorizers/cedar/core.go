@@ -1734,6 +1734,36 @@ func (a *Authorizer) authorizeSkillGet(
 		mergeContexts(claimsMap, attrsMap), entities)
 }
 
+// authorizeEventSubscribe authorizes Action::"subscribe_event" on the
+// Event::"<name>" entity, for every events method and the events/list filter.
+// Subscription arguments are in the context and on the resource with the
+// "arg_" preprocessing of tool arguments; the standard attributes win.
+func (a *Authorizer) authorizeEventSubscribe(
+	clientID, eventName string,
+	claimsMap map[string]interface{},
+	attrsMap map[string]interface{},
+	groups []string,
+) (bool, error) {
+	principal := fmt.Sprintf("Client::%s", clientID)
+	const action = "Action::subscribe_event"
+	resource := fmt.Sprintf("Event::%s", eventName)
+
+	attributes := mergeContexts(attrsMap, map[string]interface{}{
+		"name":      eventName,
+		"operation": string(authorizers.MCPOperationSubscribe),
+		"feature":   string(authorizers.MCPFeatureEvent),
+	})
+
+	entities, err := a.entityFactory.CreateEntitiesForRequest(
+		principal, action, resource, claimsMap, attributes, groups, a.serverName,
+	)
+	if err != nil {
+		return false, fmt.Errorf("failed to create Cedar entities: %w", err)
+	}
+
+	return a.IsAuthorized(principal, action, resource, mergeContexts(claimsMap, attrsMap), entities)
+}
+
 // authorizeFeatureList authorizes a list operation for a feature.
 // This method is used when a client tries to list available tools, prompts, or resources.
 // It checks if the client is authorized to list the specified feature type.
@@ -1857,23 +1887,41 @@ func (a *Authorizer) AuthorizeWithJWTClaims(
 	addPresentedTokenAttrs(processedClaims, identity.Claims)
 	processedArgs := preprocessArguments(arguments)
 
-	// Authorize based on the feature and operation.
+	return a.authorizeOperation(ctx, clientID, feature, operation, resourceID, processedClaims, processedArgs, groups)
+}
+
+// authorizeOperation dispatches a feature and operation to its Cedar mapping,
+// with claims and arguments already preprocessed.
+func (a *Authorizer) authorizeOperation(
+	ctx context.Context,
+	clientID string,
+	feature authorizers.MCPFeature,
+	operation authorizers.MCPOperation,
+	resourceID string,
+	claimsMap map[string]interface{},
+	attrsMap map[string]interface{},
+	groups []string,
+) (bool, error) {
 	switch operation {
 	case authorizers.MCPOperationCall:
 		if feature == authorizers.MCPFeatureTool {
-			return a.authorizeToolCall(ctx, clientID, resourceID, processedClaims, processedArgs, groups)
+			return a.authorizeToolCall(ctx, clientID, resourceID, claimsMap, attrsMap, groups)
 		}
 	case authorizers.MCPOperationGet:
-		return a.authorizeGet(clientID, feature, resourceID, processedClaims, processedArgs, groups)
+		return a.authorizeGet(clientID, feature, resourceID, claimsMap, attrsMap, groups)
 	case authorizers.MCPOperationRead:
 		if feature == authorizers.MCPFeatureResource {
-			return a.authorizeResourceRead(clientID, resourceID, processedClaims, processedArgs, groups)
+			return a.authorizeResourceRead(clientID, resourceID, claimsMap, attrsMap, groups)
 		}
 		if feature == authorizers.MCPFeatureTool {
-			return a.authorizeToolRead(ctx, clientID, resourceID, processedClaims, processedArgs, groups)
+			return a.authorizeToolRead(ctx, clientID, resourceID, claimsMap, attrsMap, groups)
+		}
+	case authorizers.MCPOperationSubscribe:
+		if feature == authorizers.MCPFeatureEvent {
+			return a.authorizeEventSubscribe(clientID, resourceID, claimsMap, attrsMap, groups)
 		}
 	case authorizers.MCPOperationList:
-		return a.authorizeFeatureList(clientID, feature, processedClaims, processedArgs, groups)
+		return a.authorizeFeatureList(clientID, feature, claimsMap, attrsMap, groups)
 	}
 	return false, fmt.Errorf("unsupported feature/operation combination: %s/%s", feature, operation)
 }
@@ -1892,7 +1940,7 @@ func (a *Authorizer) authorizeGet(
 		return a.authorizePromptGet(clientID, resourceID, claimsMap, attrsMap, groups)
 	case authorizers.MCPFeatureSkill:
 		return a.authorizeSkillGet(clientID, resourceID, claimsMap, attrsMap, groups)
-	case authorizers.MCPFeatureTool, authorizers.MCPFeatureResource:
+	case authorizers.MCPFeatureTool, authorizers.MCPFeatureResource, authorizers.MCPFeatureEvent:
 		fallthrough
 	default:
 		return false, fmt.Errorf("unsupported get feature: %s", feature)

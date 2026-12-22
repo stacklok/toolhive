@@ -77,7 +77,7 @@ func TestSessionOwnershipHTTP(t *testing.T) {
 				require.NoError(t, proxy.Stop(ctx))
 			})
 			base := "http://" + proxy.listener.Addr().String()
-			client := &http.Client{Timeout: 5 * time.Second}
+			client := &http.Client{Transport: newTestTransport(t), Timeout: 5 * time.Second}
 			send := func(method, path, token, header, body string) *http.Response {
 				t.Helper()
 				req, err := http.NewRequestWithContext(t.Context(), method, base+path, strings.NewReader(body))
@@ -293,7 +293,7 @@ func TestSessionReplayAcrossWorkloadsSharingRedis(t *testing.T) {
 				if sid != "" {
 					req.Header.Set("Mcp-Session-Id", sid)
 				}
-				resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+				resp, err := (&http.Client{Transport: newTestTransport(t), Timeout: 5 * time.Second}).Do(req)
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = resp.Body.Close() })
 				return resp

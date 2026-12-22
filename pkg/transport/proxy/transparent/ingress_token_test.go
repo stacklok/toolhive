@@ -87,7 +87,7 @@ func TestIngressTokenReachesTarget(t *testing.T) {
 			// A client cannot choose the token the backend sees.
 			req.Header.Set(runtime.IngressTokenHeader, "client-supplied")
 
-			resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+			resp, err := (&http.Client{Transport: newTestTransport(t), Timeout: 5 * time.Second}).Do(req)
 			require.NoError(t, err)
 			_ = resp.Body.Close()
 

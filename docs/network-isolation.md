@@ -125,6 +125,16 @@ checks the address it connects to. Run workloads where this matters with
 [Private and metadata destinations](arch/05-runconfig-and-permissions.md#private-and-metadata-destinations)
 for the details of each backend.
 
+## DNS is not restricted by the profile
+
+On Docker and Podman, an isolated workload resolves names through its
+`<name>-dns` sidecar, which does not read the permission profile. The profile
+limits HTTP(S) egress through the proxy, not DNS lookups, so a workload can
+still resolve arbitrary names and send data out in query names. Resolving a
+name does not let it connect there. See
+[DNS is not restricted by the permission profile](arch/05-runconfig-and-permissions.md#dns-is-not-restricted-by-the-permission-profile)
+and [#7537](https://github.com/stacklok/toolhive/issues/7537).
+
 ## Refused network modes
 
 A workload fails to deploy, with or without network isolation, when its network

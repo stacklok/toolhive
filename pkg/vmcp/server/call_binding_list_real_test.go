@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -39,15 +40,17 @@ import (
 )
 
 // lcModernBackend is a Modern (2026-07-28) MCP backend that offers the named
-// tools, resource templates and prompts. While failPrompts is set, its
-// prompts/list fails with HTTP 503, which the vMCP's client takes as a
-// transient failure; while down is set, every request fails with HTTP 503.
+// tools, resource templates and prompts, and sends the instructions, if any.
+// While failPrompts is set, its prompts/list fails with HTTP 503, which the
+// vMCP's client takes as a transient failure; while down is set, every request
+// fails with HTTP 503.
 type lcModernBackend struct {
-	tools       []string
-	templates   []string
-	prompts     []string
-	failPrompts atomic.Bool
-	down        atomic.Bool
+	tools        []string
+	templates    []string
+	prompts      []string
+	instructions string
+	failPrompts  atomic.Bool
+	down         atomic.Bool
 }
 
 // start serves the backend and returns its MCP endpoint.
@@ -72,6 +75,9 @@ func (b *lcModernBackend) start(tb testing.TB) string {
 				"supportedVersions": []string{mcpparser.MCPVersionModern},
 				"capabilities":      map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}},
 				"serverInfo":        map[string]any{"name": "lc-modern", "version": "1"},
+			}
+			if b.instructions != "" {
+				result["instructions"] = b.instructions
 			}
 		case "tools/list":
 			result = map[string]any{"tools": lcItems(b.tools, func(n string) map[string]any {
@@ -212,15 +218,24 @@ type lcServer struct {
 // the Cedar policies given (none leaves authorization unconfigured).
 func newLCServer(tb testing.TB, backends map[string]*lcModernBackend, policies ...string) *lcServer {
 	tb.Helper()
-	s := &lcServer{registry: &lcRegistry{}, claims: map[string]map[string]any{}}
-	ids := make([]string, 0, len(backends))
-	for id := range backends {
-		ids = append(ids, id)
+	endpoints := make(map[string]string, len(backends))
+	for id, backend := range backends {
+		endpoints[id] = backend.start(tb)
 	}
-	slices.Sort(ids)
+	return newLCServerWithConfig(tb, endpoints, func(*server.Config) {}, policies...)
+}
+
+// newLCServerWithConfig is newLCServer over backends that already serve (ID to
+// MCP endpoint), with a server configuration that configure changes.
+func newLCServerWithConfig(
+	tb testing.TB, endpoints map[string]string, configure func(*server.Config), policies ...string,
+) *lcServer {
+	tb.Helper()
+	s := &lcServer{registry: &lcRegistry{}, claims: map[string]map[string]any{}}
+	ids := slices.Sorted(maps.Keys(endpoints))
 	for _, id := range ids {
 		s.registry.backends = append(s.registry.backends, vmcp.Backend{
-			ID: id, Name: id, BaseURL: backends[id].start(tb), TransportType: "streamable-http",
+			ID: id, Name: id, BaseURL: endpoints[id], TransportType: "streamable-http",
 			HealthStatus: vmcp.BackendHealthy,
 		})
 	}
@@ -258,11 +273,14 @@ func newLCServer(tb testing.TB, backends map[string]*lcModernBackend, policies .
 			withParser.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), identity)))
 		})
 	}
-	srv, err := server.New(tb.Context(), &server.Config{
+	cfg := &server.Config{
 		Name: "lc-vmcp", Host: "127.0.0.1", Port: 0, SessionTTL: 5 * time.Minute,
 		SessionFactory: vmcpsession.NewSessionFactory(authReg), Aggregator: s.agg,
 		AuthMiddleware: authMw, Authz: authzCfg,
-	}, router.NewSessionRouter(&vmcp.RoutingTable{}), backendClient, s.registry.mock(tb), nil)
+	}
+	configure(cfg)
+	srv, err := server.New(
+		tb.Context(), cfg, router.NewSessionRouter(&vmcp.RoutingTable{}), backendClient, s.registry.mock(tb), nil)
 	require.NoError(tb, err)
 	handler, err := srv.Handler(tb.Context())
 	require.NoError(tb, err)

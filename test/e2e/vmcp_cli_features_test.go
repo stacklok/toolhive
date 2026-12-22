@@ -9,7 +9,9 @@ package e2e_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
 	thvjson "github.com/stacklok/toolhive/pkg/json"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/test/e2e"
@@ -58,7 +61,8 @@ type singleBackendFixture struct {
 	backendName string
 	vMCPCmd     *exec.Cmd
 	vMCPPort    int
-	tmpDir      string // empty when withTmpDir is false
+	tmpDir      string   // empty when withTmpDir is false
+	runFlags    []string // extra flags for the backend's thv run
 }
 
 func (f *singleBackendFixture) setup(groupPrefix, tmpDirPattern string) {
@@ -77,7 +81,7 @@ func (f *singleBackendFixture) setup(groupPrefix, tmpDirPattern string) {
 	Expect(e2e.CheckTHVBinaryAvailable(f.cfg)).To(Succeed())
 
 	e2e.NewTHVCommand(f.cfg, "group", "create", f.groupName).ExpectSuccess()
-	startYardstick(f.cfg, f.groupName, f.backendName)
+	startYardstick(f.cfg, f.groupName, f.backendName, f.runFlags...)
 }
 
 func (f *singleBackendFixture) teardown() {
@@ -500,4 +504,58 @@ var _ = Describe("vMCP CLI features", Label("vmcp", "e2e", "features"), func() {
 		})
 	})
 
+	// -------------------------------------------------------------------------
+	// Context 6: Instructions forwarding
+	// With instructions.forward, a client that connects to the vMCP receives the
+	// backend's instructions and then the vMCP's own value, from a Legacy
+	// initialize and from a Modern server/discover alike.
+	// -------------------------------------------------------------------------
+	Context("instructions forwarding", func() {
+		var fx singleBackendFixture
+
+		BeforeEach(func() {
+			file := filepath.Join(GinkgoT().TempDir(), "instructions.txt")
+			Expect(os.WriteFile(file, []byte("Use echo for tests.\n"), 0o600)).To(Succeed())
+			fx.runFlags = []string{"--instructions-file", file}
+			fx.setup("vmcp-feat-instructions", "vmcp-feat-instructions-*")
+		})
+		AfterEach(func() { fx.teardown() })
+
+		It("adds the backend's instructions to those of the vMCP", func() {
+			configPath := filepath.Join(fx.tmpDir, "vmcp.yaml")
+			initVMCPConfig(fx.cfg, fx.groupName, configPath)
+
+			Expect(modifyVMCPConfig(configPath, func(c *vmcpconfig.Config) {
+				c.Instructions = &instructions.Config{Value: "Ask before you write.", Forward: &instructions.Forward{}}
+			})).To(Succeed())
+
+			By("starting vMCP serve with instructions.forward")
+			fx.vMCPCmd = e2e.StartLongRunningTHVCommand(fx.cfg,
+				"vmcp", "serve",
+				"--config", configPath,
+				"--port", fmt.Sprintf("%d", fx.vMCPPort),
+			)
+			vMCPURL := vmcpEndpointURL(fx.vMCPPort)
+			Expect(e2e.WaitForMCPServerReady(fx.cfg, vMCPURL, "streamable-http", 60*time.Second)).To(Succeed())
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			rawClient, err := e2e.NewRawMCPClient(20 * time.Second)
+			Expect(err).ToNot(HaveOccurred())
+			discover, err := e2e.NewModernRequest("server/discover", nil)
+			Expect(err).ToNot(HaveOccurred())
+
+			for _, req := range []*e2e.RawRequest{e2e.NewLegacyInitializeRequest("instructions-client", "1.0"), discover} {
+				resp, err := rawClient.Send(ctx, vMCPURL, req.WithStreamableAccept())
+				Expect(err).ToNot(HaveOccurred())
+				Expect(resp.StatusCode).To(Equal(http.StatusOK), "body: %s", resp.Body)
+				var result struct {
+					Instructions string `json:"instructions"`
+				}
+				Expect(json.Unmarshal(resp.Result, &result)).To(Succeed())
+				Expect(result.Instructions).To(Equal(
+					"[" + fx.backendName + "]\nUse echo for tests.\n\nAsk before you write."))
+			}
+		})
+	})
 }) // end Describe("vMCP CLI features")

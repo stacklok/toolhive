@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -916,6 +917,169 @@ func TestInstructionsMiddleware_ForwardsRequestWithoutAcceptEncoding(t *testing.
 		"only a request whose response is read is forwarded without Accept-Encoding")
 }
 
+// TestInstructionsMiddleware_Forward pins how the middleware adds the forwarded
+// text to the instructions of an initialize result, and that it asks for the
+// text only then, and only once the wrapped handler has returned.
+func TestInstructionsMiddleware_Forward(t *testing.T) {
+	t.Parallel()
+
+	const forwarded = "[git]\nUse git."
+	forward := instructions.Config{Forward: &instructions.Forward{}}
+	forwardAndValue := instructions.Config{Value: "policy", Forward: &instructions.Forward{}}
+	discoverResult := func(instructionsMember string) string {
+		return `{"jsonrpc":"2.0","id":"d-1","result":{"supportedVersions":["2026-07-28"]` + instructionsMember + `}}`
+	}
+	tests := []struct {
+		name string
+		cfg  instructions.Config
+		// forwarded is the text there is to forward.
+		forwarded string
+		// request is the body of a POST. An empty one sends a GET that
+		// resumes a stream.
+		request     string
+		status      int
+		contentType string
+		response    string
+		want        string
+		// asked is set when the middleware asks for the text.
+		asked bool
+		// unread is set when the middleware does not read the response, so it
+		// leaves the client's Accept-Encoding on the request.
+		unread bool
+	}{
+		{
+			name: "append", cfg: forwardAndValue, forwarded: forwarded,
+			request: initializeRequest, response: initializeWithInstructions,
+			want: rewrittenInitialize("server text\n\n" + forwarded + "\n\npolicy"), asked: true,
+		},
+		{
+			name:      "prepend",
+			cfg:       instructions.Config{Mode: instructions.ModePrepend, Value: "policy", Forward: &instructions.Forward{}},
+			forwarded: forwarded,
+			request:   initializeRequest, response: initializeWithInstructions,
+			want: rewrittenInitialize("policy\n\nserver text\n\n" + forwarded), asked: true,
+		},
+		{
+			name: "without a value", cfg: forward, forwarded: forwarded,
+			request: initializeRequest, response: initializeWithInstructions,
+			want: rewrittenInitialize("server text\n\n" + forwarded), asked: true,
+		},
+		{
+			name: "event stream", cfg: forward, forwarded: forwarded,
+			request: initializeRequest, contentType: "text/event-stream",
+			response: ": ping\n\ndata: " + initializeWithInstructions + "\n\n",
+			want:     ": ping\n\ndata: " + rewrittenInitialize("server text\n\n"+forwarded) + "\n\n", asked: true,
+		},
+		{
+			name: "nothing to forward leaves the value", cfg: forwardAndValue,
+			request: initializeRequest, response: initializeWithInstructions,
+			want: rewrittenInitialize("server text\n\npolicy"), asked: true,
+		},
+		{
+			name: "nothing to forward and no value leaves the result as it is", cfg: forward,
+			request: initializeRequest, response: initializeWithoutInstructions,
+			want: initializeWithoutInstructions, asked: true,
+		},
+		{
+			name: "server/discover gets the value alone", cfg: forwardAndValue, forwarded: forwarded,
+			request: discoverRequest, response: discoverResult(`,"instructions":"server text"`),
+			want: discoverResult(`,"instructions":"server text\n\npolicy"`),
+		},
+		{
+			name: "server/discover without a value", cfg: forward, forwarded: forwarded,
+			request: discoverRequest, response: discoverResult(""), want: discoverResult(""), unread: true,
+		},
+		{
+			name: "resumed stream gets the value alone", cfg: forwardAndValue, forwarded: forwarded,
+			contentType: "text/event-stream", response: "data: " + initializeWithInstructions + "\n\n",
+			want: "data: " + rewrittenInitialize("server text\n\npolicy") + "\n\n",
+		},
+		{
+			name: "error response", cfg: forward, forwarded: forwarded, request: initializeRequest,
+			response: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unsupported version"}}`,
+			want:     `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unsupported version"}}`,
+		},
+		{
+			name: "refused request", cfg: forward, forwarded: forwarded, request: initializeRequest,
+			status: http.StatusBadRequest, response: initializeWithInstructions, want: initializeWithInstructions,
+		},
+		{
+			name: "other method", cfg: forward, forwarded: forwarded, request: toolsListRequest,
+			response: initializeWithInstructions, want: initializeWithInstructions, unread: true,
+		},
+		{
+			name: "forward not set", cfg: instructions.Config{Value: "policy"}, forwarded: forwarded,
+			request: initializeRequest, response: initializeWithInstructions,
+			want: rewrittenInitialize("server text\n\npolicy"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var order []string
+			middleware, err := NewInstructionsMiddleware(InstructionsMiddlewareParams{
+				Instructions: tt.cfg,
+				Forwarded: func(r *http.Request, answer http.Header) string {
+					order = append(order, "forwarded for "+r.Header.Get("X-Caller")+" in "+answer.Get("Mcp-Session-Id"))
+					return tt.forwarded
+				},
+			})
+			require.NoError(t, err)
+			var acceptEncoding string
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				acceptEncoding = r.Header.Get("Accept-Encoding")
+				w.Header().Set("Mcp-Session-Id", "s-1")
+				replyWith(cmp.Or(tt.status, http.StatusOK), cmp.Or(tt.contentType, "application/json"), tt.response)(w, r)
+				order = append(order, "handler returned")
+			})
+
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(tt.request))
+			if tt.request == "" {
+				req = httptest.NewRequest(http.MethodGet, "/mcp", nil)
+				req.Header.Set("Last-Event-ID", "7")
+			}
+			req.Header.Set("Accept-Encoding", "gzip")
+			req.Header.Set("X-Caller", "alice")
+			rec := httptest.NewRecorder()
+			ParsingMiddleware(middleware(handler)).ServeHTTP(rec, req)
+
+			assert.Equal(t, tt.want, rec.Body.String())
+			wantOrder := []string{"handler returned"}
+			if tt.asked {
+				wantOrder = append(wantOrder, "forwarded for alice in s-1")
+			}
+			assert.Equal(t, wantOrder, order)
+			assert.Equal(t, tt.unread, acceptEncoding == "gzip", "Accept-Encoding of the forwarded request: %q", acceptEncoding)
+		})
+	}
+}
+
+// TestInstructionsMiddleware_ForwardPanics pins that a panic while the
+// middleware asks for the text stays on the goroutine that serves the request,
+// where a recovery middleware can still answer, even if the wrapped handler
+// writes its response on another one, as the go-sdk does. There it would end
+// the process.
+func TestInstructionsMiddleware_ForwardPanics(t *testing.T) {
+	t.Parallel()
+
+	middleware, err := NewInstructionsMiddleware(InstructionsMiddlewareParams{
+		Instructions: instructions.Config{Forward: &instructions.Forward{}},
+		Forwarded:    func(*http.Request, http.Header) string { panic("broken") },
+	})
+	require.NoError(t, err)
+	handler := ParsingMiddleware(middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var wg sync.WaitGroup
+		wg.Go(func() { replyWith(http.StatusOK, "application/json", initializeWithInstructions)(w, r) })
+		wg.Wait()
+	})))
+
+	rec := httptest.NewRecorder()
+	assert.PanicsWithValue(t, "broken", func() {
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(initializeRequest)))
+	})
+	assert.Zero(t, rec.Body.Len())
+}
+
 func TestNewInstructionsMiddleware_RejectsInvalidConfig(t *testing.T) {
 	t.Parallel()
 
@@ -923,6 +1087,10 @@ func TestNewInstructionsMiddleware_RejectsInvalidConfig(t *testing.T) {
 	require.ErrorContains(t, err, "invalid instructions mode")
 	_, err = NewInstructionsMiddleware(InstructionsMiddlewareParams{})
 	require.ErrorContains(t, err, "must not be empty")
+
+	_, err = NewInstructionsMiddleware(InstructionsMiddlewareParams{
+		Instructions: instructions.Config{Value: "policy", Forward: &instructions.Forward{}}})
+	require.ErrorContains(t, err, "forward is only supported on a Virtual MCP server")
 }
 
 func TestCreateInstructionsMiddleware(t *testing.T) {
@@ -936,6 +1104,8 @@ func TestCreateInstructionsMiddleware(t *testing.T) {
 		{name: "valid", params: `{"instructions":{"mode":"prepend","value":"policy"},"legacy_sse":true}`},
 		{name: "invalid parameters", params: `[]`, wantErr: "failed to unmarshal instructions middleware parameters"},
 		{name: "invalid config", params: `{"instructions":{"mode":"after","value":"policy"}}`, wantErr: "failed to create instructions middleware"},
+		{name: "forward without backends", params: `{"instructions":{"value":"policy","forward":{}}}`,
+			wantErr: "forward is only supported on a Virtual MCP server"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

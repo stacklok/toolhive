@@ -2517,7 +2517,7 @@ func TestConverter_PassthroughHeaders(t *testing.T) {
 func TestConverter_Instructions(t *testing.T) {
 	t.Parallel()
 
-	topLevel := &instructions.Config{Mode: instructions.ModePrepend, Value: "top"}
+	topLevel := &instructions.Config{Mode: instructions.ModePrepend, Value: "top", Forward: &instructions.Forward{MaxLength: 100}}
 	configLevel := &instructions.Config{Mode: instructions.ModeReplace, Value: "config"}
 	tests := []struct {
 		name     string

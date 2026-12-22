@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stacklok/toolhive-core/redisconn"
+	"github.com/stacklok/toolhive-core/redisconn/azure"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/redisconfig/tlsload"
@@ -21,34 +22,32 @@ func init() {
 }
 
 func newFromRunConfig(ctx context.Context, rc *storage.RedisRunConfig, maxDCRClients int) (storage.Storage, error) {
-	redisCfg, err := convertRedisRunConfig(rc)
+	redisCfg, err := ConvertRedisRunConfig(rc)
 	if err != nil {
 		return nil, fmt.Errorf("invalid Redis config: %w", err)
 	}
 	return NewRedisStorage(ctx, redisCfg, rc.KeyPrefix, WithRedisMaxDCRClients(maxDCRClients))
 }
 
-// convertRedisRunConfig converts a serializable RedisRunConfig to a runtime
-// redisconn.Config. It resolves ACL credentials from environment variables and
+// ConvertRedisRunConfig converts a serializable RedisRunConfig to a runtime
+// redisconn.Config. It is exported so embedders that build their own client
+// pick up every supported auth type without copying the conversion. It
+// resolves ACL credentials from environment variables and
 // parses duration strings. Connection-mode topology and defaulting are handled
 // by the shared toolhive-core redisconn package when the client is constructed.
 //
 // An ACL config is not required: a nil rc.ACLUserConfig produces a no-auth
 // connection (for a Redis/Valkey instance running without authentication) and
-// emits one startup WARN naming the store. A populated ACL config whose
+// emits one startup WARN naming the store, unless auth_type is azureEntra, which
+// authenticates with an Entra token instead of ACL credentials. A populated ACL config whose
 // password resolves to empty is still rejected — see convertRedisACLConfig.
-func convertRedisRunConfig(rc *storage.RedisRunConfig) (redisconn.Config, error) {
+func ConvertRedisRunConfig(rc *storage.RedisRunConfig) (redisconn.Config, error) {
 	if rc == nil {
 		return redisconn.Config{}, fmt.Errorf("redis config is required when storage type is redis")
 	}
 
-	// AuthType declares authenticated intent. If it selects ACL-user auth, a
-	// nil ACLUserConfig is a misconfiguration, not a no-auth request: fail
-	// loudly rather than silently downgrading to an unauthenticated connection.
-	// An empty AuthType with a nil ACLUserConfig remains a valid no-auth config.
-	if rc.AuthType == storage.AuthTypeACLUser && rc.ACLUserConfig == nil {
-		return redisconn.Config{}, fmt.Errorf(
-			"auth_type %q requires acl_user_config; omit auth_type for a no-auth connection", rc.AuthType)
+	if err := validateRedisAuthType(rc); err != nil {
+		return redisconn.Config{}, err
 	}
 
 	cfg := redisconn.Config{
@@ -81,6 +80,13 @@ func convertRedisRunConfig(rc *storage.RedisRunConfig) (redisconn.Config, error)
 	}
 	cfg.TLS = tlsCfg
 
+	if rc.AuthType == storage.AuthTypeAzureEntra {
+		cfg.DynamicAuth, err = convertAzureEntraConfig(rc.AzureEntraConfig)
+		if err != nil {
+			return redisconn.Config{}, err
+		}
+	}
+
 	// SentinelTLS only applies in Sentinel mode
 	if rc.SentinelConfig != nil {
 		sentinelTLSCfg, err := convertRedisTLSRunConfig(rc.SentinelTLS)
@@ -90,7 +96,8 @@ func convertRedisRunConfig(rc *storage.RedisRunConfig) (redisconn.Config, error)
 		cfg.SentinelTLS = sentinelTLSCfg
 	}
 
-	// A nil ACL config resolves to a no-auth connection. Emit exactly one
+	// A nil ACL config with no azureEntra auth type resolves to a no-auth
+	// connection (azureEntra authenticates through cfg.DynamicAuth). Emit exactly one
 	// startup WARN naming the store so an unintended downgrade (e.g. a caller
 	// that constructed a RedisRunConfig without an ACL config) is visible in
 	// logs rather than silent. Logged only after the fallible timeout/TLS steps
@@ -98,12 +105,59 @@ func convertRedisRunConfig(rc *storage.RedisRunConfig) (redisconn.Config, error)
 	// connect. A populated-but-empty config already returned an error in
 	// convertRedisACLConfig, so reaching here without credentials means no
 	// credential was intended.
-	if rc.ACLUserConfig == nil {
+	if rc.ACLUserConfig == nil && rc.AuthType != storage.AuthTypeAzureEntra {
 		slog.Warn("Redis storage connecting without authentication (no acl_user_config configured)",
 			"store", redisStoreName(rc), "key_prefix", rc.KeyPrefix)
 	}
 
 	return cfg, nil
+}
+
+// validateRedisAuthType rejects unknown auth types and combinations that
+// conflict with the selected one. Each error names the offending field.
+//
+// AuthType declares authenticated intent. If it selects ACL-user auth, a nil
+// ACLUserConfig is a misconfiguration, not a no-auth request: fail loudly
+// rather than silently downgrading to an unauthenticated connection. An empty
+// AuthType with a nil ACLUserConfig remains a valid no-auth config.
+func validateRedisAuthType(rc *storage.RedisRunConfig) error {
+	switch rc.AuthType {
+	case "", storage.AuthTypeACLUser, storage.AuthTypeAzureEntra:
+	default:
+		return fmt.Errorf("unsupported auth_type %q: must be empty, %q or %q",
+			rc.AuthType, storage.AuthTypeACLUser, storage.AuthTypeAzureEntra)
+	}
+	if rc.AuthType == storage.AuthTypeACLUser && rc.ACLUserConfig == nil {
+		return fmt.Errorf("auth_type %q requires acl_user_config; omit auth_type for a no-auth connection", rc.AuthType)
+	}
+	if rc.AuthType != storage.AuthTypeAzureEntra {
+		if rc.AzureEntraConfig != nil {
+			return fmt.Errorf("azure_entra_config requires auth_type %q", storage.AuthTypeAzureEntra)
+		}
+		return nil
+	}
+	if rc.ACLUserConfig != nil {
+		return fmt.Errorf("auth_type %q cannot be combined with acl_user_config", rc.AuthType)
+	}
+	if rc.TLS == nil {
+		return fmt.Errorf("auth_type %q requires tls to be configured: Azure Managed Redis requires TLS for Entra ID auth",
+			rc.AuthType)
+	}
+	return nil
+}
+
+// convertAzureEntraConfig builds the dynamic credentials provider for Azure
+// Entra ID. Credential resolution is lazy, so this does not contact Azure.
+func convertAzureEntraConfig(rc *storage.AzureEntraRunConfig) (*redisconn.DynamicAuth, error) {
+	var acfg azure.Config
+	if rc != nil {
+		acfg.Username = rc.Username
+	}
+	auth, err := azure.NewDynamicAuth(acfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to configure Azure Entra ID auth: %w", err)
+	}
+	return auth, nil
 }
 
 // redisACLCredentials carries resolved Redis ACL credentials between

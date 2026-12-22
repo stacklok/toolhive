@@ -122,23 +122,41 @@ func CreateMiddleware(config *types.MiddlewareConfig, runner types.MiddlewareRun
 	return nil
 }
 
+// rateLimitedMethods maps each MCP method the configured limits apply to onto
+// the check for its target: tools/call by tool name, and the MCP Events
+// methods that deliver events (events/poll, events/stream opens, and
+// events/subscribe, refreshes included) by event name. events/list and
+// events/unsubscribe are not limited, like tools/list: unsubscribing is
+// cleanup and must not be blockable.
+var rateLimitedMethods = map[string]func(context.Context, Limiter, *auth.Identity, string) error{
+	"tools/call":       Allow,
+	"events/poll":      allowEvent,
+	"events/stream":    allowEvent,
+	"events/subscribe": allowEvent,
+}
+
 // rateLimitHandler returns a middleware function that enforces rate limits
-// on tools/call requests.
+// on the methods in rateLimitedMethods.
 func rateLimitHandler(limiter Limiter) types.MiddlewareFunction {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// The configured chain MUST place MCP parsing before this middleware.
 			// A nil POST context may be an admitted response or a missing-parser
 			// misconfiguration. These controls do not apply to non-POST traffic;
-			// rate limits only apply to parsed tools/call requests.
+			// rate limits only apply to parsed requests of a limited method.
 			parsed := mcp.GetParsedMCPRequest(r.Context())
-			if parsed == nil || parsed.Method != "tools/call" {
+			if parsed == nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			allow, ok := rateLimitedMethods[parsed.Method]
+			if !ok {
 				next.ServeHTTP(w, r)
 				return
 			}
 
 			identity, _ := auth.IdentityFromContext(r.Context())
-			err := Allow(r.Context(), limiter, identity, parsed.ResourceID)
+			err := allow(r.Context(), limiter, identity, parsed.ResourceID)
 			var limited *RateLimitedError
 			if errors.As(err, &limited) {
 				writeRateLimited(w, parsed.ID, limited.RetryAfter)

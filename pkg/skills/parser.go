@@ -65,8 +65,10 @@ func ParseSkillMD(content []byte) (*ParseResult, error) {
 // Returns the parsed frontmatter, the remaining body content, and the 1-based
 // line of content on which the body starts.
 func extractFrontmatter(content []byte) (*SkillFrontmatter, []byte, int, error) {
-	original := content
-	content = bytes.TrimSpace(content)
+	// Some Windows editors save files with a UTF-8 byte order mark, which
+	// TrimSpace does not remove.
+	original := bytes.TrimPrefix(content, []byte("\ufeff"))
+	content = bytes.TrimSpace(original)
 
 	if !bytes.HasPrefix(content, frontmatterDelimiter) {
 		return nil, nil, 0, ErrInvalidFrontmatter

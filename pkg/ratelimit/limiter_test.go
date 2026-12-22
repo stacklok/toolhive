@@ -57,7 +57,7 @@ func TestAllowPassesIdentitySubject(t *testing.T) {
 	err := Allow(t.Context(), limiter, identity, "echo")
 
 	require.NoError(t, err)
-	assert.Equal(t, "echo", limiter.toolName)
+	assert.Equal(t, "echo", limiter.key)
 	assert.Equal(t, "alice", limiter.userID)
 }
 
@@ -69,7 +69,7 @@ func TestAllowNilIdentityUsesEmptyUserID(t *testing.T) {
 	err := Allow(t.Context(), limiter, nil, "echo")
 
 	require.NoError(t, err)
-	assert.Equal(t, "echo", limiter.toolName)
+	assert.Equal(t, "echo", limiter.key)
 	assert.Empty(t, limiter.userID)
 }
 

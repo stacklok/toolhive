@@ -13129,6 +13129,52 @@ func (o OptStorageACLUserRunConfig) Or(d StorageACLUserRunConfig) StorageACLUser
 	return d
 }
 
+// NewOptStorageAzureEntraRunConfig returns new OptStorageAzureEntraRunConfig with value set to v.
+func NewOptStorageAzureEntraRunConfig(v StorageAzureEntraRunConfig) OptStorageAzureEntraRunConfig {
+	return OptStorageAzureEntraRunConfig{
+		Value: v,
+		Set:   true,
+	}
+}
+
+// OptStorageAzureEntraRunConfig is optional StorageAzureEntraRunConfig.
+type OptStorageAzureEntraRunConfig struct {
+	Value StorageAzureEntraRunConfig
+	Set   bool
+}
+
+// IsSet returns true if OptStorageAzureEntraRunConfig was set.
+func (o OptStorageAzureEntraRunConfig) IsSet() bool { return o.Set }
+
+// Reset unsets value.
+func (o *OptStorageAzureEntraRunConfig) Reset() {
+	var v StorageAzureEntraRunConfig
+	o.Value = v
+	o.Set = false
+}
+
+// SetTo sets value to v.
+func (o *OptStorageAzureEntraRunConfig) SetTo(v StorageAzureEntraRunConfig) {
+	o.Set = true
+	o.Value = v
+}
+
+// Get returns value and boolean that denotes whether value was set.
+func (o OptStorageAzureEntraRunConfig) Get() (v StorageAzureEntraRunConfig, ok bool) {
+	if !o.Set {
+		return v, false
+	}
+	return o.Value, true
+}
+
+// Or returns value if set, or given parameter if does not.
+func (o OptStorageAzureEntraRunConfig) Or(d StorageAzureEntraRunConfig) StorageAzureEntraRunConfig {
+	if v, ok := o.Get(); ok {
+		return v
+	}
+	return d
+}
+
 // NewOptStorageRedisRunConfig returns new OptStorageRedisRunConfig with value set to v.
 func NewOptStorageRedisRunConfig(v StorageRedisRunConfig) OptStorageRedisRunConfig {
 	return OptStorageRedisRunConfig{
@@ -21504,6 +21550,23 @@ func (s *StorageACLUserRunConfig) SetUsernameEnvVar(val OptString) {
 	s.UsernameEnvVar = val
 }
 
+// Ref: #/components/schemas/StorageAzureEntraRunConfig
+type StorageAzureEntraRunConfig struct {
+	// Username overrides the Redis username. When empty it defaults to the
+	// object ID (oid claim) of the identity the token was issued to.
+	Username OptString `json:"username"`
+}
+
+// GetUsername returns the value of Username.
+func (s *StorageAzureEntraRunConfig) GetUsername() OptString {
+	return s.Username
+}
+
+// SetUsername sets the value of Username.
+func (s *StorageAzureEntraRunConfig) SetUsername(val OptString) {
+	s.Username = val
+}
+
 // Ref: #/components/schemas/StorageRedisRunConfig
 type StorageRedisRunConfig struct {
 	// ACLUserConfig contains ACL user authentication configuration.
@@ -21515,14 +21578,21 @@ type StorageRedisRunConfig struct {
 	// Addr is the Redis server address (host:port). Required for standalone and cluster modes.
 	// Mutually exclusive with SentinelConfig.
 	Addr OptString `json:"addr"`
-	// AuthType selects the Redis authentication mode. "aclUser" is the only
-	// authenticated mode. Leave it empty, with a nil ACLUserConfig, for a
+	// AuthType selects the Redis authentication mode: "aclUser" (static
+	// credentials) or "azureEntra" (Azure Managed Redis with an Entra
+	// identity). Leave it empty, with a nil ACLUserConfig, for a
 	// no-auth connection to a Redis/Valkey instance that has no authentication
 	// configured. Setting AuthType to "aclUser" declares authenticated intent:
 	// the conversion rejects that pairing with a nil ACLUserConfig rather than
-	// downgrading to no-auth. Otherwise presence of ACLUserConfig is what
-	// enables authentication.
+	// downgrading to no-auth. Setting it to "azureEntra" authenticates with an
+	// Entra token and needs no ACLUserConfig. Any other value is rejected.
+	// With an empty AuthType, presence of ACLUserConfig is what enables
+	// authentication.
 	AuthType OptString `json:"auth_type"`
+	// AzureEntraConfig optionally tunes Azure Entra ID authentication. It is
+	// only valid when AuthType is "azureEntra"; a nil value uses the defaults.
+	// Azure Entra ID authentication requires TLS and excludes ACLUserConfig.
+	AzureEntraConfig OptStorageAzureEntraRunConfig `json:"azure_entra_config"`
 	// ClusterMode enables the Redis Cluster protocol. Requires Addr to be set.
 	ClusterMode OptBool `json:"cluster_mode"`
 	// DialTimeout is the timeout for establishing connections (e.g., "5s").
@@ -21555,6 +21625,11 @@ func (s *StorageRedisRunConfig) GetAddr() OptString {
 // GetAuthType returns the value of AuthType.
 func (s *StorageRedisRunConfig) GetAuthType() OptString {
 	return s.AuthType
+}
+
+// GetAzureEntraConfig returns the value of AzureEntraConfig.
+func (s *StorageRedisRunConfig) GetAzureEntraConfig() OptStorageAzureEntraRunConfig {
+	return s.AzureEntraConfig
 }
 
 // GetClusterMode returns the value of ClusterMode.
@@ -21610,6 +21685,11 @@ func (s *StorageRedisRunConfig) SetAddr(val OptString) {
 // SetAuthType sets the value of AuthType.
 func (s *StorageRedisRunConfig) SetAuthType(val OptString) {
 	s.AuthType = val
+}
+
+// SetAzureEntraConfig sets the value of AzureEntraConfig.
+func (s *StorageRedisRunConfig) SetAzureEntraConfig(val OptStorageAzureEntraRunConfig) {
+	s.AzureEntraConfig = val
 }
 
 // SetClusterMode sets the value of ClusterMode.
@@ -24185,7 +24265,8 @@ type V1beta1RateLimitConfig struct {
 	// PerUser is a token bucket applied independently to each authenticated user
 	// at the server level. Requires authentication to be enabled.
 	// Each unique userID creates Redis keys that expire after 2x refillPeriod.
-	// Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.
+	// Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys,
+	// plus one more key per user when the server's MCP Events requests are limited.
 	// +optional.
 	PerUser OptRateLimitBucket `json:"perUser"`
 	// Shared is a token bucket shared across all users for the entire server.

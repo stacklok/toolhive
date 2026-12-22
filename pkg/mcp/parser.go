@@ -163,6 +163,19 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 			r = r.WithContext(ctx)
 		}
 
+		// strip-auth runs before this middleware and cannot see the method, so
+		// it marks the request and the refusal happens here, the first place the
+		// method is known. The parse is published first so audit records it.
+		// A stdio proxy refuses the request itself, after authorization.
+		if req, ok := msg.(*jsonrpc2.Request); ok && IsEventsWebhookMethod(req.Method) &&
+			callerIdentityWithheld(r.Context()) && !eventsWebhookRefusalByTransport(r.Context()) {
+			slog.DebugContext(r.Context(), "refused an events webhook request on a workload "+
+				"that strips client credentials", "method", req.Method)
+			MarkDenied(r.Context(), DenialReasonEventsWebhookRefused)
+			_ = WriteEventsWebhookRefusal(w, req.ID)
+			return
+		}
+
 		// Call the next handler
 		next.ServeHTTP(w, r)
 	})
@@ -261,7 +274,13 @@ type authzDenialMarkerContextKey struct{}
 //   - the vMCP's call binding (pkg/vmcp/server), for a request it refuses
 //     after parsing with 401 or 403; it also sets Reason;
 //   - the vMCP's loopback Host guard (pkg/vmcp/server), for a request whose
-//     Host it rejects with 403, with no Reason.
+//     Host it rejects with 403, with no Reason;
+//   - the Events refusals, for an events/subscribe or events/unsubscribe the
+//     server could not key by caller, with Reason
+//     DenialReasonEventsWebhookRefused: ParsingMiddleware on a strip-auth
+//     workload, RefuseParsedEventsWebhook (header forwarding and token
+//     injection) and both stdio proxies; the legacy SSE stdio proxy also marks
+//     its events/stream refusal, with DenialReasonEventsPushUnsupported.
 //
 // A response no check marked is not a refusal, such as a 401 or 403 a backend
 // returned: the call reached the backend.
@@ -296,6 +315,12 @@ const (
 	// middleware refused because no authorization rule covers its method,
 	// before any policy was consulted.
 	DenialReasonUnsupportedMethod = "unsupported_method"
+	// DenialReasonEventsWebhookRefused marks an MCP Events webhook request the
+	// proxy refused because the backend cannot see the caller.
+	DenialReasonEventsWebhookRefused = "events_webhook_refused"
+	// DenialReasonEventsPushUnsupported marks an events/stream request the
+	// proxy refused because it cannot deliver the stream's notifications.
+	DenialReasonEventsPushUnsupported = "events_push_unsupported"
 )
 
 // MarkDenied flags the AuthzDenialMarker ctx carries, if any, as refused with

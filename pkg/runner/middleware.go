@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 
 	"github.com/stacklok/toolhive/pkg/audit"
@@ -705,7 +706,9 @@ func injectUpstreamProviderIfNeeded(
 // validateCredentialStrippingMiddleware verifies that a pre-built middleware chain
 // cannot bypass the credential-stripping guarantees required when no upstream
 // credential is available or its injection is disabled. The chain must include
-// exactly one strip-auth middleware after authentication.
+// exactly one strip-auth middleware after authentication, and the MCP parser
+// after it: only the parser can refuse the Events webhook requests that the
+// backend, which no longer sees the caller, cannot tell apart.
 func validateCredentialStrippingMiddleware(
 	middlewares []types.MiddlewareConfig,
 	config *RunConfig,
@@ -730,7 +733,60 @@ func validateCredentialStrippingMiddleware(
 	if stripAuthIndex < authIndex {
 		return fmt.Errorf("credential stripping requires strip-auth middleware after auth middleware")
 	}
+	// The first parser must follow strip-auth: a later one reuses its parse and
+	// never sees the mark, so it would not refuse Events webhook requests.
+	if slices.IndexFunc(middlewares, func(m types.MiddlewareConfig) bool {
+		return m.Type == mcp.ParserMiddlewareType
+	}) < stripAuthIndex {
+		return fmt.Errorf("credential stripping requires mcp-parser middleware after strip-auth middleware, and none before it")
+	}
 	return nil
+}
+
+// validateSharedCredentialMiddleware verifies that a pre-built middleware chain
+// that replaces an authenticated caller's Authorization with one credential for
+// every caller (Header Forward of a fixed Authorization, or the --remote-auth
+// token injection, which runs after the whole chain) can refuse Events webhook
+// requests. That middleware refuses by the parsed method and the caller's
+// identity, so auth and the MCP parser must both come before it: without
+// them, it would forward the requests under the shared credential. Chains
+// that ToolHive builds always meet this.
+func validateSharedCredentialMiddleware(middlewares []types.MiddlewareConfig, config *RunConfig) error {
+	authIndex := slices.IndexFunc(middlewares, func(m types.MiddlewareConfig) bool {
+		return m.Type == auth.MiddlewareType
+	})
+	if authIndex == -1 {
+		return nil // no caller is authenticated, so none is refused
+	}
+	sharedIndex := slices.IndexFunc(middlewares, forwardsAuthorization)
+	if sharedIndex == -1 && config.RemoteURL != "" && config.RemoteAuthConfig != nil {
+		sharedIndex = len(middlewares)
+	}
+	if sharedIndex == -1 {
+		return nil
+	}
+	parserIndex := slices.IndexFunc(middlewares, func(m types.MiddlewareConfig) bool {
+		return m.Type == mcp.ParserMiddlewareType
+	})
+	if parserIndex == -1 || parserIndex > sharedIndex || authIndex > sharedIndex {
+		return errors.New("a shared Authorization credential requires auth and mcp-parser middleware before it")
+	}
+	return nil
+}
+
+// forwardsAuthorization reports whether m is a Header Forward middleware that
+// sets Authorization.
+func forwardsAuthorization(m types.MiddlewareConfig) bool {
+	var params headerfwd.HeaderForwardMiddlewareParams
+	if m.Type != headerfwd.HeaderForwardMiddlewareName || json.Unmarshal(m.Parameters, &params) != nil {
+		return false
+	}
+	for name := range params.AddHeaders {
+		if http.CanonicalHeaderKey(name) == "Authorization" {
+			return true
+		}
+	}
+	return false
 }
 
 func requiresCredentialStripping(config *RunConfig) bool {

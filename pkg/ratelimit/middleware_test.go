@@ -39,15 +39,17 @@ func (d *dummyLimiter) Allow(context.Context, string, string) (*Decision, error)
 	return d.decision, d.err
 }
 
-// recordingLimiter captures the arguments passed to Allow.
+// recordingLimiter captures the arguments passed to Allow and counts calls.
 type recordingLimiter struct {
-	toolName string
-	userID   string
+	key    string
+	userID string
+	calls  int
 }
 
-func (r *recordingLimiter) Allow(_ context.Context, toolName, userID string) (*Decision, error) {
-	r.toolName = toolName
+func (r *recordingLimiter) Allow(_ context.Context, key, userID string) (*Decision, error) {
+	r.key = key
 	r.userID = userID
+	r.calls++
 	return &Decision{Allowed: true}, nil
 }
 
@@ -369,7 +371,7 @@ func TestRateLimitHandler_PassesUserID(t *testing.T) {
 	handler.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, "echo", recorder.toolName)
+	assert.Equal(t, "echo", recorder.key)
 	assert.Equal(t, "alice@example.com", recorder.userID)
 }
 
@@ -389,7 +391,7 @@ func TestRateLimitHandler_NoIdentityPassesEmptyUserID(t *testing.T) {
 	handler.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code)
-	assert.Equal(t, "echo", recorder.toolName)
+	assert.Equal(t, "echo", recorder.key)
 	assert.Empty(t, recorder.userID, "unauthenticated requests should pass empty userID")
 }
 

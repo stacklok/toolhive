@@ -193,6 +193,14 @@ func embeddedIPv4(ip net.IP) net.IP {
 }
 
 func init() {
+	// Non-globally-reachable blocks from the IANA special-purpose registries,
+	// plus multicast and deprecated site-local, which IANA lists elsewhere:
+	// https://www.iana.org/assignments/iana-ipv4-special-registry
+	// https://www.iana.org/assignments/iana-ipv6-special-registry
+	//
+	// 2001::/23 is blocked whole: the children IANA marks globally reachable
+	// (anycast services, AMT, AS112, HIP identifiers) are not public web
+	// hosts, so one entry replaces a list of exceptions.
 	for _, cidr := range []string{
 		"0.0.0.0/8",       // RFC1122 "this host" (incl. 0.0.0.0 unspecified)
 		"127.0.0.0/8",     // IPv4 loopback
@@ -210,6 +218,16 @@ func init() {
 		"224.0.0.0/4",     // IPv4 multicast
 		"240.0.0.0/4",     // RFC1112 reserved (Class E), incl. 255.255.255.255 broadcast
 		"ff00::/8",        // IPv6 multicast
+		"192.0.0.0/24",    // RFC6890 IETF protocol assignments (incl. PCP/TURN anycast)
+		"192.88.99.0/24",  // RFC7526 deprecated 6to4 relay anycast
+		"198.18.0.0/15",   // RFC2544 benchmarking
+		"100::/64",        // RFC6666 discard-only
+		"100:0:0:1::/64",  // RFC9780 dummy IPv6 prefix
+		"2001::/23",       // RFC2928 IETF protocol assignments (whole block, see above)
+		"2001:db8::/32",   // RFC3849 documentation
+		"3fff::/20",       // RFC9637 documentation
+		"5f00::/16",       // RFC9602 segment routing (SRv6) SIDs
+		"fec0::/10",       // RFC3879 deprecated site-local
 	} {
 		_, block, err := net.ParseCIDR(cidr)
 		if err != nil {
@@ -343,22 +361,44 @@ func ValidateEndpointURLWithInsecure(endpoint string, insecureAllowHTTP bool) er
 	return validateEndpointURLWithSkip(endpoint, skipValidation || insecureAllowHTTP)
 }
 
-// validateEndpointURLWithSkip validates that an endpoint URL is secure, with an option to skip validation
+// validateEndpointURLWithSkip requires an absolute HTTP or HTTPS URL with a
+// hostname. HTTPS is mandatory except for plain HTTP on a loopback host, which
+// is useful for local development. skipValidation is the explicit development
+// opt-out and bypasses this check entirely; callers that still need structural
+// checks apply them after this returns.
 func validateEndpointURLWithSkip(endpoint string, skipValidation bool) error {
 	if skipValidation {
 		return nil // Skip validation
 	}
-	u, err := url.Parse(endpoint)
+	u, err := ParseHTTPURL(endpoint)
 	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+		return fmt.Errorf("endpoint must use HTTPS (or HTTP for localhost): %w", err)
 	}
-
-	// Ensure HTTPS for security (except localhost for development)
-	if u.Scheme != HttpsScheme && !IsLocalhost(u.Host) {
-		return fmt.Errorf("endpoint must use HTTPS: %s", endpoint)
+	if u.Scheme == HttpsScheme || IsLocalhost(u.Host) {
+		return nil
 	}
+	return errors.New("endpoint must use HTTPS (or HTTP for localhost)")
+}
 
-	return nil
+// ErrURLHostRequired reports a URL that has no hostname. Callers that phrase
+// their own host errors, such as the token-endpoint validators, match it with
+// errors.Is so the message stays attributable to the field they validate.
+var ErrURLHostRequired = errors.New("URL must include a hostname")
+
+// ParseHTTPURL parses an absolute HTTP or HTTPS URL with a hostname.
+// Errors omit the input URL because it may contain sensitive parameters.
+func ParseHTTPURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, errors.New("invalid URL")
+	}
+	if u.Scheme != HttpScheme && u.Scheme != HttpsScheme {
+		return nil, errors.New("URL must use HTTP or HTTPS")
+	}
+	if u.Hostname() == "" {
+		return nil, ErrURLHostRequired
+	}
+	return u, nil
 }
 
 // ValidateHTTPSURL checks that rawURL is a valid URL using the https scheme.

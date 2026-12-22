@@ -279,4 +279,16 @@ type Request struct {
 	// treated as server-supplied regardless of this field: the upstream controls
 	// that document even when the operator chose the DiscoveryURL that returned it.
 	ServerSuppliedEndpoints bool
+
+	// ProxyFromEnvironment routes the resolver's outbound calls (discovery
+	// fetch, registration POST and the cached-registration probes) through the
+	// forward proxy named by HTTP(S)_PROXY / NO_PROXY. It is off by default so
+	// a caller whose other requests in the same flow dial directly does not
+	// end up with only some of them proxied. Set it only when every endpoint
+	// is operator-configured and the IdP is reached through the proxy.
+	//
+	// It has no effect on a server-supplied endpoint (see
+	// ServerSuppliedEndpoints): a proxy resolves the destination itself, so it
+	// would take over the private-IP decision for a host a remote server named.
+	ProxyFromEnvironment bool
 }

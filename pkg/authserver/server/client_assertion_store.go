@@ -7,7 +7,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 )
 
 // clientAssertionExpiryStore is the storage handed to fosite's provider and to
@@ -34,34 +34,32 @@ import (
 // The handler factories keep the raw store, so code that calls
 // storage.Unwrap or asserts storage capabilities never sees the wrapper.
 type clientAssertionExpiryStore struct {
-	fosite.Storage
+	oauth2.Storage
 	now func() time.Time
 }
 
-// clientAssertionExpiryPARStore additionally forwards fosite.PARStorage, which
-// fosite looks up with a type assertion on its store
-// (f.Store.(PARStorage) in authorize_request_handler.go). Re-check that
-// assertion, and any new capability assertions on f.Store, when bumping fosite.
+// clientAssertionExpiryPARStore additionally forwards oauth2.PARStorage, which
+// the provider looks up with a type assertion on its store.
 type clientAssertionExpiryPARStore struct {
 	clientAssertionExpiryStore
-	fosite.PARStorage
+	oauth2.PARStorage
 }
 
 // newClientAssertionExpiryStore wraps s. The result implements
-// fosite.PARStorage exactly when s does.
-func newClientAssertionExpiryStore(s fosite.Storage, now func() time.Time) fosite.Storage {
+// oauth2.PARStorage exactly when s does.
+func newClientAssertionExpiryStore(s oauth2.Storage, now func() time.Time) oauth2.Storage {
 	base := clientAssertionExpiryStore{Storage: s, now: now}
-	if par, ok := s.(fosite.PARStorage); ok {
+	if par, ok := s.(oauth2.PARStorage); ok {
 		return clientAssertionExpiryPARStore{clientAssertionExpiryStore: base, PARStorage: par}
 	}
 	return base
 }
 
-func (s clientAssertionExpiryStore) SetClientAssertionJWT(ctx context.Context, jti string, exp time.Time) error {
+func (s clientAssertionExpiryStore) SetClientAssertionJWT(ctx context.Context, clientID, jti string, exp time.Time) error {
 	if err := ValidateClientAssertionExp(exp, s.now()); err != nil {
 		return err
 	}
-	return s.Storage.SetClientAssertionJWT(ctx, jti, ClientAssertionRetainUntil(exp))
+	return s.Storage.SetClientAssertionJWT(ctx, clientID, jti, ClientAssertionRetainUntil(exp))
 }
 
 // ValidateClientAssertionExp is the single place the acceptable-exp rule lives.
@@ -78,10 +76,10 @@ func (s clientAssertionExpiryStore) SetClientAssertionJWT(ctx context.Context, j
 // first condition.
 func ValidateClientAssertionExp(exp, now time.Time) error {
 	if !ClientAssertionRetainUntil(exp).After(now) {
-		return fosite.ErrInvalidClient.WithHint("The 'client_assertion' has expired or has no 'exp'.")
+		return oauth2.ErrInvalidClient.WithHint("The 'client_assertion' has expired or has no 'exp'.")
 	}
 	if exp.Sub(now) > ClientAssertionMaxExpiryAhead {
-		return fosite.ErrInvalidClient.WithHintf(
+		return oauth2.ErrInvalidClient.WithHintf(
 			"The 'client_assertion' 'exp' must be at most %s in the future.", ClientAssertionMaxExpiryAhead)
 	}
 	return nil
@@ -100,10 +98,10 @@ func ValidateClientAssertionExp(exp, now time.Time) error {
 // second fails closed.
 func ValidateClientAssertionMarkerDeadline(deadline, now time.Time) error {
 	if !deadline.After(now) {
-		return fosite.ErrInvalidClient.WithHint("The 'client_assertion' has expired or has no 'exp'.")
+		return oauth2.ErrInvalidClient.WithHint("The 'client_assertion' has expired or has no 'exp'.")
 	}
 	if deadline.Sub(now) > ClientAssertionMaxMarkerAhead {
-		return fosite.ErrInvalidClient.WithHintf(
+		return oauth2.ErrInvalidClient.WithHintf(
 			"The 'client_assertion' 'exp' must be at most %s in the future.", ClientAssertionMaxMarkerAhead)
 	}
 	return nil

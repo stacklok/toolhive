@@ -65,7 +65,7 @@ func firstLegPending(sessionID string) *storage.PendingAuthorization {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		UpstreamPKCEVerifier: "first-leg-verifier-1234567890123456789012",

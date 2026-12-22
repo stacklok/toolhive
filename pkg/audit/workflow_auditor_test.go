@@ -194,6 +194,7 @@ func TestWorkflowAuditor_LogWorkflowStarted(t *testing.T) {
 		wantLogged         bool
 		wantIncludeData    bool
 		wantIncludeSubject bool
+		wantUser           string
 	}{
 		{
 			name: "logs_with_parameters",
@@ -217,6 +218,7 @@ func TestWorkflowAuditor_LogWorkflowStarted(t *testing.T) {
 			wantLogged:         true,
 			wantIncludeData:    true,
 			wantIncludeSubject: true,
+			wantUser:           "user@example.com",
 		},
 		{
 			name: "logs_without_parameters",
@@ -236,6 +238,7 @@ func TestWorkflowAuditor_LogWorkflowStarted(t *testing.T) {
 			wantLogged:         true,
 			wantIncludeData:    false,
 			wantIncludeSubject: true,
+			wantUser:           "user-456",
 		},
 		{
 			name: "filtered_out_by_config",
@@ -290,6 +293,9 @@ func TestWorkflowAuditor_LogWorkflowStarted(t *testing.T) {
 				require.True(t, ok, "subjects should be a map")
 				if tt.contextIdentity.Subject != "" {
 					assert.Equal(t, tt.contextIdentity.Subject, subjects[SubjectKeyUserID])
+				}
+				if tt.wantUser != "" {
+					assert.Equal(t, tt.wantUser, subjects[SubjectKeyUser])
 				}
 			}
 
@@ -624,6 +630,28 @@ func TestWorkflowAuditor_ExtractSubjects(t *testing.T) {
 			},
 		},
 		{
+			name: "subject_fallback",
+			identity: &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{
+					Subject: "https://identity.anthropic.com/issuers/iss_123#wimse://identity.anthropic.com/issuers/iss_123/agent/agent_456",
+					Claims: map[string]any{
+						"client_id": "workload-client",
+					},
+				},
+			},
+			wantSubjects: map[string]string{
+				SubjectKeyUserID: "https://identity.anthropic.com/issuers/iss_123#wimse://identity.anthropic.com/issuers/iss_123/agent/agent_456",
+				SubjectKeyUser:   "https://identity.anthropic.com/issuers/iss_123#wimse://identity.anthropic.com/issuers/iss_123/agent/agent_456",
+			},
+		},
+		{
+			name:     "empty_identity",
+			identity: &auth.Identity{},
+			wantSubjects: map[string]string{
+				SubjectKeyUser: "anonymous",
+			},
+		},
+		{
 			name:     "anonymous_user",
 			identity: nil,
 			wantSubjects: map[string]string{
@@ -645,9 +673,7 @@ func TestWorkflowAuditor_ExtractSubjects(t *testing.T) {
 
 			subjects := auditor.extractSubjects(ctx, EventTypeWorkflowStarted)
 
-			for key, expectedValue := range tt.wantSubjects {
-				assert.Equal(t, expectedValue, subjects[key], "subject key %s mismatch", key)
-			}
+			assert.Equal(t, tt.wantSubjects, subjects)
 		})
 	}
 }

@@ -7332,6 +7332,8 @@ func (s *ClientClientApp) Decode(d *jx.Decoder) error {
 		*s = ClientClientAppQoder
 	case ClientClientAppPi:
 		*s = ClientClientAppPi
+	case ClientClientAppT3Code:
+		*s = ClientClientAppT3Code
 	default:
 		*s = ClientClientApp(v)
 	}
@@ -22116,6 +22118,39 @@ func (s OptStorageACLUserRunConfig) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptStorageACLUserRunConfig) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
+// Encode encodes StorageAzureEntraRunConfig as json.
+func (o OptStorageAzureEntraRunConfig) Encode(e *jx.Encoder) {
+	if !o.Set {
+		return
+	}
+	o.Value.Encode(e)
+}
+
+// Decode decodes StorageAzureEntraRunConfig from json.
+func (o *OptStorageAzureEntraRunConfig) Decode(d *jx.Decoder) error {
+	if o == nil {
+		return errors.New("invalid: unable to decode OptStorageAzureEntraRunConfig to nil")
+	}
+	o.Set = true
+	if err := o.Value.Decode(d); err != nil {
+		return err
+	}
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s OptStorageAzureEntraRunConfig) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *OptStorageAzureEntraRunConfig) UnmarshalJSON(data []byte) error {
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -37994,6 +38029,69 @@ func (s *StorageACLUserRunConfig) UnmarshalJSON(data []byte) error {
 }
 
 // Encode implements json.Marshaler.
+func (s *StorageAzureEntraRunConfig) Encode(e *jx.Encoder) {
+	e.ObjStart()
+	s.encodeFields(e)
+	e.ObjEnd()
+}
+
+// encodeFields encodes fields.
+func (s *StorageAzureEntraRunConfig) encodeFields(e *jx.Encoder) {
+	{
+		if s.Username.Set {
+			e.FieldStart("username")
+			s.Username.Encode(e)
+		}
+	}
+}
+
+var jsonFieldsNameOfStorageAzureEntraRunConfig = [1]string{
+	0: "username",
+}
+
+// Decode decodes StorageAzureEntraRunConfig from json.
+func (s *StorageAzureEntraRunConfig) Decode(d *jx.Decoder) error {
+	if s == nil {
+		return errors.New("invalid: unable to decode StorageAzureEntraRunConfig to nil")
+	}
+
+	if err := d.ObjBytes(func(d *jx.Decoder, k []byte) error {
+		switch string(k) {
+		case "username":
+			if err := func() error {
+				s.Username.Reset()
+				if err := s.Username.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"username\"")
+			}
+		default:
+			return d.Skip()
+		}
+		return nil
+	}); err != nil {
+		return errors.Wrap(err, "decode StorageAzureEntraRunConfig")
+	}
+
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s *StorageAzureEntraRunConfig) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *StorageAzureEntraRunConfig) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
+// Encode implements json.Marshaler.
 func (s *StorageRedisRunConfig) Encode(e *jx.Encoder) {
 	e.ObjStart()
 	s.encodeFields(e)
@@ -38018,6 +38116,12 @@ func (s *StorageRedisRunConfig) encodeFields(e *jx.Encoder) {
 		if s.AuthType.Set {
 			e.FieldStart("auth_type")
 			s.AuthType.Encode(e)
+		}
+	}
+	{
+		if s.AzureEntraConfig.Set {
+			e.FieldStart("azure_entra_config")
+			s.AzureEntraConfig.Encode(e)
 		}
 	}
 	{
@@ -38070,18 +38174,19 @@ func (s *StorageRedisRunConfig) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfStorageRedisRunConfig = [11]string{
+var jsonFieldsNameOfStorageRedisRunConfig = [12]string{
 	0:  "acl_user_config",
 	1:  "addr",
 	2:  "auth_type",
-	3:  "cluster_mode",
-	4:  "dial_timeout",
-	5:  "key_prefix",
-	6:  "read_timeout",
-	7:  "sentinel_config",
-	8:  "sentinel_tls",
-	9:  "tls",
-	10: "write_timeout",
+	3:  "azure_entra_config",
+	4:  "cluster_mode",
+	5:  "dial_timeout",
+	6:  "key_prefix",
+	7:  "read_timeout",
+	8:  "sentinel_config",
+	9:  "sentinel_tls",
+	10: "tls",
+	11: "write_timeout",
 }
 
 // Decode decodes StorageRedisRunConfig from json.
@@ -38121,6 +38226,16 @@ func (s *StorageRedisRunConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"auth_type\"")
+			}
+		case "azure_entra_config":
+			if err := func() error {
+				s.AzureEntraConfig.Reset()
+				if err := s.AzureEntraConfig.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"azure_entra_config\"")
 			}
 		case "cluster_mode":
 			if err := func() error {

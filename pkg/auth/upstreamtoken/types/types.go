@@ -71,7 +71,8 @@ type TokenReader interface {
 	// creds map. Callers should treat a non-empty failed map as a signal to
 	// return HTTP 401 + WWW-Authenticate so the client can re-authenticate. An
 	// upstream that definitively rejected the refresh (the IdP answered
-	// invalid_grant) satisfies errors.Is(err, upstream.ErrGrantRejected); a
+	// invalid_grant, or an equivalent code that oautherr.IsRejectedRefreshGrant
+	// accepts) satisfies errors.Is(err, upstream.ErrGrantRejected); a
 	// network or 5xx failure does not. When the token endpoint answered, the
 	// error also carries its *oauth2.RetrieveError, so oautherr's
 	// IsPermanentCredentialError tells a structured OAuth verdict (such as

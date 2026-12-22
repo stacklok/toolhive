@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 )
 
 // SPIFFEClient is the immutable OAuth client representation of a configured
@@ -16,8 +16,8 @@ import (
 type SPIFFEClient struct {
 	BackChannelOnlyMarker
 	id         string
-	grantTypes fosite.Arguments
-	scopes     fosite.Arguments
+	grantTypes oauth2.Arguments
+	scopes     oauth2.Arguments
 	resources  []string
 }
 
@@ -47,21 +47,24 @@ func NewSPIFFEClient(id string, grantTypes, scopes, resources []string) (*SPIFFE
 // GetID returns the configured association client ID.
 func (c *SPIFFEClient) GetID() string { return c.id }
 
-// GetHashedSecret returns nil because no OAuth client secret is assigned.
+// GetClientSecret returns nil because no OAuth client secret is assigned.
 // JWT-SVID and X.509-SVID authentication do not use a client secret.
-func (*SPIFFEClient) GetHashedSecret() []byte { return nil }
+func (*SPIFFEClient) GetClientSecret() oauth2.ClientSecret { return nil }
+
+// GetClientSecretPlainText reports that no client secret is configured.
+func (*SPIFFEClient) GetClientSecretPlainText() ([]byte, bool, error) { return nil, false, nil }
 
 // GetRedirectURIs returns nil because SPIFFE clients do not use authorization redirects.
 func (*SPIFFEClient) GetRedirectURIs() []string { return nil }
 
 // GetGrantTypes returns a copy of the configured grant types.
-func (c *SPIFFEClient) GetGrantTypes() fosite.Arguments { return slices.Clone(c.grantTypes) }
+func (c *SPIFFEClient) GetGrantTypes() oauth2.Arguments { return slices.Clone(c.grantTypes) }
 
 // GetResponseTypes returns nil because SPIFFE clients do not use authorization responses.
-func (*SPIFFEClient) GetResponseTypes() fosite.Arguments { return nil }
+func (*SPIFFEClient) GetResponseTypes() oauth2.Arguments { return nil }
 
 // GetScopes returns a copy of the configured scopes.
-func (c *SPIFFEClient) GetScopes() fosite.Arguments { return slices.Clone(c.scopes) }
+func (c *SPIFFEClient) GetScopes() oauth2.Arguments { return slices.Clone(c.scopes) }
 
 // Resources returns a copy of the allowed RFC 8707 resource request values.
 // Token exchange and client_credentials check the "resource" request parameter
@@ -69,10 +72,13 @@ func (c *SPIFFEClient) GetScopes() fosite.Arguments { return slices.Clone(c.scop
 func (c *SPIFFEClient) Resources() []string { return slices.Clone(c.resources) }
 
 // GetAudience returns nil: SPIFFE clients carry no audience allowlist.
-func (*SPIFFEClient) GetAudience() fosite.Arguments { return nil }
+func (*SPIFFEClient) GetAudience() oauth2.Arguments { return nil }
 
-// IsPublic returns false so Fosite does not treat unauthenticated requests as
-// public-client requests.
+// GetResource returns nil: SPIFFE clients validate RFC 8707 resources via Resources().
+func (*SPIFFEClient) GetResource() oauth2.Arguments { return nil }
+
+// IsPublic returns false so the OAuth2 provider does not treat unauthenticated
+// requests as public-client requests.
 func (*SPIFFEClient) IsPublic() bool { return false }
 
-var _ fosite.Client = (*SPIFFEClient)(nil)
+var _ oauth2.Client = (*SPIFFEClient)(nil)

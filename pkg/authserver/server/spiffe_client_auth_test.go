@@ -21,9 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/spiffe/go-spiffe/v2/bundle/jwtbundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
@@ -37,7 +37,7 @@ const testIssuer = "https://auth.example.com"
 // stubResolver is a SPIFFEClientResolver that is never called by these tests;
 // it exists only to make "resolver configured" distinguishable from "resolver
 // nil" for the client-authentication strategy under test.
-func stubResolver(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (fosite.Client, error) {
+func stubResolver(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (oauth2.Client, error) {
 	panic("not called")
 }
 
@@ -53,7 +53,7 @@ func TestSPIFFEClientAuthenticationStrategy(t *testing.T) {
 	spiffeID := spiffeid.RequireFromString("spiffe://example.org/workload/my-service")
 	spiffeLeaf, _ := newTestX509SVID(t, spiffeID, nil)
 	nonSPIFFELeaf := &x509.Certificate{URIs: []*url.URL{{Scheme: "https", Host: "example.org", Path: "/workload"}}}
-	defaultClient := &fosite.DefaultClient{ID: "default-client"}
+	defaultClient := &oauth2.DefaultClient{ID: "default-client"}
 	defaultErr := errors.New("default strategy error")
 	x509Client := matchClientID("x509-client")
 
@@ -78,7 +78,7 @@ func TestSPIFFEClientAuthenticationStrategy(t *testing.T) {
 				"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType},
 				"client_id":             {"x509-client"},
 			},
-			wantErr: fosite.ErrInvalidRequest.HintField,
+			wantErr: oauth2.ErrInvalidRequest.HintField,
 		},
 		{
 			name:            "non-SPIFFE client certificate delegates to default strategy",
@@ -103,7 +103,7 @@ func TestSPIFFEClientAuthenticationStrategy(t *testing.T) {
 					spiffeauth.SPIFFEJWTAssertionType,
 				},
 			},
-			wantErr: fosite.ErrInvalidRequest.HintField,
+			wantErr: oauth2.ErrInvalidRequest.HintField,
 		},
 		{
 			name:     "RFC 7523 assertion delegates to default strategy",
@@ -158,7 +158,7 @@ func TestSPIFFEClientAuthenticationStrategy(t *testing.T) {
 			resolver:   stubResolver,
 			x509Client: x509Client,
 			form:       url.Values{"client_id": {"delegate", "x509-client"}},
-			wantErrIs:  fosite.ErrInvalidRequest,
+			wantErrIs:  oauth2.ErrInvalidRequest,
 		},
 	}
 
@@ -167,9 +167,11 @@ func TestSPIFFEClientAuthenticationStrategy(t *testing.T) {
 			t.Parallel()
 
 			defaultCalled := false
-			strategy := newSPIFFEClientAuthenticationStrategy(func(_ context.Context, _ *http.Request, _ url.Values) (fosite.Client, error) {
-				defaultCalled = true
-				return defaultClient, defaultErr
+			strategy := newSPIFFEClientAuthenticationStrategy(&stubClientAuthStrategy{
+				authFunc: func(_ context.Context, _ *http.Request, _ url.Values, _ oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
+					defaultCalled = true
+					return defaultClient, "", defaultErr
+				},
 			}, testIssuer, nil, nil, tt.resolver, tt.x509Client)
 
 			req := httptest.NewRequest("POST", "/oauth/token", nil)
@@ -180,7 +182,7 @@ func TestSPIFFEClientAuthenticationStrategy(t *testing.T) {
 			if tt.authorize != "" {
 				req.Header.Set("Authorization", tt.authorize)
 			}
-			client, err := strategy(context.Background(), req, tt.form)
+			client, _, err := strategy.AuthenticateClient(context.Background(), req, tt.form, nil)
 
 			assert.Equal(t, tt.wantDefaultCall, defaultCalled)
 			if tt.wantErrIs != nil {
@@ -190,7 +192,7 @@ func TestSPIFFEClientAuthenticationStrategy(t *testing.T) {
 			}
 			if tt.wantErr != "" {
 				require.Error(t, err)
-				var rfcErr *fosite.RFC6749Error
+				var rfcErr *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &rfcErr)
 				assert.Equal(t, tt.wantErr, rfcErr.HintField)
 				if assertion := tt.form.Get("client_assertion"); assertion != "" {
@@ -215,7 +217,7 @@ func TestSPIFFEJWTClientAuthentication(t *testing.T) {
 
 	validToken := signedJWT(t, jose.RS256, key, "key-1", "JWT", standardClaims(id, []string{testIssuer}))
 	source := jwtbundle.NewSet(jwtbundle.FromJWTAuthorities(id.TrustDomain(), map[string]crypto.PublicKey{"key-1": key.Public()}))
-	client := &fosite.DefaultClient{ID: "client"}
+	client := &oauth2.DefaultClient{ID: "client"}
 	incidentalLeaf, _ := newTestX509SVID(t, id, nil)
 
 	tests := []struct {
@@ -225,59 +227,59 @@ func TestSPIFFEJWTClientAuthentication(t *testing.T) {
 		leaf           *x509.Certificate
 		source         jwtbundle.Source
 		resolverErr    error
-		resolverClient fosite.Client
+		resolverClient oauth2.Client
 		wantErr        error
 		wantCall       bool
 	}{
 		{name: "valid JWT-SVID without jti", form: jwtForm(validToken), source: source, wantCall: true},
 		{name: "valid JWT-SVID with an incidental SPIFFE leaf", form: jwtForm(validToken), leaf: incidentalLeaf, source: source, wantCall: true},
 		{name: "valid JWT-SVID with omitted client ID", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}}, source: source, wantCall: true},
-		{name: "missing assertion", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_id": {"client"}}, source: source, wantErr: fosite.ErrInvalidRequest},
-		{name: "empty assertion", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {""}, "client_id": {"client"}}, source: source, wantErr: fosite.ErrInvalidRequest},
-		{name: "duplicate assertion type", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType, spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}, "client_id": {"client"}}, source: source, wantErr: fosite.ErrInvalidRequest},
-		{name: "empty client ID", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}, "client_id": {""}}, source: source, wantErr: fosite.ErrInvalidRequest},
-		{name: "whitespace client ID", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}, "client_id": {" \t"}}, source: source, wantErr: fosite.ErrInvalidRequest},
-		{name: "whitespace assertion", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {" \t"}, "client_id": {"client"}}, source: source, wantErr: fosite.ErrInvalidRequest},
-		{name: "whitespace assertion type", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType, " \t"}, "client_assertion": {validToken}, "client_id": {"client"}}, source: source, wantErr: fosite.ErrInvalidRequest},
-		{name: "duplicate client ID", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}, "client_id": {"client", "client"}}, source: source, wantErr: fosite.ErrInvalidRequest},
+		{name: "missing assertion", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_id": {"client"}}, source: source, wantErr: oauth2.ErrInvalidRequest},
+		{name: "empty assertion", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {""}, "client_id": {"client"}}, source: source, wantErr: oauth2.ErrInvalidRequest},
+		{name: "duplicate assertion type", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType, spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}, "client_id": {"client"}}, source: source, wantErr: oauth2.ErrInvalidRequest},
+		{name: "empty client ID", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}, "client_id": {""}}, source: source, wantErr: oauth2.ErrInvalidRequest},
+		{name: "whitespace client ID", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}, "client_id": {" \t"}}, source: source, wantErr: oauth2.ErrInvalidRequest},
+		{name: "whitespace assertion", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {" \t"}, "client_id": {"client"}}, source: source, wantErr: oauth2.ErrInvalidRequest},
+		{name: "whitespace assertion type", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType, " \t"}, "client_assertion": {validToken}, "client_id": {"client"}}, source: source, wantErr: oauth2.ErrInvalidRequest},
+		{name: "duplicate client ID", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}, "client_id": {"client", "client"}}, source: source, wantErr: oauth2.ErrInvalidRequest},
 		// A client_id padded with whitespace is passed to the resolver exactly
 		// as received (no implicit normalization); it is then rejected because
 		// it does not exactly match the resolved client's ID. Silently
 		// trimming it before the match would let a whitespace-decorated
 		// client_id impersonate the canonical one.
-		{name: "client ID is not normalized", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}, "client_id": {" client "}}, source: source, wantErr: fosite.ErrInvalidClient, wantCall: true},
-		{name: "Basic authorization with empty credentials", form: jwtForm(validToken), authorize: "Basic", source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "malformed Basic authorization", form: jwtForm(validToken), authorize: "Basic not-base64", source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "case-insensitive Basic authorization", form: jwtForm(validToken), authorize: "basic credentials", source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "client secret key", form: func() url.Values { f := jwtForm(validToken); f["client_secret"] = []string{""}; return f }(), source: source, wantErr: fosite.ErrInvalidClient},
+		{name: "client ID is not normalized", form: url.Values{"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType}, "client_assertion": {validToken}, "client_id": {" client "}}, source: source, wantErr: oauth2.ErrInvalidClient, wantCall: true},
+		{name: "Basic authorization with empty credentials", form: jwtForm(validToken), authorize: "Basic", source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "malformed Basic authorization", form: jwtForm(validToken), authorize: "Basic not-base64", source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "case-insensitive Basic authorization", form: jwtForm(validToken), authorize: "basic credentials", source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "client secret key", form: func() url.Values { f := jwtForm(validToken); f["client_secret"] = []string{""}; return f }(), source: source, wantErr: oauth2.ErrInvalidClient},
 		{name: "maximum-sized assertion", form: func() url.Values {
 			f := jwtForm(validToken)
 			f["client_assertion"] = []string{strings.Repeat("a", 16*1024)}
 			return f
-		}(), source: source, wantErr: fosite.ErrInvalidClient},
+		}(), source: source, wantErr: oauth2.ErrInvalidClient},
 		{name: "oversized assertion", form: func() url.Values {
 			f := jwtForm(validToken)
 			f["client_assertion"] = []string{strings.Repeat("a", 16*1024+1)}
 			return f
-		}(), source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "malformed token", form: jwtForm("not-a-jwt"), source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "wrong signature", form: jwtForm(signedJWT(t, jose.RS256, mustRSAKey(t), "key-1", "JWT", standardClaims(id, []string{testIssuer}))), source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "missing key ID", form: jwtForm(signedJWT(t, jose.RS256, key, "", "JWT", standardClaims(id, []string{testIssuer}))), source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "invalid type", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "not-jwt", standardClaims(id, []string{testIssuer}))), source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "wrong audience", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", standardClaims(id, []string{"wrong"}))), source: source, wantErr: fosite.ErrInvalidClient},
+		}(), source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "malformed token", form: jwtForm("not-a-jwt"), source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "wrong signature", form: jwtForm(signedJWT(t, jose.RS256, mustRSAKey(t), "key-1", "JWT", standardClaims(id, []string{testIssuer}))), source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "missing key ID", form: jwtForm(signedJWT(t, jose.RS256, key, "", "JWT", standardClaims(id, []string{testIssuer}))), source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "invalid type", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "not-jwt", standardClaims(id, []string{testIssuer}))), source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "wrong audience", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", standardClaims(id, []string{"wrong"}))), source: source, wantErr: oauth2.ErrInvalidClient},
 		{name: "iss claim is not required and a mismatched one is ignored", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", func() jwt.Claims {
 			claims := standardClaims(id, []string{testIssuer})
 			claims.Issuer = "example.org"
 			return claims
 		}())), source: source, wantCall: true},
-		{name: "multiple audience", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", standardClaims(id, []string{testIssuer, "other"}))), source: source, wantErr: fosite.ErrInvalidClient},
+		{name: "multiple audience", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", standardClaims(id, []string{testIssuer, "other"}))), source: source, wantErr: oauth2.ErrInvalidClient},
 		{name: "validity comfortably within six minutes", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", claimsExpiringIn(id, 5*time.Minute))), source: source, wantCall: true},
-		{name: "validity comfortably beyond six minutes", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", claimsExpiringIn(id, 7*time.Minute))), source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "expired token", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", expiredClaims(id))), source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "wrong trust domain", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", standardClaims(spiffeid.RequireFromString("spiffe://other.org/workload"), []string{testIssuer}))), source: source, wantErr: fosite.ErrInvalidClient},
-		{name: "resolver rejection", form: jwtForm(validToken), source: source, resolverErr: errors.New("association denied"), wantErr: fosite.ErrInvalidClient, wantCall: true},
-		{name: "resolver returns different client", form: jwtForm(validToken), source: source, resolverClient: &fosite.DefaultClient{ID: "other-client"}, wantErr: fosite.ErrInvalidClient, wantCall: true},
-		{name: "no JWT bundle source configured", form: jwtForm(validToken), source: nil, wantErr: fosite.ErrInvalidClient},
+		{name: "validity comfortably beyond six minutes", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", claimsExpiringIn(id, 7*time.Minute))), source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "expired token", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", expiredClaims(id))), source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "wrong trust domain", form: jwtForm(signedJWT(t, jose.RS256, key, "key-1", "JWT", standardClaims(spiffeid.RequireFromString("spiffe://other.org/workload"), []string{testIssuer}))), source: source, wantErr: oauth2.ErrInvalidClient},
+		{name: "resolver rejection", form: jwtForm(validToken), source: source, resolverErr: errors.New("association denied"), wantErr: oauth2.ErrInvalidClient, wantCall: true},
+		{name: "resolver returns different client", form: jwtForm(validToken), source: source, resolverClient: &oauth2.DefaultClient{ID: "other-client"}, wantErr: oauth2.ErrInvalidClient, wantCall: true},
+		{name: "no JWT bundle source configured", form: jwtForm(validToken), source: nil, wantErr: oauth2.ErrInvalidClient},
 	}
 
 	for _, tt := range tests {
@@ -286,17 +288,19 @@ func TestSPIFFEJWTClientAuthentication(t *testing.T) {
 
 			called := false
 			strategy := newSPIFFEClientAuthenticationStrategy(
-				func(context.Context, *http.Request, url.Values) (fosite.Client, error) {
-					t.Fatal("default strategy called")
-					return nil, nil
+				&stubClientAuthStrategy{
+					authFunc: func(context.Context, *http.Request, url.Values, oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
+						t.Fatal("default strategy called")
+						return nil, "", nil
+					},
 				},
 				testIssuer, tt.source, nil,
-				func(_ context.Context, gotSPIFFEID, clientID string, method spiffeauth.SPIFFEAuthenticationMethod, _ time.Time) (fosite.Client, error) {
+				func(_ context.Context, gotSPIFFEID, clientID string, method spiffeauth.SPIFFEAuthenticationMethod, _ time.Time) (oauth2.Client, error) {
 					called = true
 					assert.Equal(t, id.String(), gotSPIFFEID)
 					assert.Equal(t, spiffeauth.SPIFFEAuthenticationMethodJWT, method)
 					assert.Equal(t, tt.form.Get("client_id"), clientID)
-					var resolvedClient fosite.Client = client
+					var resolvedClient oauth2.Client = client
 					if tt.resolverClient != nil {
 						resolvedClient = tt.resolverClient
 					}
@@ -309,7 +313,7 @@ func TestSPIFFEJWTClientAuthentication(t *testing.T) {
 			if tt.authorize != "" {
 				req.Header.Set("Authorization", tt.authorize)
 			}
-			got, err := strategy(context.Background(), req, tt.form)
+			got, _, err := strategy.AuthenticateClient(context.Background(), req, tt.form, nil)
 			assert.Equal(t, tt.wantCall, called)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -355,20 +359,22 @@ func TestSPIFFEJWTClientAuthenticationAlgorithms(t *testing.T) {
 			source := jwtbundle.NewSet(jwtbundle.FromJWTAuthorities(id.TrustDomain(), map[string]crypto.PublicKey{"key": tt.key.Public()}))
 			defaultCalled := false
 			strategy := newSPIFFEClientAuthenticationStrategy(
-				func(context.Context, *http.Request, url.Values) (fosite.Client, error) {
-					defaultCalled = true
-					return nil, nil
+				&stubClientAuthStrategy{
+					authFunc: func(context.Context, *http.Request, url.Values, oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
+						defaultCalled = true
+						return nil, "", nil
+					},
 				},
 				testIssuer, source, nil,
-				func(_ context.Context, gotSPIFFEID, _ string, method spiffeauth.SPIFFEAuthenticationMethod, _ time.Time) (fosite.Client, error) {
+				func(_ context.Context, gotSPIFFEID, _ string, method spiffeauth.SPIFFEAuthenticationMethod, _ time.Time) (oauth2.Client, error) {
 					assert.Equal(t, id.String(), gotSPIFFEID)
 					assert.Equal(t, spiffeauth.SPIFFEAuthenticationMethodJWT, method)
-					return &fosite.DefaultClient{ID: "client"}, nil
+					return &oauth2.DefaultClient{ID: "client"}, nil
 				},
 				nil,
 			)
 
-			got, err := strategy(context.Background(), httptest.NewRequest(http.MethodPost, "/", nil), jwtForm(token))
+			got, _, err := strategy.AuthenticateClient(context.Background(), httptest.NewRequest(http.MethodPost, "/", nil), jwtForm(token), nil)
 			require.NoError(t, err)
 			assert.NotNil(t, got)
 			assert.False(t, defaultCalled)
@@ -387,19 +393,21 @@ func TestSPIFFEJWTClientAuthPassesSVIDExpiryToResolver(t *testing.T) {
 
 	var gotExpiry time.Time
 	strategy := newSPIFFEClientAuthenticationStrategy(
-		func(context.Context, *http.Request, url.Values) (fosite.Client, error) {
-			t.Fatal("default strategy called")
-			return nil, nil
+		&stubClientAuthStrategy{
+			authFunc: func(context.Context, *http.Request, url.Values, oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
+				t.Fatal("default strategy called")
+				return nil, "", nil
+			},
 		},
 		testIssuer, source, nil,
-		func(_ context.Context, _, _ string, _ spiffeauth.SPIFFEAuthenticationMethod, expiry time.Time) (fosite.Client, error) {
+		func(_ context.Context, _, _ string, _ spiffeauth.SPIFFEAuthenticationMethod, expiry time.Time) (oauth2.Client, error) {
 			gotExpiry = expiry
-			return &fosite.DefaultClient{ID: "client"}, nil
+			return &oauth2.DefaultClient{ID: "client"}, nil
 		},
 		nil,
 	)
 
-	_, err := strategy(context.Background(), httptest.NewRequest(http.MethodPost, "/", nil), jwtForm(token))
+	_, _, err := strategy.AuthenticateClient(context.Background(), httptest.NewRequest(http.MethodPost, "/", nil), jwtForm(token), nil)
 	require.NoError(t, err)
 	assert.True(t, gotExpiry.Equal(claims.Expiry.Time()), "got %s, want the assertion's exp %s", gotExpiry, claims.Expiry.Time())
 }
@@ -450,17 +458,19 @@ func TestSPIFFEJWTDispatchRejectsDuplicateAssertionType(t *testing.T) {
 			t.Parallel()
 
 			called := false
-			strategy := newSPIFFEClientAuthenticationStrategy(func(context.Context, *http.Request, url.Values) (fosite.Client, error) {
-				called = true
-				return nil, errors.New("default")
+			strategy := newSPIFFEClientAuthenticationStrategy(&stubClientAuthStrategy{
+				authFunc: func(context.Context, *http.Request, url.Values, oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
+					called = true
+					return nil, "", errors.New("default")
+				},
 			}, testIssuer, nil, nil, stubResolver, nil)
-			_, err := strategy(context.Background(), httptest.NewRequest(http.MethodPost, "/", nil), tt.form)
+			_, _, err := strategy.AuthenticateClient(context.Background(), httptest.NewRequest(http.MethodPost, "/", nil), tt.form, nil)
 			assert.Equal(t, tt.wantDelegate, called)
 			if tt.wantDelegate {
 				assert.EqualError(t, err, "default")
 				return
 			}
-			require.ErrorIs(t, err, fosite.ErrInvalidRequest)
+			require.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 		})
 	}
 }
@@ -469,13 +479,15 @@ func TestSPIFFEJWTDispatchDelegatesWithoutResolverEvenWithDuplicateAssertionType
 	t.Parallel()
 
 	defaultCalled := false
-	strategy := newSPIFFEClientAuthenticationStrategy(func(context.Context, *http.Request, url.Values) (fosite.Client, error) {
-		defaultCalled = true
-		return nil, nil
+	strategy := newSPIFFEClientAuthenticationStrategy(&stubClientAuthStrategy{
+		authFunc: func(context.Context, *http.Request, url.Values, oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
+			defaultCalled = true
+			return nil, "", nil
+		},
 	}, testIssuer, nil, nil, nil, nil)
-	_, err := strategy(context.Background(), httptest.NewRequest(http.MethodPost, "/", nil), url.Values{
+	_, _, err := strategy.AuthenticateClient(context.Background(), httptest.NewRequest(http.MethodPost, "/", nil), url.Values{
 		"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType, spiffeauth.SPIFFEJWTAssertionType},
-	})
+	}, nil)
 	require.NoError(t, err)
 	assert.True(t, defaultCalled)
 }

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -34,7 +34,7 @@ func TestMemoryStorage_GetClientRechecksPrivateKeyJWTKeys(t *testing.T) {
 				require.NoError(t, s.RegisterClient(ctx, client))
 				got, err := s.GetClient(ctx, client.GetID())
 				if tt.WantErr {
-					require.ErrorIs(t, err, fosite.ErrInvalidClient)
+					require.ErrorIs(t, err, oauth2.ErrInvalidClient)
 					return
 				}
 				require.NoError(t, err)

@@ -10,8 +10,8 @@ import (
 	"crypto/rand"
 	"testing"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -173,9 +173,9 @@ func TestConfiguredClientDerivedSigningAlgorithm(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			oidc, ok := client.(fosite.OpenIDConnectClient)
+			authClient, ok := client.(oauth2.AuthenticationMethodClient)
 			require.True(t, ok)
-			assert.Equal(t, tt.wantAlg, oidc.GetTokenEndpointAuthSigningAlgorithm())
+			assert.Equal(t, tt.wantAlg, authClient.GetTokenEndpointAuthSigningAlg())
 		})
 	}
 }

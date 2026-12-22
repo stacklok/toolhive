@@ -180,8 +180,9 @@ func (t *OAuthTokenSource) Token(ctx context.Context) (string, error) {
 // classifyTerminalError decides which error a non-interactive caller sees when
 // every cache tier has failed.
 //
-// An RFC 6749 invalid_grant means the OAuth server rejected the stored refresh
-// token itself: it expired, was revoked, or was rotated out from under us.
+// An RFC 6749 invalid_grant (or a provider's equivalent code, see
+// oautherr.IsRejectedRefreshGrant) means the OAuth server rejected the stored
+// refresh token itself: it expired, was revoked, or was rotated out from under us.
 // Retrying cannot fix that, and only a fresh interactive login can. Returning
 // the raw OAuth error there is actively misleading, because callers that
 // distinguish "you must log in again" from "the provider is having a bad day"

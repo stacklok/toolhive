@@ -24,27 +24,29 @@ func TestNewInventoryReporter(t *testing.T) {
 
 	snapshot := func(context.Context) (Inventory, error) { return Inventory{}, nil }
 	enabled := func() bool { return true }
+	fromStudio := func() bool { return false }
 
 	tests := []struct {
-		name     string
-		snapshot func(context.Context) (Inventory, error)
-		enabled  func() bool
-		wantErr  string
+		name       string
+		snapshot   func(context.Context) (Inventory, error)
+		enabled    func() bool
+		fromStudio func() bool
+		wantErr    string
 	}{
-		{name: "valid", snapshot: snapshot, enabled: enabled},
-		{name: "nil snapshot", enabled: enabled, wantErr: "snapshot function is required"},
-		{name: "nil enabled", snapshot: snapshot, wantErr: "enabled function is required"},
+		{name: "valid", snapshot: snapshot, enabled: enabled, fromStudio: fromStudio},
+		{name: "nil snapshot", enabled: enabled, fromStudio: fromStudio, wantErr: "snapshot function is required"},
+		{name: "nil enabled", snapshot: snapshot, fromStudio: fromStudio, wantErr: "enabled function is required"},
+		{name: "nil fromStudio", snapshot: snapshot, enabled: enabled, wantErr: "fromStudio function is required"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			r, err := NewInventoryReporter(tt.snapshot, tt.enabled)
+			r, err := NewInventoryReporter(tt.snapshot, tt.enabled, tt.fromStudio)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, inventoryComponent, r.client.component)
 			assert.Equal(t, defaultInventoryEndpoint, r.client.endpoint)
 			assert.NotEqual(t, defaultEndpoint, r.client.endpoint,
 				"inventory reports must never go to the tool count endpoint")
@@ -128,14 +130,14 @@ func newTestInventoryReporter(
 	endpoint string,
 	snapshot func(context.Context) (Inventory, error),
 	enabled bool,
+	fromStudio bool,
 ) *InventoryReporter {
-	client := newTestClient(endpoint, "test-anonymous-id")
-	client.component = inventoryComponent
 	return &InventoryReporter{
 		instanceID: "test-instance",
 		snapshot:   snapshot,
 		enabled:    func() bool { return enabled },
-		client:     client,
+		fromStudio: func() bool { return fromStudio },
+		client:     newTestClient(endpoint, "test-anonymous-id"),
 		firstDelay: time.Millisecond,
 		interval:   time.Hour,
 	}
@@ -151,10 +153,16 @@ func TestInventoryReporterReport(t *testing.T) {
 	tests := []struct {
 		name         string
 		enabled      bool
+		fromStudio   bool
 		snapshotErr  error
 		wantRequests int64
+		wantUA       string
 	}{
-		{name: "sends the snapshot", enabled: true, wantRequests: 1},
+		{name: "sends the snapshot as serve", enabled: true, wantRequests: 1, wantUA: "toolhive/serve "},
+		{
+			name: "sends the snapshot as UI once Studio used the server", enabled: true, fromStudio: true,
+			wantRequests: 1, wantUA: "toolhive/UI ",
+		},
 		{name: "skips when usage metrics are disabled", enabled: false},
 		{name: "skips when the snapshot fails", enabled: true, snapshotErr: errors.New("store unavailable")},
 	}
@@ -166,7 +174,7 @@ func TestInventoryReporterReport(t *testing.T) {
 			r := newTestInventoryReporter(srv.URL, func(context.Context) (Inventory, error) {
 				snapshotCalls++
 				return inv, tt.snapshotErr
-			}, tt.enabled)
+			}, tt.enabled, tt.fromStudio)
 
 			r.report(context.Background())
 
@@ -185,7 +193,8 @@ func TestInventoryReporterReport(t *testing.T) {
 			assert.Equal(t, float64(0), got["plugin_count"])
 			assert.Equal(t, map[string]any{"claude-code": float64(2)}, got["skills_by_client"])
 			assert.NotContains(t, got, "plugins_by_client")
-			assert.True(t, strings.HasPrefix(srv.ua.Load().(string), "toolhive/serve "))
+			assert.True(t, strings.HasPrefix(srv.ua.Load().(string), tt.wantUA),
+				"User-Agent %q should start with %q", srv.ua.Load(), tt.wantUA)
 		})
 	}
 }
@@ -196,7 +205,7 @@ func TestInventoryReporterRun(t *testing.T) {
 	srv := newInventoryServer(t)
 	r := newTestInventoryReporter(srv.URL, func(context.Context) (Inventory, error) {
 		return Inventory{}, nil
-	}, true)
+	}, true, false)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

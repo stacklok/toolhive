@@ -103,7 +103,7 @@ func startRemoteMonitoredProxy(
 func fetchHealth(t *testing.T, proxy *TransparentProxy) (*healthcheck.HealthResponse, time.Duration) {
 	t.Helper()
 
-	client := &http.Client{Timeout: time.Second}
+	client := &http.Client{Transport: newTestTransport(t), Timeout: time.Second}
 	start := time.Now()
 	resp, err := client.Get("http://" + proxy.ListenerAddr() + "/health")
 	elapsed := time.Since(start)

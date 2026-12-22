@@ -1,0 +1,72 @@
+# Approves green, routine Renovate PRs one at a time. Renovate turns on GitHub
+# auto-merge for them (the stacklok/.github preset in renovate.json), so the
+# approval is what lets them merge. The shared action decides and logs the
+# reason for every Renovate PR:
+# https://github.com/stacklok/.github/blob/main/renovate/README.md
+#
+# To keep one PR with a person, remove its automerge label. To stop everything,
+# disable this workflow in GitHub.
+
+name: Renovate Automerge
+
+on:
+  # workflow_run gives access to the app key. That is safe here: this workflow
+  # checks out nothing and runs no pull request code, and the action reads its
+  # facts from the GitHub API and only approves PRs that Renovate pushed.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows:
+      - PR Checks
+      - Security Scan
+      - E2E Tests Lifecycle
+    types: [completed]
+    branches: ["renovate/**"]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 * * * *" # picks up anything the events missed
+
+concurrency:
+  group: renovate-automerge
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  approve:
+    name: Approve or rebase the next PR
+    # A push matters only when it merged a Renovate PR: the next one can go.
+    if: github.event_name != 'push' || github.event.head_commit.author.name == 'renovate[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+      statuses: read
+    steps:
+      # The release app approves, because GITHUB_TOKEN is not allowed to.
+      # GITHUB_TOKEN only reads, because the app cannot read checks.
+      - name: Generate approval token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Take the next step
+        # Pinned to a commit of the main branch of stacklok/.github, which has no release tags.
+        uses: stacklok/.github/renovate/approve@61bf1f1a648c1d30ebd5351261819eccd487b6a7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          # Checks that run on every PR.
+          required-checks: |
+            Linting / Lint Go Code
+            Operator CI / Operator Tests
+            Codegen / Verify Code Generation
+            Go Vulnerability Check
+            CRD Schema Compatibility
+          dry-run: "false"

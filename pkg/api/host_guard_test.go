@@ -40,6 +40,14 @@ func TestHostGuard(t *testing.T) {
 		{name: "loopback-looking name", bindHost: "0.0.0.0", host: "127.0.0.1.example.com:8080", want: http.StatusForbidden},
 		{name: "other name", bindHost: "127.0.0.1", host: "example.com:8080", want: http.StatusForbidden},
 
+		// Unspecified addresses: admitted only when they are the --host value.
+		{name: "IPv4 unspecified on loopback bind", bindHost: "127.0.0.1", host: "0.0.0.0:8080", want: http.StatusForbidden},
+		{name: "IPv6 unspecified on loopback bind", bindHost: "127.0.0.1", host: "[::]:8080", want: http.StatusForbidden},
+		{name: "IPv4 unspecified bind", bindHost: "0.0.0.0", host: "0.0.0.0:8080", want: http.StatusOK},
+		{name: "IPv6 unspecified on IPv4 unspecified bind", bindHost: "0.0.0.0", host: "[::]:8080", want: http.StatusForbidden},
+		{name: "IPv6 unspecified bind in another spelling", bindHost: "::", host: "[0:0::0]:8080", want: http.StatusOK},
+		{name: "IPv4 unspecified on IPv6 unspecified bind", bindHost: "::", host: "0.0.0.0:8080", want: http.StatusForbidden},
+
 		// Admitted through --host or --allowed-origins.
 		{name: "bind address", bindHost: "192.168.1.10", host: "192.168.1.10:8080", want: http.StatusOK},
 		{name: "bind address, other LAN IP", bindHost: "192.168.1.10", host: "192.168.1.11:8080", want: http.StatusForbidden},

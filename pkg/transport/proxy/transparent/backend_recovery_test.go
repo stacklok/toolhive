@@ -323,7 +323,7 @@ func TestBackendRecoveryHappyPath(t *testing.T) {
 	sess.SetMetadata(sessionMetadataInitBody, initBody)
 	store := newRecoveryStore(t, sess)
 
-	r := newRecovery(backend.URL, store, http.DefaultTransport.RoundTrip)
+	r := newRecovery(backend.URL, store, newTestTransport(t).RoundTrip)
 
 	origBody := []byte(`{"method":"tools/list"}`)
 	req, err := http.NewRequest(http.MethodPost, backend.URL+"/mcp",
@@ -368,7 +368,7 @@ func TestBackendRecoveryReinitForwardError(t *testing.T) {
 	sess.SetMetadata(sessionMetadataInitBody, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
 	store := newRecoveryStore(t, sess)
 
-	r := newRecovery(unreachableURL, store, http.DefaultTransport.RoundTrip)
+	r := newRecovery(unreachableURL, store, newTestTransport(t).RoundTrip)
 
 	req, err := http.NewRequest(http.MethodPost, unreachableURL+"/mcp",
 		strings.NewReader(`{"method":"tools/list"}`))
@@ -400,7 +400,7 @@ func TestBackendRecoveryNoNewSessionID(t *testing.T) {
 
 	// targetURI points to backend (so the init request succeeds), but we verify
 	// that backend_url is reset to targetURI when no session ID comes back.
-	r := newRecovery(backend.URL, store, http.DefaultTransport.RoundTrip)
+	r := newRecovery(backend.URL, store, newTestTransport(t).RoundTrip)
 
 	req, err := http.NewRequest(http.MethodPost, backend.URL+"/mcp",
 		strings.NewReader(`{"method":"tools/list"}`))

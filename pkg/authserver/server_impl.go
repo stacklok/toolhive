@@ -23,12 +23,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/compose"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/compose"
 	"github.com/spiffe/go-spiffe/v2/bundle/jwtbundle"
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"golang.org/x/time/rate"
 
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/clientcredentials"
@@ -489,6 +490,14 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	// and handed to the upstream refresh guard, ensuring every path shares one
 	// process-local singleflight.Group keyed by opaque storage-row identity.
 	refresher := newUpstreamTokenRefresher(upstreams, stor, cfg.RefreshTokenLifespan)
+	if refresher != nil {
+		failures, failuresErr := newRefreshFailureAudit(refreshFailureAuditMaxEntries, refreshFailureAuditWindow, time.Now)
+		if failuresErr != nil {
+			// Only reachable if the refreshFailureAudit* constants are changed to invalid values.
+			panic(failuresErr)
+		}
+		refresher.audit = upstreamAudit{auditor: cfg.Auditor, issuer: cfg.Issuer, failures: failures}
+	}
 	refresherIface := refresherInterface(refresher)
 
 	// Create fosite provider with the configured storage decorators.
@@ -500,7 +509,7 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 
 	handlerInstance, err := handlers.NewHandler(fositeProvider, authServerConfig, stor, upstreams,
 		buildHandlerOptions(refresherIface, cfg.UpstreamFilter, cfg.RegistrationRateLimit, cfg.ConsentExemptClientIDs,
-			cfg.ConnectEntryPoint, cfg.ConnectReturnURL)...)
+			cfg.ConnectEntryPoint, cfg.ConnectReturnURL, cfg.Auditor)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create handler: %w", err)
 	}
@@ -697,9 +706,9 @@ func hasPrivateKeyJWTDelegateClient(clients []DelegateClient) bool {
 // built, before it is written, so a bad ID aborts startup without leaving new
 // delegate rows in shared storage; any other ID is read from stor.
 func validateConsentExemptClients(
-	ctx context.Context, stor storage.Storage, delegates []fosite.Client, clientIDs []string,
+	ctx context.Context, stor storage.Storage, delegates []oauth2.Client, clientIDs []string,
 ) error {
-	byID := make(map[string]fosite.Client, len(delegates))
+	byID := make(map[string]oauth2.Client, len(delegates))
 	for _, delegate := range delegates {
 		byID[delegate.GetID()] = delegate
 	}
@@ -720,8 +729,8 @@ func validateConsentExemptClients(
 
 // buildDelegateClients builds the configured delegate clients in memory
 // without touching storage.
-func buildDelegateClients(delegateClients []DelegateClient) ([]fosite.Client, error) {
-	clients := make([]fosite.Client, 0, len(delegateClients))
+func buildDelegateClients(delegateClients []DelegateClient) ([]oauth2.Client, error) {
+	clients := make([]oauth2.Client, 0, len(delegateClients))
 	for _, delegateClient := range delegateClients {
 		client, err := registration.NewStaticDelegateClient(registration.Config{
 			ID:                                delegateClient.ClientID,
@@ -744,7 +753,7 @@ func buildDelegateClients(delegateClients []DelegateClient) ([]fosite.Client, er
 
 // registerDelegateClients writes the built delegate clients to stor, replacing
 // any stored row at the same ID.
-func registerDelegateClients(ctx context.Context, stor storage.Storage, clients []fosite.Client) error {
+func registerDelegateClients(ctx context.Context, stor storage.Storage, clients []oauth2.Client) error {
 	for _, client := range clients {
 		if err := stor.ReconcileConfiguredClient(ctx, client); err != nil {
 			return fmt.Errorf("failed to register delegate client %q: %w", client.GetID(), err)
@@ -830,7 +839,7 @@ func newSPIFFEClientResolver(registry *SPIFFEAssociationRegistry) oauthserver.SP
 	return func(
 		_ context.Context, spiffeID, clientID string, method spiffeauth.SPIFFEAuthenticationMethod,
 		credentialExpiry time.Time,
-	) (fosite.Client, error) {
+	) (oauth2.Client, error) {
 		client, err := registry.Resolve(spiffeID, clientID, method, credentialExpiry)
 		if err != nil {
 			return nil, err
@@ -1084,7 +1093,7 @@ func discoverExchangeGrantStorage(
 func buildProvider(
 	cfg Config, authServerConfig *oauthserver.AuthorizationServerConfig, stor storage.Storage,
 	refresher storage.UpstreamTokenRefresher, upstreams []handlers.NamedUpstream,
-) (_ fosite.OAuth2Provider, _ *tokenexchange.MultiIssuerTokenValidator, retErr error) {
+) (_ oauth2.Provider, _ *tokenexchange.MultiIssuerTokenValidator, retErr error) {
 	delegateIDs := delegateClientIDs(cfg.DelegateClients)
 	clientPolicies, policyErr := configuredClientPolicies(cfg.DelegateClients, cfg.ActorTokenValidators)
 	if policyErr != nil {
@@ -1215,7 +1224,7 @@ func buildTokenExchangeFactories(
 // checks only the first upstream, the identity provider.
 func refreshGrantValidatorChain(
 	cfg Config, stor storage.Storage, refresher storage.UpstreamTokenRefresher, upstreams []handlers.NamedUpstream,
-) ([]fosite.TokenEndpointHandler, error) {
+) ([]oauth2.TokenEndpointHandler, error) {
 	if cfg.DisableUpstreamRefreshGuard || refresher == nil {
 		return cfg.RefreshGrantHandlers, nil
 	}
@@ -1231,7 +1240,8 @@ func refreshGrantValidatorChain(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create upstream refresh guard: %w", err)
 	}
-	return append([]fosite.TokenEndpointHandler{guard}, cfg.RefreshGrantHandlers...), nil
+	guard.audit = upstreamAudit{auditor: cfg.Auditor, issuer: cfg.Issuer}
+	return append([]oauth2.TokenEndpointHandler{guard}, cfg.RefreshGrantHandlers...), nil
 }
 
 // buildJWTBearerFactoriesForConfig builds the JWT-bearer and ID-JAG factories
@@ -1351,8 +1361,8 @@ func buildDeviceFlowFactory(cfg Config, stor storage.Storage) (oauthserver.Facto
 // refresher is always wired, the filter is added only when configured so a nil
 // filter preserves walking every upstream, the register rate limit only when
 // configured so a nil one keeps the handler default, and consent-exempt IDs
-// only when the caller supplied a non-empty allowlist, and the connect return
-// URL only when set.
+// only when the caller supplied a non-empty allowlist, the connect return
+// URL only when set, and the auditor only when set.
 func buildHandlerOptions(
 	refresher storage.UpstreamTokenRefresher,
 	filter upstreamfilter.UpstreamFilter,
@@ -1360,6 +1370,7 @@ func buildHandlerOptions(
 	consentExemptClientIDs []string,
 	connectEntryPoint bool,
 	connectReturnURL string,
+	auditor authaudit.Auditor,
 ) []handlers.Option {
 	opts := []handlers.Option{handlers.WithUpstreamRefresher(refresher)}
 	if filter != nil {
@@ -1377,6 +1388,9 @@ func buildHandlerOptions(
 	}
 	if connectReturnURL != "" {
 		opts = append(opts, handlers.WithConnectReturnURL(connectReturnURL))
+	}
+	if auditor != nil {
+		opts = append(opts, handlers.WithAuditor(auditor))
 	}
 	return opts
 }
@@ -1557,8 +1571,8 @@ func createProvider(
 	stor storage.Storage,
 	signer *oauthserver.Signer,
 	extraFactories ...oauthserver.Factory,
-) (fosite.OAuth2Provider, error) {
-	slog.Debug("configuring fosite OAuth2 provider",
+) (oauth2.Provider, error) {
+	slog.Debug("configuring OAuth2 provider",
 		"key_id", authServerConfig.SigningKey.KeyID,
 		"algorithm", authServerConfig.SigningKey.Algorithm,
 	)
@@ -1656,11 +1670,11 @@ func logUpstreamRedirectURIs(upstreams []UpstreamConfig) {
 }
 
 // wrapComposeFactory adapts a compose.Factory to a server.Factory.
-// Compose factories take (fosite.Configurator, interface{}, interface{}) while
-// server factories take (*AuthorizationServerConfig, fosite.Storage, any).
-// The embedded *fosite.Config satisfies fosite.Configurator.
+// Compose factories take (oauth2.Configurator, any, any) while
+// server factories take (*AuthorizationServerConfig, oauth2.Storage, any).
+// The embedded *oauth2.Config satisfies oauth2.Configurator.
 func wrapComposeFactory(cf compose.Factory) oauthserver.Factory {
-	return func(config *oauthserver.AuthorizationServerConfig, storage fosite.Storage, strategy any) (any, error) {
+	return func(config *oauthserver.AuthorizationServerConfig, storage oauth2.Storage, strategy any) (any, error) {
 		return cf(config.Config, storage, strategy), nil
 	}
 }

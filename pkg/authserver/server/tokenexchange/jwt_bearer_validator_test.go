@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive-core/jose"
 )
 
 func TestMultiIssuerTokenValidator_ValidateJWTBearerAssertion(t *testing.T) {
@@ -173,7 +173,7 @@ func TestMultiIssuerTokenValidator_ValidateJWTBearerAssertionAcceptsIDJAGType(t 
 		},
 	}})
 
-	raw := externalJWKS.signTokenWithType(t, oauthproto.JWTTypeIDJAG, jwtBearerExternalClaims(), nil)
+	raw := externalJWKS.signTokenWithType(t, jose.JWTTypeIDJAG, jwtBearerExternalClaims(), nil)
 	claims, err := validator.ValidateJWTBearerAssertion(context.Background(), raw, []string{testTokenEndpoint})
 	require.NoError(t, err)
 	assert.Equal(t, "ext-user-456", claims.Subject)

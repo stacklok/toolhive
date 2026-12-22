@@ -1345,7 +1345,8 @@ const docTemplate = `{
                     "factory",
                     "copilot-cli",
                     "qoder",
-                    "pi"
+                    "pi",
+                    "t3-code"
                 ],
                 "type": "string",
                 "x-enum-varnames": [
@@ -1374,7 +1375,8 @@ const docTemplate = `{
                     "Factory",
                     "CopilotCli",
                     "Qoder",
-                    "Pi"
+                    "Pi",
+                    "T3Code"
                 ]
             },
             "github_com_stacklok_toolhive_pkg_client.ClientAppStatus": {
@@ -5775,6 +5777,15 @@ const docTemplate = `{
                 },
                 "type": "object"
             },
+            "storage.AzureEntraRunConfig": {
+                "properties": {
+                    "username": {
+                        "description": "Username overrides the Redis username. When empty it defaults to the\nobject ID (oid claim) of the identity the token was issued to.",
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
             "storage.RedisRunConfig": {
                 "properties": {
                     "acl_user_config": {
@@ -5786,8 +5797,12 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "auth_type": {
-                        "description": "AuthType selects the Redis authentication mode. \"aclUser\" is the only\nauthenticated mode. Leave it empty, with a nil ACLUserConfig, for a\nno-auth connection to a Redis/Valkey instance that has no authentication\nconfigured. Setting AuthType to \"aclUser\" declares authenticated intent:\nthe conversion rejects that pairing with a nil ACLUserConfig rather than\ndowngrading to no-auth. Otherwise presence of ACLUserConfig is what\nenables authentication.",
+                        "description": "AuthType selects the Redis authentication mode: \"aclUser\" (static\ncredentials) or \"azureEntra\" (Azure Managed Redis with an Entra\nidentity). Leave it empty, with a nil ACLUserConfig, for a\nno-auth connection to a Redis/Valkey instance that has no authentication\nconfigured. Setting AuthType to \"aclUser\" declares authenticated intent:\nthe conversion rejects that pairing with a nil ACLUserConfig rather than\ndowngrading to no-auth. Setting it to \"azureEntra\" authenticates with an\nEntra token and needs no ACLUserConfig. Any other value is rejected.\nWith an empty AuthType, presence of ACLUserConfig is what enables\nauthentication.",
                         "type": "string"
+                    },
+                    "azure_entra_config": {
+                        "$ref": "#/components/schemas/storage.AzureEntraRunConfig",
+                        "description": "AzureEntraConfig optionally tunes Azure Entra ID authentication. It is\nonly valid when AuthType is \"azureEntra\"; a nil value uses the defaults.\nAzure Entra ID authentication requires TLS and excludes ACLUserConfig."
                     },
                     "cluster_mode": {
                         "description": "ClusterMode enables the Redis Cluster protocol. Requires Addr to be set.",
@@ -6342,7 +6357,7 @@ const docTemplate = `{
                 "properties": {
                     "perUser": {
                         "$ref": "#/components/schemas/types.RateLimitBucket",
-                        "description": "PerUser is a token bucket applied independently to each authenticated user\nat the server level. Requires authentication to be enabled.\nEach unique userID creates Redis keys that expire after 2x refillPeriod.\nMemory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.\n+optional"
+                        "description": "PerUser is a token bucket applied independently to each authenticated user\nat the server level. Requires authentication to be enabled.\nEach unique userID creates Redis keys that expire after 2x refillPeriod.\nMemory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys,\nplus one more key per user when the server's MCP Events requests are limited.\n+optional"
                     },
                     "shared": {
                         "$ref": "#/components/schemas/types.RateLimitBucket",

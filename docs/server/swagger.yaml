@@ -1748,6 +1748,7 @@ components:
       - copilot-cli
       - qoder
       - pi
+      - t3-code
       type: string
       x-enum-varnames:
       - RooCode
@@ -1776,6 +1777,7 @@ components:
       - CopilotCli
       - Qoder
       - Pi
+      - T3Code
     github_com_stacklok_toolhive_pkg_client.ClientAppStatus:
       properties:
         client_type:
@@ -5697,6 +5699,14 @@ components:
             username.
           type: string
       type: object
+    storage.AzureEntraRunConfig:
+      properties:
+        username:
+          description: |-
+            Username overrides the Redis username. When empty it defaults to the
+            object ID (oid claim) of the identity the token was issued to.
+          type: string
+      type: object
     storage.RedisRunConfig:
       properties:
         acl_user_config:
@@ -5714,14 +5724,23 @@ components:
           type: string
         auth_type:
           description: |-
-            AuthType selects the Redis authentication mode. "aclUser" is the only
-            authenticated mode. Leave it empty, with a nil ACLUserConfig, for a
+            AuthType selects the Redis authentication mode: "aclUser" (static
+            credentials) or "azureEntra" (Azure Managed Redis with an Entra
+            identity). Leave it empty, with a nil ACLUserConfig, for a
             no-auth connection to a Redis/Valkey instance that has no authentication
             configured. Setting AuthType to "aclUser" declares authenticated intent:
             the conversion rejects that pairing with a nil ACLUserConfig rather than
-            downgrading to no-auth. Otherwise presence of ACLUserConfig is what
-            enables authentication.
+            downgrading to no-auth. Setting it to "azureEntra" authenticates with an
+            Entra token and needs no ACLUserConfig. Any other value is rejected.
+            With an empty AuthType, presence of ACLUserConfig is what enables
+            authentication.
           type: string
+        azure_entra_config:
+          $ref: '#/components/schemas/storage.AzureEntraRunConfig'
+          description: |-
+            AzureEntraConfig optionally tunes Azure Entra ID authentication. It is
+            only valid when AuthType is "azureEntra"; a nil value uses the defaults.
+            Azure Entra ID authentication requires TLS and excludes ACLUserConfig.
         cluster_mode:
           description: ClusterMode enables the Redis Cluster protocol. Requires Addr
             to be set.
@@ -6415,7 +6434,8 @@ components:
             PerUser is a token bucket applied independently to each authenticated user
             at the server level. Requires authentication to be enabled.
             Each unique userID creates Redis keys that expire after 2x refillPeriod.
-            Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.
+            Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys,
+            plus one more key per user when the server's MCP Events requests are limited.
             +optional
         shared:
           $ref: '#/components/schemas/types.RateLimitBucket'

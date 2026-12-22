@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
@@ -88,6 +89,7 @@ func (h *Handler) DeviceVerificationSubmitHandler(w http.ResponseWriter, req *ht
 		slog.Debug("device verification: invalid or expired user_code", "error", err)
 		h.renderVerifyForm(w, req, http.StatusBadRequest, userCode,
 			"That code is invalid or has expired. Please check your device and try again.")
+		h.auditInvalidUserCode(req)
 		return
 	}
 
@@ -198,9 +200,11 @@ func (h *Handler) tryCompleteDeviceLogin(
 	}
 	if bindErr := h.verifyBrowserBinding(req, internalState, devicePending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr, "flow", "device", "upstream_provider", devicePending.UpstreamProviderName)
+		h.auditLoginRefusal(req, h.deviceClientID(ctx, devicePending.UserCode),
+			devicePending.UpstreamProviderName, reasonStateMismatch)
 		return deviceLoginRejected
 	}
-	h.completeDeviceLogin(ctx, w, devicePending, code)
+	h.completeDeviceLogin(ctx, w, req, devicePending, code)
 	return deviceLoginCompleted
 }
 
@@ -233,12 +237,17 @@ func (h *Handler) tryDenyDeviceLoginOnUpstreamError(
 	if delErr := h.storage.DeletePendingDeviceLogin(ctx, internalState); delErr != nil {
 		slog.Warn("failed to delete pending device login", "error", delErr)
 	}
+	clientID := h.deviceClientID(ctx, devicePending.UserCode)
 	if bindErr := h.verifyBrowserBinding(req, internalState, devicePending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr, "flow", "device", "upstream_provider", devicePending.UpstreamProviderName)
+		h.auditLoginRefusal(req, clientID, devicePending.UpstreamProviderName, reasonStateMismatch)
 		return true
 	}
+	h.auditLoginRefusal(req, clientID, devicePending.UpstreamProviderName, reasonUpstreamError)
 	if err := h.deviceStorage.MarkDeviceRequestDenied(ctx, devicePending.DeviceCode); err != nil {
 		slog.Warn("device verification: failed to mark device request denied after upstream error", "error", err)
+	} else {
+		h.auditDeviceDeniedOnUpstreamError(req, devicePending.DeviceCode, clientID)
 	}
 	renderDenied(w, "Sign-in failed",
 		"The identity provider reported an error, so this device's request was denied. You may close this window.")
@@ -256,7 +265,7 @@ func (h *Handler) tryDenyDeviceLoginOnUpstreamError(
 // doc comment for why the resolved identity is never sent to the browser as
 // editable form data.
 func (h *Handler) completeDeviceLogin(
-	ctx context.Context, w http.ResponseWriter, pending *storage.PendingDeviceLogin, code string,
+	ctx context.Context, w http.ResponseWriter, req *http.Request, pending *storage.PendingDeviceLogin, code string,
 ) {
 	upstreamProvider, ok := h.upstreamByName(pending.UpstreamProviderName)
 	if !ok {
@@ -289,20 +298,27 @@ func (h *Handler) completeDeviceLogin(
 	if err != nil {
 		slog.Error("device verification: failed to exchange code or resolve identity", "error", err)
 		renderError(w, http.StatusInternalServerError, "Sign-in failed. Please try again.")
+		h.auditAnonymousLoginFailure(req, device.ClientID, pending.UpstreamProviderName,
+			coreaudit.OutcomeError, reasonExchangeFailed)
 		return
 	}
 
 	userID, userName, userEmail := result.Subject, result.Name, result.Email
 	if !result.Synthetic {
-		user, resolveErr := h.userResolver.ResolveUser(ctx, pending.UpstreamProviderName, result.Subject)
+		user, created, resolveErr := h.userResolver.resolveOrCreateUser(ctx, pending.UpstreamProviderName, result.Subject)
 		if resolveErr != nil {
 			status, msg := deviceResolveFailure(resolveErr, pending.UpstreamProviderName)
 			renderError(w, status, msg)
+			h.auditUserResolveFailure(req, device.ClientID, pending.UpstreamProviderName, resolveErr)
 			return
 		}
 		userID = user.ID
+		if created {
+			h.auditUserCreate(req, user.ID, device.ClientID, pending.UpstreamProviderName)
+		}
 		h.userResolver.UpdateLastAuthenticated(ctx, pending.UpstreamProviderName, result.Subject)
 	}
+	h.auditUpstreamLogin(req, userID, device.ClientID, pending.UpstreamProviderName, legSignIn)
 
 	token := rand.Text()
 	verified := h.recordedUpstreamIdentity(result)
@@ -385,6 +401,7 @@ func (h *Handler) DeviceVerificationConfirmHandler(w http.ResponseWriter, req *h
 			return
 		}
 		renderDenied(w, "Access denied", "You have denied this device's request. You may close this window.")
+		h.auditDeviceApproval(req, confirmation, false)
 		return
 	}
 
@@ -422,6 +439,7 @@ func (h *Handler) DeviceVerificationConfirmHandler(w http.ResponseWriter, req *h
 	}
 
 	renderResult(w, "Device authorized", "You may now close this window and return to your device.")
+	h.auditDeviceApproval(req, confirmation, true)
 }
 
 // persistDeviceSessionTokens stores the upstream tokens captured at login
@@ -496,4 +514,16 @@ func deviceResolveFailure(err error, providerID string) (status int, msg string)
 		return http.StatusForbidden, "Your account's identity link was created under a different issuer or subject claim."
 	}
 	return http.StatusInternalServerError, "Something went wrong. Please try again."
+}
+
+// deviceClientID returns the client of the device request userCode names, for
+// an audit event about a device login whose pending record does not carry it,
+// or "" when the request cannot be loaded.
+func (h *Handler) deviceClientID(ctx context.Context, userCode string) string {
+	device, err := h.deviceStorage.LoadDeviceRequestByUserCode(ctx, userCode)
+	if err != nil {
+		slog.Debug("device verification: device request not loaded for audit", "error", err)
+		return ""
+	}
+	return device.ClientID
 }

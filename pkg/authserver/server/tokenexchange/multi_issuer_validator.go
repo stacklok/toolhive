@@ -584,27 +584,32 @@ func NewMultiIssuerTokenValidator(
 		if err := validateTrustedIssuer(ti, selfIssuer, issuers, allowedAudiences); err != nil {
 			return nil, err
 		}
-		if len(ti.AllowedActors) == 0 && ti.ActorMatcher == "" {
-			message := func() string {
-				if ti.AllowMayAct {
+		// RFC 8693 delegation startup warnings apply only when the issuer has a
+		// delegation policy (ExpectedAudience != ""); grant-only issuers
+		// (JWT-bearer / ID-JAG / WAG) legitimately leave ExpectedAudience empty.
+		if ti.ExpectedAudience != "" {
+			if len(ti.AllowedActors) == 0 && ti.ActorMatcher == "" {
+				message := func() string {
+					if ti.AllowMayAct {
+						return "Trusted issuer has no allowed actors or actor matcher configured; " +
+							"only may_act-bearing subject tokens from it will be accepted"
+					}
 					return "Trusted issuer has no allowed actors or actor matcher configured; " +
-						"only may_act-bearing subject tokens from it will be accepted"
-				}
-				return "Trusted issuer has no allowed actors or actor matcher configured; " +
-					"no subject tokens from it will be accepted"
-			}()
-			slog.Warn(message, "issuer", ti.IssuerURL)
+						"no subject tokens from it will be accepted"
+				}()
+				slog.Warn(message, "issuer", ti.IssuerURL)
+			}
+			if !looksLikeResourceIdentifier(ti.ExpectedAudience) {
+				slog.Warn("Trusted issuer's expected_audience does not look like a resource identifier "+
+					"(no URI scheme, e.g. \"https://\" or \"api://\"); it may actually be a client ID. "+
+					"rejectIDTokenClaims only catches an ID token that carries at_hash/c_hash, which OIDC "+
+					"does not require, so this issuer's audience check may not distinguish an ID token "+
+					"from an access token",
+					"issuer", ti.IssuerURL, "expected_audience", ti.ExpectedAudience,
+				)
+			}
 		}
 		warnSingleTenantClaimBindings(ti)
-		if !looksLikeResourceIdentifier(ti.ExpectedAudience) {
-			slog.Warn("Trusted issuer's expected_audience does not look like a resource identifier "+
-				"(no URI scheme, e.g. \"https://\" or \"api://\"); it may actually be a client ID. "+
-				"rejectIDTokenClaims only catches an ID token that carries at_hash/c_hash, which OIDC "+
-				"does not require, so this issuer's audience check may not distinguish an ID token "+
-				"from an access token",
-				"issuer", ti.IssuerURL, "expected_audience", ti.ExpectedAudience,
-			)
-		}
 
 		issuerConfig, err := newExternalIssuerConfig(ctx, ti)
 		if err != nil {
@@ -710,14 +715,22 @@ func newExternalIssuerConfig(ctx context.Context, ti TrustedIssuer) (*externalIs
 	// defeating the point of splitting the two flags per issuer.
 	//
 	// Keep-alive connections are disabled: this client dials jwks_uri, a host taken
-	// from an untrusted discovery document, only on the fixed
-	// jwksRefreshInterval schedule plus occasional on-demand refreshes —
-	// no hot path here to trade the per-dial SSRF check away for.
+	// from a discovery document, only on the fixed jwksRefreshInterval
+	// schedule plus occasional on-demand refreshes — no hot path here to
+	// trade the per-dial SSRF check away for.
+	//
+	// The trusted issuer is operator-configured, so the client honors
+	// HTTP(S)_PROXY / NO_PROXY. Accepted trade-off: when a proxy applies, a
+	// jwks_uri hostname is not resolved locally, so the per-dial private-IP
+	// check does not see it and only the proxy's egress policy stands between
+	// it and an internal address. IP literals and loopback names are still
+	// refused before they reach the proxy.
 	builder := networking.NewHttpClientBuilder().
 		WithInsecureAllowHTTP(ti.InsecureAllowHTTP).
 		WithPrivateIPs(ti.AllowPrivateIPs).
 		WithTimeout(httpTimeout).
-		WithDisableKeepAlives(true)
+		WithDisableKeepAlives(true).
+		WithProxyFromEnvironment(true)
 	if ti.CAFilePath != "" {
 		builder = builder.WithSystemRootsPlusCABundle(ti.CAFilePath)
 	}
@@ -892,7 +905,7 @@ var errIssuerKeysUnavailable = errors.New("issuer signing keys unavailable")
 func (v *MultiIssuerTokenValidator) verifyExternalSignature(
 	ctx context.Context, rawToken string, issuerConfig *externalIssuerConfig,
 ) (*jwt.JSONWebToken, verifiedClaims, error) {
-	parsedToken, err := parseSignedJWT(rawToken)
+	parsedToken, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return nil, verifiedClaims{}, fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}
@@ -1328,7 +1341,7 @@ func (*MultiIssuerTokenValidator) refreshOnUnknownKid(ctx context.Context, issue
 
 // peekIssuer parses a JWT without signature verification to extract the "iss" claim.
 func peekIssuer(rawToken string) (string, error) {
-	token, err := parseSignedJWT(rawToken)
+	token, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return "", fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}

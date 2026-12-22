@@ -39,6 +39,10 @@ const (
 	// (see rewriteCancelledRequestID).
 	methodCancelled = "notifications/cancelled"
 
+	// methodEventsStream opens an MCP Events push stream, which this proxy
+	// refuses (see refuseEventsRequest).
+	methodEventsStream = "events/stream"
+
 	// methodPing is the liveness check either MCP party may issue. A backend
 	// ping needs no session attribution, so the proxy answers it itself (see
 	// answerBackendPing) instead of rejecting it like other server requests.

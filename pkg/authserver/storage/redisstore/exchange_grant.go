@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -229,7 +229,7 @@ func (s *RedisStorage) CreateExchangeGrant(ctx context.Context, g *storage.Excha
 	case exchangeGrantDuplicate:
 		return storage.ErrAlreadyExists
 	case exchangeGrantJTIKnown:
-		return fosite.ErrJTIKnown
+		return oauth2.ErrJTIKnown
 	default:
 		return fmt.Errorf("failed to create exchange grant: unexpected script status %d", status)
 	}

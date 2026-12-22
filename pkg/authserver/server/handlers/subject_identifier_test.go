@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -182,9 +182,9 @@ func TestApplySubjectIdentifier(t *testing.T) {
 				stored.JWTClaims.Extra[claimnames.UpstreamSubjectKey] = testSubIDStaleName
 			}
 
-			req := fosite.NewAccessRequest(stored)
-			req.GrantTypes = fosite.Arguments(tt.grantTypes)
-			req.SetRequestedAudience(fosite.Arguments(tt.requested))
+			req := oauth2.NewAccessRequest(stored)
+			req.GrantTypes = oauth2.Arguments(tt.grantTypes)
+			req.SetRequestedAudience(oauth2.Arguments(tt.requested))
 			for _, a := range tt.granted {
 				req.GrantAudience(a)
 			}
@@ -227,8 +227,8 @@ func TestApplySubjectIdentifier_NilSession(t *testing.T) {
 	t.Parallel()
 
 	h := &Handler{config: &server.AuthorizationServerConfig{SubjectIdentifierAudiences: []string{testSubIDAudience}}}
-	req := fosite.NewAccessRequest(nil)
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeAuthorizationCode}
+	req := oauth2.NewAccessRequest(nil)
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode}
 
 	require.NotPanics(t, func() { h.applySubjectIdentifier(req) })
 	assert.Nil(t, req.GetSession())
@@ -238,9 +238,9 @@ func TestApplySubjectIdentifier_NonLoginSessionType(t *testing.T) {
 	t.Parallel()
 
 	h := &Handler{config: &server.AuthorizationServerConfig{SubjectIdentifierAudiences: []string{testSubIDAudience}}}
-	sess := &fosite.DefaultSession{}
-	req := fosite.NewAccessRequest(sess)
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeAuthorizationCode}
+	sess := &oauth2.DefaultSession{}
+	req := oauth2.NewAccessRequest(sess)
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode}
 	req.GrantAudience(testSubIDAudience)
 
 	require.NotPanics(t, func() { h.applySubjectIdentifier(req) })
@@ -358,7 +358,7 @@ func TestCallbackHandler_RecordsVerifiedUpstreamOnlyWhenDisclosureEnabled(t *tes
 
 			pending := &storage.PendingAuthorization{
 				ClientID: testAuthClientID, RedirectURI: testAuthRedirectURI, State: "client-state",
-				PKCEChallenge: "challenge123", PKCEMethod: "S256", Scopes: []string{"openid"},
+				PKCEChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", PKCEMethod: "S256", Scopes: []string{"openid"},
 				InternalState: testInternalState, UpstreamPKCEVerifier: "test-upstream-pkce-verifier-12345678901234567890",
 				SessionID: "session-sub-id", UpstreamProviderName: "test-upstream", CreatedAt: time.Now(),
 			}

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -66,11 +66,11 @@ func TestBuildProviderRegistersSPIFFEClientCredentialsOnlyWhenPermitted(t *testi
 			require.NoError(t, err)
 			// Read the handlers from the constructed provider, not the config
 			// passed in: NewAuthorizationServer works on its own independent
-			// copy of *fosite.Config (so concurrent constructions from a shared
+			// copy of *oauth2.Config (so concurrent constructions from a shared
 			// AuthorizationServerConfig cannot alias each other's handler
 			// slices), so factories registered during construction are visible
 			// only through the provider's own Config, not the caller's.
-			f, ok := provider.(*fosite.Fosite)
+			f, ok := provider.(*oauth2.Fosite)
 			require.True(t, ok)
 			handlers := f.Config.GetTokenEndpointHandlers(context.Background())
 			assert.Equal(t, tt.wantHandler, containsSPIFFEClientCredentialsHandler(handlers))
@@ -88,7 +88,7 @@ func providerTrust(grants []string) *SPIFFETrustConfig {
 	}}}
 }
 
-func containsSPIFFEClientCredentialsHandler(handlers fosite.TokenEndpointHandlers) bool {
+func containsSPIFFEClientCredentialsHandler(handlers oauth2.TokenEndpointHandlers) bool {
 	for _, handler := range handlers {
 		if _, ok := handler.(*clientcredentials.Handler); ok {
 			return true

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -56,7 +56,7 @@ const (
 )
 
 func actorServerDesc() string {
-	return fosite.ErrServerError.WithHint("The actor token could not be validated.").GetDescription()
+	return oauth2.ErrServerError.WithHint("The actor token could not be validated.").GetDescription()
 }
 
 func TestMapActorOutcome(t *testing.T) {
@@ -115,13 +115,13 @@ func TestMapActorOutcome(t *testing.T) {
 			}
 
 			assert.Equal(t, ActorResult{}, got)
-			var rfc *fosite.RFC6749Error
+			var rfc *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfc)
 			assert.Equal(t, tt.wantCode, rfc.ErrorField)
 			if tt.wantCode == server {
 				assert.Equal(t, http.StatusInternalServerError, rfc.CodeField)
 				assert.Equal(t, actorServerDesc(), rfc.GetDescription())
-				require.ErrorIs(t, err, fosite.ErrServerError)
+				require.ErrorIs(t, err, oauth2.ErrServerError)
 			} else {
 				assert.Equal(t, http.StatusBadRequest, rfc.CodeField)
 				assert.Equal(t, tt.wantReason, rfc.GetDescription())
@@ -133,12 +133,12 @@ func TestMapActorOutcome(t *testing.T) {
 // TestMapActorOutcomeFlattensValidatorErrors covers the two paths that turn a
 // normalized validator error into a server error. The text
 // must not reach the client, and nothing the validator wrapped may stay reachable,
-// because fosite reacts to a wrapped fosite.ErrUnknownRequest.
+// because fosite reacts to a wrapped oauth2.ErrUnknownRequest.
 func TestMapActorOutcomeFlattensValidatorErrors(t *testing.T) {
 	t.Parallel()
 
 	// Typed as error so vet accepts it as a %w operand.
-	var unknownRequest error = fosite.ErrUnknownRequest
+	var unknownRequest error = oauth2.ErrUnknownRequest
 	tests := []struct {
 		name string
 		err  error
@@ -151,7 +151,7 @@ func TestMapActorOutcomeFlattensValidatorErrors(t *testing.T) {
 			t.Parallel()
 
 			_, _, err := mapActorOutcome(ActorResult{}, normalizeActorError(tt.err, ""), time.Unix(1_800_000_000, 0))
-			var rfc *fosite.RFC6749Error
+			var rfc *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfc)
 			assert.NotContains(t, rfc.GetDescription(), actorSentinel)
 			assert.NotContains(t, rfc.WithExposeDebug(true).GetDescription(), actorSentinel)
@@ -159,7 +159,7 @@ func TestMapActorOutcomeFlattensValidatorErrors(t *testing.T) {
 			require.NotNil(t, wrapped)
 			assert.Contains(t, wrapped.Error(), actorSentinel)
 			assert.NotErrorIs(t, err, tt.err)
-			assert.NotErrorIs(t, err, fosite.ErrUnknownRequest)
+			assert.NotErrorIs(t, err, oauth2.ErrUnknownRequest)
 		})
 	}
 }
@@ -259,7 +259,7 @@ func TestMapActorOutcomeExpiry(t *testing.T) {
 				assert.Equal(t, res, got)
 				return
 			}
-			var rfc *fosite.RFC6749Error
+			var rfc *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfc)
 			if tt.wantReason == "actor_result_invalid" {
 				assert.Equal(t, "server_error", rfc.ErrorField)

@@ -28,6 +28,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
@@ -61,6 +63,13 @@ type ccFixture struct {
 }
 
 func newCCFixture(t *testing.T) *ccFixture {
+	t.Helper()
+	return newCCFixtureWithAuditor(t, nil)
+}
+
+// newCCFixtureWithAuditor is newCCFixture with auditor as Config.Auditor; a
+// nil auditor writes no events.
+func newCCFixtureWithAuditor(t *testing.T, auditor authaudit.Auditor) *ccFixture {
 	t.Helper()
 
 	jwtKey := mustCCECKey(t)
@@ -165,6 +174,7 @@ func newCCFixture(t *testing.T) *ccFixture {
 			Scopes:       []string{"openid"},
 			Audiences:    []string{ccTestAudience},
 		}},
+		Auditor: auditor,
 	}, stor)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, srv.Close()) })
@@ -315,6 +325,56 @@ func TestSPIFFEClientCredentialsThroughNewServer(t *testing.T) {
 			assert.Equal(t, true, claims[claimnames.NoUpstreamSessionKey])
 		})
 	}
+}
+
+// TestSPIFFEClientCredentialsAudit pins the audit event of a SPIFFE
+// client_credentials grant through newServer: one auth_server.token.issue
+// whose actor is the client as a service account, naming the issued token,
+// and never the JWT-SVID the client authenticated with.
+func TestSPIFFEClientCredentialsAudit(t *testing.T) {
+	t.Parallel()
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: logFile})
+	require.NoError(t, err)
+	// Registered first, so it runs after the server's cleanup closes it.
+	t.Cleanup(func() { assert.NoError(t, auditor.Close()) })
+	f := newCCFixtureWithAuditor(t, auditor)
+
+	svid := f.jwtSVID(t, ccJWTSPIFFEID)
+	rec := f.postToken(t, url.Values{
+		"grant_type":            {oauthproto.GrantTypeClientCredentials},
+		"client_assertion_type": {spiffeauth.SPIFFEJWTAssertionType},
+		"client_assertion":      {svid},
+		"resource":              {ccTestResource},
+		"scope":                 {"openid"},
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	accessToken, ok := decodeCCBody(t, rec)["access_token"].(string)
+	require.True(t, ok)
+
+	events := readAuditLog(t, logFile)
+	require.Len(t, events, 1)
+	event := events[0]
+	assert.Equal(t, audit.EventTypeAuthServerTokenIssue, event["type"])
+	assert.Equal(t, audit.OutcomeSuccess, event["outcome"])
+	// The workload is the service account, named by its SPIFFE ID (the
+	// issued token's sub), acting through its association's client id.
+	assert.Equal(t, map[string]any{
+		"principal_kind": "service_account",
+		"user_id":        ccJWTSPIFFEID,
+		"issuer":         testIssuer,
+		"client_id":      ccJWTClientID,
+	}, event["subjects"])
+	assert.Equal(t, ccJWTSPIFFEID, f.accessTokenClaims(t, accessToken)["sub"])
+	target, ok := event["target"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, f.accessTokenClaims(t, accessToken)["jti"], target["id"])
+	assert.Equal(t, oauthproto.GrantTypeClientCredentials, target["grant_type"])
+
+	raw, err := os.ReadFile(logFile)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), svid, "the event never records the client assertion")
+	assert.NotContains(t, string(raw), accessToken)
 }
 
 // TestSPIFFEClientCredentialsTokenLifetime checks that the access token lives

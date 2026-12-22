@@ -61,9 +61,10 @@ instead of `localhost`.
 On Apple container (macOS 26+), `--isolate-network` uses an internal `vmnet`
 (`hostOnly`) network. Direct external egress, the default vmnet gateway, and
 host loopback (`127.0.0.1`) listeners are blocked, and proxied traffic refuses
-gateway IPs; however, macOS host services bound to wildcard `0.0.0.0` or `::`
-remain directly reachable on the internal network's own gateway IP without
-traversing Squid or Envoy. ToolHive logs a one-time warning when enabling
+gateway IPs; however, macOS host services listening on any non-loopback
+address (wildcard `0.0.0.0` or `::`, a LAN address, or a VPN interface address)
+remain directly reachable from the container without traversing Squid or
+Envoy. Binding a service to a specific LAN IP does not avoid this. ToolHive logs a one-time warning when enabling
 network isolation on Apple container.
 
 ## Private and metadata destinations

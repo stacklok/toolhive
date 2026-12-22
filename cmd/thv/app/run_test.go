@@ -733,3 +733,53 @@ func TestLaunchDetachedImport_RollsBackOnPIDHandoffFailure(t *testing.T) {
 	assert.Equal(t, "ghcr.io/example/prev:v1", restored.Image)
 	assert.False(t, importtx.HasPendingLocked("handoff-fail"))
 }
+
+func TestFinishImportAfterFailure(t *testing.T) {
+	tests := []struct {
+		name       string
+		cancelCtx  bool
+		err        error
+		wantConfig bool
+	}{
+		{name: "startup failure rolls the import back", err: errors.New("boom"), wantConfig: false},
+		{name: "user stop during startup keeps the config", cancelCtx: true, err: context.Canceled, wantConfig: true},
+		{name: "restart needed keeps the config", err: runner.ErrContainerExitedRestartNeeded, wantConfig: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			t.Setenv("HOME", tmpDir)
+			t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+			t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+			xdg.Reload()
+			t.Cleanup(xdg.Reload)
+
+			cfg := &runner.RunConfig{
+				SchemaVersion: runner.CurrentSchemaVersion,
+				Name:          "stop-during-start",
+				BaseName:      "stop-during-start",
+				ContainerName: "stop-during-start",
+				Image:         "ghcr.io/example/app:v1",
+				Transport:     types.TransportTypeStdio,
+			}
+			tx, err := beginImportTransaction(context.Background(), cfg, nil, nil, false)
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			if tt.cancelCtx {
+				cancel()
+			}
+			defer cancel()
+
+			finishImportAfterFailure(ctx, cfg.BaseName, tx.AttemptID, tt.err)
+
+			_, loadErr := runner.LoadState(context.Background(), cfg.BaseName)
+			if tt.wantConfig {
+				assert.NoError(t, loadErr, "config must survive")
+			} else {
+				assert.Error(t, loadErr, "config must be rolled back")
+			}
+		})
+	}
+}

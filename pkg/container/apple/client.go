@@ -1856,7 +1856,8 @@ func (client *Client) prepareNetworkIsolation(
 	client.hostOnlyWarnOnce.Do(func() {
 		slog.Warn("Apple container network isolation uses macOS vmnet hostOnly networks: "+
 			"direct internet egress and host loopback (127.0.0.1) listeners are blocked, "+
-			"but host services bound to 0.0.0.0 remain directly reachable on the internal network gateway IP",
+			"but host services listening on any non-loopback address (0.0.0.0, a LAN or VPN IP) "+
+			"remain directly reachable from the container without going through the proxy",
 			"workload", name)
 	})
 

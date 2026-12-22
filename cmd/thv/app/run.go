@@ -584,11 +584,7 @@ func runImportedConfigForeground(
 	}
 	err = workloadManager.RunWorkload(ctx, runConfig)
 	if err != nil {
-		if !errors.Is(err, runner.ErrContainerExitedRestartNeeded) {
-			_ = importtx.Rollback(runConfig.BaseName, tx.AttemptID)
-		} else {
-			importtx.Clear(runConfig.BaseName, tx.AttemptID)
-		}
+		finishImportAfterFailure(ctx, runConfig.BaseName, tx.AttemptID, err)
 		return err
 	}
 	importtx.Clear(runConfig.BaseName, tx.AttemptID)

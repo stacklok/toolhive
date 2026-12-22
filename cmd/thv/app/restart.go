@@ -105,22 +105,32 @@ func restartSingleWorkload(
 
 	complete, err := workloadManager.RestartWorkloads(ctx, []string{workloadName}, foreground)
 	if err != nil {
-		_ = importtx.Rollback(workloadName, importAttemptID)
+		finishImportAfterFailure(ctx, workloadName, importAttemptID, err)
 		return err
 	}
 
 	// Wait for the restart to complete
 	if err := complete(); err != nil {
-		if !stderrors.Is(err, runner.ErrContainerExitedRestartNeeded) {
-			_ = importtx.Rollback(workloadName, importAttemptID)
-		} else {
-			importtx.Clear(workloadName, importAttemptID)
-		}
+		finishImportAfterFailure(ctx, workloadName, importAttemptID, err)
 		return fmt.Errorf("failed to restart workload %s: %w", workloadName, err)
 	}
 
 	importtx.Clear(workloadName, importAttemptID)
 	return nil
+}
+
+// finishImportAfterFailure settles an import transaction after the workload
+// failed to start. A failed startup is rolled back so the previous saved
+// configuration returns. The config is kept (the journal is only cleared) when
+// the workload needs a restart or when ctx was cancelled: a user stop or Ctrl-C
+// during startup is not a failed import, and rolling back would delete the
+// saved config of a workload the user can still start.
+func finishImportAfterFailure(ctx context.Context, workloadName, attemptID string, err error) {
+	if ctx.Err() == nil && !stderrors.Is(err, runner.ErrContainerExitedRestartNeeded) {
+		_ = importtx.Rollback(workloadName, attemptID)
+		return
+	}
+	importtx.Clear(workloadName, attemptID)
 }
 
 func restartAllContainers(ctx context.Context, workloadManager workloads.Manager, foreground bool) error {

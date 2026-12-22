@@ -86,7 +86,13 @@
       "matchFileNames": ["deploy/charts/operator/**"]
     },
     {
-      "description": "Only allow patch updates for kindest/node",
+      "description": "Look up kindest/node patches separately from minors. By default Renovate offers only the highest non-major version, so once a newer minor exists the rule below disables that update and the patches are never proposed",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["kindest/node"],
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Only allow patch updates for kindest/node. Rotating in a new minor is manual: add the new version and drop the oldest in the workflow matrices",
       "matchManagers": ["custom.regex"],
       "matchPackageNames": ["kindest/node"],
       "matchUpdateTypes": ["minor", "major"],

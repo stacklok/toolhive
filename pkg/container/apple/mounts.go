@@ -6,6 +6,7 @@ package apple
 import (
 	"fmt"
 	"log/slog"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -266,6 +267,13 @@ func convertRelativePathToAbsolute(source string, mountDecl permissions.MountDec
 }
 
 func validateBindMounts(mounts []runtime.Mount) error {
+	var bindDirs map[string]string
+	type bindFile struct {
+		rawSource string
+		canonical string
+	}
+	var bindFiles []bindFile
+
 	for _, mnt := range mounts {
 		if mnt.Type == runtime.MountTypeTmpfs {
 			// Reject ':' and ',' in tmpfs targets so user-supplied paths cannot
@@ -285,8 +293,49 @@ func validateBindMounts(mounts []runtime.Mount) error {
 				mnt.Source, mnt.Target,
 			)
 		}
+
+		info, err := os.Stat(mnt.Source)
+		if err != nil {
+			continue
+		}
+		canonical := canonicalBindSource(mnt.Source)
+		if info.IsDir() {
+			if bindDirs == nil {
+				bindDirs = make(map[string]string)
+			}
+			bindDirs[canonical] = mnt.Source
+		} else {
+			bindFiles = append(bindFiles, bindFile{
+				rawSource: mnt.Source,
+				canonical: canonical,
+			})
+		}
+	}
+
+	// On apple/container (tested through 1.7.1), bind-mounting a host file
+	// alongside its immediate parent host directory causes the parent directory
+	// mount to disappear or appear empty inside the container, regardless of
+	// mount order or container destination paths.
+	for _, bf := range bindFiles {
+		parent := filepath.Dir(bf.canonical)
+		if dirSrc, conflict := bindDirs[parent]; conflict {
+			return fmt.Errorf(
+				"bind mount file %q cannot be mounted alongside its immediate parent directory %q "+
+					"on the Apple container runtime (apple/container drops or empties the directory mount); "+
+					"mount the directory alone or place the file in a different directory",
+				bf.rawSource, dirSrc,
+			)
+		}
 	}
 	return nil
+}
+
+func canonicalBindSource(src string) string {
+	cleaned := filepath.Clean(src)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
 }
 
 func appendMountArgs(args []string, permConfig *runtime.PermissionConfig, supportsTmpfsOptions bool) ([]string, error) {

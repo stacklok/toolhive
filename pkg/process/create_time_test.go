@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: Copyright 2026 Stacklok, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+package process
+
+import (
+	"os"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestCreateTimeAndIsAliveWithCreateTime(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, int64(0), CreateTime(0))
+	assert.Equal(t, int64(0), CreateTime(-1))
+	assert.False(t, IsAliveWithCreateTime(0, 0))
+	assert.False(t, IsAliveWithCreateTime(-1, 0))
+
+	selfPID := os.Getpid()
+	ct := CreateTime(selfPID)
+	assert.Greater(t, ct, int64(0))
+	assert.True(t, IsAliveWithCreateTime(selfPID, 0))
+	assert.True(t, IsAliveWithCreateTime(selfPID, ct))
+	assert.False(t, IsAliveWithCreateTime(selfPID, ct-1))
+	assert.False(t, IsAliveWithCreateTime(selfPID, ct+1))
+}

@@ -65,7 +65,10 @@ gateway IPs; however, macOS host services listening on any non-loopback
 address (wildcard `0.0.0.0` or `::`, a LAN address, or a VPN interface address)
 remain directly reachable from the container without traversing Squid or
 Envoy. Binding a service to a specific LAN IP does not avoid this. ToolHive logs a one-time warning when enabling
-network isolation on Apple container.
+network isolation on Apple container. If published HTTP/SSE ports fail to connect
+while the container is running (for example, `No route to host` / errno 65 in
+Apple's port forwarder), check macOS **System Settings → Privacy & Security →
+Local Network** permissions.
 
 ## Private and metadata destinations
 

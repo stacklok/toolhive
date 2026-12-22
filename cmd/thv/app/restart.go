@@ -7,10 +7,13 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/groups"
 	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/state/importtx"
@@ -105,13 +108,13 @@ func restartSingleWorkload(
 
 	complete, err := workloadManager.RestartWorkloads(ctx, []string{workloadName}, foreground)
 	if err != nil {
-		finishImportAfterFailure(ctx, workloadName, importAttemptID, err)
+		finishImportAfterFailure(ctx, nil, nil, workloadName, importAttemptID, err)
 		return err
 	}
 
 	// Wait for the restart to complete
 	if err := complete(); err != nil {
-		finishImportAfterFailure(ctx, workloadName, importAttemptID, err)
+		finishImportAfterFailure(ctx, workloadManager, nil, workloadName, importAttemptID, err)
 		return fmt.Errorf("failed to restart workload %s: %w", workloadName, err)
 	}
 
@@ -121,16 +124,61 @@ func restartSingleWorkload(
 
 // finishImportAfterFailure settles an import transaction after the workload
 // failed to start. A failed startup is rolled back so the previous saved
-// configuration returns. The config is kept (the journal is only cleared) when
-// the workload needs a restart or when ctx was cancelled: a user stop or Ctrl-C
-// during startup is not a failed import, and rolling back would delete the
-// saved config of a workload the user can still start.
-func finishImportAfterFailure(ctx context.Context, workloadName, attemptID string, err error) {
-	if ctx.Err() == nil && !stderrors.Is(err, runner.ErrContainerExitedRestartNeeded) {
-		_ = importtx.Rollback(workloadName, attemptID)
+// configuration returns; if the failure could have left a container running
+// (for example, transport.Start failed after deployment, or the runtime does
+// not implement AtomicDeployRollback), rollback runs first (so StopWorkloads's
+// own import-journal clearing cannot disarm rollback) and then the container
+// is either stopped (preserving the restored prior config) or removed (when no
+// prior saved workload existed).
+// The config is kept (the journal is only cleared) when the workload needs a
+// restart or when ctx was cancelled: a user stop or Ctrl-C during startup is
+// not a failed import, and rolling back would delete the saved config of a
+// workload the user can still start.
+func finishImportAfterFailure(
+	ctx context.Context,
+	workloadManager workloads.Manager,
+	deployer runtime.Deployer,
+	workloadName, attemptID string,
+	err error,
+) {
+	if attemptID == "" {
 		return
 	}
-	importtx.Clear(workloadName, attemptID)
+	if ctx.Err() != nil || stderrors.Is(err, runner.ErrContainerExitedRestartNeeded) {
+		importtx.Clear(workloadName, attemptID)
+		return
+	}
+
+	cleanupTarget := any(deployer)
+	if cleanupTarget == nil {
+		cleanupTarget = workloadManager
+	}
+	active, hadPrev := importtx.InspectAttempt(workloadName, attemptID)
+	shouldClean := active && workloadManager != nil && !shouldSkipForegroundCleanup(err, cleanupTarget)
+	_ = importtx.Rollback(workloadName, attemptID)
+	if shouldClean {
+		if hadPrev {
+			stopAndWaitForFailedImport(workloadManager, workloadName)
+		} else {
+			cleanupAndWait(workloadManager, workloadName)
+		}
+	}
+}
+
+func stopAndWaitForFailedImport(workloadManager workloads.Manager, name string) {
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cleanupCancel()
+
+	complete, err := workloadManager.StopWorkloads(cleanupCtx, []string{name})
+	if err != nil {
+		slog.Warn("failed to stop workload after failed import", "workload", name, "error", err)
+		return
+	}
+	if complete != nil {
+		if waitErr := complete(); waitErr != nil {
+			slog.Warn("StopWorkloads error after failed import", "workload", name, "error", waitErr)
+		}
+	}
 }
 
 func restartAllContainers(ctx context.Context, workloadManager workloads.Manager, foreground bool) error {

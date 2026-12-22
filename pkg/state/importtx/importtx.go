@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/adrg/xdg"
-	gopsutilprocess "github.com/shirou/gopsutil/v4/process"
 
 	"github.com/stacklok/toolhive-core/httperr"
 	authsecrets "github.com/stacklok/toolhive/pkg/auth/secrets"
@@ -176,6 +175,70 @@ func PrepareLocked(ctx context.Context, baseName string, alreadyRunning bool) er
 	}
 	removePendingFile(pendingPath)
 	return nil
+}
+
+// CheckNoPendingLocked verifies that no pending import journal blocks a
+// non-import mutation (such as MoveToGroup) while the caller holds
+// AcquireLock(baseName). Unlike PrepareLocked, CheckNoPendingLocked never rolls
+// back or deletes saved configurations: if an interrupted import journal is
+// present with a dead PID, it returns 409 Conflict and leaves both the saved
+// configuration and the journal untouched.
+func CheckNoPendingLocked(baseName string, alreadyRunning bool) error {
+	pending, pendingPath, err := readPending(baseName)
+	if err != nil {
+		if errors.Is(err, errCorruptPendingJournal) {
+			slog.Warn("removing corrupt pending import journal", "workload", baseName, "error", err)
+			removePendingFile(pendingPath)
+			return nil
+		}
+		return fmt.Errorf("failed to inspect pending import state for %q: %w", baseName, err)
+	}
+	if pending == nil {
+		return nil
+	}
+	if alreadyRunning {
+		removePendingFile(pendingPath)
+		return nil
+	}
+	if isTransactionOwnerAlive(pending) {
+		return httperr.WithCode(
+			fmt.Errorf(
+				"import for workload %q is already in progress (pid %d); wait for it to finish",
+				baseName, pending.PID,
+			),
+			http.StatusConflict,
+		)
+	}
+	return httperr.WithCode(
+		fmt.Errorf(
+			"workload %q has an interrupted pending import (pid %d is no longer running); "+
+				"retry the import or start/remove the workload before modifying it",
+			baseName, pending.PID,
+		),
+		http.StatusConflict,
+	)
+}
+
+// InspectAttempt reports whether attemptID is still the active pending import
+// for baseName and whether that transaction recorded a prior saved
+// configuration (hadPrev).
+func InspectAttempt(baseName, attemptID string) (active bool, hadPrev bool) {
+	if baseName == "" || attemptID == "" {
+		return false, false
+	}
+	opCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
+	defer cancel()
+	releaseLock, err := AcquireLock(opCtx, baseName)
+	if err != nil {
+		return false, false
+	}
+	defer releaseLock()
+
+	pending, _, err := readPending(baseName)
+	if err != nil || pending == nil || pending.AttemptID != attemptID {
+		return false, false
+	}
+	return true, pending.HadPrev
 }
 
 // StageLocked writes a durable write-ahead recovery journal—including the
@@ -701,13 +764,15 @@ func statusOwnedByOtherLiveSupervisor(statusPath string, txPID int) (bool, error
 		return false, err
 	}
 	var currentStatus struct {
-		ProcessID int `json:"process_id"`
+		ProcessID         int   `json:"process_id"`
+		ProcessCreateTime int64 `json:"process_create_time,omitempty"`
 	}
 	if json.Unmarshal(currentData, &currentStatus) != nil || currentStatus.ProcessID <= 0 {
 		return false, nil
 	}
 	pid := currentStatus.ProcessID
-	return pid != txPID && pid != os.Getpid() && isProcessAlive(pid), nil
+	return pid != txPID && pid != os.Getpid() &&
+		process.IsAliveWithCreateTime(pid, currentStatus.ProcessCreateTime), nil
 }
 
 func statusFilePaths(baseName string) (string, string, error) {
@@ -829,43 +894,15 @@ func removePendingFile(path string) {
 	}
 }
 
-func isProcessAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	found, err := process.FindProcess(pid)
-	return err == nil && found
-}
-
-// processCreateTime returns the OS process start timestamp in Unix milliseconds,
-// or 0 if it cannot be queried. Storing this alongside PID distinguishes the
-// original import process from an unrelated process that later reused the PID
-// (for example, after a crash or system reboot).
 func processCreateTime(pid int) int64 {
-	if pid <= 0 {
-		return 0
-	}
-	p, err := gopsutilprocess.NewProcess(int32(pid)) //nolint:gosec // G115: PID fits in int32 on all supported platforms
-	if err != nil {
-		return 0
-	}
-	created, err := p.CreateTime()
-	if err != nil || created <= 0 {
-		return 0
-	}
-	return created
+	return process.CreateTime(pid)
 }
 
 func isTransactionOwnerAlive(tx *Transaction) bool {
-	if tx == nil || !isProcessAlive(tx.PID) {
+	if tx == nil {
 		return false
 	}
-	if tx.ProcessCreateTime > 0 {
-		if currentCreateTime := processCreateTime(tx.PID); currentCreateTime > 0 && currentCreateTime != tx.ProcessCreateTime {
-			return false
-		}
-	}
-	return true
+	return process.IsAliveWithCreateTime(tx.PID, tx.ProcessCreateTime)
 }
 
 func sha256Hex(data []byte) string {

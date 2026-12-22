@@ -47,6 +47,13 @@ type StatusManager interface {
 	GetWorkloadPID(ctx context.Context, workloadName string) (int, error)
 }
 
+// PIDCreateTimeProvider is an optional capability interface implemented by
+// StatusManager implementations that also persist the OS process start
+// timestamp alongside the workload PID so callers can detect PID reuse.
+type PIDCreateTimeProvider interface {
+	GetWorkloadPIDWithCreateTime(ctx context.Context, workloadName string) (pid int, createTime int64, err error)
+}
+
 // NewStatusManagerFromRuntime creates a new instance of StatusManager from an existing runtime.
 func NewStatusManagerFromRuntime(runtime rt.Runtime, runConfigStore state.Store) StatusManager {
 	return &runtimeStatusManager{

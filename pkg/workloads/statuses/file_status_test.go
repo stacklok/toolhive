@@ -1910,6 +1910,28 @@ func TestFileStatusManager_ResetWorkloadPIDIfMatch_NonExistentWorkload(t *testin
 	require.NoFileExists(t, statusFile)
 }
 
+func TestFileStatusManager_PIDCreateTimePersistence(t *testing.T) {
+	t.Parallel()
+	tempDir := t.TempDir()
+	manager := &fileStatusManager{baseDir: tempDir}
+	ctx := context.Background()
+
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "ct-workload", rt.WorkloadStatusRunning, ""))
+	selfPID := os.Getpid()
+	require.NoError(t, manager.SetWorkloadPID(ctx, "ct-workload", selfPID))
+
+	pid, ct, err := manager.GetWorkloadPIDWithCreateTime(ctx, "ct-workload")
+	require.NoError(t, err)
+	assert.Equal(t, selfPID, pid)
+	assert.Greater(t, ct, int64(0))
+
+	require.NoError(t, manager.ResetWorkloadPIDIfMatch(ctx, "ct-workload", selfPID))
+	pid, ct, err = manager.GetWorkloadPIDWithCreateTime(ctx, "ct-workload")
+	require.NoError(t, err)
+	assert.Equal(t, 0, pid)
+	assert.Equal(t, int64(0), ct)
+}
+
 // TestFileStatusManager_GetWorkload_PIDMigration tests PID migration from legacy PID files to status files
 func TestFileStatusManager_GetWorkload_PIDMigration(t *testing.T) {
 	t.Parallel()

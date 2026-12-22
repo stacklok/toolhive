@@ -156,3 +156,43 @@ func (mr *MockStatusManagerMockRecorder) SetWorkloadStatus(ctx, workloadName, st
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetWorkloadStatus", reflect.TypeOf((*MockStatusManager)(nil).SetWorkloadStatus), ctx, workloadName, status, contextMsg)
 }
+
+// MockPIDCreateTimeProvider is a mock of PIDCreateTimeProvider interface.
+type MockPIDCreateTimeProvider struct {
+	ctrl     *gomock.Controller
+	recorder *MockPIDCreateTimeProviderMockRecorder
+	isgomock struct{}
+}
+
+// MockPIDCreateTimeProviderMockRecorder is the mock recorder for MockPIDCreateTimeProvider.
+type MockPIDCreateTimeProviderMockRecorder struct {
+	mock *MockPIDCreateTimeProvider
+}
+
+// NewMockPIDCreateTimeProvider creates a new mock instance.
+func NewMockPIDCreateTimeProvider(ctrl *gomock.Controller) *MockPIDCreateTimeProvider {
+	mock := &MockPIDCreateTimeProvider{ctrl: ctrl}
+	mock.recorder = &MockPIDCreateTimeProviderMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockPIDCreateTimeProvider) EXPECT() *MockPIDCreateTimeProviderMockRecorder {
+	return m.recorder
+}
+
+// GetWorkloadPIDWithCreateTime mocks base method.
+func (m *MockPIDCreateTimeProvider) GetWorkloadPIDWithCreateTime(ctx context.Context, workloadName string) (int, int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetWorkloadPIDWithCreateTime", ctx, workloadName)
+	ret0, _ := ret[0].(int)
+	ret1, _ := ret[1].(int64)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// GetWorkloadPIDWithCreateTime indicates an expected call of GetWorkloadPIDWithCreateTime.
+func (mr *MockPIDCreateTimeProviderMockRecorder) GetWorkloadPIDWithCreateTime(ctx, workloadName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetWorkloadPIDWithCreateTime", reflect.TypeOf((*MockPIDCreateTimeProvider)(nil).GetWorkloadPIDWithCreateTime), ctx, workloadName)
+}

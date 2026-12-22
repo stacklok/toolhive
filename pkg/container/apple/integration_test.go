@@ -49,6 +49,19 @@ func uniqueWorkloadName(suffix string) string {
 	return fmt.Sprintf("thv-apple-int-%d-%d-%s", os.Getpid(), time.Now().UnixNano(), suffix)
 }
 
+// stopAndRemoveIntegrationWorkload stops and removes a test workload using
+// independent bounded contexts so a slow or timed-out StopWorkload cannot
+// exhaust the budget and skip RemoveWorkload.
+func stopAndRemoveIntegrationWorkload(client *Client, workloadName string, perStepTimeout time.Duration) {
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), perStepTimeout)
+	defer stopCancel()
+	_ = client.StopWorkload(stopCtx, workloadName)
+
+	removeCtx, removeCancel := context.WithTimeout(context.Background(), perStepTimeout)
+	defer removeCancel()
+	_ = client.RemoveWorkload(removeCtx, workloadName)
+}
+
 func findFreeLocalPort() (int, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -165,10 +178,7 @@ var _ = Describe("Apple Native Container Runtime", Ordered, func() {
 		baseName := uniqueWorkloadName("base")
 		containerName := baseName + "-actual"
 		DeferCleanup(func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cleanupCancel()
-			_ = client.StopWorkload(cleanupCtx, containerName)
-			_ = client.RemoveWorkload(cleanupCtx, containerName)
+			stopAndRemoveIntegrationWorkload(client, containerName, 30*time.Second)
 		})
 
 		labels := integrationLabels(containerName)
@@ -217,10 +227,7 @@ var _ = Describe("Apple Native Container Runtime", Ordered, func() {
 
 		workloadName := uniqueWorkloadName("stdio")
 		DeferCleanup(func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cleanupCancel()
-			_ = client.StopWorkload(cleanupCtx, workloadName)
-			_ = client.RemoveWorkload(cleanupCtx, workloadName)
+			stopAndRemoveIntegrationWorkload(client, workloadName, 30*time.Second)
 		})
 
 		profile := permissions.BuiltinNoneProfile()
@@ -312,10 +319,7 @@ var _ = Describe("Apple Native Container Runtime", Ordered, func() {
 
 		workloadName := uniqueWorkloadName("http")
 		DeferCleanup(func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cleanupCancel()
-			_ = client.StopWorkload(cleanupCtx, workloadName)
-			_ = client.RemoveWorkload(cleanupCtx, workloadName)
+			stopAndRemoveIntegrationWorkload(client, workloadName, 30*time.Second)
 		})
 
 		hostPort, err := findFreeLocalPort()
@@ -384,10 +388,7 @@ var _ = Describe("Apple Native Container Runtime", Ordered, func() {
 
 		workloadName := uniqueWorkloadName("rorootfs")
 		DeferCleanup(func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cleanupCancel()
-			_ = client.StopWorkload(cleanupCtx, workloadName)
-			_ = client.RemoveWorkload(cleanupCtx, workloadName)
+			stopAndRemoveIntegrationWorkload(client, workloadName, 30*time.Second)
 		})
 
 		opts := runtime.NewDeployWorkloadOptions()
@@ -454,10 +455,7 @@ var _ = Describe("Apple Native Container Runtime", Ordered, func() {
 
 		workloadName := uniqueWorkloadName("netnone")
 		DeferCleanup(func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cleanupCancel()
-			_ = client.StopWorkload(cleanupCtx, workloadName)
-			_ = client.RemoveWorkload(cleanupCtx, workloadName)
+			stopAndRemoveIntegrationWorkload(client, workloadName, 30*time.Second)
 		})
 
 		profile := &permissions.Profile{
@@ -531,15 +529,14 @@ var _ = Describe("Apple Native Container Runtime", Ordered, func() {
 
 		workloadName := uniqueWorkloadName(workloadSuffix)
 		DeferCleanup(func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 90*time.Second)
-			defer cleanupCancel()
 			if CurrentSpecReport().Failed() {
-				if out, logErr := (execCommandRunner{}).Run(cleanupCtx, containerBinary, "logs", "--", egressContainerName(workloadName)); logErr == nil {
+				logCtx, logCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				if out, logErr := (execCommandRunner{}).Run(logCtx, containerBinary, "logs", "--", egressContainerName(workloadName)); logErr == nil {
 					_, _ = fmt.Fprintf(GinkgoWriter, "\n--- egress proxy logs (%s) ---\n%s\n", egressContainerName(workloadName), string(out))
 				}
+				logCancel()
 			}
-			_ = client.StopWorkload(cleanupCtx, workloadName)
-			_ = client.RemoveWorkload(cleanupCtx, workloadName)
+			stopAndRemoveIntegrationWorkload(client, workloadName, 45*time.Second)
 		})
 
 		profile := &permissions.Profile{
@@ -664,10 +661,7 @@ wait
 
 		workloadName := uniqueWorkloadName("http-iso")
 		DeferCleanup(func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 90*time.Second)
-			defer cleanupCancel()
-			_ = client.StopWorkload(cleanupCtx, workloadName)
-			_ = client.RemoveWorkload(cleanupCtx, workloadName)
+			stopAndRemoveIntegrationWorkload(client, workloadName, 45*time.Second)
 		})
 
 		// Use InsecureAllowAll so Squid egress also mounts ERR_TOOLHIVE_PRIVATE_ADDRESS

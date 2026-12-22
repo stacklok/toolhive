@@ -22,6 +22,7 @@ import (
 	runtimeMocks "github.com/stacklok/toolhive/pkg/container/runtime/mocks"
 	"github.com/stacklok/toolhive/pkg/core"
 	"github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/process"
 	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/state/importtx"
 	"github.com/stacklok/toolhive/pkg/transport/types"
@@ -772,7 +773,7 @@ func TestFinishImportAfterFailure(t *testing.T) {
 			}
 			defer cancel()
 
-			finishImportAfterFailure(ctx, cfg.BaseName, tx.AttemptID, tt.err)
+			finishImportAfterFailure(ctx, nil, nil, cfg.BaseName, tx.AttemptID, tt.err)
 
 			_, loadErr := runner.LoadState(context.Background(), cfg.BaseName)
 			if tt.wantConfig {
@@ -781,5 +782,194 @@ func TestFinishImportAfterFailure(t *testing.T) {
 				assert.Error(t, loadErr, "config must be rolled back")
 			}
 		})
+	}
+}
+
+type mockManagerWithPIDCreateTime struct {
+	workloads.Manager
+	pid        int
+	createTime int64
+	pidErr     error
+}
+
+func (m mockManagerWithPIDCreateTime) WorkloadPID(_ context.Context, _ string) (int, error) {
+	return m.pid, m.pidErr
+}
+
+func (m mockManagerWithPIDCreateTime) WorkloadPIDWithCreateTime(_ context.Context, _ string) (int, int64, error) {
+	return m.pid, m.createTime, m.pidErr
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestFinishImportAfterFailure_CleansUpContainerOnNonAtomicRuntime(t *testing.T) {
+	t.Run("new import rolls back config then deletes container", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("HOME", tmpDir)
+		t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+		xdg.Reload()
+		t.Cleanup(xdg.Reload)
+
+		ctx := context.Background()
+		cfg := &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "busy-port-app",
+			BaseName:      "busy-port-app",
+			ContainerName: "busy-port-app",
+			Image:         "ghcr.io/example/app:v1",
+			Transport:     types.TransportTypeStdio,
+		}
+		tx, err := beginImportTransaction(ctx, cfg, nil, nil, false)
+		require.NoError(t, err)
+
+		ctrl := gomock.NewController(t)
+		mockMgr := workloadMocks.NewMockManager(ctrl)
+		deleted := false
+		mockMgr.EXPECT().DeleteWorkloads(gomock.Any(), []string{"busy-port-app"}).DoAndReturn(
+			func(delCtx context.Context, _ []string) (workloads.CompletionFunc, error) {
+				// Rollback must have already removed the saved config and journal before DeleteWorkloads.
+				_, loadErr := runner.LoadState(delCtx, "busy-port-app")
+				assert.Error(t, loadErr)
+				assert.False(t, importtx.HasPendingLocked("busy-port-app"))
+				deleted = true
+				return func() error { return nil }, nil
+			},
+		)
+
+		finishImportAfterFailure(ctx, mockMgr, nil, cfg.BaseName, tx.AttemptID, errors.New("address already in use"))
+		assert.True(t, deleted)
+		_, loadErr := runner.LoadState(ctx, cfg.BaseName)
+		assert.Error(t, loadErr)
+	})
+
+	t.Run("replacement import restores previous config before stopping container", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("HOME", tmpDir)
+		t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+		xdg.Reload()
+		t.Cleanup(xdg.Reload)
+
+		ctx := context.Background()
+		prevCfg := &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "replace-busy-app",
+			BaseName:      "replace-busy-app",
+			ContainerName: "replace-busy-app",
+			Image:         "ghcr.io/example/app:v1",
+			Transport:     types.TransportTypeStdio,
+		}
+		require.NoError(t, prevCfg.SaveState(ctx))
+
+		newCfg := &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "replace-busy-app",
+			BaseName:      "replace-busy-app",
+			ContainerName: "replace-busy-app",
+			Image:         "ghcr.io/example/app:v2",
+			Transport:     types.TransportTypeStdio,
+		}
+		tx, err := beginImportTransaction(ctx, newCfg, nil, nil, false)
+		require.NoError(t, err)
+
+		ctrl := gomock.NewController(t)
+		mockMgr := workloadMocks.NewMockManager(ctrl)
+		// Only StopWorkloads is called (after rollback restores v1 and settles
+		// the journal, so StopWorkloads's RemoveForWorkload cannot disarm rollback).
+		mockMgr.EXPECT().StopWorkloads(gomock.Any(), []string{"replace-busy-app"}).DoAndReturn(
+			func(stopCtx context.Context, _ []string) (workloads.CompletionFunc, error) {
+				saved, loadErr := runner.LoadState(stopCtx, "replace-busy-app")
+				assert.NoError(t, loadErr)
+				if loadErr == nil {
+					assert.Equal(t, "ghcr.io/example/app:v1", saved.Image)
+				}
+				importtx.RemoveForWorkload("replace-busy-app")
+				return func() error { return nil }, nil
+			},
+		)
+
+		finishImportAfterFailure(ctx, mockMgr, nil, newCfg.BaseName, tx.AttemptID, errors.New("address already in use"))
+
+		restored, loadErr := runner.LoadState(ctx, newCfg.BaseName)
+		require.NoError(t, loadErr)
+		assert.Equal(t, "ghcr.io/example/app:v1", restored.Image)
+	})
+
+	t.Run("atomic rollback runtime skips container cleanup on ErrWorkloadSetupFailed", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("HOME", tmpDir)
+		t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+		xdg.Reload()
+		t.Cleanup(xdg.Reload)
+
+		ctx := context.Background()
+		cfg := &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "atomic-fail-app",
+			BaseName:      "atomic-fail-app",
+			ContainerName: "atomic-fail-app",
+			Image:         "ghcr.io/example/app:v1",
+			Transport:     types.TransportTypeStdio,
+		}
+		tx, err := beginImportTransaction(ctx, cfg, nil, nil, false)
+		require.NoError(t, err)
+
+		ctrl := gomock.NewController(t)
+		mockMgr := workloadMocks.NewMockManager(ctrl)
+		// Neither StopWorkloads nor DeleteWorkloads should be called.
+		setupErr := fmt.Errorf("%w: deploy failed", runner.ErrWorkloadSetupFailed)
+		finishImportAfterFailure(ctx, mockMgr, stubAtomicRollbackDeployer{}, cfg.BaseName, tx.AttemptID, setupErr)
+
+		_, loadErr := runner.LoadState(ctx, cfg.BaseName)
+		assert.Error(t, loadErr)
+	})
+}
+
+func TestCheckImportedWorkloadNotActive_LocalStartingAndPIDReuse(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+
+	startingLocalMgr := workloadMocks.NewMockManager(ctrl)
+	startingLocalMgr.EXPECT().GetWorkload(gomock.Any(), "killed-start-app").Return(core.Workload{
+		Name:   "killed-start-app",
+		Remote: false,
+		Status: runtime.WorkloadStatusStarting,
+	}, nil).AnyTimes()
+
+	// Dead/missing PID with local `starting` status must not block re-import.
+	deadPIDMgr := mockManagerWithPIDCreateTime{Manager: startingLocalMgr, pid: 999999999}
+	require.NoError(t, checkImportedWorkloadNotActive(ctx, deadPIDMgr, "killed-start-app"))
+
+	zeroPIDMgr := mockManagerWithPIDCreateTime{Manager: startingLocalMgr, pid: 0}
+	require.NoError(t, checkImportedWorkloadNotActive(ctx, zeroPIDMgr, "killed-start-app"))
+
+	parentPID := os.Getppid()
+	if parentPID > 0 && parentPID != os.Getpid() {
+		parentCT := process.CreateTime(parentPID)
+		if parentCT > 0 {
+			// Matching PID + create time is treated as an active supervisor.
+			liveMgr := mockManagerWithPIDCreateTime{
+				Manager:    startingLocalMgr,
+				pid:        parentPID,
+				createTime: parentCT,
+			}
+			liveErr := checkImportedWorkloadNotActive(ctx, liveMgr, "killed-start-app")
+			require.Error(t, liveErr)
+			assert.Contains(t, liveErr.Error(), "active supervisor process")
+
+			// Mismatched create time (PID reused after reboot) must NOT block re-import.
+			reusedPIDMgr := mockManagerWithPIDCreateTime{
+				Manager:    startingLocalMgr,
+				pid:        parentPID,
+				createTime: parentCT - 1000,
+			}
+			require.NoError(t, checkImportedWorkloadNotActive(ctx, reusedPIDMgr, "killed-start-app"))
+		}
 	}
 }

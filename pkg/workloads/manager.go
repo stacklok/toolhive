@@ -398,7 +398,9 @@ func (d *DefaultManager) stopSingleWorkload(ctx context.Context, name string) er
 			return ownErr
 		}
 		if ownership != nil && ownership.RemoteURL != "" {
-			return fmt.Errorf("failed to load saved configuration for remote workload %q: %w", name, err)
+			slog.Warn("failed to load full saved configuration for remote workload; stopping with minimal ownership metadata",
+				"workload", name, "error", err)
+			return d.stopRemoteWorkload(childCtx, name, minimalRemoteRunConfig(name, ownership))
 		}
 		return d.stopContainerWorkloadWithOwnership(childCtx, name, nil, ownership)
 	}
@@ -935,7 +937,9 @@ func (d *DefaultManager) deleteWorkload(ctx context.Context, name string) error 
 			return ownErr
 		}
 		if ownership != nil && ownership.RemoteURL != "" {
-			return fmt.Errorf("failed to load saved configuration for remote workload %q: %w", name, err)
+			slog.Warn("failed to load full saved configuration for remote workload; removing with minimal ownership metadata",
+				"workload", name, "error", err)
+			return d.deleteRemoteWorkload(childCtx, name, minimalRemoteRunConfig(name, ownership))
 		}
 		return d.deleteContainerWorkloadWithOwnership(childCtx, name, nil, ownership)
 	}
@@ -977,12 +981,28 @@ func (d *DefaultManager) deleteRemoteWorkload(ctx context.Context, name string, 
 }
 
 type savedWorkloadOwnership struct {
-	BaseName         string `json:"base_name"`
-	Name             string `json:"name"`
-	ContainerName    string `json:"container_name"`
-	ContainerRuntime string `json:"container_runtime"`
-	RemoteURL        string `json:"remote_url"`
-	IsolateNetwork   bool   `json:"isolate_network"`
+	BaseName         string          `json:"base_name"`
+	Name             string          `json:"name"`
+	ContainerName    string          `json:"container_name"`
+	ContainerRuntime string          `json:"container_runtime"`
+	RemoteURL        string          `json:"remote_url"`
+	Port             json.RawMessage `json:"port"`
+	IsolateNetwork   bool            `json:"isolate_network"`
+}
+
+func minimalRemoteRunConfig(name string, ownership *savedWorkloadOwnership) *runner.RunConfig {
+	cfg := &runner.RunConfig{
+		BaseName:  ownership.canonicalBase(name),
+		Name:      ownership.Name,
+		RemoteURL: ownership.RemoteURL,
+	}
+	if len(ownership.Port) > 0 {
+		var port int
+		if err := json.Unmarshal(ownership.Port, &port); err == nil && port > 0 {
+			cfg.Port = port
+		}
+	}
+	return cfg
 }
 
 func (o *savedWorkloadOwnership) canonicalBase(fallback string) string {
@@ -1072,12 +1092,32 @@ func (d *DefaultManager) RuntimeFamily() string {
 	return rt.Family(d.runtime)
 }
 
+// HasAtomicDeployRollback reports whether the manager's active container
+// runtime performs deployment-scoped rollback when DeployWorkload fails.
+func (d *DefaultManager) HasAtomicDeployRollback() bool {
+	rb, ok := d.runtime.(rt.AtomicDeployRollback)
+	return ok && rb.HasAtomicDeployRollback()
+}
+
 // WorkloadPID returns the tracked supervisor process ID for workloadName, if any.
 func (d *DefaultManager) WorkloadPID(ctx context.Context, name string) (int, error) {
 	if d.statuses == nil {
 		return 0, fmt.Errorf("status manager is not initialized")
 	}
 	return d.statuses.GetWorkloadPID(ctx, name)
+}
+
+// WorkloadPIDWithCreateTime returns the tracked supervisor PID and its recorded
+// OS process start timestamp (Unix milliseconds, or 0 if unavailable).
+func (d *DefaultManager) WorkloadPIDWithCreateTime(ctx context.Context, name string) (int, int64, error) {
+	if d.statuses == nil {
+		return 0, 0, fmt.Errorf("status manager is not initialized")
+	}
+	if provider, ok := d.statuses.(statuses.PIDCreateTimeProvider); ok {
+		return provider.GetWorkloadPIDWithCreateTime(ctx, name)
+	}
+	pid, err := d.statuses.GetWorkloadPID(ctx, name)
+	return pid, 0, err
 }
 
 func (d *DefaultManager) stopResolvedContainer(ctx context.Context, containerName, expectedBaseName string) error {
@@ -2322,7 +2362,7 @@ func (d *DefaultManager) moveSingleWorkloadToGroup(
 				alreadyRunning = wl.Status == rt.WorkloadStatusRunning
 			}
 		}
-		if err := importtx.PrepareLocked(ctx, workloadName, alreadyRunning); err != nil {
+		if err := importtx.CheckNoPendingLocked(workloadName, alreadyRunning); err != nil {
 			return err
 		}
 	}

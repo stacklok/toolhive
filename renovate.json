@@ -56,6 +56,11 @@
       "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"]
     },
     {
+      "description": "GitHub Actions stay with a person: several of them run in release jobs with the OIDC signing token or the release app key (cosign-installer, goreleaser-action, docker/build-push-action, create-github-app-token), and the release age alone does not catch a compromised tag",
+      "matchManagers": ["github-actions"],
+      "automerge": false
+    },
+    {
       "description": "Keep toolhive-actions out of the routine group: skills-publish runs with the release job's OIDC signing token, so each bump gets its own PR and a person merges it",
       "groupName": "toolhive-actions",
       "minimumReleaseAge": "3 days",

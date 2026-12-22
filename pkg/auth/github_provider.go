@@ -75,6 +75,7 @@ func newGitHubProviderWithClient(
 		client, err = networking.NewHttpClientBuilder().
 			WithCABundle(caCertPath).
 			WithPrivateIPs(allowPrivateIP).
+			WithProxyFromEnvironment(true).
 			Build()
 		if err != nil {
 			return nil, fmt.Errorf("failed to create HTTP client: %w", err)

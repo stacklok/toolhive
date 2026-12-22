@@ -4,7 +4,7 @@
 services that sit between AI agents (or MCP clients) and the systems they act
 on. Workload identity systems such as SPIFFE answer *who is this agent?*;
 `pkg/authserver` answers *what may it do, and for whom?* Based on
-[Ory Fosite](https://github.com/ory/fosite), it provides the ready-to-use
+[Authelia OAuth2 Provider](https://github.com/authelia/oauth2-provider), it provides the ready-to-use
 server that ToolHive's MCP proxy and vMCP run in production, along with the
 handlers, grant factories, upstream clients, and storage backends to compose
 your own. It also works as a general-purpose embedded OAuth 2.0 server for any
@@ -87,7 +87,7 @@ registration storage, and an OIDC relying party for your IdP.
 ## Capabilities at a glance
 
 - **Ready-to-use server with composable building blocks.** Out of the box you
-  get the OAuth and discovery HTTP endpoints, Fosite grant wiring, upstream
+  get the OAuth and discovery HTTP endpoints, OAuth2 grant wiring, upstream
   OAuth/OIDC clients, consent UI (with optional remembered consent and
   consent-exempt clients), and storage backends. Mount the complete server on an
   existing HTTP router, or wire individual subpackages and extension hooks when
@@ -167,6 +167,60 @@ For YAML/JSON-driven deployments that resolve secrets from files or environment
 variables, use `runner.NewEmbeddedAuthServer` (or
 `runner.NewEmbeddedAuthServerWithStorage`) with an `authserver.RunConfig`.
 
+### Audit events
+
+Set `Config.Auditor` (or pass `runner.WithAuditor` to the embedded server) to
+an `authaudit.Auditor`, such as `audit.AuthServerAuditor`, and the server
+writes the `auth_server.*` events: the token endpoint's grants
+(`auth_server.token.issue`, `.refresh` and `.exchange`, with outcome `success`
+when it issues a token, `denied` when it refuses the request, and `error` when
+it fails), logins (`auth_server.user.create`,
+`auth_server.upstream_login.complete`, `auth_server.auth_code.issue`), the
+open endpoints (`auth_server.client.register`,
+`auth_server.authorization.request`, `auth_server.consent.decide`,
+`auth_server.device_authorization.request`; their successes carry the
+anonymous actor with outcome `success`, except a confidential client's
+device authorization, which names its service account), device-flow
+approval (`auth_server.device_authorization.approve`), upstream token refresh
+(`auth_server.upstream_token.refresh`) and the refresh guard's revocations
+(`auth_server.grant.revoke`). `docs/middleware.md` describes each. A nil
+`Auditor`, the default, writes no events; set it only to a non-nil value,
+since a nil pointer held in the interface is not nil. The interface and the
+event types live in `pkg/authserver/authaudit`, which imports only
+toolhive-core and the standard library, so an embedder can supply its own
+implementation.
+
+```go
+auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: "/var/log/audit.log"})
+if err != nil {
+	return nil, err
+}
+// Close it after the server: the server does not own it.
+srv, err := authserver.New(ctx, authserver.Config{ /* ... */ Auditor: auditor }, stor)
+```
+
+`NewAuthServerAuditor` takes an `audit.Config` for its event filter, its
+component name (`toolhive-authserver` when empty) and its log destination, and
+two options:
+
+- `audit.WithLogger` sends the events through your own `*slog.Logger`, such as
+  one built with toolhive-core's `audit.HandlerMiddleware`, instead of stdout
+  or `LogFile`. A config that also sets `LogFile` is rejected.
+- `audit.WithRefusalLimiter` writes refusals and anonymous events through your
+  own toolhive-core `audit.RefusalLimiter`, which you close. Without it the
+  auditor builds a limiter on its own logger and closes it on `Close`. Every
+  anonymous auth server refusal and error shares the limiter's one budget per
+  minute, so keep one auditor per process, across rebuilds of the server. An
+  open endpoint's anonymous success is not a refusal and does not spend that
+  budget; the endpoint's own rate limit bounds it.
+
+To select these events in a log, match the `auth_server.` prefix of the event
+`type` rather than the component, which the audit config can change (the vMCP
+sets its own). Events carry identifiers only, never a token, code, verifier or
+secret. See
+"Embedded auth server events" in [docs/middleware.md](../../docs/middleware.md)
+for the event shape.
+
 ## Architecture and components
 
 ### Server entry points and HTTP handlers
@@ -242,9 +296,9 @@ rotation.
 
 Supporting packages (`storage`, `upstream`, `upstreamfilter`,
 `authorizationdetails`) can be imported independently. The grant packages under
-`server/` are Fosite grant factories wired through `pkg/authserver/server`, so
-you can compose a custom subset of grants on top of Fosite, though they are not
-framework-agnostic standalone handlers.
+`server/` are Authelia OAuth2 grant factories wired through `pkg/authserver/server`, so
+you can compose a custom subset of grants on top of `authelia.com/provider/oauth2`,
+though they are not framework-agnostic standalone handlers.
 
 | Package | Role |
 | --- | --- |
@@ -254,10 +308,10 @@ framework-agnostic standalone handlers.
 | `pkg/authserver/upstream` | OIDC and OAuth 2.0 upstream provider clients and token refresh. |
 | `pkg/authserver/upstreamfilter` | `UpstreamFilter` interface and group-based multi-upstream chain filter. |
 | `pkg/authserver/authorizationdetails` | RFC 9396 `authorization_details` parser and policy hook registry. |
-| `pkg/authserver/server` | Fosite provider wiring, JWT signing (`server/keys`, `server/crypto`), client registration (`server/registration`), and HTTP handlers (`server/handlers`). |
-| `pkg/authserver/server/tokenexchange` | Fosite grant factories for RFC 8693 token exchange, RFC 7523 JWT-bearer, and ID-JAG issuance/redemption. |
-| `pkg/authserver/server/clientcredentials` | Fosite grant factory for SPIFFE `client_credentials`. |
-| `pkg/authserver/server/deviceflow` | Fosite grant factory for RFC 8628 device authorization. |
+| `pkg/authserver/server` | OAuth2 provider wiring, JWT signing (`server/keys`, `server/crypto`), client registration (`server/registration`), and HTTP handlers (`server/handlers`). |
+| `pkg/authserver/server/tokenexchange` | OAuth2 grant factories for RFC 8693 token exchange, RFC 7523 JWT-bearer, and ID-JAG issuance/redemption. |
+| `pkg/authserver/server/clientcredentials` | OAuth2 grant factory for SPIFFE `client_credentials`. |
+| `pkg/authserver/server/deviceflow` | OAuth2 grant factory for RFC 8628 device authorization. |
 
 ## How applications use it
 

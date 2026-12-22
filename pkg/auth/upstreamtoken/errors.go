@@ -33,7 +33,7 @@ var (
 	// ErrNeedsAuthorization indicates the user has no usable connection to the
 	// provider and must authorize again: there is no row, the row holds no
 	// tokens, the access token is expired and cannot be refreshed, or the
-	// provider rejected the refresh with invalid_grant. It is returned together
+	// provider rejected the refresh (upstream.ErrGrantRejected). It is returned together
 	// with its cause, which stays reachable with errors.Is.
 	//
 	// When only the ID token needed refreshing and the access token is still

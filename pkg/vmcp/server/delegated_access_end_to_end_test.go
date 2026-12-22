@@ -20,17 +20,18 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/oauth2-proxy/mockoidc"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	corejose "github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver"
@@ -143,7 +144,7 @@ func TestDelegatedAccessResolvedUserCallsGitHub(t *testing.T) {
 		mutate(claims)
 		key, err := f.as1.KeyProvider().SigningKey(t.Context())
 		require.NoError(t, err)
-		signer := joseSigner(t, jose.SignatureAlgorithm(key.Algorithm), key.Key, key.KeyID, oauthproto.JWTTypeIDJAG)
+		signer := joseSigner(t, jose.SignatureAlgorithm(key.Algorithm), key.Key, key.KeyID, corejose.JWTTypeIDJAG)
 		return signJWT(t, signer, claims)
 	}
 	t.Run("re-signed ID-JAG with unchanged claims redeems", func(t *testing.T) {
@@ -416,7 +417,7 @@ func startDelegatedFixture(t *testing.T, backend string) *delegatedFixture {
 	other := httptest.NewServer(mux)
 	t.Cleanup(other.Close)
 	f.namespacedIssuer = other.URL
-	f.namespacedSigner = joseSigner(t, jose.ES256, key, "namespaced", oauthproto.JWTTypeIDJAG)
+	f.namespacedSigner = joseSigner(t, jose.ES256, key, "namespaced", corejose.JWTTypeIDJAG)
 
 	company := func(issuer string) authserver.UpstreamRunConfig {
 		return authserver.UpstreamRunConfig{
@@ -510,7 +511,7 @@ func newTestAuthServer(
 	t *testing.T, cfg *authserver.RunConfig, audience string, stor storage.Storage, opts ...runner.EmbeddedAuthServerOption,
 ) *runner.EmbeddedAuthServer {
 	t.Helper()
-	require.NoError(t, stor.RegisterClient(t.Context(), &fosite.DefaultClient{
+	require.NoError(t, stor.RegisterClient(t.Context(), &oauth2.DefaultClient{
 		ID: chainSourceApp, Public: true, RedirectURIs: []string{chainRedirect}, ResponseTypes: []string{"code"},
 		GrantTypes: []string{oauthproto.GrantTypeAuthorizationCode},
 		Scopes:     []string{"openid", "profile", "offline_access"}, Audience: []string{audience},

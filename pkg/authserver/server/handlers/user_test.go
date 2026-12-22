@@ -409,11 +409,12 @@ func TestUserResolver_CreateUserWithIdentity_LinkFailure(t *testing.T) {
 			}
 			gomock.InOrder(calls...)
 
-			user, err := NewUserResolver(m).ResolveUser(context.Background(), providerID, providerSubject)
+			user, created, err := NewUserResolver(m).resolveOrCreateUser(context.Background(), providerID, providerSubject)
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.wantErr)
 				require.Nil(t, user)
+				assert.False(t, created, "a failed resolution created no user")
 				return
 			}
 			require.NoError(t, err)
@@ -422,6 +423,10 @@ func TestUserResolver_CreateUserWithIdentity_LinkFailure(t *testing.T) {
 			} else {
 				require.Equal(t, winnerID, user.ID)
 			}
+			// created drives the user.create audit event: true only when the
+			// link points at the candidate this call created, false when it
+			// adopted the race winner.
+			assert.Equal(t, tt.wantUser == "self", created, "created flag")
 		})
 	}
 }
@@ -507,17 +512,19 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 		ctx := context.Background()
 
 		r := NewUserResolver(stor, WithCreateOnlyFor(provider), WithIdentityBinding(provider, oldIssuer, oldClaim))
-		u1, err := r.ResolveUser(ctx, provider, subject)
+		u1, created, err := r.resolveOrCreateUser(ctx, provider, subject)
 		require.NoError(t, err)
+		assert.True(t, created, "the first sign-in creates the user")
 
 		row, err := stor.GetProviderIdentity(ctx, provider, subject)
 		require.NoError(t, err)
 		assert.Equal(t, oldIssuer, row.Issuer)
 		assert.Equal(t, oldClaim, row.SubjectClaim)
 
-		u2, err := r.ResolveUser(ctx, provider, subject)
+		u2, created, err := r.resolveOrCreateUser(ctx, provider, subject)
 		require.NoError(t, err)
 		assert.Equal(t, u1.ID, u2.ID)
+		assert.False(t, created, "a later sign-in finds the linked user")
 	})
 
 	t.Run("issuer or claim change creates new user and leaves old user untouched", func(t *testing.T) {
@@ -542,9 +549,10 @@ func TestUserResolver_IdentityBinding(t *testing.T) {
 				require.NoError(t, err)
 
 				newRes := NewUserResolver(stor, WithCreateOnlyFor(provider), WithIdentityBinding(provider, tc.nextIss, tc.nextClm))
-				newUser, err := newRes.ResolveUser(ctx, provider, subject)
+				newUser, created, err := newRes.resolveOrCreateUser(ctx, provider, subject)
 				require.NoError(t, err)
 				assert.NotEqual(t, oldUser.ID, newUser.ID)
+				assert.True(t, created, "replacing a mismatched identity creates a user")
 
 				// Old user still exists untouched.
 				keptOld, err := stor.GetUser(ctx, oldUser.ID)

@@ -1345,7 +1345,8 @@ const docTemplate = `{
                     "factory",
                     "copilot-cli",
                     "qoder",
-                    "pi"
+                    "pi",
+                    "t3-code"
                 ],
                 "type": "string",
                 "x-enum-varnames": [
@@ -1374,7 +1375,8 @@ const docTemplate = `{
                     "Factory",
                     "CopilotCli",
                     "Qoder",
-                    "Pi"
+                    "Pi",
+                    "T3Code"
                 ]
             },
             "github_com_stacklok_toolhive_pkg_client.ClientAppStatus": {

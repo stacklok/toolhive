@@ -1717,6 +1717,7 @@ components:
                 - copilot-cli
                 - qoder
                 - pi
+                - t3-code
             type: string
             x-enum-varnames:
                 - RooCode
@@ -1745,6 +1746,7 @@ components:
                 - CopilotCli
                 - Qoder
                 - Pi
+                - T3Code
         ClientClientAppStatus:
             properties:
                 client_type:

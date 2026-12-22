@@ -23,6 +23,8 @@
 
 
 
+
+
 #### pkg.audit.Config
 
 
@@ -5567,6 +5569,8 @@ This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.Di
 
 
 
+
+
 #### pkg.vmcp.OAuthScopeSet
 
 _Underlying type:_ _string_
@@ -5637,8 +5641,6 @@ _Appears in:_
 | `claimName` _string_ | ClaimName selects the validated incoming claim, defaulting to scope. |  | Optional: \{\} <br /> |
 | `tools` _object (keys:string, values:[pkg.vmcp.OAuthScopeSet](#pkgvmcpoauthscopeset))_ | Tools maps exact advertised tool names to all required OAuth scopes. |  | MaxProperties: 256 <br />MinProperties: 1 <br />Required: \{\} <br /> |
 | `scopeImplications` _object (keys:string, values:[pkg.vmcp.OAuthScopeSet](#pkgvmcpoauthscopeset))_ | ScopeImplications declares issuer-defined scope hierarchy, without prefix inference. |  | MaxProperties: 256 <br />Optional: \{\} <br /> |
-
-
 
 
 

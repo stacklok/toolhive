@@ -309,6 +309,10 @@ func (a *Applier) buildUpgradedConfig(
 		// The network mode lives on the resolved permission profile. When the
 		// workload pinned a named profile, the builder reloads that profile from
 		// its name and would otherwise reset the mode chosen with --network.
+		// Accepted trade-off: RunConfig does not store an explicit --network
+		// value apart from the profile's mode, so a workload that pinned a
+		// profile file without --network keeps the mode it ran with, even if
+		// network.mode in that file was edited since.
 		runner.WithNetworkMode(networkModeOf(old)),
 		runner.WithAllowDockerGateway(old.AllowDockerGateway),
 		runner.WithReadOnlyRootfs(old.ReadOnlyRootfs),

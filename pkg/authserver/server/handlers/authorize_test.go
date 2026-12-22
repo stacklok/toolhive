@@ -16,8 +16,8 @@ import (
 	"strings"
 	"testing"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -64,31 +64,31 @@ func TestConsentExemptEligibility(t *testing.T) {
 		backChannelOnly     bool
 		grantTypes          []string
 		clientResponseTypes []string
-		requestTypes        fosite.Arguments
+		requestTypes        oauth2.Arguments
 		redirectURIs        []string
 		requestRedirects    []string
 		rewrittenFrom       string
 		want                bool
 	}{
-		{name: "eligible", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}, want: true},
-		{name: "not allowlisted", grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
-		{name: "public client", allowlisted: true, public: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
-		{name: "back-channel-only client", allowlisted: true, backChannelOnly: true, grantTypes: []string{"urn:ietf:params:oauth:grant-type:token-exchange"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
-		{name: "missing authorization-code grant", allowlisted: true, grantTypes: []string{"refresh_token"}, clientResponseTypes: []string{"code"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
-		{name: "missing code response type", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"token"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
-		{name: "request response type is not exactly code", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: fosite.Arguments{"code", "token"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
-		{name: "missing explicit redirect", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}},
-		{name: "empty explicit redirect", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{""}},
-		{name: "repeated explicit redirect", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI, testAuthRedirectURI}},
-		{name: "unregistered redirect", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{"https://other.example/callback"}},
-		{name: "rewritten redirect", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: fosite.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}, rewrittenFrom: "http://localhost:1234/callback"},
+		{name: "eligible", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}, want: true},
+		{name: "not allowlisted", grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
+		{name: "public client", allowlisted: true, public: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
+		{name: "back-channel-only client", allowlisted: true, backChannelOnly: true, grantTypes: []string{"urn:ietf:params:oauth:grant-type:token-exchange"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
+		{name: "missing authorization-code grant", allowlisted: true, grantTypes: []string{"refresh_token"}, clientResponseTypes: []string{"code"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
+		{name: "missing code response type", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"token"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
+		{name: "request response type is not exactly code", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: oauth2.Arguments{"code", "token"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}},
+		{name: "missing explicit redirect", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}},
+		{name: "empty explicit redirect", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{""}},
+		{name: "repeated explicit redirect", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI, testAuthRedirectURI}},
+		{name: "unregistered redirect", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{"https://other.example/callback"}},
+		{name: "rewritten redirect", allowlisted: true, grantTypes: []string{"authorization_code"}, clientResponseTypes: []string{"code"}, requestTypes: oauth2.Arguments{"code"}, redirectURIs: []string{testAuthRedirectURI}, requestRedirects: []string{testAuthRedirectURI}, rewrittenFrom: "http://localhost:1234/callback"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			h, state, _ := handlerTestSetup(t)
-			client := *state.clients[testAuthClientID].(*fosite.DefaultClient)
+			client := *state.clients[testAuthClientID].(*oauth2.DefaultClient)
 			client.Public = tt.public
-			client.Secret = []byte("test-secret")
+			client.ClientSecret = oauth2.NewPlainTextClientSecret("test-secret")
 			client.GrantTypes = tt.grantTypes
 			client.ResponseTypes = tt.clientResponseTypes
 			client.RedirectURIs = tt.redirectURIs
@@ -98,7 +98,7 @@ func TestConsentExemptEligibility(t *testing.T) {
 			if tt.allowlisted {
 				h.consentExemptClientIDSet = map[string]struct{}{testAuthClientID: {}}
 			}
-			ar := fosite.NewAuthorizeRequest()
+			ar := oauth2.NewAuthorizeRequest()
 			ar.Client = &client
 			ar.ResponseTypes = tt.requestTypes
 			validatedRedirect, err := url.Parse(testAuthRedirectURI)
@@ -117,14 +117,14 @@ func TestConsentExemptRejectsValidatedRequestObjectRedirectOverride(t *testing.T
 	t.Parallel()
 
 	h, state, _ := handlerTestSetup(t)
-	client := *state.clients[testAuthClientID].(*fosite.DefaultClient)
-	client.Secret = []byte("test-secret")
+	client := *state.clients[testAuthClientID].(*oauth2.DefaultClient)
+	client.ClientSecret = oauth2.NewPlainTextClientSecret("test-secret")
 	client.RedirectURIs = append(client.RedirectURIs, "https://client.example/overridden-callback")
 	state.clients[testAuthClientID] = &client
 	h.consentExemptClientIDSet = map[string]struct{}{testAuthClientID: {}}
-	ar := fosite.NewAuthorizeRequest()
+	ar := oauth2.NewAuthorizeRequest()
 	ar.Client = &client
-	ar.ResponseTypes = fosite.Arguments{oauthproto.ResponseTypeCode}
+	ar.ResponseTypes = oauth2.Arguments{oauthproto.ResponseTypeCode}
 	validatedRedirect, err := url.Parse("https://client.example/overridden-callback")
 	require.NoError(t, err)
 	ar.RedirectURI = validatedRedirect
@@ -324,12 +324,12 @@ func TestAuthorizeHandler_BackChannelOnlyClientsMatchMissingClient(t *testing.T)
 
 	tests := []struct {
 		name           string
-		client         func(t *testing.T) fosite.Client
+		client         func(t *testing.T) oauth2.Client
 		explicitMarker bool
 	}{
 		{
 			name: "SPIFFE client",
-			client: func(t *testing.T) fosite.Client {
+			client: func(t *testing.T) oauth2.Client {
 				t.Helper()
 				return spiffetest.Client(t)
 			},
@@ -337,7 +337,7 @@ func TestAuthorizeHandler_BackChannelOnlyClientsMatchMissingClient(t *testing.T)
 		},
 		{
 			name: "delegate client",
-			client: func(t *testing.T) fosite.Client {
+			client: func(t *testing.T) oauth2.Client {
 				t.Helper()
 				client, err := registration.NewStaticDelegateClient(registration.Config{
 					ID:         "delegate-client",
@@ -469,56 +469,52 @@ func TestAuthorizeHandler_UnsupportedResponseType(t *testing.T) {
 	assert.Contains(t, location, "state=test-state")
 }
 
-func TestAuthorizeHandler_PKCENotValidatedAtAuthorizeEndpoint(t *testing.T) {
+func TestAuthorizeHandler_PKCEValidatedAtAuthorizeEndpoint(t *testing.T) {
 	t.Parallel()
 	handler, _, _ := handlerTestSetup(t)
 
-	// This branch defers the missing-challenge check until code issuance.
-	// The client must still pass consent before reaching the upstream IDP.
+	// Per OAuth 2.1 §4.1.1, missing PKCE is rejected at /oauth/authorize before
+	// consent or upstream redirect.
 	params := url.Values{
 		"client_id":     {testAuthClientID},
 		"redirect_uri":  {testAuthRedirectURI},
 		"response_type": {"code"},
 		"state":         {"test-state"},
-		// Missing code_challenge - fosite accepts this at authorize endpoint
 	}
 	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
 	rec := httptest.NewRecorder()
 
 	handler.AuthorizeHandler(rec, req)
 
-	// Accepting the authorization request shows consent, not an upstream redirect.
-	rec = approveConsent(t, handler, rec)
 	assert.Equal(t, http.StatusSeeOther, rec.Code)
 	location := rec.Header().Get("Location")
-	// Approval starts upstream login; missing PKCE is rejected at code issuance.
-	assert.Contains(t, location, "https://idp.example.com/authorize")
+	assert.Contains(t, location, "error=invalid_request")
+	assert.Contains(t, location, "state=test-state")
 }
 
-func TestAuthorizeHandler_PlainChallengeMethodAcceptedButValidatedAtToken(t *testing.T) {
+func TestAuthorizeHandler_PlainChallengeMethodRejectedAtAuthorizeEndpoint(t *testing.T) {
 	t.Parallel()
 	handler, _, _ := handlerTestSetup(t)
 
-	// The challenge method is captured here and validated later by Fosite.
-	// Consent is still required before redirecting upstream.
+	// EnablePKCEPlainChallengeMethod is false, so method=plain is rejected at
+	// /oauth/authorize per OAuth 2.1 §4.1.1 before consent or upstream redirect.
 	params := url.Values{
 		"client_id":             {testAuthClientID},
 		"redirect_uri":          {testAuthRedirectURI},
 		"response_type":         {"code"},
 		"state":                 {"test-state"},
-		"code_challenge":        {"challenge123"},
-		"code_challenge_method": {"plain"}, // Not rejected at the authorize endpoint.
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+		"code_challenge_method": {"plain"},
 	}
 	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
 	rec := httptest.NewRecorder()
 
 	handler.AuthorizeHandler(rec, req)
 
-	rec = approveConsent(t, handler, rec)
 	assert.Equal(t, http.StatusSeeOther, rec.Code)
 	location := rec.Header().Get("Location")
-	// Approval redirects to the upstream IDP; it does not validate the PKCE method.
-	assert.Contains(t, location, "https://idp.example.com/authorize")
+	assert.Contains(t, location, "error=invalid_request")
+	assert.Contains(t, location, "state=test-state")
 }
 
 func TestAuthorizeHandler_ResourceSelection(t *testing.T) {
@@ -528,7 +524,7 @@ func TestAuthorizeHandler_ResourceSelection(t *testing.T) {
 		allowed         []string
 		clientAudiences []string // nil means the client holds the same list as allowed
 		resources       []string
-		strategy        fosite.AudienceMatchingStrategy // nil keeps the handler's default
+		strategy        oauth2.AudienceStrategy // nil keeps the handler's default
 		want            string
 		wantDescription string
 	}{
@@ -574,7 +570,7 @@ func TestAuthorizeHandler_ResourceSelection(t *testing.T) {
 			allowed:         []string{"https://api.example.com/v1"},
 			clientAudiences: []string{"https://api.example.com"},
 			resources:       []string{"https://api.example.com/v1"},
-			strategy:        fosite.ExactAudienceMatchingStrategy,
+			strategy:        oauth2.ExactResourceStrategy,
 			wantDescription: "not permitted to request resource",
 		},
 		{
@@ -589,17 +585,17 @@ func TestAuthorizeHandler_ResourceSelection(t *testing.T) {
 			handler, state, upstream := handlerTestSetup(t)
 			handler.config.AllowedAudiences = tt.allowed
 			if tt.strategy != nil {
-				handler.config.AudienceMatchingStrategy = tt.strategy
+				handler.config.AudienceStrategy = tt.strategy
 			}
 			clientAudiences := tt.clientAudiences
 			if clientAudiences == nil {
 				clientAudiences = tt.allowed
 			}
-			state.clients[testAuthClientID].(*fosite.DefaultClient).Audience = clientAudiences
+			state.clients[testAuthClientID].(*oauth2.DefaultClient).Audience = clientAudiences
 			params := url.Values{
 				"client_id": {testAuthClientID}, "redirect_uri": {testAuthRedirectURI},
 				"response_type": {"code"}, "state": {"client-state"},
-				"code_challenge": {"challenge123"}, "code_challenge_method": {"S256"},
+				"code_challenge": {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"}, "code_challenge_method": {"S256"},
 			}
 			if tt.resources != nil {
 				params["resource"] = tt.resources
@@ -638,7 +634,7 @@ func TestNewHandler_AllowsEmptyUpstreams(t *testing.T) {
 }
 
 // TestNewHandler_ErrorsOnNilConfig pins the constructor invariant that a
-// nil AuthorizationServerConfig (or one with a nil embedded *fosite.Config)
+// nil AuthorizationServerConfig (or one with a nil embedded *oauth2.Config)
 // is rejected at construction time. Without this guard, issuer() (and any
 // other helper that reads config.Config.*) panics inside an HTTP handler
 // at request time — far harder to diagnose than a startup error.
@@ -710,7 +706,7 @@ func TestAuthorizeHandler_AuthorizationURLError(t *testing.T) {
 				"redirect_uri":          {testAuthRedirectURI},
 				"response_type":         {"code"},
 				"state":                 {"client-state"},
-				"code_challenge":        {"challenge123"},
+				"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 				"code_challenge_method": {"S256"},
 				"scope":                 {"openid"},
 			}
@@ -744,7 +740,7 @@ func TestAuthorizeHandler_RedirectsToUpstream(t *testing.T) {
 		"redirect_uri":          {testAuthRedirectURI},
 		"response_type":         {"code"},
 		"state":                 {"client-state"},
-		"code_challenge":        {"challenge123"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
 		"scope":                 {"openid profile"},
 	}
@@ -771,7 +767,7 @@ func TestAuthorizeHandler_RedirectsToUpstream(t *testing.T) {
 	assert.Equal(t, testAuthClientID, pending.ClientID)
 	assert.Equal(t, testAuthRedirectURI, pending.RedirectURI)
 	assert.Equal(t, "client-state", pending.State)
-	assert.Equal(t, "challenge123", pending.PKCEChallenge)
+	assert.Equal(t, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", pending.PKCEChallenge)
 	assert.Equal(t, "S256", pending.PKCEMethod)
 	assert.Contains(t, pending.Scopes, "openid")
 	assert.Contains(t, pending.Scopes, "profile")
@@ -825,7 +821,7 @@ func TestAuthorizeHandler_LoopbackLocalhostDynamicPortIsAccepted(t *testing.T) {
 		"redirect_uri":          {"http://localhost:54321/callback"},
 		"response_type":         {"code"},
 		"state":                 {"client-state"},
-		"code_challenge":        {"challenge123"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
 	}
 	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
@@ -862,7 +858,7 @@ func TestAuthorizeHandler_LoopbackCaseInsensitiveLocalhostIsAccepted(t *testing.
 		"redirect_uri":          {"http://LOCALHOST:54321/callback"},
 		"response_type":         {"code"},
 		"state":                 {"client-state"},
-		"code_challenge":        {"challenge123"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
 	}
 	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
@@ -890,7 +886,7 @@ func TestAuthorizeHandler_Loopback127001DynamicPortStillWorks(t *testing.T) {
 		"redirect_uri":          {"http://127.0.0.1:54321/callback"},
 		"response_type":         {"code"},
 		"state":                 {"client-state"},
-		"code_challenge":        {"challenge123"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
 	}
 	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
@@ -918,7 +914,7 @@ func TestAuthorizeHandler_LoopbackUnregisteredRedirectURIRejected(t *testing.T) 
 		"redirect_uri":          {"http://localhost:54321/not-the-registered-path"},
 		"response_type":         {"code"},
 		"state":                 {"client-state"},
-		"code_challenge":        {"challenge123"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
 	}
 	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
@@ -1013,7 +1009,7 @@ func TestAuthorizeHandler_LoopbackPostValidationErrorRedirectsToDynamicPort(t *t
 		"redirect_uri":          {"http://localhost:54321/callback"},
 		"response_type":         {"code"},
 		"state":                 {"client-state"},
-		"code_challenge":        {"challenge123"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
 	}
 	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
@@ -1052,7 +1048,7 @@ func TestLoopbackAuthorizeRequester_IsRedirectURIValid(t *testing.T) {
 		// RedirectURI, exercising fosite's own IsRedirectURIValid. Left empty
 		// (nil ar.RedirectURI) for cases that must exercise only the fallback.
 		arRedirectURI string
-		client        fosite.Client
+		client        oauth2.Client
 		redirectURI   string
 		wantValid     bool
 	}{
@@ -1095,7 +1091,7 @@ func TestLoopbackAuthorizeRequester_IsRedirectURIValid(t *testing.T) {
 			redirectURI, err := url.Parse(tt.redirectURI)
 			require.NoError(t, err)
 
-			ar := fosite.NewAuthorizeRequest()
+			ar := oauth2.NewAuthorizeRequest()
 			ar.Client = tt.client
 			if tt.arRedirectURI != "" {
 				ar.RedirectURI, err = url.Parse(tt.arRedirectURI)
@@ -1115,7 +1111,7 @@ func TestLoopbackAuthorizeRequester_IsRedirectURIValid(t *testing.T) {
 func TestAuthorizeHandler_CIMDRateLimited(t *testing.T) {
 	t.Parallel()
 	handler, _, _ := handlerTestSetup(t,
-		withGetClientErrorAfterCalls(0, fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)))
+		withGetClientErrorAfterCalls(0, oauth2.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)))
 
 	req := httptest.NewRequest(http.MethodGet,
 		"/oauth/authorize?client_id=https://client.example.com/metadata&redirect_uri=http://127.0.0.1:8080/callback", nil)

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
@@ -49,12 +50,14 @@ func (h *Handler) ConnectHandler(w http.ResponseWriter, req *http.Request) {
 	if h.connectLimiter != nil && !h.connectLimiter.Allow() {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "Too many requests, retry later.", http.StatusTooManyRequests)
+		h.auditConnectRefused(req, name, coreaudit.OutcomeDenied, reasonRateLimited)
 		return
 	}
 
 	identity := h.upstreams[0]
 	// The SessionID is only there because storage rejects an empty one; the
-	// user-keyed wrapper ignores it.
+	// user-keyed wrapper ignores it. It still names this connect start on its
+	// audit event, though no token ever carries it.
 	pending := &storage.PendingAuthorization{
 		UpstreamProviderName: identity.Name,
 		SessionID:            rand.Text(),
@@ -65,11 +68,13 @@ func (h *Handler) ConnectHandler(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		// startUpstreamLeg has already logged the cause.
 		h.endConnectFailure(w, req)
+		h.auditConnectRefused(req, name, coreaudit.OutcomeError, reasonServerError)
 		return
 	}
 	setConnectHeaders(w)
 	h.setBrowserBindingCookie(w, leg.state, leg.bindingValue)
 	http.Redirect(w, req, leg.redirectURL, http.StatusSeeOther)
+	h.auditAuthorizationStarted(req, pending)
 }
 
 // connectCallback handles /oauth/callback for a connect record the caller has
@@ -112,6 +117,7 @@ func (h *Handler) connectCallback(
 	result, err := upstreamProvider.ExchangeCodeForIdentity(ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
 	if err != nil {
 		slog.Warn("connect: upstream code exchange failed", "upstream_provider", pending.UpstreamProviderName)
+		h.auditPendingLoginFailure(req, pending, reasonExchangeFailed)
 		fail("exchange_failed", "error", err)
 		return
 	}
@@ -130,6 +136,7 @@ func (h *Handler) connectCallback(
 		return
 	}
 	h.userResolver.UpdateLastAuthenticated(ctx, pending.UpstreamProviderName, result.Subject)
+	h.auditUpstreamLogin(req, user.ID, "", pending.UpstreamProviderName, legSignIn)
 
 	next := &storage.PendingAuthorization{
 		UpstreamProviderName: pending.Connect.Provider,
@@ -164,6 +171,7 @@ func (h *Handler) connectProviderLeg(
 		ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
 	if err != nil {
 		slog.Warn("connect: upstream code exchange failed", "upstream_provider", pending.UpstreamProviderName)
+		h.auditPendingLoginFailure(req, pending, reasonExchangeFailed)
 		fail("exchange_failed", "error", err)
 		return
 	}
@@ -186,6 +194,7 @@ func (h *Handler) connectProviderLeg(
 			"hint", "if the stored refresh token is dead, set prompt=consent "+
 				"(Google: access_type=offline) in the provider's additional_authorization_params")
 	}
+	h.auditUpstreamLogin(req, pending.ResolvedUserID, "", pending.UpstreamProviderName, legConnect)
 	h.endConnect(w, req, true)
 }
 

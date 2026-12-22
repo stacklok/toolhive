@@ -13,6 +13,7 @@ import (
 	jwt "github.com/golang-jwt/jwt/v5"
 	"golang.org/x/oauth2"
 
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -65,9 +66,9 @@ func FromExchange(tok *oauth2.Token, audience, resource string) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrNotJWT, err)
 	}
-	if typ, _ := parsed.Header["typ"].(string); !IsIDJAG(typ) {
+	if typ, _ := parsed.Header["typ"].(string); !jose.IsIDJAG(typ) {
 		slog.Debug("ID-JAG typ header is not oauth-id-jag+jwt",
-			"got", typ, "want", oauthproto.JWTTypeIDJAG,
+			"got", typ, "want", jose.JWTTypeIDJAG,
 		)
 	}
 

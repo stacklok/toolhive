@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"golang.org/x/exp/jsonrpc2"
 )
@@ -245,7 +246,9 @@ type authzDenialMarkerContextKey struct{}
 //   - the token validator (pkg/auth), for every 401 it answers, with Reason
 //     DenialReasonInvalidToken;
 //   - the authorization middleware (pkg/authz), for every request its policy
-//     check refuses, with Reason DenialReasonPolicyDenied, and, with no
+//     check refuses, with Reason DenialReasonPolicyDenied, for a method it
+//     has no authorization rule for, with Reason
+//     DenialReasonUnsupportedMethod, and, with no
 //     Reason, for a request it refuses with 400 before message-level
 //     authorization could run, such as a client response or a POST reaching
 //     authz without parsing middleware (without the marker that 400 would be
@@ -289,6 +292,10 @@ const (
 	DenialReasonInvalidToken = "invalid_token"
 	// DenialReasonPolicyDenied marks a request an authorization policy refused.
 	DenialReasonPolicyDenied = "policy_denied"
+	// DenialReasonUnsupportedMethod marks a request the authorization
+	// middleware refused because no authorization rule covers its method,
+	// before any policy was consulted.
+	DenialReasonUnsupportedMethod = "unsupported_method"
 )
 
 // MarkDenied flags the AuthzDenialMarker ctx carries, if any, as refused with
@@ -421,6 +428,11 @@ var methodHandlers = map[string]methodHandler{
 	"initialize":                         handleInitializeMethod,
 	"tools/call":                         handleNamedResourceMethod,
 	"prompts/get":                        handleNamedResourceMethod,
+	"events/poll":                        handleNamedResourceMethod,
+	"events/stream":                      handleNamedResourceMethod,
+	"events/subscribe":                   handleNamedResourceMethod,
+	"events/unsubscribe":                 handleNamedResourceMethod,
+	"events/list":                        handleListMethod,
 	"resources/read":                     handleResourceReadMethod,
 	"skills/get":                         handleResourceReadMethod,
 	"resources/list":                     handleListMethod,
@@ -662,7 +674,8 @@ func handleSamplingMethod(paramsMap map[string]interface{}) (string, map[string]
 		// Use first 50 chars of system prompt as identifier
 		// This provides a reasonable balance between uniqueness and readability
 		if len(systemPrompt) > 50 {
-			return systemPrompt[:50], paramsMap
+			// ToValidUTF8 drops the partial rune the byte cut can leave behind.
+			return strings.ToValidUTF8(systemPrompt[:50], ""), paramsMap
 		}
 		return systemPrompt, paramsMap
 	}

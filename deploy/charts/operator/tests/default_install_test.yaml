@@ -58,6 +58,7 @@ tests:
       - contains: { path: 'spec.template.spec.containers[0].env', content: { name: GOGC, value: "75" } }
       - contains: { path: 'spec.template.spec.containers[0].env', content: { name: GOMEMLIMIT, value: "110MiB" } }
       - contains: { path: 'spec.template.spec.containers[0].env', content: { name: TOOLHIVE_PROXY_HOST, value: "0.0.0.0" } }
+      - contains: { path: 'spec.template.spec.containers[0].env', content: { name: TOOLHIVE_NODE_NAME, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } } }
 
   - it: points the image env vars at the expected repos (tag-agnostic)
     template: deployment.yaml

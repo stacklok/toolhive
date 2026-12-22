@@ -53,10 +53,12 @@ func TestTokenOnlyCapabilityBehaviorUsesTokenOnlyField(t *testing.T) {
 	assert.NotContains(t, metadata, "code_challenge_methods_supported")
 
 	params := url.Values{
-		"client_id":     {testAuthClientID},
-		"redirect_uri":  {testAuthRedirectURI},
-		"response_type": {"code"},
-		"state":         {"test-state"},
+		"client_id":             {testAuthClientID},
+		"redirect_uri":          {testAuthRedirectURI},
+		"response_type":         {"code"},
+		"state":                 {"test-state"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+		"code_challenge_method": {"S256"},
 	}
 	authorize := httptest.NewRecorder()
 	handler.AuthorizeHandler(authorize, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil))
@@ -108,10 +110,12 @@ func TestTokenOnlyHandlerConstructedWithoutUpstreams(t *testing.T) {
 	}
 
 	params := url.Values{
-		"client_id":     {testAuthClientID},
-		"redirect_uri":  {testAuthRedirectURI},
-		"response_type": {"code"},
-		"state":         {"test-state"},
+		"client_id":             {testAuthClientID},
+		"redirect_uri":          {testAuthRedirectURI},
+		"response_type":         {"code"},
+		"state":                 {"test-state"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+		"code_challenge_method": {"S256"},
 	}
 	rec := httptest.NewRecorder()
 	handler.AuthorizeHandler(rec, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil))

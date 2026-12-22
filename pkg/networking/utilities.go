@@ -135,6 +135,10 @@ const (
 	ErrPrivateIpAddress = "the provided URL redirects to a private IP address, which is not allowed"
 )
 
+// errPrivateIPAddress is the error AddressReferencesPrivateIp returns for a
+// private address, so a dialer can tell a guard refusal from other dial errors.
+var errPrivateIPAddress = errors.New(ErrPrivateIpAddress)
+
 // low32EmbeddingPrefixes are the IPv6 prefixes whose addresses carry a full
 // IPv4 address in the low 32 bits. An address inside one of these reaches that
 // IPv4 through a translator or a dual-stack host, so its true reachability is
@@ -320,7 +324,7 @@ func AddressReferencesPrivateIp(address string) error {
 		return fmt.Errorf("refusing to dial %q: not an IP address", host)
 	}
 	if IsPrivateIP(net.IP(addr.AsSlice())) {
-		return errors.New(ErrPrivateIpAddress)
+		return errPrivateIPAddress
 	}
 
 	return nil

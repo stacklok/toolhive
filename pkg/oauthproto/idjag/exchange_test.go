@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 
+	"github.com/stacklok/toolhive-core/jose"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -46,7 +47,7 @@ func exchangeToken(accessToken, tokenType, issuedType string) *oauth2.Token {
 func TestFromExchange(t *testing.T) {
 	t.Parallel()
 
-	good := buildJWT(t, oauthproto.JWTTypeIDJAG, testAudience, testResource)
+	good := buildJWT(t, jose.JWTTypeIDJAG, testAudience, testResource)
 
 	tests := []struct {
 		name      string

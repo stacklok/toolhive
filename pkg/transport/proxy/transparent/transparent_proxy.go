@@ -120,6 +120,17 @@ type TransparentProxy struct {
 	// the target (see WithIngressToken). Never log it.
 	ingressToken string
 
+	// transport is the round tripper for all upstream requests (proxied traffic
+	// and health-check pings). Initialized once in NewTransparentProxyWithOptions
+	// so each proxy owns an isolated connection pool when http.DefaultTransport
+	// is a standard *http.Transport.
+	transport http.RoundTripper
+
+	// ownedTransport is the proxy-owned *http.Transport backing transport (nil
+	// when reusing an embedder's custom http.DefaultTransport wrapper). Drained
+	// in Stop() after the HTTP server has finished shutting down.
+	ownedTransport *http.Transport
+
 	// Callback when the health check failure threshold is reached
 	onHealthCheckFailed types.HealthCheckFailedCallback
 
@@ -291,19 +302,43 @@ func WithIngressToken(token string) Option {
 	}
 }
 
-// upstreamTransport returns the round tripper for every request to the target:
-// http.DefaultTransport, or when an ingress token is set, a copy of it that
-// adds the token and never uses an HTTP proxy from the environment
-// (HTTP_PROXY), so the token goes only to the ingress. When an embedder has
-// replaced http.DefaultTransport with a wrapper, the copy is a fresh transport
-// with the standard library's settings instead.
-func (p *TransparentProxy) upstreamTransport() http.RoundTripper {
-	if p.ingressToken == "" {
-		return http.DefaultTransport
+// buildUpstreamTransport creates the round tripper for every request to the
+// target, along with the proxy-owned *http.Transport to drain in Stop() (if any).
+//
+// When an ingress token is set, the transport is a fresh or cloned
+// *http.Transport with Proxy cleared so the token never goes through HTTP_PROXY,
+// wrapped in ingressTokenTransport.
+//
+// Without an ingress token, when http.DefaultTransport is a standard
+// *http.Transport, it is cloned so each proxy owns an isolated connection pool.
+// Sharing http.DefaultTransport allows unrelated CloseIdleConnections calls
+// (such as httptest.Server.Close in parallel tests) to close a pooled upstream
+// connection right before a bodyless response is delivered, surfacing as a
+// spurious 502 Bad Gateway. When an embedder has replaced http.DefaultTransport
+// with a custom RoundTripper wrapper, that wrapper is returned unchanged and
+// owned is nil so Stop() does not drain it.
+func (p *TransparentProxy) buildUpstreamTransport() (http.RoundTripper, *http.Transport) {
+	if p.ingressToken != "" {
+		base := networking.CloneDefaultTransportWithDialControl(nil)
+		base.Proxy = nil
+		return &ingressTokenTransport{base: base, token: p.ingressToken}, base
 	}
-	base := networking.CloneDefaultTransportWithDialControl(nil)
-	base.Proxy = nil
-	return &ingressTokenTransport{base: base, token: p.ingressToken}
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := dt.Clone()
+		return cloned, cloned
+	}
+	return http.DefaultTransport, nil
+}
+
+// upstreamTransport returns the round tripper for every request to the target.
+// Proxies created via NewTransparentProxyWithOptions reuse the transport built
+// at construction time; zero-value struct literals in tests build one on demand.
+func (p *TransparentProxy) upstreamTransport() http.RoundTripper {
+	if p.transport != nil {
+		return p.transport
+	}
+	rt, _ := p.buildUpstreamTransport()
+	return rt
 }
 
 // ingressTokenTransport sets the ingress token header on a copy of each
@@ -318,6 +353,14 @@ func (t *ingressTokenTransport) RoundTrip(req *http.Request) (*http.Response, er
 	out := req.Clone(req.Context())
 	out.Header.Set(runtime.IngressTokenHeader, t.token)
 	return t.base.RoundTrip(out)
+}
+
+// CloseIdleConnections forwards to the underlying transport so draining the
+// proxy's transport reaches its connection pool.
+func (t *ingressTokenTransport) CloseIdleConnections() {
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 // WithStateless configures the proxy for stateless streamable-HTTP servers.
@@ -512,6 +555,11 @@ func NewTransparentProxyWithOptions(
 	for _, opt := range options {
 		opt(proxy)
 	}
+
+	// Build the upstream transport once after options (such as WithIngressToken)
+	// have been applied, so health checks and proxied requests share one pool
+	// that Stop() can drain cleanly.
+	proxy.transport, proxy.ownedTransport = proxy.buildUpstreamTransport()
 
 	// Construct the session manager once, after options have resolved sessionTTL and sessionStorage.
 	proxyFactory := func(id string) session.Session { return session.NewProxySession(id) }
@@ -1945,6 +1993,12 @@ func (p *TransparentProxy) Stop(ctx context.Context) error {
 		if err := p.sessionManager.Stop(); err != nil {
 			slog.Warn("error stopping session manager", "error", err)
 		}
+	}
+
+	// Drain idle connections on the proxy-owned upstream transport now that
+	// server.Shutdown has finished serving in-flight requests.
+	if p.ownedTransport != nil {
+		p.ownedTransport.CloseIdleConnections()
 	}
 
 	return nil

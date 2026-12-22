@@ -224,6 +224,29 @@ func TestValidateOBOTokenExchangeEventType(t *testing.T) {
 	}
 }
 
+// TestValidateMCPEventsEventTypes pins that the MCP Events event types the
+// middleware writes can be selected and excluded like the other MCP types.
+func TestValidateMCPEventsEventTypes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		config *Config
+	}{
+		{name: "subscribe selected", config: &Config{EventTypes: []string{EventTypeMCPEventSubscribe}}},
+		{name: "list selected", config: &Config{EventTypes: []string{EventTypeMCPToolCall, EventTypeMCPEventsList}}},
+		{name: "subscribe excluded", config: &Config{ExcludeEventTypes: []string{EventTypeMCPEventSubscribe}}},
+		{name: "list excluded", config: &Config{ExcludeEventTypes: []string{EventTypeMCPEventsList}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.NoError(t, tt.config.Validate())
+		})
+	}
+}
+
 func TestConfigJSONSerialization(t *testing.T) {
 	t.Parallel()
 	originalConfig := &Config{
@@ -669,4 +692,44 @@ func TestHTTPAuditor_WritesValidJSONToFile(t *testing.T) {
 			assert.Equal(t, "vmcp-server", logEntry["component"])
 		}
 	})
+}
+
+func TestConfig_Validate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		config  Config
+		wantErr string
+	}{
+		{
+			name:   "auth server types in EventTypes",
+			config: Config{EventTypes: []string{EventTypeAuthServerTokenIssue, EventTypeAuthServerTokenRefresh}},
+		},
+		{
+			name:   "auth server types in ExcludeEventTypes",
+			config: Config{ExcludeEventTypes: []string{EventTypeAuthServerTokenIssue, EventTypeAuthServerTokenRefresh}},
+		},
+		{
+			name:    "unknown auth server type in EventTypes",
+			config:  Config{EventTypes: []string{EventTypeAuthServerTokenIssue, "auth_server.token.revoke"}},
+			wantErr: "unknown event type: auth_server.token.revoke",
+		},
+		{
+			name:    "unknown auth server type in ExcludeEventTypes",
+			config:  Config{ExcludeEventTypes: []string{"auth_server.token.revoke"}},
+			wantErr: "unknown exclude event type: auth_server.token.revoke",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.config.Validate()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }

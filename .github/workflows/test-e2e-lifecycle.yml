@@ -150,6 +150,7 @@ jobs:
           --set operator.image=${OPERATOR_IMAGE} \
           --set operator.toolhiveRunnerImage=${TOOLHIVE_IMAGE} \
           --set operator.vmcpImage=${VMCP_IMAGE} \
+          --set-json 'operator.env=[{"name":"TOOLHIVE_SKIP_UPDATE_CHECK","value":"true"}]' \
           --namespace toolhive-system \
           --create-namespace \
           --kubeconfig kconfig.yaml

@@ -53,10 +53,6 @@ const (
 	// proxyChannelBufferSize is the buffer size for the messageCh and
 	// responseCh channels connecting the HTTP proxy to the container runner.
 	proxyChannelBufferSize = 100
-
-	// codeEventsForbidden is the JSON-RPC error code the MCP Events extension
-	// defines for a request the server refuses (Forbidden).
-	codeEventsForbidden int64 = -32024
 )
 
 // HTTPProxy implements a proxy for streamable HTTP transport.
@@ -275,7 +271,12 @@ func NewHTTPProxy(
 // Start starts the HTTPProxy server.
 func (p *HTTPProxy) Start(_ context.Context) error {
 	mux := http.NewServeMux()
-	mux.Handle(StreamableHTTPEndpoint, p.applyMiddlewares(http.HandlerFunc(p.handleStreamableRequest)))
+	// The mark leaves Events webhook refusals to this proxy (refuseEventsWebhook),
+	// after authorization and session checks, also when strip-auth is installed.
+	chain := p.applyMiddlewares(http.HandlerFunc(p.handleStreamableRequest))
+	mux.Handle(StreamableHTTPEndpoint, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chain.ServeHTTP(w, r.WithContext(mcp.WithEventsWebhookRefusalByTransport(r.Context())))
+	}))
 
 	// Add health check endpoint (no middlewares)
 	if p.healthChecker != nil {
@@ -653,7 +654,7 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 		legacySID = sid
 	}
 	// Notifications or client responses are accepted and forwarded (202)
-	if p.handleNotificationOrClientResponse(w, legacySID, msg) {
+	if p.handleNotificationOrClientResponse(ctx, w, legacySID, msg) {
 		return
 	}
 
@@ -705,8 +706,7 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 		p.rejectUnservedInitialize(w, req, sessID, setSessionHeader)
 		return
 	}
-	if isWebhookSubscriptionMethod(req.Method) {
-		rejectWebhookSubscription(w, req)
+	if refuseEventsWebhook(ctx, w, req) {
 		return
 	}
 
@@ -720,24 +720,21 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 	p.handleSingleRequest(ctx, w, sessID, req, setSessionHeader)
 }
 
-// isWebhookSubscriptionMethod reports whether method creates or removes an
-// MCP Events webhook subscription.
-func isWebhookSubscriptionMethod(method string) bool {
-	return method == "events/subscribe" || method == "events/unsubscribe"
-}
-
-// rejectWebhookSubscription refuses a webhook request with codeEventsForbidden
-// before the backend: a stdio server never sees the caller, so every caller
-// would share, and could remove, every other caller's subscriptions. Polling
-// and push streams are unaffected.
-func rejectWebhookSubscription(w http.ResponseWriter, req *jsonrpc2.Request) {
-	slog.Debug("refused an events webhook request on a stdio workload", "method", req.Method)
-	resp := &jsonrpc2.Response{ID: req.ID, Error: jsonrpc2.NewError(codeEventsForbidden,
-		"Forbidden: webhook delivery is not available on this workload because the MCP server "+
-			"cannot see the caller's identity")}
-	if err := writeJSONRPC(w, resp); err != nil {
-		slog.Debug("failed to write events webhook refusal", "error", err)
+// refuseEventsWebhook answers events/subscribe and events/unsubscribe with
+// mcp.EventsWebhookRefusal instead of forwarding them, and reports whether it
+// did: a stdio server never sees who the caller is. It runs after authorization
+// has admitted the request, and for a request after its session resolved, so a
+// stale or foreign session still gets its 404. The same methods sent as
+// notifications are refused too, rather than forwarded with no answer.
+func refuseEventsWebhook(ctx context.Context, w http.ResponseWriter, msg jsonrpc2.Message) bool {
+	req, ok := msg.(*jsonrpc2.Request)
+	if !ok || !mcp.IsEventsWebhookMethod(req.Method) {
+		return false
 	}
+	slog.Debug("refused an events webhook request on a stdio workload", "method", req.Method)
+	mcp.MarkDenied(ctx, mcp.DenialReasonEventsWebhookRefused)
+	_ = mcp.WriteEventsWebhookRefusal(w, req.ID)
+	return true
 }
 
 // rejectUnservedInitialize answers an initialize that
@@ -1829,8 +1826,13 @@ func decodeJSONRPCMessage(w http.ResponseWriter, body []byte) (jsonrpc2.Message,
 
 // handleNotificationOrClientResponse handles notifications and client responses
 // as Legacy today; Modern-aware handling of this path is deferred.
-func (p *HTTPProxy) handleNotificationOrClientResponse(w http.ResponseWriter, sessID string, msg jsonrpc2.Message) bool {
+func (p *HTTPProxy) handleNotificationOrClientResponse(
+	ctx context.Context, w http.ResponseWriter, sessID string, msg jsonrpc2.Message,
+) bool {
 	if isNotification(msg) || isClientResponse(msg) {
+		if refuseEventsWebhook(ctx, w, msg) { // a webhook method sent without an id
+			return true
+		}
 		// Refresh TTL so a client sending only notifications doesn't get evicted.
 		if sessID != "" {
 			p.sessionManager.Get(sessID)

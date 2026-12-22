@@ -812,15 +812,49 @@ passes through as the server sends it.
 
 **Webhooks need a server that can see the caller.** The Events extension requires a
 server to keep each caller's webhook subscriptions apart, which it can only do when
-it learns who the caller is. A stdio MCP server never does, so the streamable
-HTTP proxy in front of a `stdio` workload (the default `--proxy-mode`) answers `events/subscribe` and `events/unsubscribe` with the
-JSON-RPC error `-32024` (Forbidden) without forwarding them, after authorization has
-admitted them. Polling and push streams are not affected. Webhook subscriptions on
-other workloads where the server cannot see the caller are not kept apart per
-caller. These include a `stdio` workload run with `--proxy-mode sse`, a workload that strips client credentials (an embedded
-authorization server with no upstreams, or `disableUpstreamTokenInjection`) and an
-isolated workload behind the default Squid ingress proxy, which drops the
-`Authorization` header.
+it learns who the caller is, and to refuse `events/subscribe` and
+`events/unsubscribe` from a caller it cannot identify. ToolHive applies that rule
+where it knows the server cannot tell callers apart, and answers both methods with
+the JSON-RPC error `-32024` (Forbidden) without forwarding them:
+
+- every `stdio` workload, under either `--proxy-mode` (with `sse`, the error arrives
+  on the session's event stream, like any other response). Authorization decides
+  first;
+- a workload that strips client credentials before the backend (an embedded
+  authorization server with no upstreams, or `disableUpstreamTokenInjection`). The
+  refusal comes when the request is parsed, before authorization, since no caller
+  could be allowed; on a `stdio` workload the proxy refuses it instead, after
+  authorization, as above;
+- a remote workload that replaces an authenticated caller's `Authorization` with one
+  credential for every caller: header forwarding of a fixed `Authorization` value,
+  or ToolHive's own token for the remote server (`--remote-auth`). Authorization
+  decides first. A caller with no client authentication is not refused, since every
+  caller is then the same principal anyway. A RunConfig whose pre-built middleware
+  chain has `auth` and shares a credential is refused at startup unless `auth` and
+  `mcp-parser` both come before the credential; a chain with no `auth` starts, as
+  the first limit below describes. `thv proxy` does not parse MCP requests, so it
+  does not apply this refusal.
+
+Two limits remain. A workload that accepts unauthenticated callers and forwards a
+fixed credential lets every caller share one webhook principal, so enable
+authentication on such a workload if callers must stay apart. On a workload
+that speaks the legacy SSE transport through the transparent proxy (`--transport sse`,
+container or remote), the strip-auth and shared-credential refusals are written as the
+body of the POST, which a legacy SSE client does not read, so the client waits until
+its own timeout; only a `stdio` workload run with `--proxy-mode sse` sends them on the
+session's stream.
+
+The same methods sent as notifications get HTTP 400. Polling and push streams are not
+affected. Webhook subscriptions on an isolated workload behind the default Squid
+ingress proxy, which drops the `Authorization` header, are still not kept apart per
+caller.
+
+**Push needs a proxy that can route the stream.** On a `stdio` workload with
+`--proxy-mode sse`, the proxy cannot tell which session a `notifications/events/*`
+message belongs to, so it would drop every one of them. It answers `events/stream`
+with `-32026` (Unsupported) and `data` `{"feature":"deliveryMode","value":"push"}`
+instead of forwarding it, so a client falls back to `events/poll`. Use the default
+`streamable-http` proxy mode for push delivery.
 
 #### Example policies
 

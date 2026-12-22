@@ -515,4 +515,37 @@ func TestRunConfigToMCPServer(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "my-name-with-caps", mcpServer.Name)
 	})
+
+	t.Run("orders env vars by name", func(t *testing.T) {
+		t.Parallel()
+
+		config := &runner.RunConfig{
+			Image:     "test:latest",
+			Name:      "env-order",
+			Transport: types.TransportTypeStdio,
+			EnvVars: map[string]string{
+				"ZETA":         "z",
+				"API_KEY":      "k",
+				"MCP_PORT":     "8080",
+				"DEBUG":        "true",
+				"GITHUB_TOKEN": "t",
+				"BASE_URL":     "http://example",
+			},
+		}
+		want := []string{"API_KEY", "BASE_URL", "DEBUG", "GITHUB_TOKEN", "MCP_PORT", "ZETA"}
+
+		// One call on a map this small can come out sorted by chance, so
+		// convert several times.
+		for range 20 {
+			mcpServer, err := runConfigToMCPServer(config)
+			require.NoError(t, err)
+
+			names := make([]string, 0, len(mcpServer.Spec.Env))
+			for _, env := range mcpServer.Spec.Env {
+				names = append(names, env.Name)
+				assert.Equal(t, config.EnvVars[env.Name], env.Value)
+			}
+			require.Equal(t, want, names)
+		}
+	})
 }

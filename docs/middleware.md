@@ -1441,6 +1441,8 @@ The middleware rewrites the result of a successful `initialize` request and of a
 
 When the server returns no instructions, every mode returns the value alone. The value is used without leading and trailing ASCII white space (tab, LF, FF, CR and space), the same white space the CRD's `\S` pattern recognises, and is at most 65536 characters. Other white space, such as a no-break space, is kept as text.
 
+On a VirtualMCPServer, `forward` also adds the instructions of the backends that the client may use, after the server's own and before the mode combines them with the value. The value may then be left out. The middleware adds that text to the result of an `initialize` request: it holds the answer until vMCP has registered the session, and then asks for the text, so a refused request costs nothing. The Modern dispatcher puts the text into its own `server/discover` result. A result that a resumed stream replays does not get the forwarded text. See [Instructions of the backends](arch/10-virtual-mcp-architecture.md#instructions-of-the-backends).
+
 The instructions are guidance for the model, not a sanitiser. `replace` removes the server's own instructions, but the server still reaches the model through its tool descriptions and tool results.
 
 The transport, fixed when the middleware is configured, decides what it reads:
@@ -1474,7 +1476,7 @@ Like the tool filter, the middleware forwards a request whose response it reads 
 - `thv run --instructions-file <path> [--instructions-mode replace|append|prepend]`
 - RunConfig: `instructions` with `mode` and `value`
 - Operator: `spec.instructions` on MCPServer, MCPRemoteProxy and VirtualMCPServer
-- vMCP: `instructions` in the vMCP configuration. A VirtualMCPServer sets `spec.instructions` or `spec.config.instructions`, not both.
+- vMCP: `instructions` in the vMCP configuration, with `mode`, `value` and `forward`. A VirtualMCPServer sets `spec.instructions` or `spec.config.instructions`, not both. MCPServer and MCPRemoteProxy reject `forward`, since they have no backends.
 
 **Placement**: Inside the MCP Parser, whose parse names the `initialize` and `server/discover` requests, so the middleware outside it, such as audit and the tool filter, sees the rewritten result. Behind the stdio streamable HTTP proxy, a later handshake is answered from the cached InitializeResult. The cache holds the backend's own result and the middleware rewrites each response, so every client receives the configured text once.
 

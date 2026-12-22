@@ -1706,7 +1706,7 @@ func (in *MCPRemoteProxySpec) DeepCopyInto(out *MCPRemoteProxySpec) {
 	if in.Instructions != nil {
 		in, out := &in.Instructions, &out.Instructions
 		*out = new(instructions.Config)
-		**out = **in
+		(*in).DeepCopyInto(*out)
 	}
 	if in.TelemetryConfigRef != nil {
 		in, out := &in.TelemetryConfigRef, &out.TelemetryConfigRef
@@ -2025,7 +2025,7 @@ func (in *MCPServerSpec) DeepCopyInto(out *MCPServerSpec) {
 	if in.Instructions != nil {
 		in, out := &in.Instructions, &out.Instructions
 		*out = new(instructions.Config)
-		**out = **in
+		(*in).DeepCopyInto(*out)
 	}
 	if in.ExternalAuthConfigRef != nil {
 		in, out := &in.ExternalAuthConfigRef, &out.ExternalAuthConfigRef
@@ -3840,7 +3840,7 @@ func (in *VirtualMCPServerSpec) DeepCopyInto(out *VirtualMCPServerSpec) {
 	if in.Instructions != nil {
 		in, out := &in.Instructions, &out.Instructions
 		*out = new(instructions.Config)
-		**out = **in
+		(*in).DeepCopyInto(*out)
 	}
 	if in.ServiceAccount != nil {
 		in, out := &in.ServiceAccount, &out.ServiceAccount

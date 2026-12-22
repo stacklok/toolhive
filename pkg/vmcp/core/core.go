@@ -36,14 +36,21 @@ import (
 )
 
 // DiscoverCapabilities summarizes, for one identity, whether each capability
-// kind has at least one admission-filtered entry. It carries no descriptor
-// arrays -- only presence flags -- unlike the []vmcp.Tool/Resource/etc. slices
-// ListTools/ListResources/ListResourceTemplates/ListPrompts return.
+// kind has at least one admission-filtered entry, and carries the instructions
+// of the backends those entries belong to. It carries no descriptor arrays,
+// unlike the []vmcp.Tool/Resource/etc. slices ListTools/ListResources/
+// ListResourceTemplates/ListPrompts return.
 type DiscoverCapabilities struct {
 	HasTools             bool
 	HasResources         bool
 	HasResourceTemplates bool
 	HasPrompts           bool
+
+	// BackendInstructions maps a backend ID to the instructions that backend
+	// sent, for each backend with at least one admission-filtered entry. A
+	// backend that sent none, or whose entries are all hidden from the
+	// identity, is not in it.
+	BackendInstructions map[string]string
 }
 
 // AdmittedBackendCapabilities is one backend's part of an identity's view: the
@@ -331,7 +338,8 @@ type VMCP interface {
 
 	// Discover returns identity's capability-presence flags -- whether it is
 	// admitted to at least one tool, resource, resource template, and prompt --
-	// from a SINGLE aggregation of backend capabilities, for server/discover.
+	// from a SINGLE aggregation of backend capabilities, for server/discover,
+	// with the instructions of the backends it is admitted to.
 	//
 	// It applies the exact same admission-filtered code paths
 	// ListTools/ListResources/ListResourceTemplates/ListPrompts use against one

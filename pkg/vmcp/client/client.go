@@ -952,12 +952,12 @@ func classifyBackendErrorByMessage(err error, backendID, operation string) error
 		vmcp.ErrBackendUnavailable, operation, backendID, err)
 }
 
-// initializeClient performs MCP protocol initialization handshake and returns
-// server capabilities plus the actually-negotiated protocol version. The
-// latter comes straight from the SDK's InitializeResult, so it reflects the
-// real negotiation outcome (e.g. a Modern-first Connect() that negotiated
-// down) even though ProtocolVersion is requested as mcp.LATEST_PROTOCOL_VERSION.
-func initializeClient(ctx context.Context, c *client.Client) (*mcp.ServerCapabilities, string, error) {
+// initializeClient performs the MCP protocol initialization handshake and
+// returns the SDK's result: the server's capabilities, its instructions and the
+// actually-negotiated protocol version. That version reflects the real
+// negotiation outcome (e.g. a Modern-first Connect() that negotiated down) even
+// though ProtocolVersion is requested as mcp.LATEST_PROTOCOL_VERSION.
+func initializeClient(ctx context.Context, c *client.Client) (*mcp.InitializeResult, error) {
 	result, err := c.Initialize(ctx, mcp.InitializeRequest{
 		Params: mcp.InitializeParams{
 			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
@@ -976,9 +976,9 @@ func initializeClient(ctx context.Context, c *client.Client) (*mcp.ServerCapabil
 		},
 	})
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return &result.Capabilities, result.ProtocolVersion, nil
+	return result, nil
 }
 
 // queryTools queries tools from a backend when supported is true (the server
@@ -1186,8 +1186,9 @@ func newBackendHTTPClient(rt http.RoundTripper, timeout time.Duration) *http.Cli
 }
 
 // modernDiscover issues a Modern server/discover and returns the backend's
-// capability flags. Used both by probeRevision and, on a Modern cache hit, by
-// ListCapabilities to re-fetch the flags without re-running the fallback ladder.
+// capability flags and its instructions. Used both by probeRevision and, on a
+// Modern cache hit, by ListCapabilities to re-fetch them without re-running the
+// fallback ladder.
 //
 // A clean discover response is not, by itself, proof the peer speaks Modern —
 // supportedVersions is the authoritative signal. See errModernNegotiatedDown
@@ -1197,10 +1198,10 @@ func newBackendHTTPClient(rt http.RoundTripper, timeout time.Duration) *http.Cli
 // a negotiated-down Legacy backend for Modern.
 func (h *httpBackendClient) modernDiscover(
 	ctx context.Context, target *vmcp.BackendTarget,
-) (*mcp.ServerCapabilities, error) {
+) (*mcp.ServerCapabilities, string, error) {
 	hc, err := h.buildModernHTTPClient(ctx, target)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer hc.CloseIdleConnections()
 	return discoverModernCapabilities(ctx, hc, target.BaseURL)
@@ -1211,14 +1212,20 @@ func (h *httpBackendClient) modernDiscover(
 // doc comment for why a clean response alone does not prove Modern). Split out
 // so probeRevision can share this exact check over the *http.Client it must
 // build anyway (to hard-fail on a genuine transport misconfiguration before
-// classifying anything), instead of building the client twice.
-func discoverModernCapabilities(ctx context.Context, hc *http.Client, endpoint string) (*mcp.ServerCapabilities, error) {
+// classifying anything), instead of building the client twice. The string it
+// returns is the backend's instructions, empty when it sends none.
+func discoverModernCapabilities(
+	ctx context.Context, hc *http.Client, endpoint string,
+) (*mcp.ServerCapabilities, string, error) {
 	var discover struct {
 		Capabilities      mcp.ServerCapabilities `json:"capabilities"`
 		SupportedVersions []string               `json:"supportedVersions"`
+		// Instructions has any type, so that a backend whose instructions are not
+		// a string loses only them: a failed decode would classify it Legacy.
+		Instructions any `json:"instructions"`
 	}
 	if err := modernCall(ctx, hc, endpoint, "server/discover", nil, "", nil, &discover, "", nil); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	// Exact-match on MCPVersionModern (2026-07-28): vMCP's shim only speaks that
 	// one Modern wire shape, so a backend must advertise exactly it to be driven
@@ -1229,9 +1236,10 @@ func discoverModernCapabilities(ctx context.Context, hc *http.Client, endpoint s
 	// newer-only backend is wrongly classified Legacy — TestProbeRevision_RealBackends
 	// will catch it.
 	if !slices.Contains(discover.SupportedVersions, mcpparser.MCPVersionModern) {
-		return nil, fmt.Errorf("%w: supportedVersions=%v", errModernNegotiatedDown, discover.SupportedVersions)
+		return nil, "", fmt.Errorf("%w: supportedVersions=%v", errModernNegotiatedDown, discover.SupportedVersions)
 	}
-	return &discover.Capabilities, nil
+	instructions, _ := discover.Instructions.(string)
+	return &discover.Capabilities, instructions, nil
 }
 
 // probeRevision resolves a backend's MCP revision, Modern-first.
@@ -1292,7 +1300,7 @@ func (h *httpBackendClient) probeRevision(
 	}
 	defer hc.CloseIdleConnections()
 
-	_, err = discoverModernCapabilities(ctx, hc, target.BaseURL)
+	_, _, err = discoverModernCapabilities(ctx, hc, target.BaseURL)
 	switch {
 	case err == nil:
 		h.setRevision(target.WorkloadID, mcpparser.RevisionModern)
@@ -1668,11 +1676,16 @@ func (h *httpBackendClient) ListCapabilities(ctx context.Context, target *vmcp.B
 func (h *httpBackendClient) modernListCapabilities(
 	ctx context.Context, target *vmcp.BackendTarget,
 ) (*vmcp.CapabilityList, error) {
-	caps, err := h.modernDiscover(ctx, target)
+	caps, instructions, err := h.modernDiscover(ctx, target)
 	if err != nil && !errors.Is(err, errModernProtocolError) {
 		return nil, wrapBackendError(err, target.WorkloadID, "modern discover")
 	}
-	return h.modernEnumerate(ctx, target, caps)
+	list, err := h.modernEnumerate(ctx, target, caps)
+	if err != nil {
+		return nil, err
+	}
+	list.Instructions = instructions
+	return list, nil
 }
 
 // legacyListCapabilities is the initialize + enumerate path (unchanged behavior).
@@ -1687,10 +1700,11 @@ func (h *httpBackendClient) legacyListCapabilities(
 	defer closePerCallClient(ctx, c)
 
 	// Initialize the client and get server capabilities
-	serverCaps, _, err := h.legacyInit(ctx, c, target)
+	initResult, err := h.legacyInit(ctx, c, target)
 	if err != nil {
 		return nil, err
 	}
+	serverCaps := &initResult.Capabilities
 
 	slog.Debug("backend capabilities",
 		"backend", target.WorkloadID,
@@ -1725,6 +1739,7 @@ func (h *httpBackendClient) legacyListCapabilities(
 		target.WorkloadID,
 		toolsResp.Tools, resourcesResp.Resources, resourceTemplatesResp.ResourceTemplates, promptsResp.Prompts,
 	)
+	capabilities.Instructions = initResult.Instructions
 
 	// TODO: Query server capabilities to detect logging/sampling support
 	// This requires additional MCP protocol support for capabilities introspection
@@ -1779,14 +1794,14 @@ var errLegacyInitFailed = errors.New("legacy initialize step failed")
 // self-heals within one window instead of never.
 func (h *httpBackendClient) legacyInit(
 	ctx context.Context, c *client.Client, target *vmcp.BackendTarget,
-) (*mcp.ServerCapabilities, string, error) {
+) (*mcp.InitializeResult, error) {
 	backendID := target.WorkloadID
-	caps, negotiatedVersion, err := initializeClient(ctx, c)
+	result, err := initializeClient(ctx, c)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %w", errLegacyInitFailed, wrapBackendError(err, backendID, "initialize client"))
+		return nil, fmt.Errorf("%w: %w", errLegacyInitFailed, wrapBackendError(err, backendID, "initialize client"))
 	}
-	if negotiatedVersion != mcpparser.MCPVersionModern {
-		return caps, negotiatedVersion, nil
+	if result.ProtocolVersion != mcpparser.MCPVersionModern {
+		return result, nil
 	}
 
 	cached, isCached := h.cachedRevision(backendID)
@@ -1801,11 +1816,11 @@ func (h *httpBackendClient) legacyInit(
 		// setRevision here. A probe error leaves the cache untouched.
 		if probed, perr := h.probeRevision(ctx, target); perr == nil && probed != mcpparser.RevisionModern {
 			slog.DebugContext(ctx, "legacy handshake negotiated Modern but discover disagrees; keeping Legacy",
-				"backend", backendID, "negotiated", negotiatedVersion)
+				"backend", backendID, "negotiated", result.ProtocolVersion)
 			h.modernHintRefuted.Store(backendID, time.Now())
 		}
 	}
-	return caps, negotiatedVersion, nil
+	return result, nil
 }
 
 // hintRefuted reports whether backendID's Modern-handshake hint is currently
@@ -2065,10 +2080,11 @@ func (h *httpBackendClient) legacyCallTool(
 	defer closePerCallClient(ctx, c)
 
 	// Initialize the client and capture the backend's advertised capabilities.
-	serverCaps, negotiatedVersion, err := h.legacyInit(ctx, c, target)
+	initResult, err := h.legacyInit(ctx, c, target)
 	if err != nil {
 		return nil, err
 	}
+	serverCaps, negotiatedVersion := &initResult.Capabilities, initResult.ProtocolVersion
 
 	// When forwarders are bound and the backend advertises logging, request debug
 	// level so the backend emits notifications/message during the call; the
@@ -2291,7 +2307,7 @@ func (h *httpBackendClient) legacyReadResource(
 	defer closePerCallClient(ctx, c)
 
 	// Initialize the client
-	if _, _, err := h.legacyInit(ctx, c, target); err != nil {
+	if _, err := h.legacyInit(ctx, c, target); err != nil {
 		return nil, err
 	}
 
@@ -2406,7 +2422,7 @@ func (h *httpBackendClient) legacyGetPrompt(
 	defer closePerCallClient(ctx, c)
 
 	// Initialize the client
-	if _, _, err := h.legacyInit(ctx, c, target); err != nil {
+	if _, err := h.legacyInit(ctx, c, target); err != nil {
 		return nil, err
 	}
 
@@ -2546,10 +2562,11 @@ func (h *httpBackendClient) legacyComplete(
 	defer closePerCallClient(ctx, c)
 
 	// Initialize the client and capture the backend's advertised capabilities.
-	serverCaps, _, err := h.legacyInit(ctx, c, target)
+	initResult, err := h.legacyInit(ctx, c, target)
 	if err != nil {
 		return nil, err
 	}
+	serverCaps := &initResult.Capabilities
 
 	// Backends that do not advertise completions cannot serve completion/complete;
 	// return an empty result rather than erroring (lenient completion semantics).

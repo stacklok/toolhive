@@ -233,6 +233,7 @@ type modernDiscoverResult struct {
 	modernCacheable
 	SupportedVersions []string               `json:"supportedVersions"`
 	Capabilities      mcp.ServerCapabilities `json:"capabilities"`
+	Instructions      string                 `json:"instructions,omitempty"`
 	Meta              modernMeta             `json:"_meta"`
 }
 

@@ -1154,6 +1154,41 @@ The four Modern list verbs (`tools/list`, `resources/list`, `resources/templates
 
 The completion handler is a single global handler installed via `WithCompletionHandler`, so it recovers the session from the SDK request context rather than a per-session closure. Setting it makes the shim auto-advertise the `completions` capability at initialize.
 
+### Instructions of the backends
+
+An MCP server can send `instructions` in its `initialize` or `server/discover` result, and clients commonly add them to the model's context. vMCP drops those of its backends unless `instructions.forward` is set:
+
+```yaml
+instructions:            # spec.instructions or spec.config.instructions on a VirtualMCPServer
+  value: Ask before you change a production system.   # optional with forward
+  forward:
+    maxLength: 16384     # the default, in characters
+```
+
+`forward: {}` is enough to turn it on with the default. An empty `forward:` is null in YAML, which is the same as leaving it out.
+
+A client then receives vMCP's own instructions if there are any, the instructions of the backends, and the value, with a blank line between them. `mode: prepend` puts the value first. `mode: replace` is rejected together with `forward`, since it would drop the forwarded text. Each backend has one block, in the order of the backend names:
+
+```text
+[github]
+Search for an issue before you open one.
+
+[jira]
+Use the project key, not the project name.
+
+Ask before you change a production system.
+```
+
+- **Only what the caller may use.** A backend has a block only if the caller is admitted to at least one of its tools, resources, resource templates or prompts. This is the view the list methods and `server/discover` answer from, so an unhealthy backend has no block either. A token bound to one MCP call (see "Call-bound access tokens" below) gets at most the block of the backend its entry names.
+- **Whole blocks.** A block that does not fit in `maxLength` is left out, not cut, and vMCP logs a `WARN` naming the backend, once per process. A later block that fits is kept.
+- **Tool names as the backend knows them.** vMCP does not change the text. If it names a tool, the client may know that tool under another name: with a prefix from conflict resolution, with an override, or only behind `find_tool` and `call_tool` of the optimizer. Explain such a difference in `value`.
+- **Fixed when the client connects.** MCP has no message for new instructions. If the caller's access or a backend's instructions change, the client keeps the old text until it connects again. A new connect can still get a text that is up to 30 seconds old, from the capability view that vMCP caches for each identity. A backend that starts later, or that waits for the user to sign in, can still add its tools to an open session, but not its instructions.
+- **No extra backend round.** `server/discover` takes the text from the capability view it answers from. A Legacy `initialize` reads that view once more after the session is registered, from the cache: this repeats the admission checks but not the backend queries. If the registration fails, for example because no backend answers, there is no such read. A view that vMCP cannot cache, for example for a token without an issuer, is built once more.
+- **With the optimizer, only `initialize` carries the text.** The SDK answers `server/discover` then, and asks no backend for it. That answer offers no Modern version, so a client goes on with `initialize`.
+- **Not a security boundary.** The text reaches the model as the backend wrote it, as its tool descriptions do, and the label in brackets is only a line of text. Set `forward` only when you trust every backend in the group.
+
+Forwarding alone never fails a connect: if that last read of the view fails, the client only misses the forwarded text. If the view stays unreadable, connecting fails as it does without `forward`.
+
 ### Tool call results: `structuredContent` passthrough
 
 A backend tool call result reaches the client with the backend's `content`
@@ -1936,7 +1971,7 @@ Middleware is applied by wrapping handlers, so execution order is outer-to-inner
 | 11 | Telemetry | Optional | OpenTelemetry instrumentation |
 | 12 | Loopback Host guard | Always | DNS-rebinding protection: on a connection that arrived over loopback, rejects a non-loopback `Host` header with 403 before classification, so Legacy and Modern requests are held to the same rule. Mirrors go-sdk's localhost protection, which covers only Legacy requests that reach `StreamableHTTPHandler`; Modern requests (`dispatchModern`) and cross-replica Legacy sessions rehydrated by toolhive-core's `mcpcompat` did not pass through it, and the guard covers all of them. mcpcompat also runs session cleanup for a Legacy DELETE around go-sdk's Host check, so without the guard a DELETE with a forged `Host` and a known session ID could end that session even though go-sdk answered 403; the guard runs first and stops this. Only the MCP route is guarded: `/health`, `/ping`, `/readyz`, `/status`, `/api/backends/health`, `/metrics`, `/.well-known/` and the embedded auth server routes are deliberately left unguarded because they are unauthenticated by design and expose only operational metadata. Connections on a non-loopback local address (e.g. a pod IP) are unaffected; a loopback hop that preserves a non-loopback `Host` must rewrite it. See `pkg/vmcp/server/loopback_host_guard.go`. |
 | 13 | Call binding | Always | Before Modern/Legacy classification, so it covers both. Refuses a request whose access token carries an `authorization_details` entry of type `https://toolhive.dev/mcp_tool_call` unless the request is the one `tools/call` the entry names, once, the one list call a list-call entry names (answered with only that backend's items), or a message the token may send without starting a call. Runs whether or not Authorization is configured and can only refuse or narrow. See "Call-bound access tokens" below. |
-| 14 | Instructions | Optional | Sets the `instructions` of successful `initialize` and `server/discover` results to the configured value, combined with any instructions vMCP produces by the configured mode (`config.instructions`, or `spec.instructions` on a VirtualMCPServer). Wraps classification, so it covers the SDK's results and the Modern dispatcher's `server/discover` alike. See [Instructions Middleware](../middleware.md#13-instructions-middleware). |
+| 14 | Instructions | Optional | Sets the `instructions` of successful `initialize` and `server/discover` results to the configured value, combined with any instructions vMCP produces, and with those of the backends when `forward` is set, by the configured mode (`config.instructions`, or `spec.instructions` on a VirtualMCPServer). See [Instructions of the backends](#instructions-of-the-backends). Wraps classification, so it covers the SDK's results and the Modern dispatcher's `server/discover` alike. See [Instructions Middleware](../middleware.md#13-instructions-middleware). |
 | 15 | Session ownership | Always | After Modern/Legacy classification (Legacy only), rejects any request carrying the `Mcp-Session-Id` of a session the authenticated caller does not own with a non-disclosing plain-text 404, before the Streamable HTTP transport routes it. See "Session Ownership" below. |
 | 16 | Pre-dispatch authorization gate | Optional | Innermost: runs inside the Streamable HTTP transport after the session-ownership check (row 15) and before the transport's session-existence validation and SDK dispatch, so a foreign or unknown session gets 404 before any Cedar 403 (only the loopback Host guard, row 12, and a call-binding refusal, row 13, come first). Rejects a Cedar-denied `tools/call` / `resources/read` / `prompts/get` with HTTP 403 + JSON-RPC code 403, reusing the core admission decision. Installed only when Authorization is configured. See "Authorization Enforcement" below. |
 

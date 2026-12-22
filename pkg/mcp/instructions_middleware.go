@@ -69,6 +69,18 @@ type InstructionsMiddlewareParams struct {
 	// resumes, which may replay them. It leaves any other GET stream alone,
 	// since a Streamable HTTP server sends no response on it.
 	LegacySSE bool `json:"legacy_sse,omitempty"`
+	// Forwarded returns the text that Instructions.Forward adds to the server's
+	// instructions in the result of an initialize request, or "" for none. That
+	// setting requires it, and without the setting it is not used.
+	//
+	// The middleware holds the answer to the request until the wrapped handler
+	// has returned, so that handler must not keep the stream of the answer open.
+	// It then calls Forwarded with the request and the header of the answer, and
+	// only if the answer carries the result. So a refused request costs no call,
+	// Forwarded can read what the handler cached, and a call that is slow or
+	// panics runs on the goroutine that serves the request, never inside a write
+	// of the response.
+	Forwarded func(r *http.Request, answer http.Header) string `json:"-"`
 }
 
 // InstructionsMiddleware wraps the instructions middleware function.
@@ -127,7 +139,9 @@ func CreateInstructionsMiddleware(config *types.MiddlewareConfig, runner types.M
 //
 // A rewrite sets the instructions member of the result and keeps every other
 // member as the server sent it. Error responses and responses with a non-2xx
-// status pass through unchanged.
+// status pass through unchanged. So does a result for which there is neither a
+// configured value nor a forwarded text (see
+// InstructionsMiddlewareParams.Forwarded) to set.
 //
 // The middleware fails closed, as the tool filter does, so that a server
 // cannot keep the configured text from clients. A response it reads but
@@ -162,6 +176,9 @@ func newInstructionsMiddleware(
 	if err := params.Instructions.Validate(); err != nil {
 		return nil, err
 	}
+	if params.Instructions.Forward != nil && params.Forwarded == nil {
+		return nil, fmt.Errorf("instructions forward is only supported on a Virtual MCP server, which has backends")
+	}
 	if maxHeldBytes < 1 || maxStreamEventBytes < 1 {
 		return nil, fmt.Errorf("the bounds on a held response must be positive")
 	}
@@ -173,11 +190,15 @@ func newInstructionsMiddleware(
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			target, ok := instructionsTargetOf(r, params.LegacySSE)
-			if !ok {
+			forward := params.Instructions.Forward != nil && target.method == "initialize"
+			if !ok || (params.Instructions.Value == "" && !forward) {
 				next.ServeHTTP(w, r)
 				return
 			}
 			rw := &instructionsWriter{ResponseWriter: w, config: config, target: target}
+			if forward {
+				rw.forwarded = func() string { return params.Forwarded(r, w.Header()) }
+			}
 			// The middleware reads the bytes of the response body, so it
 			// forwards the request without the client's Accept-Encoding, as
 			// the tool filter does (see NewListToolsMappingMiddleware).
@@ -287,6 +308,11 @@ type instructionsWriter struct {
 	http.ResponseWriter
 	config *instructionsMiddlewareConfig
 	target instructionsTarget
+	// forwarded returns the text added to the server's instructions, and is nil
+	// when none can be. Only finish reads the body while it is set, so that it
+	// runs once the wrapped handler has returned (see
+	// InstructionsMiddlewareParams.Forwarded).
+	forwarded func() string
 
 	// wroteHeader is set once the wrapped handler has written its final
 	// status, explicitly or with its first Write or Flush.
@@ -376,7 +402,8 @@ func (rw *instructionsWriter) WriteHeader(statusCode int) {
 
 // Write reads the body as it arrives. What the writer can read already, a
 // complete JSON body or the complete events of a stream, is written at once;
-// the rest is held, up to the bound on what the middleware holds.
+// the rest is held, up to the bound on what the middleware holds. While
+// forwarded is set, all of the body is held for finish.
 func (rw *instructionsWriter) Write(data []byte) (int, error) {
 	if !rw.wroteHeader {
 		rw.WriteHeader(http.StatusOK)
@@ -399,6 +426,9 @@ func (rw *instructionsWriter) Write(data []byte) (int, error) {
 		return len(data), rw.ended(rw.withholdRest())
 	}
 	rw.buffer = append(rw.buffer, data...)
+	if rw.forwarded != nil {
+		return len(data), nil
+	}
 	if rw.mode == instructionsJSON {
 		if !rw.jsonScan.isValid(rw.buffer) {
 			return len(data), nil
@@ -702,7 +732,7 @@ func (rw *instructionsWriter) readStreamMessage(data []byte) ([]byte, messageAct
 	if !ok || response.Error != nil || !resultMayCarry(response.Result) {
 		return nil, messagePass, jsonrpc2.ID{}
 	}
-	rewritten, err := rewriteInstructions(&rw.config.instructions, data, response.Result)
+	rewritten, err := rewriteInstructions(&rw.config.instructions, "", data, response.Result)
 	if err != nil {
 		rw.warn("the result cannot be rewritten", "error", err)
 		return nil, messageWithhold, response.ID
@@ -732,7 +762,14 @@ func (rw *instructionsWriter) readMessage(data []byte, ends bool) ([]byte, messa
 	if response.Error != nil {
 		return nil, messagePass, response.ID
 	}
-	rewritten, err := rewriteInstructions(&rw.config.instructions, data, response.Result)
+	var forwarded string
+	if rw.forwarded != nil {
+		forwarded = rw.forwarded()
+	}
+	if forwarded == "" && rw.config.instructions.Value == "" {
+		return nil, messagePass, response.ID
+	}
+	rewritten, err := rewriteInstructions(&rw.config.instructions, forwarded, data, response.Result)
 	if err != nil {
 		rw.warn("the result cannot be rewritten", "error", err)
 		return nil, messageWithhold, response.ID
@@ -1212,14 +1249,17 @@ func forwardTailOf(data []byte) []byte {
 }
 
 // rewriteInstructions returns message, a JSON-RPC response whose result is
-// result, with the instructions of the result set as cfg says. Every other
-// member of the message and of the result keeps the bytes the server sent.
+// result, with the instructions of the result set as cfg says once forwarded
+// has been added to them. Every other member of the message and of the result
+// keeps the bytes the server sent.
 //
 // The server's instructions are the value of the result's one instructions
 // member; a value that is not a string carries none and is replaced. A result
 // that spells instructions in another case, or twice, is read differently by
 // clients and cannot be rewritten (see UniqueCanonicalMember).
-func rewriteInstructions(cfg *instructions.Config, message []byte, result json.RawMessage) ([]byte, error) {
+func rewriteInstructions(
+	cfg *instructions.Config, forwarded string, message []byte, result json.RawMessage,
+) ([]byte, error) {
 	resultMembers, err := DecodeJSONObjectMembers(result)
 	if err != nil {
 		return nil, fmt.Errorf("result: %w", err)
@@ -1232,7 +1272,7 @@ func rewriteInstructions(cfg *instructions.Config, message []byte, result json.R
 	if found && json.Unmarshal(current, &server) != nil {
 		server = ""
 	}
-	value, err := json.Marshal(cfg.Apply(server))
+	value, err := json.Marshal(cfg.Apply(instructions.Join(server, forwarded)))
 	if err != nil {
 		return nil, err
 	}

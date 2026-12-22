@@ -74,7 +74,7 @@ require (
 	github.com/stacklok/toolhive-core/redisconn/azure v0.0.67
 	github.com/stretchr/testify v1.12.1
 	github.com/swaggo/swag/v2 v2.0.0-rc6
-	github.com/tailscale/hujson v0.0.0-20261208193648-91791f591629
+	github.com/tailscale/hujson v0.0.0-20261214173757-8cf2fc3ee7af
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/tidwall/gjson v1.20.7
 	github.com/xeipuuv/gojsonreference v0.0.0-20180127040603-bd5ef7bd5415

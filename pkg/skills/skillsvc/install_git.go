@@ -211,6 +211,7 @@ func (s *service) applyGitInstallExisting(
 		}
 		return &skills.InstallResult{Skill: existing}, nil
 	}
+	existing.Clients = s.dropUnsupportedClients(existing.Clients, clientDirs, opts.Name, scope, opts.ProjectRoot)
 	toWrite := missingClients(existing.Clients, clientTypes)
 	if len(toWrite) == 0 {
 		return &skills.InstallResult{Skill: existing}, nil

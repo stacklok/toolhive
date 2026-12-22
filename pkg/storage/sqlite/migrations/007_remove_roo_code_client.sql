@@ -6,7 +6,8 @@
 -- Rows that list only roo-code are left as they are. An empty client list
 -- means "all detected clients", so the next upgrade would write the skill into
 -- every client's directory. Deleting the row would strand its project lock
--- entry. Left alone, an upgrade is rejected and an uninstall still works.
+-- entry. Left alone, an upgrade is rejected, an uninstall still works, and a
+-- sync or an install for another client replaces roo-code.
 UPDATE installed_skills
 SET client_apps = (
     SELECT jsonb(json_group_array(value ORDER BY key))

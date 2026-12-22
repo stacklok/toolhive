@@ -533,3 +533,24 @@ func TestLockRegistry_CleanupAll_DoesNotUnlinkReplacedInode(t *testing.T) {
 	assert.NoError(t, statErr, "CleanupAll must not unlink a lock file replaced by a newer inode")
 	assert.True(t, lockMatchesPath(lockB, lockPath))
 }
+
+func TestReleaseTrackedLock_RefusesParentDirectoryPath(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	inner := filepath.Join(dir, "inner")
+	require.NoError(t, os.Mkdir(inner, 0o755))
+
+	// A literal ".." in a file name survives filepath.Clean, so the unlink is
+	// refused and the file is left for CleanupStaleLocks.
+	lockPath := filepath.Join(inner, "a..b.lock")
+	lock := NewTrackedLock(lockPath)
+	locked, err := lock.TryLock()
+	require.NoError(t, err)
+	require.True(t, locked)
+
+	ReleaseTrackedLock(lockPath, lock)
+
+	_, statErr := os.Stat(lockPath)
+	assert.NoError(t, statErr, "lock file with a parent-directory path element is not unlinked")
+}

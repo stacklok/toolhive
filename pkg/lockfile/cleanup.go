@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,11 +59,7 @@ func (lr *lockRegistry) CleanupAll() {
 	defer lr.mu.Unlock()
 
 	for lockPath, lock := range lr.locks {
-		if lockMatchesPath(lock, lockPath) {
-			if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
-				slog.Warn("failed to remove lock file", "path", lockPath, "error", err)
-			}
-		}
+		removeLockFile(lock, lockPath)
 
 		if err := lock.Unlock(); err != nil && !os.IsNotExist(err) {
 			slog.Warn("failed to unlock file", "path", lockPath, "error", err)
@@ -91,11 +88,7 @@ func NewTrackedLock(lockPath string) *flock.Flock {
 // necessarily gets a new inode, which is what AcquireTrackedLock's identity
 // check depends on to notice and retry past a stale lock.
 func ReleaseTrackedLock(lockPath string, lock *flock.Flock) {
-	if lockMatchesPath(lock, lockPath) {
-		if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
-			slog.Warn("failed to remove lock file", "path", lockPath, "error", err)
-		}
-	}
+	removeLockFile(lock, lockPath)
 
 	if err := lock.Unlock(); err != nil && !os.IsNotExist(err) {
 		slog.Warn("failed to unlock file", "path", lockPath, "error", err)
@@ -144,6 +137,29 @@ func AcquireTrackedLock(ctx context.Context, lockPath string, retryDelay time.Du
 		if ctx.Err() != nil {
 			return nil, false, nil
 		}
+	}
+}
+
+// removeLockFile unlinks lockPath, but only when lock still holds the inode
+// lockPath names, so a stale release never removes a newer holder's file.
+//
+// The path is cleaned first and refused if it still contains "..": lock paths
+// are built from caller-supplied names, and an unlink must never leave the
+// directory the lock was created in. A refused or failed removal only leaves a
+// stale lock file behind, which CleanupStaleLocks collects later.
+func removeLockFile(lock *flock.Flock, lockPath string) {
+	cleaned := filepath.Clean(lockPath)
+	if strings.Contains(cleaned, "..") {
+		slog.Warn("refusing to remove lock file with a parent-directory path element", "path", lockPath)
+		return
+	}
+
+	if !lockMatchesPath(lock, cleaned) {
+		return
+	}
+
+	if err := os.Remove(cleaned); err != nil && !os.IsNotExist(err) {
+		slog.Warn("failed to remove lock file", "path", lockPath, "error", err)
 	}
 }
 

@@ -42,18 +42,30 @@ func (lr *lockRegistry) UnregisterLock(lockPath string) {
 	delete(lr.locks, lockPath)
 }
 
+// UnregisterLockIfMatch removes lockPath from the registry only if it still
+// points to lock, preventing a stale release from unregistering a newer holder.
+func (lr *lockRegistry) UnregisterLockIfMatch(lockPath string, lock *flock.Flock) {
+	lr.mu.Lock()
+	defer lr.mu.Unlock()
+	if current, ok := lr.locks[lockPath]; ok && current == lock {
+		delete(lr.locks, lockPath)
+	}
+}
+
 // CleanupAll unlocks and removes all registered lock files
 func (lr *lockRegistry) CleanupAll() {
 	lr.mu.Lock()
 	defer lr.mu.Unlock()
 
 	for lockPath, lock := range lr.locks {
-		if err := lock.Unlock(); err != nil && !os.IsNotExist(err) {
-			slog.Warn("failed to unlock file", "path", lockPath, "error", err)
+		if lockMatchesPath(lock, lockPath) {
+			if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
+				slog.Warn("failed to remove lock file", "path", lockPath, "error", err)
+			}
 		}
 
-		if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
-			slog.Warn("failed to remove lock file", "path", lockPath, "error", err)
+		if err := lock.Unlock(); err != nil && !os.IsNotExist(err) {
+			slog.Warn("failed to unlock file", "path", lockPath, "error", err)
 		}
 	}
 
@@ -79,15 +91,17 @@ func NewTrackedLock(lockPath string) *flock.Flock {
 // necessarily gets a new inode, which is what AcquireTrackedLock's identity
 // check depends on to notice and retry past a stale lock.
 func ReleaseTrackedLock(lockPath string, lock *flock.Flock) {
-	if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
-		slog.Warn("failed to remove lock file", "path", lockPath, "error", err)
+	if lockMatchesPath(lock, lockPath) {
+		if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
+			slog.Warn("failed to remove lock file", "path", lockPath, "error", err)
+		}
 	}
 
 	if err := lock.Unlock(); err != nil && !os.IsNotExist(err) {
 		slog.Warn("failed to unlock file", "path", lockPath, "error", err)
 	}
 
-	globalRegistry.UnregisterLock(lockPath)
+	globalRegistry.UnregisterLockIfMatch(lockPath, lock)
 }
 
 // AcquireTrackedLock acquires an exclusive lock on lockPath and registers it

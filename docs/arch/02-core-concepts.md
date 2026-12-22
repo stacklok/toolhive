@@ -408,7 +408,7 @@ Runtimes are registered with a numeric `Priority` (lower wins) in the runtime re
 - **Apple container runtime** (`Priority: 150`, registered in `pkg/container/apple/register.go` on `darwin`) — passively detects Apple Silicon (`arm64`), `container` CLI v1.0+, and a running daemon (`container system status`), or can be selected explicitly with `TOOLHIVE_RUNTIME=apple`. Requires macOS 26+ for `--isolate-network` custom `--internal` (`vmnet` `hostOnly`) networks (note: `hostOnly` blocks direct internet egress and `127.0.0.1` host listeners, while host services bound to `0.0.0.0` remain directly reachable on the internal network's gateway IP). Run live hardware tests on Apple Silicon macOS with `task test-integration-apple-container`.
 - **Kubernetes runtime** (`Priority: 200`, registered in `pkg/container/kubernetes/register.go`) — activated when running in-cluster (via `KUBERNETES_SERVICE_HOST`) or when `TOOLHIVE_RUNTIME=kubernetes` is set.
 
-`pkg/container` does not import either runtime: the ToolHive binaries blank-import `pkg/container/builtin`, which registers both. Library embedders must import it or a single runtime package such as `pkg/container/docker`.
+`pkg/container` does not import any runtime: the ToolHive binaries blank-import `pkg/container/builtin`, which registers the built-in runtimes (Docker, Kubernetes, and on macOS, Apple container). Library embedders must import it or a single runtime package such as `pkg/container/docker`.
 
 **Implementation:**
 - Interface: `pkg/container/runtime/types.go`

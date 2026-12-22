@@ -595,7 +595,7 @@ When `isolate_network: true` in RunConfig:
 - DNS resolution controlled via custom DNS container
 - ACL-based filtering of hosts and ports
 
-**Implementation**: `pkg/container/docker/squid.go`, `pkg/networking/`
+**Implementation**: `pkg/container/internal/netproxy/`, `pkg/container/docker/`, `pkg/container/apple/`, `pkg/networking/`
 
 ##### Host isolation of the internal network
 
@@ -769,7 +769,9 @@ The ingress also keeps the token from leaking back out:
   client, so a client of the proxy runner could read the token from an error
   page. The ingress therefore sets `email_err_data off`, points
   `error_directory` at the packaged templates' path, and mounts an empty
-  read-only tmpfs there, so every error gets Squid's built-in static page
+  read-only tmpfs there (or an empty tmpfs with default options on
+  `apple/container` 1.0.x–1.2.2, which does not parse `--tmpfs` options), so
+  every error gets Squid's built-in static page
   (`Internal Error: Missing Template ERR_...`) with the status code unchanged.
   Envoy's local replies (`RBAC: access denied`, `upstream connect error ...`) do
   not include request headers.

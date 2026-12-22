@@ -1041,8 +1041,16 @@ func loadSavedWorkloadOwnership(ctx context.Context, name string) (*savedWorkloa
 		}
 	}()
 
+	var configPath string
+	if named, ok := reader.(interface{ Name() string }); ok {
+		configPath = named.Name()
+	}
+
 	var ownership savedWorkloadOwnership
 	if err := json.NewDecoder(reader).Decode(&ownership); err != nil {
+		if configPath != "" {
+			return nil, fmt.Errorf("failed to parse saved configuration metadata for workload %q (%s): %w", name, configPath, err)
+		}
 		return nil, fmt.Errorf("failed to parse saved configuration metadata for workload %q: %w", name, err)
 	}
 	ownership.BaseName = strings.TrimSpace(ownership.BaseName)
@@ -1095,18 +1103,21 @@ func (d *DefaultManager) lookupWorkloadContainer(
 }
 
 // SkippedWorkload describes a workload skipped during a bulk operation because
-// it belongs to a different container runtime than the active one.
+// it belongs to a different container runtime than the active one, or because
+// its saved configuration could not be read or parsed (Err != nil).
 type SkippedWorkload struct {
 	Name    string
 	Runtime string
+	Err     error
 }
 
 // FilterWorkloadsForActiveRuntime partitions workload names into those
 // manageable by manager's active runtime (including remote workloads) and those
-// owned by a different container runtime (including pre-upgrade local configs
-// without container_runtime, which default to "docker"). Unreadable configs
-// remain in included so downstream ownership checks fail closed rather than
-// silently skipping them.
+// skipped during bulk operations: workloads owned by a different container
+// runtime (including pre-upgrade local configs without container_runtime, which
+// default to "docker") and workloads whose saved configuration is unreadable or
+// corrupt (reported with Err so bulk stop/rm can still process valid workloads
+// while single-workload operations continue to fail closed).
 func FilterWorkloadsForActiveRuntime(
 	ctx context.Context,
 	manager Manager,
@@ -1122,8 +1133,15 @@ func FilterWorkloadsForActiveRuntime(
 	}
 	for _, name := range names {
 		ownership, err := loadSavedWorkloadOwnership(ctx, name)
+		if err != nil {
+			skipped = append(skipped, SkippedWorkload{
+				Name: name,
+				Err:  err,
+			})
+			continue
+		}
 		effectiveRuntime := ownership.effectiveContainerRuntime()
-		if err != nil || ownership == nil || effectiveRuntime == "" || effectiveRuntime == activeFamily {
+		if ownership == nil || effectiveRuntime == "" || effectiveRuntime == activeFamily {
 			included = append(included, name)
 			continue
 		}

@@ -113,4 +113,47 @@ func TestWorkloadFromContainerInfo(t *testing.T) {
 			assert.Equal(t, tt.expectedProxyMode, workload.ProxyMode, "Proxy mode should match expected")
 		})
 	}
+
+	t.Run("preserves explicit non-loopback host from saved run config", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			host     string
+			wantHost string
+		}{
+			{name: "gateway-ipv4", host: "192.168.64.1", wantHost: "192.168.64.1"},
+			{name: "gateway-ipv6", host: "fd00::1", wantHost: "[fd00::1]"},
+			{name: "wildcard-ipv4", host: "0.0.0.0", wantHost: "127.0.0.1"},
+			{name: "wildcard-ipv6", host: "::", wantHost: "127.0.0.1"},
+			{name: "empty-host", host: "", wantHost: "127.0.0.1"},
+		} {
+			config := minimalRunConfig{
+				Host:      tc.host,
+				ProxyMode: "streamable-http",
+			}
+			data, err := json.Marshal(config)
+			require.NoError(t, err)
+
+			writer, err := store.GetWriter(ctx, tc.name)
+			require.NoError(t, err)
+			_, err = writer.Write(data)
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+
+			container := &runtime.ContainerInfo{
+				Name:    tc.name,
+				Image:   "test-image",
+				State:   runtime.WorkloadStatusRunning,
+				Created: time.Now(),
+				Labels: map[string]string{
+					labels.LabelBaseName:  tc.name,
+					labels.LabelTransport: "stdio",
+					labels.LabelPort:      "8080",
+				},
+			}
+
+			workload, err := WorkloadFromContainerInfo(container, store)
+			require.NoError(t, err)
+			assert.Equal(t, "http://"+tc.wantHost+":8080/mcp", workload.URL, "case %s", tc.name)
+		}
+	})
 }

@@ -274,10 +274,7 @@ func applyRunConfigURL(workload *core.Workload, summary *savedRunConfigSummary) 
 	if workload.URL != "" || workload.Port <= 0 || workload.TransportType == "" {
 		return
 	}
-	host := decodeOptionalString(summary.Host)
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = transporttypes.LocalhostIPv4
-	}
+	host := transporttypes.EffectiveProxyHost(decodeOptionalString(summary.Host), transporttypes.LocalhostIPv4)
 	workload.URL = transporttypes.GenerateMCPServerURL(
 		workload.TransportType.String(),
 		workload.ProxyMode,
@@ -291,6 +288,7 @@ func applyRunConfigURL(workload *core.Workload, summary *savedRunConfigSummary) 
 // remoteWorkloadConfig is a minimal struct to parse only the fields we need from RunConfig
 // without importing the runner package (which would create a circular dependency).
 type remoteWorkloadConfig struct {
+	Host            string            `json:"host"`
 	RemoteURL       string            `json:"remote_url"`
 	Port            int               `json:"port"`
 	Transport       string            `json:"transport"` // Parse as string, then convert to transport type
@@ -332,10 +330,11 @@ func (f *fileStatusManager) populateRemoteWorkloadData(ctx context.Context, work
 
 	proxyURL := ""
 	if config.Port > 0 {
+		host := transporttypes.EffectiveProxyHost(config.Host, transporttypes.LocalhostIPv4)
 		proxyURL = transporttypes.GenerateMCPServerURL(
 			transportType.String(),
 			config.ProxyMode,
-			transporttypes.LocalhostIPv4,
+			host,
 			config.Port,
 			workload.Name,
 			config.RemoteURL,

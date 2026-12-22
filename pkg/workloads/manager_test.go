@@ -3836,3 +3836,48 @@ func TestSaveRunConfigCoordinated_RejectsCrossRuntimeOverwrite(t *testing.T) {
 		assert.Equal(t, string(runtime.TypeDocker), loaded.ContainerRuntime)
 	}
 }
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestFilterWorkloadsForActiveRuntime_SkipsCorruptConfigWithPath(t *testing.T) {
+	isolateManagerXDG(t)
+
+	ctx := context.Background()
+	validCfg := &runner.RunConfig{
+		SchemaVersion:    runner.CurrentSchemaVersion,
+		Name:             "healthy-docker",
+		BaseName:         "healthy-docker",
+		ContainerName:    "healthy-docker",
+		ContainerRuntime: "docker",
+		Transport:        types.TransportTypeStdio,
+	}
+	require.NoError(t, validCfg.SaveState(ctx))
+
+	// Write corrupt JSON directly to the saved runconfig path.
+	store, err := state.NewRunConfigStore(state.DefaultAppName)
+	require.NoError(t, err)
+	writer, err := store.GetWriter(ctx, "corrupt-app")
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("{not valid json"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	ctrl := gomock.NewController(t)
+	mockRuntime := runtimeMocks.NewMockRuntime(ctrl)
+	dockerMgr := &DefaultManager{
+		runtime: typedMockRuntime{Runtime: mockRuntime, rtType: runtime.TypeDocker},
+	}
+
+	// Bulk filtering skips the corrupt workload with an error containing the file path
+	// while keeping healthy workloads in included.
+	included, skipped := FilterWorkloadsForActiveRuntime(ctx, dockerMgr, []string{"healthy-docker", "corrupt-app"})
+	assert.Equal(t, []string{"healthy-docker"}, included)
+	require.Len(t, skipped, 1)
+	assert.Equal(t, "corrupt-app", skipped[0].Name)
+	require.Error(t, skipped[0].Err)
+	assert.Contains(t, skipped[0].Err.Error(), "corrupt-app.json")
+
+	// Explicit single-workload preflight still fails closed and reports the config path.
+	preflightErr := dockerMgr.preflightRuntimeOwnership(ctx, []string{"corrupt-app"})
+	require.Error(t, preflightErr)
+	assert.Contains(t, preflightErr.Error(), "corrupt-app.json")
+}

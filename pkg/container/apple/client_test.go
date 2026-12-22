@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -310,14 +311,7 @@ func TestClient_DeployWorkload_IsolatedNetwork_Squid(t *testing.T) {
 		ingressRun  bool
 	)
 
-	extractConfigDir := func(args []string) string {
-		for idx, arg := range args {
-			if arg == "--label" && idx+1 < len(args) && strings.HasPrefix(args[idx+1], apple.ProxyConfigDirLabel+"=") {
-				return strings.TrimPrefix(args[idx+1], apple.ProxyConfigDirLabel+"=")
-			}
-		}
-		return ""
-	}
+	extractConfigDir := extractProxyConfigDirLabel
 
 	t.Cleanup(func() {
 		for _, dir := range createdDirs {
@@ -429,8 +423,12 @@ func TestClient_DeployWorkload_IsolatedNetwork_Squid(t *testing.T) {
 	assert.Contains(t, ingressArgs, "toolhive-iso-app-internal")
 	assert.NotContains(t, ingressArgs, "default", "ingress proxy must attach only to the internal network")
 	assert.Contains(t, ingressArgs, "-p")
-	assert.Contains(t, ingressArgs, "--tmpfs")
-	assert.Contains(t, ingressArgs, "/usr/share/squid/errors/templates:ro,size=16k")
+	// On apple/container 1.0.x-1.2.2 (and default unprobed test clients),
+	// --tmpfs is emitted as a bare destination path with no ":options" suffix.
+	tmpfsIdx := slices.Index(ingressArgs, "--tmpfs")
+	require.GreaterOrEqual(t, tmpfsIdx, 0, "ingress proxy must mount a tmpfs over the error templates")
+	require.Less(t, tmpfsIdx+1, len(ingressArgs))
+	assert.Equal(t, "/usr/share/squid/errors/templates", ingressArgs[tmpfsIdx+1])
 	assert.Contains(t, warnBuf.String(), "vmnet hostOnly")
 	assert.Contains(t, warnBuf.String(), "0.0.0.0")
 
@@ -1777,14 +1775,7 @@ func TestClient_DeployWorkload_IsolatedExplicitTargetPortWithAdditionalPublished
 			_ = os.RemoveAll(dir)
 		}
 	})
-	extractConfigDir := func(args []string) string {
-		for idx, arg := range args {
-			if arg == "--label" && idx+1 < len(args) && strings.HasPrefix(args[idx+1], apple.ProxyConfigDirLabel+"=") {
-				return strings.TrimPrefix(args[idx+1], apple.ProxyConfigDirLabel+"=")
-			}
-		}
-		return ""
-	}
+	extractConfigDir := extractProxyConfigDirLabel
 
 	var ingressConfDir string
 	mcpRan := false
@@ -2805,4 +2796,403 @@ func TestClient_ContainerIDMutator_TargetsExactContainerWithoutBasenameReResolut
 		_, err = client.GetContainerInfoByID(context.Background(), "bar", "other")
 		require.ErrorIs(t, err, runtime.ErrWorkloadNotFound)
 	})
+}
+
+func extractProxyConfigDirLabel(args []string) string {
+	for idx, arg := range args {
+		if arg == "--label" && idx+1 < len(args) && strings.HasPrefix(args[idx+1], apple.ProxyConfigDirLabel+"=") {
+			return strings.TrimPrefix(args[idx+1], apple.ProxyConfigDirLabel+"=")
+		}
+	}
+	return ""
+}
+
+func TestDeployWorkload_HostInterfaceAddrsProtected(t *testing.T) {
+	t.Parallel()
+
+	lanIP := netip.MustParseAddr("192.168.1.42")
+	vpnIP := netip.MustParseAddr("10.99.0.7")
+	globalV6 := netip.MustParseAddr("2001:db8::42")
+
+	for _, allowGateway := range []bool{false, true} {
+		t.Run("allow_docker_gateway="+strings.ToLower(strings.TrimSpace(map[bool]string{false: "false", true: "true"}[allowGateway])), func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			runner := mocks.NewMockCommandRunner(ctrl)
+
+			var egressConfigDir string
+			t.Cleanup(func() {
+				if egressConfigDir != "" {
+					_ = os.RemoveAll(egressConfigDir)
+				}
+			})
+
+			runner.EXPECT().Run(gomock.Any(), apple.SwVersBinary, "-productVersion").Return([]byte("26.1\n"), nil)
+			runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "inspect", "--", "host-guard").Return([]byte(`[]`), nil)
+			runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "network", "inspect", "--", "toolhive-host-guard-internal").
+				Return(nil, &apple.CommandError{Stderr: "Error: network not found"})
+			runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "network", "create", "--internal",
+				"--label", gomock.Any(), "--label", gomock.Any(), "--label", gomock.Any(), "--label", gomock.Any(), "--", "toolhive-host-guard-internal").
+				Return(nil, nil)
+			runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "network", "list", "--format", "json").
+				Return([]byte(`[{"id":"default","status":{"ipv4Gateway":"192.168.64.1/24","ipv6Gateway":"fd00:64::1/64"}},{"id":"toolhive-host-guard-internal","status":{"ipv4Gateway":"192.168.70.1/24"}}]`), nil)
+			runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "image", "pull", "--", gomock.Any()).Return(nil, nil)
+			runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "inspect", "--", "host-guard-egress").Return([]byte(`[]`), nil)
+			runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ string, args ...string) ([]byte, error) {
+					switch {
+					case len(args) > 3 && args[0] == "run" && args[3] == "host-guard-egress":
+						egressConfigDir = extractProxyConfigDirLabel(args)
+						return nil, nil
+					case len(args) == 3 && args[0] == "inspect" && args[2] == "host-guard-egress":
+						return []byte(`[{"status":"running","configuration":{"id":"host-guard-egress"},"networks":[{"network":"toolhive-host-guard-internal","ipv4Address":"192.168.70.2/24"}]}]`), nil
+					case len(args) > 3 && args[0] == "create" && args[3] == "host-guard":
+						return nil, nil
+					default:
+						return nil, errors.New("unexpected command: " + strings.Join(args, " "))
+					}
+				}).AnyTimes()
+
+			client := apple.NewClientWithDependencies(runner, apple.NewImageManagerWithRunner(runner))
+			apple.SetPollConfigForTest(client, 5*time.Millisecond, 500*time.Millisecond)
+			apple.SetDeployLockDirForTest(client, t.TempDir())
+			apple.SetHostInterfaceAddrsForTest(client, func() ([]netip.Addr, error) {
+				return []netip.Addr{lanIP, vpnIP, globalV6, netip.MustParseAddr("192.168.64.1")}, nil
+			})
+
+			opts := &runtime.DeployWorkloadOptions{
+				AttachStdio:        true,
+				AllowDockerGateway: allowGateway,
+			}
+			_, err := client.DeployWorkload(
+				context.Background(),
+				"ghcr.io/example/mcp:latest",
+				"host-guard",
+				nil,
+				nil,
+				map[string]string{"toolhive": "true"},
+				&permissions.Profile{
+					Network: &permissions.NetworkPermissions{
+						Outbound: &permissions.OutboundNetworkPermissions{
+							InsecureAllowAll: true,
+						},
+					},
+				},
+				"stdio",
+				opts,
+				true,
+			)
+			require.NoError(t, err)
+			require.NotEmpty(t, egressConfigDir)
+
+			confBytes, readErr := os.ReadFile(filepath.Join(egressConfigDir, apple.ProxyConfigSubdir, apple.SquidConfigFileName))
+			require.NoError(t, readErr)
+			conf := string(confBytes)
+
+			// vmnet gateways (IPv4 and IPv6) are always in the gateway ACL.
+			assert.Contains(t, conf, "192.168.64.1")
+			assert.Contains(t, conf, "192.168.70.1")
+			assert.Contains(t, conf, "fd00:64::1")
+
+			if !allowGateway {
+				assert.Contains(t, conf, "http_access deny docker_gateway_ip")
+				assert.Contains(t, conf, lanIP.String())
+				assert.Contains(t, conf, vpnIP.String())
+				assert.Contains(t, conf, globalV6.String())
+			} else {
+				// With --allow-docker-gateway, host LAN/VPN addresses must NOT be
+				// added to the gateway allow-any-port ACL.
+				assert.Contains(t, conf, "http_access allow docker_gateway_ip")
+				assert.NotContains(t, conf, lanIP.String())
+				assert.NotContains(t, conf, vpnIP.String())
+				assert.NotContains(t, conf, globalV6.String())
+			}
+		})
+	}
+
+	t.Run("fails closed when host interface discovery returns an error", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		runner := mocks.NewMockCommandRunner(ctrl)
+
+		runner.EXPECT().Run(gomock.Any(), apple.SwVersBinary, "-productVersion").Return([]byte("26.1\n"), nil)
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "inspect", "--", "host-err").Return([]byte(`[]`), nil)
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "network", "inspect", "--", "toolhive-host-err-internal").
+			Return(nil, &apple.CommandError{Stderr: "Error: network not found"})
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "network", "create", "--internal",
+			"--label", gomock.Any(), "--label", gomock.Any(), "--label", gomock.Any(), "--label", gomock.Any(), "--", "toolhive-host-err-internal").
+			Return(nil, nil)
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "network", "list", "--format", "json").
+			Return([]byte(`[{"id":"default","status":{"ipv4Gateway":"192.168.64.1/24"}},{"id":"toolhive-host-err-internal","status":{"ipv4Gateway":"192.168.70.1/24"}}]`), nil)
+		// Rollback inspects and cleans up the internal network.
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "network", "inspect", "--", "toolhive-host-err-internal").
+			Return([]byte(`[]`), nil).AnyTimes()
+
+		client := apple.NewClientWithDependencies(runner, apple.NewImageManagerWithRunner(runner))
+		apple.SetDeployLockDirForTest(client, t.TempDir())
+		apple.SetHostInterfaceAddrsForTest(client, func() ([]netip.Addr, error) {
+			return nil, errors.New("netlink unavailable")
+		})
+
+		_, err := client.DeployWorkload(
+			context.Background(),
+			"ghcr.io/example/mcp:latest",
+			"host-err",
+			nil,
+			nil,
+			map[string]string{"toolhive": "true"},
+			&permissions.Profile{},
+			"stdio",
+			&runtime.DeployWorkloadOptions{AttachStdio: true},
+			true,
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "host interface addresses")
+	})
+}
+
+func TestClient_DeployWorkload_RejectsSwiftNewlinesAndNULInEnv(t *testing.T) {
+	t.Parallel()
+
+	forbidden := []struct {
+		name string
+		ch   string
+	}{
+		{name: "LF", ch: "\n"},
+		{name: "VT", ch: "\v"},
+		{name: "FF", ch: "\f"},
+		{name: "CR", ch: "\r"},
+		{name: "NUL", ch: "\x00"},
+		{name: "NEL_U0085", ch: "\u0085"},
+		{name: "LS_U2028", ch: "\u2028"},
+		{name: "PS_U2029", ch: "\u2029"},
+	}
+
+	for _, tc := range forbidden {
+		t.Run("value_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			runner := mocks.NewMockCommandRunner(ctrl)
+			client := apple.NewClientWithDependencies(runner, apple.NewImageManagerWithRunner(runner))
+			apple.SetDeployLockDirForTest(client, t.TempDir())
+
+			secretVal := "super-secret-value" + tc.ch + "AWS_SECRET_ACCESS_KEY"
+			_, err := client.DeployWorkload(
+				context.Background(),
+				"ghcr.io/example/mcp:latest",
+				"env-val-"+strings.ToLower(tc.name),
+				nil,
+				map[string]string{"GREETING": secretVal},
+				map[string]string{"toolhive": "true"},
+				&permissions.Profile{},
+				"stdio",
+				&runtime.DeployWorkloadOptions{AttachStdio: true},
+				false,
+			)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "GREETING")
+			assert.NotContains(t, err.Error(), "super-secret-value", "secret value must never be echoed in error")
+			assert.NotContains(t, err.Error(), "AWS_SECRET_ACCESS_KEY", "injected token must never be echoed in error")
+		})
+
+		t.Run("key_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			runner := mocks.NewMockCommandRunner(ctrl)
+			client := apple.NewClientWithDependencies(runner, apple.NewImageManagerWithRunner(runner))
+			apple.SetDeployLockDirForTest(client, t.TempDir())
+
+			_, err := client.DeployWorkload(
+				context.Background(),
+				"ghcr.io/example/mcp:latest",
+				"env-key-"+strings.ToLower(tc.name),
+				nil,
+				map[string]string{"BAD" + tc.ch + "KEY": "val"},
+				map[string]string{"toolhive": "true"},
+				&permissions.Profile{},
+				"stdio",
+				&runtime.DeployWorkloadOptions{AttachStdio: true},
+				false,
+			)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid environment variable name")
+		})
+	}
+}
+
+func TestClient_DeployWorkload_TmpfsOptionsByCLIVersion(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	runner := mocks.NewMockCommandRunner(ctrl)
+
+	var (
+		mcpArgs     []string
+		ingressArgs []string
+		createdDirs []string
+	)
+	t.Cleanup(func() {
+		for _, dir := range createdDirs {
+			_ = os.RemoveAll(dir)
+		}
+	})
+
+	runner.EXPECT().Run(gomock.Any(), apple.SwVersBinary, "-productVersion").Return([]byte("26.1\n"), nil)
+	runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "inspect", "--", "v17-app").Return([]byte(`[]`), nil)
+	runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "network", "inspect", "--", "toolhive-v17-app-internal").
+		Return(nil, &apple.CommandError{Stderr: "Error: network not found"})
+	runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "network", "create", "--internal",
+		"--label", gomock.Any(), "--label", gomock.Any(), "--label", gomock.Any(), "--label", gomock.Any(), "--", "toolhive-v17-app-internal").
+		Return(nil, nil)
+	runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "network", "list", "--format", "json").
+		Return([]byte(`[{"id":"default","status":{"ipv4Gateway":"192.168.64.1/24"}},{"id":"toolhive-v17-app-internal","status":{"ipv4Gateway":"192.168.70.1/24"}}]`), nil)
+	runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "image", "pull", "--", gomock.Any()).Return(nil, nil).Times(2)
+	runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "inspect", "--", "v17-app-egress").Return([]byte(`[]`), nil)
+	runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, gomock.Any()).
+		DoAndReturn(func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch {
+			case len(args) > 3 && args[0] == "run" && args[3] == "v17-app-egress":
+				if dir := extractProxyConfigDirLabel(args); dir != "" {
+					createdDirs = append(createdDirs, dir)
+				}
+				return nil, nil
+			case len(args) == 3 && args[0] == "inspect" && args[2] == "v17-app-egress":
+				return []byte(`[{"status":"running","configuration":{"id":"v17-app-egress"},"networks":[{"network":"toolhive-v17-app-internal","ipv4Address":"192.168.70.2/24"}]}]`), nil
+			case len(args) > 3 && args[0] == "run" && args[3] == "v17-app":
+				mcpArgs = slices.Clone(args)
+				return nil, nil
+			case len(args) == 3 && args[0] == "inspect" && args[2] == "v17-app":
+				return []byte(`[{"status":"running","configuration":{"id":"v17-app"},"networks":[{"network":"toolhive-v17-app-internal","ipv4Address":"192.168.70.3/24"}]}]`), nil
+			case len(args) == 3 && args[0] == "inspect" && args[2] == "v17-app-ingress":
+				return []byte(`[]`), nil
+			case len(args) > 3 && args[0] == "run" && args[3] == "v17-app-ingress":
+				ingressArgs = slices.Clone(args)
+				if dir := extractProxyConfigDirLabel(args); dir != "" {
+					createdDirs = append(createdDirs, dir)
+				}
+				return nil, nil
+			default:
+				return nil, errors.New("unexpected command: " + strings.Join(args, " "))
+			}
+		}).AnyTimes()
+
+	client := apple.NewClientWithDependencies(runner, apple.NewImageManagerWithRunner(runner))
+	apple.SetPollConfigForTest(client, 5*time.Millisecond, 500*time.Millisecond)
+	apple.SetDeployLockDirForTest(client, t.TempDir())
+	apple.SetCLIVersionForTest(client, 1, 7, 1)
+	apple.SetHostInterfaceAddrsForTest(client, func() ([]netip.Addr, error) { return nil, nil })
+
+	opts := &runtime.DeployWorkloadOptions{
+		AttachStdio:    false,
+		ReadOnlyRootfs: true,
+		ExposedPorts:   map[string]struct{}{"8080/tcp": {}},
+	}
+	_, err := client.DeployWorkload(
+		context.Background(),
+		"ghcr.io/example/mcp:latest",
+		"v17-app",
+		nil,
+		nil,
+		map[string]string{"toolhive": "true"},
+		&permissions.Profile{},
+		"streamable-http",
+		opts,
+		true,
+	)
+	require.NoError(t, err)
+	assert.Contains(t, mcpArgs, "/tmp:rw,nosuid,nodev,noexec,size=64m")
+	assert.Contains(t, mcpArgs, "/var/tmp:rw,nosuid,nodev,noexec,size=64m")
+	assert.Contains(t, mcpArgs, "/run:rw,nosuid,nodev,noexec,size=64m")
+	assert.Contains(t, ingressArgs, "/usr/share/squid/errors/templates:ro,size=16k")
+}
+
+func TestClient_StopWorkload_StopsSidecarsWithBoundedContextOnPrimaryFailure(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	runner := mocks.NewMockCommandRunner(ctrl)
+
+	stopCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var sidecarStopCtxErr error
+	gomock.InOrder(
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "list", "--all", "--format", "json").
+			Return([]byte(`[{"status":"running","configuration":{"id":"iso-stop","labels":{"toolhive":"true","toolhive-network-isolated":"true"}}}]`), nil),
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "stop", "--time", "30", "--", "iso-stop").
+			DoAndReturn(func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+				cancel()
+				return nil, context.DeadlineExceeded
+			}),
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "inspect", "--", "iso-stop-egress").
+			DoAndReturn(func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+				sidecarStopCtxErr = ctx.Err()
+				return []byte(`[{"status":"running","configuration":{"id":"iso-stop-egress","labels":{"toolhive":"true","toolhive-auxiliary-workload":"true","toolhive-owner":"iso-stop","toolhive-proxy-role":"egress"}}}]`), nil
+			}),
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "stop", "--time", "5", "--", "iso-stop-egress").
+			Return(nil, nil),
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "inspect", "--", "iso-stop-ingress").
+			Return([]byte(`[]`), nil),
+	)
+
+	client := apple.NewClientWithDependencies(runner, apple.NewImageManagerWithRunner(runner))
+	apple.SetDeployLockDirForTest(client, t.TempDir())
+
+	err := client.StopWorkload(stopCtx, "iso-stop")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NoError(t, sidecarStopCtxErr, "sidecar stop must run with a fresh bounded context even when caller ctx is canceled")
+}
+
+type earlyExitAttachedProcess struct {
+	stdin   io.WriteCloser
+	stdout  io.ReadCloser
+	stderr  io.ReadCloser
+	done    chan struct{}
+	waitErr error
+}
+
+func (p *earlyExitAttachedProcess) Stdin() io.WriteCloser { return p.stdin }
+func (p *earlyExitAttachedProcess) Stdout() io.ReadCloser { return p.stdout }
+func (p *earlyExitAttachedProcess) Stderr() io.ReadCloser { return p.stderr }
+func (p *earlyExitAttachedProcess) Done() <-chan struct{} { return p.done }
+func (p *earlyExitAttachedProcess) Wait() error           { <-p.done; return p.waitErr }
+func (*earlyExitAttachedProcess) Kill() error             { return nil }
+
+func TestClient_AttachToWorkload_EarlyExitReturnsPromptlyWithStderr(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	runner := mocks.NewMockCommandRunner(ctrl)
+
+	done := make(chan struct{})
+	proc := &earlyExitAttachedProcess{
+		stdin:   &stubWriteCloser{},
+		stdout:  io.NopCloser(strings.NewReader("")),
+		stderr:  io.NopCloser(strings.NewReader("Error: executable file not found in $PATH\n")),
+		done:    done,
+		waitErr: errors.New("exit status 1"),
+	}
+	close(done)
+
+	gomock.InOrder(
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "list", "--all", "--format", "json").
+			Return([]byte(`[{"status":"stopped","configuration":{"id":"fast-fail","labels":{"toolhive":"true"}}}]`), nil),
+		runner.EXPECT().StartAttached(gomock.Any(), apple.ContainerBinary, "start", "-a", "-i", "--", "fast-fail").
+			Return(proc, nil),
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "inspect", "--", "fast-fail").
+			Return([]byte(`[{"status":"stopped","configuration":{"id":"fast-fail"}}]`), nil),
+		runner.EXPECT().Run(gomock.Any(), apple.ContainerBinary, "stop", "--time", "5", "--", "fast-fail").
+			Return(nil, nil),
+	)
+
+	client := apple.NewClientWithDependencies(runner, apple.NewImageManagerWithRunner(runner))
+	apple.SetPollConfigForTest(client, 50*time.Millisecond, 10*time.Second)
+
+	startTime := time.Now()
+	_, _, err := client.AttachToWorkload(context.Background(), "fast-fail")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exited before container started")
+	assert.Contains(t, err.Error(), "executable file not found")
+	assert.Less(t, time.Since(startTime), time.Second, "early child exit must not wait for the 10s startup poll timeout")
 }

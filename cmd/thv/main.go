@@ -117,7 +117,11 @@ func failPendingDetachedImport() {
 	_ = importtx.Rollback(workloadName, attemptID)
 }
 
-// setupSignalHandler configures signal handling to ensure lock files are cleaned up
+// setupSignalHandler configures signal handling so the first termination signal
+// cancels active operations (letting lock holders finish rollback and release
+// their own locks cleanly before main's final CleanupAllLocks). Stopping signal
+// notification after the first signal lets a second Ctrl-C terminate
+// immediately via the OS default handler.
 func setupSignalHandler() context.Context {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
@@ -125,8 +129,8 @@ func setupSignalHandler() context.Context {
 	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // G118 - cancel called in signal handler goroutine
 	go func() {
 		<-sigCh
-		slog.Debug("received signal, cleaning up lock files")
-		lockfile.CleanupAllLocks()
+		signal.Stop(sigCh)
+		slog.Debug("received signal, cancelling active operations")
 		cancel()
 	}()
 

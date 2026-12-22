@@ -430,10 +430,19 @@ var _ = Describe("Apple Native Container Runtime", Ordered, func() {
 		Expect(logs).To(ContainSubstring("TMP=ok"))
 		Expect(logs).To(ContainSubstring("VARTMP=ok"))
 		Expect(logs).To(ContainSubstring("RUN=ok"))
-		// apple/container 1.0.x-1.7.x receives path-only --tmpfs scratch mounts.
-		Expect(logs).To(MatchRegexp(`tmpfs /tmp tmpfs [^\n]*rw`))
-		Expect(logs).To(MatchRegexp(`tmpfs /var/tmp tmpfs [^\n]*rw`))
-		Expect(logs).To(MatchRegexp(`tmpfs /run tmpfs [^\n]*rw`))
+		if client.cliVersion.supportsTmpfsOptions() {
+			for _, mountPath := range []string{"/tmp", "/var/tmp", "/run"} {
+				Expect(logs).To(MatchRegexp(`tmpfs ` + mountPath + ` tmpfs [^\n]*rw`))
+				Expect(logs).To(MatchRegexp(`tmpfs ` + mountPath + ` tmpfs [^\n]*nosuid`))
+				Expect(logs).To(MatchRegexp(`tmpfs ` + mountPath + ` tmpfs [^\n]*nodev`))
+				Expect(logs).To(MatchRegexp(`tmpfs ` + mountPath + ` tmpfs [^\n]*noexec`))
+				Expect(logs).To(MatchRegexp(`tmpfs ` + mountPath + ` tmpfs [^\n]*size=65536k`))
+			}
+		} else {
+			Expect(logs).To(MatchRegexp(`tmpfs /tmp tmpfs [^\n]*rw`))
+			Expect(logs).To(MatchRegexp(`tmpfs /var/tmp tmpfs [^\n]*rw`))
+			Expect(logs).To(MatchRegexp(`tmpfs /run tmpfs [^\n]*rw`))
+		}
 
 		Expect(client.StopWorkload(ctx, workloadName)).To(Succeed())
 		Expect(client.RemoveWorkload(ctx, workloadName)).To(Succeed())
@@ -661,8 +670,8 @@ wait
 			_ = client.RemoveWorkload(cleanupCtx, workloadName)
 		})
 
-		// Use InsecureAllowAll so Squid egress also mounts ERR_THV_BLOCKED from
-		// the sibling extra/ directory alongside /etc/toolhive-squid.
+		// Use InsecureAllowAll so Squid egress also mounts ERR_TOOLHIVE_PRIVATE_ADDRESS
+		// from the sibling extra/ directory alongside /etc/toolhive-squid.
 		profile := &permissions.Profile{
 			Network: &permissions.NetworkPermissions{
 				Outbound: &permissions.OutboundNetworkPermissions{
@@ -730,8 +739,23 @@ wait
 		Expect(unauthResp.StatusCode).To(Equal(http.StatusForbidden))
 		Expect(unauthResp.Header.Get(runtime.IngressRefusedHeader)).To(Equal("true"))
 
+		// Trigger a Squid-generated error page while sending the ingress token
+		// and verify the empty tmpfs over Squid's error templates suppresses
+		// packaged templates so the token is never echoed back.
+		traceReq, traceReqErr := http.NewRequestWithContext(ctx, http.MethodTrace, targetURL, nil)
+		Expect(traceReqErr).NotTo(HaveOccurred())
+		traceReq.Header.Set(runtime.IngressTokenHeader, opts.IngressToken)
+		traceResp, traceRespErr := httpClient.Do(traceReq)
+		Expect(traceRespErr).NotTo(HaveOccurred())
+		traceBody, traceReadErr := io.ReadAll(traceResp.Body)
+		_ = traceResp.Body.Close()
+		Expect(traceReadErr).NotTo(HaveOccurred())
+		Expect(traceResp.StatusCode).To(Equal(http.StatusForbidden))
+		Expect(string(traceBody)).To(ContainSubstring("Missing Template"))
+		Expect(string(traceBody)).NotTo(ContainSubstring(opts.IngressToken))
+
 		// Verify the Squid egress sidecar remained running with both squid.conf
-		// and ERR_THV_BLOCKED mounted cleanly.
+		// and ERR_TOOLHIVE_PRIVATE_ADDRESS mounted cleanly.
 		egressCont, inspectErr := client.inspectContainer(ctx, egressContainerName(workloadName))
 		Expect(inspectErr).NotTo(HaveOccurred())
 		Expect(appleToDomainStatus(egressCont.Status)).To(Equal(runtime.WorkloadStatusRunning))

@@ -209,6 +209,7 @@ func (netInfo appleNetworkJSON) networkLabels() map[string]string {
 
 type appleNetworkStatusJSON struct {
 	IPv4Gateway string `json:"ipv4Gateway,omitempty"`
+	IPv6Gateway string `json:"ipv6Gateway,omitempty"`
 	IPv4Subnet  string `json:"ipv4Subnet,omitempty"`
 	IPv6Subnet  string `json:"ipv6Subnet,omitempty"`
 }

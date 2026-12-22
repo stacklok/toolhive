@@ -165,18 +165,20 @@ func extractGatewayIPs(networks []appleNetworkJSON, requiredNetworks ...string) 
 	gatewayIPs := make([]netip.Addr, 0, len(networks))
 	seenNetworks := make(map[string]struct{}, len(networks))
 	for _, netInfo := range networks {
-		raw := stripCIDR(netInfo.Status.IPv4Gateway)
-		if raw == "" {
-			continue
+		for _, candidate := range []string{netInfo.Status.IPv4Gateway, netInfo.Status.IPv6Gateway} {
+			raw := stripCIDR(candidate)
+			if raw == "" {
+				continue
+			}
+			addr, parseErr := netip.ParseAddr(raw)
+			if parseErr != nil {
+				slog.Debug("ignoring invalid Apple network gateway address",
+					"network", netInfo.ID, "gateway", candidate, "error", parseErr)
+				continue
+			}
+			gatewayIPs = append(gatewayIPs, addr.Unmap())
+			seenNetworks[netInfo.ID] = struct{}{}
 		}
-		addr, parseErr := netip.ParseAddr(raw)
-		if parseErr != nil {
-			slog.Debug("ignoring invalid Apple network gateway address",
-				"network", netInfo.ID, "gateway", netInfo.Status.IPv4Gateway, "error", parseErr)
-			continue
-		}
-		gatewayIPs = append(gatewayIPs, addr)
-		seenNetworks[netInfo.ID] = struct{}{}
 	}
 
 	if len(gatewayIPs) == 0 {
@@ -614,7 +616,7 @@ func (client *Client) setupEgressProxy(
 
 	args := buildProxyRunArgs(
 		proxyName, spec.WorkloadName, proxyRoleEgress, deployID, backend, imageName, internalNet, true,
-		configDir, mountDir, blockedPagePath, 0, proxyCmd,
+		configDir, mountDir, blockedPagePath, 0, proxyCmd, client.cliVersion.supportsTmpfsOptions(),
 	)
 	if _, err := client.runner.Run(ctx, containerBinary, args...); err != nil {
 		return "", "", fmt.Errorf("failed to start egress proxy container %q: %w", proxyName, err)
@@ -708,7 +710,7 @@ func (client *Client) setupIngressProxy(
 
 	args := buildProxyRunArgs(
 		proxyName, spec.WorkloadName, proxyRoleIngress, deployID, backend, imageName, internalNet, false,
-		configDir, mountDir, "", hostPort, proxyCmd,
+		configDir, mountDir, "", hostPort, proxyCmd, client.cliVersion.supportsTmpfsOptions(),
 	)
 	if _, err := client.runner.Run(ctx, containerBinary, args...); err != nil {
 		return 0, "", fmt.Errorf("failed to start ingress proxy container %q: %w", proxyName, err)
@@ -732,6 +734,7 @@ func buildProxyRunArgs(
 	blockedPagePath string,
 	publishPort int,
 	proxyCmd []string,
+	supportsTmpfsOptions bool,
 ) []string {
 	proxyLabels := map[string]string{}
 	lb.AddStandardLabels(proxyLabels, proxyName, proxyName, "stdio", 80)
@@ -763,9 +766,15 @@ func buildProxyRunArgs(
 	} else {
 		args = append(args, "--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID")
 		if publishPort > 0 {
-			// Ingress only: an empty read-only tmpfs over the packaged error
-			// templates so Squid error pages never echo the ingress token.
-			args = append(args, "--tmpfs", netproxy.SquidErrorTemplatesDir+":ro,size=16k")
+			// Ingress only: an empty tmpfs over the packaged error templates so
+			// Squid error pages never echo the ingress token. apple/container
+			// 1.3.0+ parses `--tmpfs path:options`, while 1.0.x-1.2.2 treats
+			// `--tmpfs` as a bare destination path.
+			tmpfsSpec := netproxy.SquidErrorTemplatesDir
+			if supportsTmpfsOptions {
+				tmpfsSpec += ":ro,size=16k"
+			}
+			args = append(args, "--tmpfs", tmpfsSpec)
 		} else if blockedPagePath != "" {
 			// Egress only: mount the refusal page where Squid looks for templates.
 			args = append(args, "--volume", fmt.Sprintf("%s:%s:ro", blockedPagePath, netproxy.SquidBlockedPagePath))
@@ -1078,12 +1087,13 @@ func writeProxyConfigDir(prefix, fileName string, content []byte) (string, error
 }
 
 // writeProxyConfigExtraFile stages an additional read-only file (such as
-// Squid's ERR_THV_BLOCKED refusal page) in a sibling subdirectory of configDir
-// rather than inside proxyConfigSubdir. On apple/container 1.7.x, bind-mounting
-// a host directory alongside a single-file --volume nested inside that same
-// host directory causes the parent directory mount to be silently dropped inside
-// the Linux VM. Keeping extra files under configDir/extra avoids nested host
-// mounts while preserving single-directory cleanup via cleanupProxyConfigDir.
+// Squid's ERR_TOOLHIVE_PRIVATE_ADDRESS refusal page) in a sibling subdirectory
+// of configDir rather than inside proxyConfigSubdir. On apple/container 1.7.x,
+// bind-mounting a host directory alongside a single-file --volume nested inside
+// that same host directory causes the parent directory mount to be silently
+// dropped inside the Linux VM. Keeping extra files under configDir/extra avoids
+// nested host mounts while preserving single-directory cleanup via
+// cleanupProxyConfigDir.
 func writeProxyConfigExtraFile(configDir, fileName string, content []byte) (string, error) {
 	extraDir := filepath.Join(configDir, proxyExtraSubdir)
 	//nolint:gosec // G301: parent configDir is 0700; 0755 lets non-root container UIDs traverse extraDir via VirtioFS

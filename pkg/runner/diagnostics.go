@@ -7,12 +7,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/transport"
+	transporttypes "github.com/stacklok/toolhive/pkg/transport/types"
 )
 
 // diagnosticsStopTimeout bounds the graceful shutdown of the diagnostics
@@ -77,19 +77,7 @@ func effectiveBindHost(config *RunConfig) string {
 // (such as a vmnet gateway IP passed via --host) is preserved so probes and
 // clients reach the interface where the proxy is actually listening.
 func effectiveProxyAccessHost(config *RunConfig) string {
-	host := strings.TrimSpace(effectiveBindHost(config))
-	if host == "" ||
-		strings.EqualFold(host, "localhost") ||
-		host == transport.LocalhostIPv4 ||
-		host == "::1" ||
-		host == "0.0.0.0" ||
-		host == "::" {
-		return "localhost"
-	}
-	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
-		return "[" + host + "]"
-	}
-	return host
+	return transporttypes.EffectiveProxyHost(effectiveBindHost(config), "localhost")
 }
 
 // diagnosticsPort resolves the port the diagnostics listener should request.

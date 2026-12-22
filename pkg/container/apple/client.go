@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -42,6 +43,7 @@ const (
 	defaultPollInterval      = 100 * time.Millisecond
 	defaultPollTimeout       = 10 * time.Second
 	rollbackTimeout          = 15 * time.Second
+	sidecarStopTimeout       = 15 * time.Second
 	stopTimeoutSeconds       = 30
 	attachedCloseGracePeriod = 200 * time.Millisecond
 	abortStopTimeoutSeconds  = 5
@@ -52,12 +54,14 @@ const (
 // Client implements runtime.Runtime and runtime.HostGatewayResolver using
 // Apple's macOS native `container` CLI (apple/container 1.0+).
 type Client struct {
-	runner           CommandRunner
-	imageManager     images.ImageManager
-	pollInterval     time.Duration
-	pollTimeout      time.Duration
-	deployLockDir    string
-	hostOnlyWarnOnce sync.Once
+	runner             CommandRunner
+	imageManager       images.ImageManager
+	cliVersion         cliVersion
+	hostInterfaceAddrs func() ([]netip.Addr, error)
+	pollInterval       time.Duration
+	pollTimeout        time.Duration
+	deployLockDir      string
+	hostOnlyWarnOnce   sync.Once
 }
 
 // Compile-time assertions that Client implements the expected runtime interfaces.
@@ -74,10 +78,13 @@ var (
 // and returns a new Client instance.
 func NewClient(ctx context.Context) (*Client, error) {
 	runner := execCommandRunner{}
-	if err := checkAvailability(ctx, runner, goruntime.GOOS, goruntime.GOARCH); err != nil {
+	ver, err := checkAvailabilityWithVersion(ctx, runner, goruntime.GOOS, goruntime.GOARCH)
+	if err != nil {
 		return nil, err
 	}
-	return newClientWithDependencies(runner, newImageManagerWithRunner(runner)), nil
+	client := newClientWithDependencies(runner, newImageManagerWithRunner(runner))
+	client.cliVersion = ver
+	return client, nil
 }
 
 // RuntimeType returns runtime.TypeApple.
@@ -345,19 +352,22 @@ func (client *Client) StopContainerByID(ctx context.Context, containerID, expect
 }
 
 func (client *Client) stopLockedContainer(ctx context.Context, containerName string, info runtime.ContainerInfo) error {
+	var primaryErr error
 	if info.State == runtime.WorkloadStatusRunning || info.State == runtime.WorkloadStatusStarting {
 		if _, stopErr := client.runner.Run(
 			ctx, containerBinary, "stop", "--time", strconv.Itoa(stopTimeoutSeconds), "--", containerName,
 		); stopErr != nil && !isNotFoundError(stopErr) {
-			return runtime.NewContainerError(stopErr, containerName, fmt.Sprintf("failed to stop workload: %v", stopErr))
+			primaryErr = runtime.NewContainerError(stopErr, containerName, fmt.Sprintf("failed to stop workload: %v", stopErr))
 		}
 	}
 
 	if lb.HasNetworkIsolation(info.Labels) {
-		client.stopProxyContainers(ctx, containerName)
+		sidecarCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sidecarStopTimeout)
+		defer cancel()
+		client.stopProxyContainers(sidecarCtx, containerName)
 	}
 
-	return nil
+	return primaryErr
 }
 
 // RemoveWorkload removes a workload, its proxy containers, their temp config
@@ -690,9 +700,15 @@ func (client *Client) attachContainer(
 
 	stderr := proc.Stderr()
 	stderrDone := make(chan struct{})
-	go drainStderr(stderr, containerName, stderrDone)
+	stderrTail := &stderrTailBuffer{}
+	go drainStderrWithTail(stderr, containerName, stderrDone, stderrTail)
 
-	if err := client.waitForContainerRunning(ctx, containerName, prevStartedAt); err != nil {
+	var exitCh <-chan struct{}
+	if notifier, ok := proc.(attachedProcessExitNotifier); ok {
+		exitCh = notifier.Done()
+	}
+
+	if err := client.waitForContainerRunning(ctx, containerName, prevStartedAt, exitCh, stderrDone, stderrTail); err != nil {
 		client.abortAttachedStart(ctx, proc, stderr, stderrDone, containerName)
 		return nil, nil, runtime.NewContainerError(err, containerName, "container failed to enter running state after attach")
 	}
@@ -788,11 +804,19 @@ func waitForStderrDrain(stderr io.Closer, stderrDone <-chan struct{}, grace time
 
 func newClientWithDependencies(runner CommandRunner, imageManager images.ImageManager) *Client {
 	return &Client{
-		runner:       runner,
-		imageManager: imageManager,
-		pollInterval: defaultPollInterval,
-		pollTimeout:  defaultPollTimeout,
+		runner:             runner,
+		imageManager:       imageManager,
+		hostInterfaceAddrs: netproxy.HostInterfaceAddrs,
+		pollInterval:       defaultPollInterval,
+		pollTimeout:        defaultPollTimeout,
 	}
+}
+
+func (client *Client) discoverHostInterfaceAddrs() ([]netip.Addr, error) {
+	if client.hostInterfaceAddrs != nil {
+		return client.hostInterfaceAddrs()
+	}
+	return netproxy.HostInterfaceAddrs()
 }
 
 func (client *Client) listContainers(ctx context.Context) ([]appleContainerJSON, error) {
@@ -1000,7 +1024,18 @@ func validateReplaceableContainer(
 	return nil
 }
 
-func (client *Client) waitForContainerRunning(ctx context.Context, containerName string, prevStartedAt time.Time) error {
+type attachedProcessExitNotifier interface {
+	Done() <-chan struct{}
+}
+
+func (client *Client) waitForContainerRunning(
+	ctx context.Context,
+	containerName string,
+	prevStartedAt time.Time,
+	exitCh <-chan struct{},
+	stderrDone <-chan struct{},
+	stderrTail *stderrTailBuffer,
+) error {
 	pollTimeout := client.pollTimeout
 	if pollTimeout <= 0 {
 		pollTimeout = defaultPollTimeout
@@ -1026,6 +1061,14 @@ func (client *Client) waitForContainerRunning(ctx context.Context, containerName
 			return fmt.Errorf("failed to inspect container %q during startup: %w", containerName, err)
 		}
 
+		if exitCh != nil {
+			select {
+			case <-exitCh:
+				return formatEarlyAttachedExitError(containerName, stderrDone, stderrTail)
+			default:
+			}
+		}
+
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			return fmt.Errorf("timed out waiting for container %q to start", containerName)
@@ -1037,9 +1080,33 @@ func (client *Client) waitForContainerRunning(ctx context.Context, containerName
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-exitCh:
+			timer.Stop()
+			return formatEarlyAttachedExitError(containerName, stderrDone, stderrTail)
 		case <-timer.C:
 		}
 	}
+}
+
+func formatEarlyAttachedExitError(
+	containerName string,
+	stderrDone <-chan struct{},
+	stderrTail *stderrTailBuffer,
+) error {
+	if stderrDone != nil {
+		timer := time.NewTimer(attachedCloseGracePeriod)
+		select {
+		case <-stderrDone:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	if stderrTail != nil {
+		if output := stderrTail.String(); output != "" {
+			return fmt.Errorf("attached process for container %q exited before container started: %s", containerName, output)
+		}
+	}
+	return fmt.Errorf("attached process for container %q exited before container started", containerName)
 }
 
 func evaluateStartupState(
@@ -1095,6 +1162,7 @@ func (client *Client) launchMCPContainer(
 	mcpArgs, err := buildMCPContainerArgs(
 		name, image, command, envFilePath, labels,
 		attachStdio, permConfig, internalNet, portBindings, isolateNetwork,
+		client.cliVersion.supportsTmpfsOptions(),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to build Apple container arguments for %q: %w", name, err)
@@ -1121,6 +1189,7 @@ func buildMCPContainerArgs(
 	internalNet string,
 	portBindings map[string][]runtime.PortBinding,
 	effectiveIsolation bool,
+	supportsTmpfsOptions bool,
 ) ([]string, error) {
 	var args []string
 	if attachStdio {
@@ -1148,7 +1217,7 @@ func buildMCPContainerArgs(
 	if err != nil {
 		return nil, err
 	}
-	args, err = appendMountArgs(args, permConfig)
+	args, err = appendMountArgs(args, permConfig, supportsTmpfsOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -1313,16 +1382,29 @@ func validateEnvVars(envVars map[string]string) error {
 	return nil
 }
 
+// appleEnvFileForbiddenChars contains NUL plus every code point in Swift's
+// CharacterSet.newlines (LF, VT, FF, CR, NEL U+0085, LS U+2028, PS U+2029).
+// apple/container splits --env-file on Swift's .newlines and fills lines
+// without '=' from the host process environment, so allowing any of these
+// characters in a key or value can inject variables or leak host secrets.
+const appleEnvFileForbiddenChars = "\n\v\f\r\x00\u0085\u2028\u2029"
+
 func validateEnvFileEntry(key, value string) error {
 	if key == "" {
 		return errors.New("environment variable name cannot be empty")
 	}
-	if strings.HasPrefix(key, "#") || strings.TrimSpace(key) != key || strings.ContainsAny(key, "=\r\n\x00") {
+	if strings.HasPrefix(key, "#") ||
+		strings.TrimSpace(key) != key ||
+		strings.Contains(key, "=") ||
+		strings.ContainsAny(key, appleEnvFileForbiddenChars) {
 		return fmt.Errorf("invalid environment variable name %q for Apple container --env-file", key)
 	}
-	if strings.ContainsAny(value, "\r\n\x00") {
+	if strings.ContainsAny(value, appleEnvFileForbiddenChars) {
 		// Never echo the value in the error because environment variables may contain secrets.
-		return fmt.Errorf("environment variable %q contains unsupported newline or NUL characters for Apple container --env-file", key)
+		return fmt.Errorf(
+			"environment variable %q contains unsupported line separator or NUL characters for Apple container --env-file",
+			key,
+		)
 	}
 	return nil
 }
@@ -1477,7 +1559,37 @@ func cloneStringMap(source map[string]string) map[string]string {
 
 const maxStderrLineBytes = 4096
 
+type stderrTailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (b *stderrTailBuffer) AppendLine(line string) {
+	if line == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.buf) > 0 {
+		b.buf = append(b.buf, '\n')
+	}
+	b.buf = append(b.buf, line...)
+	if len(b.buf) > maxStderrLineBytes {
+		b.buf = append([]byte(nil), b.buf[len(b.buf)-maxStderrLineBytes:]...)
+	}
+}
+
+func (b *stderrTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(string(b.buf))
+}
+
 func drainStderr(stderr io.ReadCloser, workloadName string, done chan<- struct{}) {
+	drainStderrWithTail(stderr, workloadName, done, nil)
+}
+
+func drainStderrWithTail(stderr io.ReadCloser, workloadName string, done chan<- struct{}, tail *stderrTailBuffer) {
 	defer close(done)
 	if stderr == nil {
 		return
@@ -1494,6 +1606,9 @@ func drainStderr(stderr io.ReadCloser, workloadName string, done chan<- struct{}
 		trimmed := strings.TrimSpace(string(lineBuf))
 		if trimmed != "" {
 			slog.Debug("Apple container stderr", "container", workloadName, "output", trimmed, "truncated", truncated)
+			if tail != nil {
+				tail.AppendLine(trimmed)
+			}
 		}
 		lineBuf = lineBuf[:0]
 		truncated = false
@@ -1752,6 +1867,22 @@ func (client *Client) prepareNetworkIsolation(
 		return nil, fmt.Errorf("failed to discover Apple container network isolation info: %w", err)
 	}
 
+	allowDockerGateway := options != nil && options.AllowDockerGateway
+	// The host's own interface addresses (LAN, Wi-Fi, VPN, public) are refused
+	// alongside the vmnet gateways so a workload cannot reach host services
+	// through the egress proxy. With --allow-docker-gateway the gateway set is
+	// allowed on any port ahead of the profile, so host interface addresses are
+	// omitted and the permission profile decides about them.
+	if !allowDockerGateway {
+		hostAddrs, hostErr := client.discoverHostInterfaceAddrs()
+		if hostErr != nil {
+			return nil, fmt.Errorf("failed to discover host interface addresses: %w", hostErr)
+		}
+		gatewayIPs = append(gatewayIPs, hostAddrs...)
+		slices.SortFunc(gatewayIPs, netip.Addr.Compare)
+		gatewayIPs = slices.Compact(gatewayIPs)
+	}
+
 	var netPerms *permissions.NetworkPermissions
 	if permissionProfile != nil {
 		netPerms = permissionProfile.Network
@@ -1760,7 +1891,7 @@ func (client *Client) prepareNetworkIsolation(
 	proxySpec := netproxy.Spec{
 		WorkloadName:       name,
 		Permissions:        netPerms,
-		AllowDockerGateway: options != nil && options.AllowDockerGateway,
+		AllowDockerGateway: allowDockerGateway,
 		GatewayIPs:         gatewayIPs,
 		BridgeSubnets:      bridgeSubnets,
 		InternalSubnets:    internalSubnets,

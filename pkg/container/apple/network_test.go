@@ -323,9 +323,9 @@ func TestProxyConfigDirLifecycleAndSafety(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "http_port 3128\n", string(content))
 
-	// Extra files (e.g. Squid's ERR_THV_BLOCKED refusal page) must live in a
-	// sibling directory outside ProxyConfigSubdir so apple/container does not
-	// drop the directory bind mount when a single file is mounted via --volume.
+	// Extra files (e.g. Squid's ERR_TOOLHIVE_PRIVATE_ADDRESS refusal page) must
+	// live in a sibling directory outside ProxyConfigSubdir so apple/container
+	// does not drop the directory bind mount when a single file is mounted via --volume.
 	extraPath, err := apple.WriteProxyConfigExtraFile(dir, netproxy.SquidBlockedPageName, []byte("blocked\n"))
 	require.NoError(t, err)
 	extraDir := filepath.Join(dir, apple.ProxyExtraSubdir)

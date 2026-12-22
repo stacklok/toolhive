@@ -45,6 +45,16 @@ func SetDeployLockDirForTest(client *Client, dir string) {
 	client.deployLockDir = dir
 }
 
+// SetHostInterfaceAddrsForTest overrides host interface address discovery in tests.
+func SetHostInterfaceAddrsForTest(client *Client, fn func() ([]netip.Addr, error)) {
+	client.hostInterfaceAddrs = fn
+}
+
+// SetCLIVersionForTest overrides the detected apple/container CLI version in tests.
+func SetCLIVersionForTest(client *Client, major, minor, patch int) {
+	client.cliVersion = cliVersion{major: major, minor: minor, patch: patch}
+}
+
 // NewImageManagerWithRunner constructs an ImageManager backed by a mock CommandRunner.
 func NewImageManagerWithRunner(runner CommandRunner) *ImageManager {
 	return newImageManagerWithRunner(runner)

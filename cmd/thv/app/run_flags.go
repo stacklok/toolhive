@@ -319,7 +319,8 @@ func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
 			"directly reachable on the internal network gateway IP.")
 	cmd.Flags().BoolVar(&config.ReadOnlyRootfs, "read-only-rootfs", false,
 		"Mount the MCP server container's root filesystem as read-only (Docker/Podman/Apple container). "+
-			"/tmp, /var/tmp and /run get a 64 MiB noexec tmpfs unless a volume already targets them; "+
+			"/tmp, /var/tmp and /run get a 64 MiB noexec tmpfs unless a volume already targets them "+
+			"(on Apple container 1.0-1.2, default tmpfs options apply); "+
 			"servers that write anywhere else outside their mounted volumes will fail.")
 	cmd.Flags().BoolVar(&config.AllowDockerGateway, "allow-docker-gateway", false,
 		"Allow outbound connections to Docker/Podman host addresses (all daemon bridge gateways, runtime host-alias IPs, "+

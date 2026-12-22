@@ -211,7 +211,7 @@ func deleteAllWorkloadsInGroup(ctx context.Context, groupName string) error {
 
 // filterWorkloadsForBulkOp scopes implicit bulk CLI operations (--all / --group)
 // to workloads manageable by the active runtime and reports any skipped
-// workloads managed by another runtime.
+// workloads managed by another runtime or backed by an unreadable config.
 func filterWorkloadsForBulkOp(
 	ctx context.Context,
 	manager workloads.Manager,
@@ -220,6 +220,14 @@ func filterWorkloadsForBulkOp(
 ) ([]string, int) {
 	included, skipped := workloads.FilterWorkloadsForActiveRuntime(ctx, manager, names)
 	for _, s := range skipped {
+		if s.Err != nil {
+			fmt.Fprintf(
+				os.Stderr,
+				"Skipping workload %q (%s): unreadable saved configuration (%v)\n",
+				s.Name, action, s.Err,
+			)
+			continue
+		}
 		fmt.Fprintf(
 			os.Stderr,
 			"Skipping workload %q (%s): managed by the %q runtime (re-run with TOOLHIVE_RUNTIME=%s)\n",

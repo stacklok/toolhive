@@ -354,9 +354,10 @@ func SquidDomains(hosts []string) []string {
 // most print it into a mailto link with %W, so an error page would echo the
 // ingress token back to the client, which the proxy runner passes through.
 // The ingress container mounts an empty read-only directory over the packaged
-// templates, which error_directory points at, so every error gets Squid's
-// built-in static page ("Internal Error: Missing Template ERR_...") with the
-// status code unchanged.
+// templates (or an empty tmpfs with default options on apple/container
+// 1.0.x-1.2.2, which does not parse tmpfs options), which error_directory
+// points at, so every error gets Squid's built-in static page
+// ("Internal Error: Missing Template ERR_...") with the status code unchanged.
 func writeIngressErrorPageConfig(sb *strings.Builder) {
 	sb.WriteString("# Static error pages: never echo the request, which carries the ingress token\n" +
 		"email_err_data off\n" +

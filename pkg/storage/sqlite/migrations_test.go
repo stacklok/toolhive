@@ -350,7 +350,8 @@ func TestMigrations_PluginSigstoreBundleAppliesOverPriorState(t *testing.T) {
 
 // TestMigrations_RooCodeClientRemovedFromPriorState verifies migration 007
 // removes the roo-code client from installed_skills.client_apps in rows written
-// by an earlier version, and leaves every other row as it was.
+// by an earlier version, deletes rows that listed only roo-code, and leaves
+// every other row as it was.
 func TestMigrations_RooCodeClientRemovedFromPriorState(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -371,6 +372,7 @@ func TestMigrations_RooCodeClientRemovedFromPriorState(t *testing.T) {
 		clientApps  any    // JSON passed to jsonb(), or nil for SQL NULL
 		wantType    string // SQLite storage type: "blob" for JSONB, "null" for SQL NULL
 		wantClients []string
+		wantDeleted bool // a row left with no clients is deleted, with its entry
 	}{
 		{
 			name:        "roo-code-in-middle",
@@ -381,8 +383,7 @@ func TestMigrations_RooCodeClientRemovedFromPriorState(t *testing.T) {
 		{
 			name:        "roo-code-only",
 			clientApps:  `["roo-code"]`,
-			wantType:    "blob",
-			wantClients: []string{},
+			wantDeleted: true,
 		},
 		{
 			name:        "without-roo-code",
@@ -418,6 +419,17 @@ func TestMigrations_RooCodeClientRemovedFromPriorState(t *testing.T) {
 	store := NewSkillStore(db)
 	assertMigrated := func(stage string) {
 		for i, row := range rows {
+			if row.wantDeleted {
+				// An empty client list would mean "all detected clients" to
+				// the skills service, so neither row nor entry may remain.
+				var n int
+				require.NoError(t, db.DB().QueryRow(
+					`SELECT (SELECT COUNT(*) FROM installed_skills WHERE entry_id = ?)
+					      + (SELECT COUNT(*) FROM entries WHERE id = ?)`, i+1, i+1,
+				).Scan(&n), "%s: %s", stage, row.name)
+				assert.Zero(t, n, "%s: %s row and entry deleted", stage, row.name)
+				continue
+			}
 			var gotType string
 			err := db.DB().QueryRow(
 				`SELECT typeof(client_apps) FROM installed_skills WHERE entry_id = ?`, i+1,

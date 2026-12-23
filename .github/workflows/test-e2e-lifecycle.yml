@@ -38,9 +38,9 @@ jobs:
       fail-fast: false
       matrix:
         version: [
-          "kindest/node:v1.33.7",
-          "kindest/node:v1.34.3",
-          "kindest/node:v1.35.1"
+          "kindest/node:v1.35.8",
+          "kindest/node:v1.36.4",
+          "kindest/node:v1.37.0"
         ]
 
     steps:

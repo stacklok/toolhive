@@ -43,8 +43,10 @@ const (
 	dfpDNSQueryTimeout = "10s"
 	// dfpDNSFailureRefreshBase and dfpDNSFailureRefreshMax configure
 	// exponential backoff for retrying failed DNS cache entries instead of
-	// Envoy's 60s fixed default.
-	dfpDNSFailureRefreshBase = "2s"
+	// Envoy's 60s fixed default. The base matches Envoy's dns_min_refresh_rate
+	// default (5s), which floors the backoff, so a smaller base would never
+	// take effect.
+	dfpDNSFailureRefreshBase = "5s"
 	dfpDNSFailureRefreshMax  = "30s"
 	// caresQueryTimeoutSeconds sets the initial per-try UDP timeout in c-ares.
 	// Envoy overrides c-ares's 2s library default back to 5s, which matches
@@ -52,11 +54,13 @@ const (
 	// cold-start UDP DNS packet is dropped (for example on Apple container
 	// vmnet startup).
 	caresQueryTimeoutSeconds uint64 = 2
-	// caresQueryTries caps c-ares resolution attempts per nameserver (matching
-	// c-ares's library default of 3). Actual retransmission timing uses
-	// c-ares's adaptive jittered backoff and is bounded overall by
+	// caresQueryTries caps c-ares resolution attempts per nameserver. It is
+	// above Envoy's default of 4 so slow lookups do not fail faster than on
+	// main: once c-ares has seen a few responses, the per-try timeout drops to
+	// max(250ms, 5 x average latency), so the 2s initial timeout above applies
+	// only to the first lookups. Retransmission timing is bounded overall by
 	// dfpDNSQueryTimeout.
-	caresQueryTries uint32 = 3
+	caresQueryTries uint32 = 5
 
 	// DFPCacheName is the shared DNS cache config name used by both the DFP
 	// HTTP filter and the DFP cluster extension.
@@ -483,7 +487,7 @@ func embeddedIPv4Forms(prefixes []netip.Prefix) []netip.Prefix {
 // gateways, so they stay reachable (except under a profile that allows any
 // host, where the listed hosts get no exemption, as on Squid).
 func BuildDFPDNSCache(spec Spec) EnvoyDNSCache {
-	// Configure c-ares with a shorter per-try timeout (2s, 3 tries) inside a
+	// Configure c-ares with a shorter initial per-try timeout (2s, 5 tries) inside a
 	// 10s DFP query timeout. By default Envoy sets both DFP dns_query_timeout
 	// and c-ares query_timeout_seconds to 5s, so a single dropped UDP DNS
 	// packet (such as on Apple container cold VM boot) aborts with 503 DF

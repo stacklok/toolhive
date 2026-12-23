@@ -194,7 +194,7 @@ func TestBuildDFPDNSCache_DNSRetryConfig(t *testing.T) {
 	assert.Equal(t, "10s", cache.DNSQueryTimeout)
 	require.NotNil(t, cache.DNSFailureRefreshRate)
 	assert.Equal(t, &EnvoyRefreshRate{
-		BaseInterval: "2s",
+		BaseInterval: "5s",
 		MaxInterval:  "30s",
 	}, cache.DNSFailureRefreshRate)
 	require.NotNil(t, cache.TypedDNSResolverConfig)
@@ -204,7 +204,7 @@ func TestBuildDFPDNSCache_DNSRetryConfig(t *testing.T) {
 	assert.Equal(t, &EnvoyCaresDNSResolverConfig{
 		Type:                TypeCaresDNSResolver,
 		QueryTimeoutSeconds: 2,
-		QueryTries:          3,
+		QueryTries:          5,
 	}, caresCfg)
 	assert.Empty(t, caresCfg.Resolvers, "production config must not override /etc/resolv.conf")
 
@@ -224,11 +224,11 @@ func TestBuildDFPDNSCache_DNSRetryConfig(t *testing.T) {
 	require.NoError(t, err)
 	s := string(raw)
 	assert.Contains(t, s, `"dns_query_timeout":"10s"`)
-	assert.Contains(t, s, `"dns_failure_refresh_rate":{"base_interval":"2s","max_interval":"30s"}`)
+	assert.Contains(t, s, `"dns_failure_refresh_rate":{"base_interval":"5s","max_interval":"30s"}`)
 	assert.Contains(t, s, `"typed_dns_resolver_config":{"name":"envoy.network.dns_resolver.cares"`)
 	assert.Contains(t, s, `"@type":"`+TypeCaresDNSResolver+`"`)
 	assert.Contains(t, s, `"query_timeout_seconds":2`)
-	assert.Contains(t, s, `"query_tries":3`)
+	assert.Contains(t, s, `"query_tries":5`)
 	assert.NotContains(t, s, `"resolvers"`)
 }
 

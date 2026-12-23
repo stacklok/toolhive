@@ -167,18 +167,24 @@ IPv4 forms (`127.1`, `2130706433`), which the cache resolves like names. IPv6
 ranges are generated for configuration parity but remain dormant while DFP DNS
 is `V4_ONLY`; gateway IPv6 literals are enforced by authority RBAC. If every
 IPv4 answer is filtered, resolution fails; a previously approved cached address
-may remain, but a filtered address never becomes eligible for a new connection. The cache also configures `dns_query_timeout` (`10s`), `dns_failure_refresh_rate`
-jittered exponential backoff (`2s` base, `30s` max), and the c-ares resolver
-extension (`envoy.network.dns_resolver.cares` with `query_timeout_seconds: 2`
-and `query_tries: 3`, leaving `resolvers` unset so `/etc/resolv.conf` is used).
+may remain, but a filtered address never becomes eligible for a new connection.
+
+The cache also configures `dns_query_timeout` (`10s`), `dns_failure_refresh_rate`
+jittered exponential backoff (`5s` base, `30s` max; Envoy floors the backoff at
+its `dns_min_refresh_rate` default of `5s`), and the c-ares resolver extension
+(`envoy.network.dns_resolver.cares` with `query_timeout_seconds: 2` and
+`query_tries: 5`, leaving `resolvers` unset so `/etc/resolv.conf` is used). The
+`2s` is only the initial per-try timeout: once c-ares has seen a few responses,
+it uses `max(250ms, 5 x average latency)`, so the higher try count keeps slow
+lookups from failing earlier than with Envoy's default of 4 tries.
 By default Envoy sets both `dns_query_timeout` and c-ares's
 `query_timeout_seconds` to `5s`, which aborts a lookup with `503 DF` before
 c-ares can retry a dropped cold-start UDP DNS packet (for example on Apple
 container vmnet startup) and caches the failure for Envoy's `60s`
 `dns_refresh_rate` default.
 
-The filter and
-cluster use the same named cache configuration, as required by Envoy.
+The filter and cluster use the same named cache configuration, as required by
+Envoy.
 
 The ALLOW filter implements the permission profile's `Outbound` rules:
 - `InsecureAllowAll: true` → single wildcard policy (`any: true`)

@@ -693,6 +693,88 @@ func TestUpdateWorkloadFromRequest_KeepsAuthzAuditTokenExchangeAndWebhooks(t *te
 	}
 }
 
+// TestBuildFullRunConfig_KeptSettingsOnEdit covers the partial edit cases: no
+// persisted state, an authz path in the request replacing the persisted one,
+// and the carried-over token exchange parameters reaching the middleware.
+func TestBuildFullRunConfig_KeptSettingsOnEdit(t *testing.T) {
+	t.Parallel()
+
+	writeAuthz := func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "authz.json")
+		require.NoError(t, os.WriteFile(path, []byte(`{"version":"1.0","type":"cedarv1","cedar":`+
+			`{"policies":["permit(principal, action == Action::\"call_tool\", resource == Tool::\"weather\");"],`+
+			`"entities_json":"[]"}}`), 0600))
+		return path
+	}
+	middlewareTypes := func(runConfig *runner.RunConfig) []string {
+		var got []string
+		for _, mw := range runConfig.MiddlewareConfigs {
+			got = append(got, mw.Type)
+		}
+		return got
+	}
+	build := func(t *testing.T, req *createRequest, persisted *runner.RunConfig) *runner.RunConfig {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		mockGroupManager := groupsmocks.NewMockManager(ctrl)
+		mockGroupManager.EXPECT().Exists(gomock.Any(), "default").Return(true, nil)
+		service := &WorkloadService{groupManager: mockGroupManager, configProvider: config.NewDefaultProvider()}
+		runConfig, err := service.BuildFullRunConfig(context.Background(), req, 0, persisted)
+		require.NoError(t, err)
+		return runConfig
+	}
+	newRequest := func(authzPath string) *createRequest {
+		return &createRequest{
+			Name:          "testserver",
+			updateRequest: updateRequest{URL: "https://mcp.example.com/mcp", AuthzConfig: authzPath},
+		}
+	}
+
+	t.Run("no persisted state adds none of the kept middleware", func(t *testing.T) {
+		t.Parallel()
+		runConfig := build(t, newRequest(""), nil)
+		for _, mt := range []string{
+			authz.MiddlewareType, audit.MiddlewareType, tokenexchange.MiddlewareType,
+			validating.MiddlewareType, mutating.MiddlewareType,
+		} {
+			assert.NotContains(t, middlewareTypes(runConfig), mt)
+		}
+		assert.Empty(t, runConfig.AuthzConfigPath)
+		assert.Nil(t, runConfig.AuditConfig)
+	})
+
+	t.Run("request authz path replaces the persisted one", func(t *testing.T) {
+		t.Parallel()
+		oldPath, newPath := writeAuthz(t), writeAuthz(t)
+		persisted := &runner.RunConfig{AuthzConfigPath: oldPath, AuthzConfig: &authz.Config{Version: "old"}}
+		runConfig := build(t, newRequest(newPath), persisted)
+		assert.Equal(t, newPath, runConfig.AuthzConfigPath)
+		require.NotNil(t, runConfig.AuthzConfig)
+		assert.NotEqual(t, "old", runConfig.AuthzConfig.Version)
+		assert.Contains(t, middlewareTypes(runConfig), authz.MiddlewareType)
+	})
+
+	t.Run("persisted token exchange and default audit reach the middleware", func(t *testing.T) {
+		t.Parallel()
+		persisted := &runner.RunConfig{
+			AuditConfig: audit.DefaultConfig(),
+			TokenExchangeConfig: &tokenexchange.Config{
+				TokenURL: "https://issuer.example.com/token", ClientID: "client", Audience: "aud",
+			},
+		}
+		runConfig := build(t, newRequest(""), persisted)
+		assert.NotNil(t, runConfig.AuditConfig)
+		assert.Contains(t, middlewareTypes(runConfig), audit.MiddlewareType)
+		idx := slices.IndexFunc(runConfig.MiddlewareConfigs, func(mw types.MiddlewareConfig) bool {
+			return mw.Type == tokenexchange.MiddlewareType
+		})
+		require.GreaterOrEqual(t, idx, 0)
+		assert.Contains(t, string(runConfig.MiddlewareConfigs[idx].Parameters), "https://issuer.example.com/token")
+		assert.Contains(t, string(runConfig.MiddlewareConfigs[idx].Parameters), "aud")
+	})
+}
+
 // writeFactorySentinelConfig writes a YAML config file with DisableUsageMetrics: true
 // as a sentinel value and returns its path.
 func writeFactorySentinelConfig(t *testing.T, dir string) string {

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
+	"github.com/stacklok/toolhive/pkg/authz"
 	"github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/container/templates"
@@ -32,6 +34,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/transport"
 	"github.com/stacklok/toolhive/pkg/transport/types"
+	"github.com/stacklok/toolhive/pkg/webhook"
 	"github.com/stacklok/toolhive/pkg/workloads"
 	wterrors "github.com/stacklok/toolhive/pkg/workloads/types/errors"
 )
@@ -377,6 +380,8 @@ func (s *WorkloadService) BuildFullRunConfig(
 			retriever.ErrInvalidRunConfig, req.ProxyReadTimeout, parseErr)
 	}
 
+	kept := settingsKeptOnEdit(req, persisted)
+
 	options := []runner.RunConfigBuilderOption{
 		runner.WithRuntime(s.containerRuntime),
 		runner.WithCmdArgs(req.CmdArguments),
@@ -390,8 +395,12 @@ func (s *WorkloadService) BuildFullRunConfig(
 		runner.WithDebug(s.debugMode),
 		runner.WithVolumes(req.Volumes),
 		runner.WithSecrets(runSecrets),
-		runner.WithAuthzConfigPath(req.AuthzConfig),
-		runner.WithAuditConfigPath(""),
+		runner.WithAuthzConfigPath(kept.authzConfigPath),
+		runner.WithAuthzConfig(kept.authzConfig),
+		runner.WithAuditConfigPath(kept.auditConfigPath),
+		runner.WithTokenExchangeConfig(kept.tokenExchange),
+		runner.WithValidatingWebhooks(kept.validatingWebhooks),
+		runner.WithMutatingWebhooks(kept.mutatingWebhooks),
 		runner.WithPermissionProfile(req.PermissionProfile),
 		runner.WithNetworkIsolation(networkIsolationEnabled(req.NetworkIsolation)),
 		runner.WithTrustProxyHeaders(req.TrustProxyHeaders),
@@ -402,7 +411,7 @@ func (s *WorkloadService) BuildFullRunConfig(
 		runner.WithTransportAndPorts(req.Transport, req.ProxyPort, req.TargetPort),
 		runner.WithMaxRequestBodySize(req.MaxRequestBodySize),
 		runner.WithProxyReadTimeout(proxyReadTimeout),
-		runner.WithAuditEnabled(false, ""),
+		runner.WithAuditEnabled(kept.enableAudit, kept.auditConfigPath),
 		runner.WithTokenValidatorConfig(apiOIDCConfig),
 		runner.WithToolsFilter(req.ToolsFilter),
 		runner.WithToolsOverride(toolsOverride),
@@ -459,39 +468,17 @@ func (s *WorkloadService) BuildFullRunConfig(
 		options = append(options, runner.WithInstructions(persisted.Instructions))
 	}
 
-	// Authorization, audit, token exchange and webhooks cannot be set through
-	// the API, so an edit keeps the persisted ones, as the upgrade applier does.
-	// An authz config path in the request replaces the persisted one. These
-	// options must come before the middleware options, which read them.
-	authzConfigPath := req.AuthzConfig
-	var tokenExchangeConfig *tokenexchange.Config
-	enableAudit, auditConfigPath := false, ""
-	if persisted != nil {
-		if authzConfigPath == "" {
-			authzConfigPath = persisted.AuthzConfigPath
-			options = append(options, runner.WithAuthzConfig(persisted.AuthzConfig))
-		}
-		tokenExchangeConfig = persisted.TokenExchangeConfig
-		options = append(options,
-			runner.WithTokenExchangeConfig(persisted.TokenExchangeConfig),
-			runner.WithAuditConfigPath(persisted.AuditConfigPath),
-			runner.WithValidatingWebhooks(persisted.ValidatingWebhooks),
-			runner.WithMutatingWebhooks(persisted.MutatingWebhooks),
-		)
-		enableAudit, auditConfigPath = persisted.AuditConfig != nil, persisted.AuditConfigPath
-	}
-
 	// Configure middleware from flags
 	options = append(options,
 		runner.WithMiddlewareFromFlags(
 			apiOIDCConfig,
-			tokenExchangeConfig,
+			kept.tokenExchange,
 			req.ToolsFilter,
 			toolsOverride,
 			telemetryConfig,
-			authzConfigPath,
-			enableAudit,
-			auditConfigPath,
+			kept.authzConfigPath,
+			kept.enableAudit,
+			kept.auditConfigPath,
 			req.Name,
 			transportType,
 			cfg.DisableUsageMetrics,
@@ -502,10 +489,6 @@ func (s *WorkloadService) BuildFullRunConfig(
 	if err != nil {
 		slog.Error("failed to build run config", "error", err)
 		return nil, fmt.Errorf("%w: Failed to build run config: %w", retriever.ErrInvalidRunConfig, err)
-	}
-
-	if persisted != nil {
-		runConfig.WithAudit(persisted.AuditConfig)
 	}
 
 	// Enforce policy gate and pull image before returning. The policy check
@@ -831,4 +814,37 @@ func applyRemoteDefaults(req *createRequest, md *regtypes.RemoteServerMetadata) 
 	if len(req.Headers) == 0 && len(md.Headers) > 0 {
 		req.Headers = md.Headers
 	}
+}
+
+// keptSettings holds the settings the API cannot express and an edit therefore
+// carries over from the persisted RunConfig.
+type keptSettings struct {
+	authzConfigPath    string
+	authzConfig        *authz.Config
+	enableAudit        bool
+	auditConfigPath    string
+	tokenExchange      *tokenexchange.Config
+	validatingWebhooks []webhook.Config
+	mutatingWebhooks   []webhook.Config
+}
+
+// settingsKeptOnEdit returns the authorization, audit, token exchange and
+// webhook settings an edit keeps. A non-empty authz_config path in the request
+// replaces the persisted authorization config. The other settings have no API
+// field, so the persisted ones are always kept, as the upgrade applier does.
+func settingsKeptOnEdit(req *createRequest, persisted *runner.RunConfig) keptSettings {
+	kept := keptSettings{authzConfigPath: req.AuthzConfig}
+	if persisted == nil {
+		return kept
+	}
+	if kept.authzConfigPath == "" {
+		kept.authzConfigPath = persisted.AuthzConfigPath
+		kept.authzConfig = persisted.AuthzConfig
+	}
+	kept.enableAudit = persisted.AuditConfig != nil
+	kept.auditConfigPath = persisted.AuditConfigPath
+	kept.tokenExchange = persisted.TokenExchangeConfig
+	kept.validatingWebhooks = slices.Clone(persisted.ValidatingWebhooks)
+	kept.mutatingWebhooks = slices.Clone(persisted.MutatingWebhooks)
+	return kept
 }

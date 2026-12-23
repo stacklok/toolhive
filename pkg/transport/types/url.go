@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strings"
 
 	"github.com/stacklok/toolhive/pkg/transport/ssecommon"
 	"github.com/stacklok/toolhive/pkg/transport/streamable"
@@ -14,6 +15,32 @@ import (
 
 // LocalhostIPv4 is the standard IPv4 address for localhost
 const LocalhostIPv4 = "127.0.0.1"
+
+// EffectiveProxyHost resolves a configured proxy bind host into the host
+// segment used to reach the local proxy (for readiness probes, `thv list`, and
+// `thv client register`). Empty and wildcard bind addresses (`0.0.0.0`, `::`)
+// fall back to fallback (for example LocalhostIPv4 or "localhost"), while an
+// explicit non-loopback interface address (such as a vmnet gateway IP passed
+// via `--host`) is preserved and bracketed when IPv6.
+func EffectiveProxyHost(host, fallback string) string {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" || trimmed == "0.0.0.0" || trimmed == "::" {
+		return fallback
+	}
+	if strings.EqualFold(trimmed, "localhost") || trimmed == LocalhostIPv4 || trimmed == "::1" {
+		if strings.EqualFold(fallback, "localhost") {
+			return fallback
+		}
+		if trimmed == "::1" {
+			return "[::1]"
+		}
+		return trimmed
+	}
+	if strings.Contains(trimmed, ":") && !strings.HasPrefix(trimmed, "[") {
+		return "[" + trimmed + "]"
+	}
+	return trimmed
+}
 
 // GenerateMCPServerURL generates the URL for an MCP server.
 // If remoteURL is provided, the remote server's path will be used as the path of the proxy.

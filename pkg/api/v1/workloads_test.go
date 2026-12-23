@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive-core/httperr"
 	regtypes "github.com/stacklok/toolhive-core/registry/types"
 	apierrors "github.com/stacklok/toolhive/pkg/api/errors"
 	"github.com/stacklok/toolhive/pkg/auth"
@@ -1335,6 +1337,75 @@ func TestUpdateWorkload_PortReuse(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code, "When an explicit port is provided, it should be used instead of reusing")
 		assert.Contains(t, w.Body.String(), "test-workload", "When an explicit port is provided, it should be used instead of reusing")
 	})
+}
+
+func TestWorkloadRoutes_RuntimeMismatchReturnsConflict(t *testing.T) {
+	t.Parallel()
+
+	mismatchErr := httperr.WithCode(
+		errors.New(`workload "apple-app" is managed by the "apple" runtime, but the active runtime is "docker"`),
+		http.StatusConflict,
+	)
+
+	tests := []struct {
+		name    string
+		method  string
+		path    string
+		setup   func(*workloadsmocks.MockManager)
+		handler func(*WorkloadRoutes) func(http.ResponseWriter, *http.Request) error
+	}{
+		{
+			name:   "delete returns 409 Conflict",
+			method: http.MethodDelete,
+			path:   "/api/v1beta/workloads/apple-app",
+			setup: func(m *workloadsmocks.MockManager) {
+				m.EXPECT().GetWorkload(gomock.Any(), "apple-app").Return(core.Workload{Name: "apple-app"}, nil)
+				m.EXPECT().DeleteWorkloads(gomock.Any(), []string{"apple-app"}).Return(nil, mismatchErr)
+			},
+			handler: func(r *WorkloadRoutes) func(http.ResponseWriter, *http.Request) error { return r.deleteWorkload },
+		},
+		{
+			name:   "stop returns 409 Conflict",
+			method: http.MethodPost,
+			path:   "/api/v1beta/workloads/apple-app/stop",
+			setup: func(m *workloadsmocks.MockManager) {
+				m.EXPECT().GetWorkload(gomock.Any(), "apple-app").Return(core.Workload{Name: "apple-app"}, nil)
+				m.EXPECT().StopWorkloads(gomock.Any(), []string{"apple-app"}).Return(nil, mismatchErr)
+			},
+			handler: func(r *WorkloadRoutes) func(http.ResponseWriter, *http.Request) error { return r.stopWorkload },
+		},
+		{
+			name:   "restart returns 409 Conflict",
+			method: http.MethodPost,
+			path:   "/api/v1beta/workloads/apple-app/restart",
+			setup: func(m *workloadsmocks.MockManager) {
+				m.EXPECT().GetWorkload(gomock.Any(), "apple-app").Return(core.Workload{Name: "apple-app"}, nil)
+				m.EXPECT().RestartWorkloads(gomock.Any(), []string{"apple-app"}, false).Return(nil, mismatchErr)
+			},
+			handler: func(r *WorkloadRoutes) func(http.ResponseWriter, *http.Request) error { return r.restartWorkload },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			mockMgr := workloadsmocks.NewMockManager(ctrl)
+			tt.setup(mockMgr)
+
+			routes := &WorkloadRoutes{workloadManager: mockMgr}
+			req := httptest.NewRequest(tt.method, tt.path, nil)
+			rctx := chi.NewRouteContext()
+			rctx.URLParams.Add("name", "apple-app")
+			req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+			w := httptest.NewRecorder()
+			apierrors.ErrorHandler(tt.handler(routes)).ServeHTTP(w, req)
+
+			assert.Equal(t, http.StatusConflict, w.Code)
+			assert.Contains(t, w.Body.String(), "apple")
+		})
+	}
 }
 
 func makeMockRetriever(

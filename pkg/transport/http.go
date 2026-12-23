@@ -44,6 +44,7 @@ type HTTPTransport struct {
 	targetPort         int
 	targetHost         string
 	containerName      string
+	containerBaseName  string
 	targetURI          string
 	deployer           rt.Deployer
 	debug              bool
@@ -265,6 +266,14 @@ func (t *HTTPTransport) setContainerName(containerName string) {
 	t.containerName = containerName
 }
 
+// setContainerBaseName configures the transport with the canonical workload
+// base name so exact-ID runtime operations can verify container ownership.
+func (t *HTTPTransport) setContainerBaseName(baseName string) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.containerBaseName = baseName
+}
+
 // setTargetURI configures the transport with the target URI for proxying.
 // This is an unexported method used by the option pattern.
 func (t *HTTPTransport) setTargetURI(targetURI string) {
@@ -389,13 +398,17 @@ func (t *HTTPTransport) Start(ctx context.Context) error {
 		return nil
 	}
 
-	// Create a container monitor
-	monitorRuntime, err := container.NewFactory().Create(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to create container monitor: %w", err)
+	// Create a container monitor (reuse deployer when it already implements Runtime)
+	var err error
+	monitorRuntime, ok := t.deployer.(rt.Runtime)
+	if !ok {
+		monitorRuntime, err = container.NewFactory().Create(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to create container monitor: %w", err)
+		}
 	}
 	t.monitorRuntime = monitorRuntime // Store for reconnection
-	t.monitor = container.NewMonitor(monitorRuntime, t.containerName)
+	t.monitor = container.NewMonitorWithBaseName(monitorRuntime, t.containerName, t.containerBaseName)
 
 	// Start monitoring the container
 	t.errorCh, err = t.monitor.StartMonitoring(ctx)
@@ -434,8 +447,14 @@ func (t *HTTPTransport) Stop(ctx context.Context) error {
 
 		// Stop the container if deployer is available
 		if t.deployer != nil && t.containerName != "" {
-			if err := t.deployer.StopWorkload(ctx, t.containerName); err != nil {
-				return fmt.Errorf("failed to stop workload: %w", err)
+			var stopErr error
+			if exactRT, ok := t.deployer.(rt.ExactContainerRuntime); ok {
+				stopErr = exactRT.StopContainerByID(ctx, t.containerName, t.containerBaseName)
+			} else {
+				stopErr = t.deployer.StopWorkload(ctx, t.containerName)
+			}
+			if stopErr != nil {
+				return fmt.Errorf("failed to stop workload: %w", stopErr)
 			}
 		}
 	}
@@ -545,7 +564,7 @@ func (t *HTTPTransport) reconnectMonitor(ctx context.Context) error {
 	}
 
 	// Create a new monitor that records the current (post-restart) start time
-	t.monitor = container.NewMonitor(t.monitorRuntime, t.containerName)
+	t.monitor = container.NewMonitorWithBaseName(t.monitorRuntime, t.containerName, t.containerBaseName)
 
 	// Start monitoring — errorCh is reassigned here, which is safe because
 	// handleContainerExit (the only reader) runs on the same goroutine and
@@ -573,6 +592,14 @@ func (t *HTTPTransport) ShouldRestart() bool {
 	// Don't restart if container was removed or restarted by Docker (use typed error check)
 	return !errors.Is(t.containerExitErr, rt.ErrContainerRemoved) &&
 		!errors.Is(t.containerExitErr, rt.ErrContainerRestarted)
+}
+
+// WasContainerRemoved reports whether the container monitor explicitly observed
+// that the container was removed from the runtime.
+func (t *HTTPTransport) WasContainerRemoved() bool {
+	t.exitErrMutex.Lock()
+	defer t.exitErrMutex.Unlock()
+	return errors.Is(t.containerExitErr, rt.ErrContainerRemoved)
 }
 
 // IsRunning checks if the transport is currently running.

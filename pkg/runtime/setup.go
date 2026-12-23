@@ -9,10 +9,14 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
+	"strconv"
+	"strings"
 
 	"github.com/stacklok/toolhive-core/permissions"
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/ignore"
+	lb "github.com/stacklok/toolhive/pkg/labels"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
@@ -62,6 +66,10 @@ func Setup(
 	scalingConfig *rt.ScalingConfig,
 	runConfigMCPServerGeneration int64,
 ) (*SetupResult, error) {
+	if _, hasAux := labels[lb.LabelAuxiliary]; hasAux {
+		return nil, fmt.Errorf("label %q is reserved for trusted auxiliary deployments", lb.LabelAuxiliary)
+	}
+
 	// Add transport-specific environment variables
 	env, ok := transportEnvMap[transportType]
 	if !ok && transportType != types.TransportTypeStdio {
@@ -112,26 +120,7 @@ func Setup(
 	if transportType == types.TransportTypeStdio {
 		containerOptions.AttachStdio = true
 	} else {
-		// Expose the target port in the container
-		containerPortStr := fmt.Sprintf("%d/tcp", targetPort)
-		containerOptions.ExposedPorts[containerPortStr] = struct{}{}
-
-		// Create host port bindings (configurable through the --host flag)
-		portBindings := []rt.PortBinding{
-			{
-				HostIP:   host,
-				HostPort: fmt.Sprintf("%d", targetPort),
-			},
-		}
-
-		// Set the port bindings
-		// Note: if the user explicitly publishes the target port using --publish,
-		// we append the default transport binding to the list of bindings for that port.
-		if _, ok := containerOptions.PortBindings[containerPortStr]; ok {
-			containerOptions.PortBindings[containerPortStr] = append(containerOptions.PortBindings[containerPortStr], portBindings...)
-		} else {
-			containerOptions.PortBindings[containerPortStr] = portBindings
-		}
+		addTargetPortBinding(containerOptions, targetPort, host, targetHost)
 	}
 
 	// Create the container
@@ -164,27 +153,117 @@ func Setup(
 	if transportType == types.TransportTypeStdio {
 		result.TargetURI = ""
 	} else {
-		// Update target host and port if needed (for Kubernetes)
-		if (transportType == types.TransportTypeSSE || transportType == types.TransportTypeStreamableHTTP) && rt.IsKubernetesRuntime() {
-			// If the MCPServiceName is set, use it as the target host
-			if containerOptions.MCPServiceName != "" {
-				result.TargetHost = containerOptions.MCPServiceName
-			}
-		}
-
-		// we don't want to override the targetPort in a Kubernetes deployment. Because
-		// by default the Kubernetes container deployer returns `0` for the exposedPort
-		// therefore causing the "target port not set" error when it is assigned to the targetPort.
-		// Issues:
-		// - https://github.com/stacklok/toolhive/issues/902
-		// - https://github.com/stacklok/toolhive/issues/924
-		if !rt.IsKubernetesRuntime() {
-			result.TargetPort = exposedPort
-		}
-
-		// Construct target URI
-		result.TargetURI = fmt.Sprintf("http://%s:%d", result.TargetHost, result.TargetPort)
+		populateResultTargetURI(result, transportType, targetHost, exposedPort, permissionProfile, containerOptions, isolateNetwork)
 	}
 
 	return result, nil
+}
+
+func populateResultTargetURI(
+	result *SetupResult,
+	transportType types.TransportType,
+	targetHost string,
+	exposedPort int,
+	permissionProfile *permissions.Profile,
+	containerOptions *rt.DeployWorkloadOptions,
+	isolateNetwork bool,
+) {
+	if (transportType == types.TransportTypeSSE || transportType == types.TransportTypeStreamableHTTP) && rt.IsKubernetesRuntime() {
+		if containerOptions.MCPServiceName != "" {
+			result.TargetHost = containerOptions.MCPServiceName
+		}
+	}
+
+	// Don't override targetPort in Kubernetes (where exposedPort is 0; see #902, #924).
+	if !rt.IsKubernetesRuntime() {
+		networkMode := effectiveNetworkMode(permissionProfile)
+		effectiveIsolation := containerOptions.IngressToken != "" ||
+			(isolateNetwork && networking.IsBridgeMode(networkMode))
+		result.TargetHost = resolveBackendDialHost(targetHost, effectiveIsolation)
+		result.TargetPort = exposedPort
+	}
+
+	result.TargetURI = "http://" + net.JoinHostPort(result.TargetHost, strconv.Itoa(result.TargetPort))
+}
+
+// addTargetPortBinding configures the container's implicit MCP transport port
+// exposure and host binding.
+func addTargetPortBinding(containerOptions *rt.DeployWorkloadOptions, targetPort int, host, targetHost string) {
+	containerOptions.TargetPort = targetPort
+
+	containerPortStr := fmt.Sprintf("%d/tcp", targetPort)
+	containerOptions.ExposedPorts[containerPortStr] = struct{}{}
+
+	// Keep the implicit backend port on host loopback whenever --target-host is
+	// default, loopback, or wildcard so binding the authenticated proxy runner
+	// to a non-loopback --host (e.g. 0.0.0.0 or a vmnet gateway IP) never
+	// exposes the unauthenticated backend externally. Only when the caller
+	// explicitly pairs a non-loopback, non-wildcard --target-host (such as
+	// host.docker.internal in a Linux devcontainer) with an explicit --host IP
+	// do we publish on that host interface.
+	portBindings := []rt.PortBinding{
+		{
+			HostIP:   resolveBackendBindHostIP(host, targetHost),
+			HostPort: fmt.Sprintf("%d", targetPort),
+		},
+	}
+
+	// Note: if the user explicitly publishes the target port using --publish,
+	// we append the default transport binding to the list of bindings for that port.
+	containerOptions.PortBindings[containerPortStr] = append(containerOptions.PortBindings[containerPortStr], portBindings...)
+}
+
+func isLoopbackOrWildcardTarget(targetHost string) bool {
+	trimmed := strings.TrimSpace(targetHost)
+	if trimmed == "" || trimmed == "0.0.0.0" || trimmed == "::" || strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(trimmed); ip != nil {
+		return ip.IsLoopback() || ip.IsUnspecified()
+	}
+	return false
+}
+
+// resolveBackendBindHostIP returns the host IP used to publish an implicit
+// backend port for local container runtimes. For default, loopback, or wildcard
+// --target-host values it always returns host loopback (127.0.0.1 or ::1). When
+// the caller explicitly passes a non-loopback, non-wildcard --target-host
+// (for example host.docker.internal from a Linux devcontainer) together with a
+// literal --host IP (for example 0.0.0.0 or 172.17.0.1), it honors that host IP
+// so the proxy can reach the published backend on the requested interface.
+func resolveBackendBindHostIP(host, targetHost string) string {
+	trimmedTarget := strings.TrimSpace(targetHost)
+	if !isLoopbackOrWildcardTarget(trimmedTarget) {
+		if trimmedHost := strings.TrimSpace(host); net.ParseIP(trimmedHost) != nil {
+			return trimmedHost
+		}
+	}
+	if trimmedTarget == "::1" {
+		return "::1"
+	}
+	return types.LocalhostIPv4
+}
+
+func effectiveNetworkMode(profile *permissions.Profile) string {
+	if profile != nil && profile.Network != nil {
+		return strings.TrimSpace(profile.Network.Mode)
+	}
+	return ""
+}
+
+// resolveBackendDialHost selects the dial address for the host proxy:
+//   - empty or wildcard addresses ("", "0.0.0.0", "::") fall back to 127.0.0.1,
+//   - IPv6 loopback ("::1") under network isolation dials 127.0.0.1 because the
+//     isolated ingress proxy always binds IPv4 loopback, and
+//   - any other explicit targetHost (such as "host.docker.internal") is honored
+//     as the dial host.
+func resolveBackendDialHost(targetHost string, effectiveIsolation bool) string {
+	trimmed := strings.TrimSpace(targetHost)
+	if trimmed == "" || trimmed == "0.0.0.0" || trimmed == "::" {
+		return types.LocalhostIPv4
+	}
+	if effectiveIsolation && trimmed == "::1" {
+		return types.LocalhostIPv4
+	}
+	return trimmed
 }

@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -136,22 +137,30 @@ func (execCommandRunner) StartAttached(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Use explicit os.Pipe pairs for stdout and stderr rather than
+	// cmd.StdoutPipe/StderrPipe so a single background waiter goroutine can
+	// observe early process exit immediately without racing against pipe reads.
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		return nil, fmt.Errorf("failed to create stdout pipe: %w", err)
 	}
-	stderr, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
-		_ = stdout.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return nil, fmt.Errorf("failed to create stderr pipe: %w", err)
 	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	if startErr := cmd.Start(); startErr != nil {
 		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderr.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		return nil, &CommandError{
 			Command: name,
 			Args:    redactSensitiveArgs(args),
@@ -159,12 +168,25 @@ func (execCommandRunner) StartAttached(
 		}
 	}
 
-	return &execAttachedProcess{
+	// Close the parent's copies of the write ends so readers observe EOF as
+	// soon as the child process (and any descendants) close them.
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+
+	done := make(chan struct{})
+	proc := &execAttachedProcess{
 		cmd:    cmd,
 		stdin:  stdin,
-		stdout: stdout,
-		stderr: stderr,
-	}, nil
+		stdout: stdoutR,
+		stderr: stderrR,
+		done:   done,
+	}
+	go func() {
+		proc.waitErr = cmd.Wait()
+		close(done)
+	}()
+
+	return proc, nil
 }
 
 func buildAllowedCommand(ctx context.Context, name string, args ...string) (*exec.Cmd, error) {
@@ -356,16 +378,22 @@ func extractEnvArgSpec(args []string, idx int) (string, int, bool) {
 }
 
 type execAttachedProcess struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	stderr io.ReadCloser
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdout  io.ReadCloser
+	stderr  io.ReadCloser
+	done    chan struct{}
+	waitErr error
 }
 
 func (proc *execAttachedProcess) Stdin() io.WriteCloser { return proc.stdin }
 func (proc *execAttachedProcess) Stdout() io.ReadCloser { return proc.stdout }
 func (proc *execAttachedProcess) Stderr() io.ReadCloser { return proc.stderr }
-func (proc *execAttachedProcess) Wait() error           { return proc.cmd.Wait() }
+func (proc *execAttachedProcess) Done() <-chan struct{} { return proc.done }
+func (proc *execAttachedProcess) Wait() error {
+	<-proc.done
+	return proc.waitErr
+}
 func (proc *execAttachedProcess) Kill() error {
 	if proc.cmd.Process == nil {
 		return nil

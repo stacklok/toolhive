@@ -24,6 +24,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/migration"
 	"github.com/stacklok/toolhive/pkg/registry"
 	_ "github.com/stacklok/toolhive/pkg/secrets/clients" // registers 1Password
+	"github.com/stacklok/toolhive/pkg/state/importtx"
 	"github.com/stacklok/toolhive/pkg/usagemetrics"
 	_ "github.com/stacklok/toolhive/pkg/vmcp/discovery/environment" // registers runtime workload discovery
 	_ "github.com/stacklok/toolhive/pkg/vmcp/optimizer/sqlitestore" // registers the optimizer tool store
@@ -58,6 +59,7 @@ func main() {
 	// Check if container runtime is available early, but skip for informational commands
 	if !app.IsInformationalCommand(os.Args) {
 		if err := container.CheckRuntimeAvailable(); err != nil {
+			failPendingDetachedImport()
 			slog.Error(err.Error())
 			os.Exit(1)
 		}
@@ -85,6 +87,7 @@ func main() {
 		// which default to --group default (e.g. run, list) work without the
 		// user having to create the group manually.
 		if err := migration.EnsureDefaultGroupExists(); err != nil {
+			failPendingDetachedImport()
 			slog.Error("failed to ensure default group exists", "error", err)
 			os.Exit(1)
 		}
@@ -94,6 +97,7 @@ func main() {
 
 	// Skip update check for completion command or if we are running in kubernetes
 	if err := cmd.ExecuteContext(ctx); err != nil {
+		failPendingDetachedImport()
 		// Clean up any remaining lock files on error exit
 		lockfile.CleanupAllLocks()
 		os.Exit(app.ExitCodeFromError(err))
@@ -103,7 +107,25 @@ func main() {
 	lockfile.CleanupAllLocks()
 }
 
-// setupSignalHandler configures signal handling to ensure lock files are cleaned up
+// failPendingDetachedImport rolls back an unclaimed detached --from-config
+// import attempt when the spawned child process exits with an error before
+// restartSingleWorkload takes ownership of the attempt.
+func failPendingDetachedImport() {
+	attemptID := os.Getenv(importtx.AttemptEnv)
+	workloadName := os.Getenv(importtx.WorkloadEnv)
+	if attemptID == "" || workloadName == "" {
+		return
+	}
+	_ = os.Unsetenv(importtx.AttemptEnv)
+	_ = os.Unsetenv(importtx.WorkloadEnv)
+	_ = importtx.Rollback(workloadName, attemptID)
+}
+
+// setupSignalHandler configures signal handling so the first termination signal
+// cancels active operations (letting lock holders finish rollback and release
+// their own locks cleanly before main's final CleanupAllLocks). Stopping signal
+// notification after the first signal lets a second Ctrl-C terminate
+// immediately via the OS default handler.
 func setupSignalHandler() context.Context {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
@@ -111,8 +133,8 @@ func setupSignalHandler() context.Context {
 	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // G118 - cancel called in signal handler goroutine
 	go func() {
 		<-sigCh
-		slog.Debug("received signal, cleaning up lock files")
-		lockfile.CleanupAllLocks()
+		signal.Stop(sigCh)
+		slog.Debug("received signal, cancelling active operations")
 		cancel()
 	}()
 

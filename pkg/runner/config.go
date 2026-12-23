@@ -5,6 +5,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -89,6 +90,12 @@ type RunConfig struct {
 
 	// BaseName is the base name used for the container (without prefixes)
 	BaseName string `json:"base_name,omitempty" yaml:"base_name,omitempty"`
+
+	// ContainerRuntime records the container runtime family that owns this
+	// workload (for example, "docker", "apple", or "kubernetes") so subsequent
+	// lifecycle commands do not misclassify or remove state under a different
+	// runtime when auto-detection order changes.
+	ContainerRuntime string `json:"container_runtime,omitempty" yaml:"container_runtime,omitempty"`
 
 	// Transport is the transport mode (stdio, sse, or streamable-http)
 	Transport types.TransportType `json:"transport" yaml:"transport" enums:"stdio,sse,streamable-http,inspector"`
@@ -398,7 +405,21 @@ func (c *RunConfig) WriteJSON(w io.Writer) error {
 }
 
 // ReadJSON deserializes the RunConfig from JSON read from the provided reader
+// and performs legacy plaintext credential migration (including persisting the
+// migrated RunConfig back to disk).
 func ReadJSON(r io.Reader) (*RunConfig, error) {
+	return readJSON(r, true)
+}
+
+// ReadJSONForImport deserializes a RunConfig from an incoming --from-config
+// file without side effects (no secret-store writes or SaveState persistence).
+// Callers should invoke (*RunConfig).MigrateCredentials once conflict checks,
+// policy enforcement, and transaction snapshotting have succeeded.
+func ReadJSONForImport(r io.Reader) (*RunConfig, error) {
+	return readJSON(r, false)
+}
+
+func readJSON(r io.Reader, migrateAndPersist bool) (*RunConfig, error) {
 	var config RunConfig
 	if err := state.ReadJSON(r, &config); err != nil {
 		return nil, err
@@ -428,14 +449,16 @@ func ReadJSON(r io.Reader) (*RunConfig, error) {
 		config.SchemaVersion = CurrentSchemaVersion
 	}
 
-	// Migrate plain text OAuth client secrets to CLI format
-	if err := migrateOAuthClientSecret(&config); err != nil {
-		return nil, fmt.Errorf("failed to migrate OAuth client secret: %w", err)
-	}
+	if migrateAndPersist {
+		// Migrate plain text OAuth client secrets to CLI format
+		if _, err := migrateOAuthClientSecret(&config, true); err != nil {
+			return nil, fmt.Errorf("failed to migrate OAuth client secret: %w", err)
+		}
 
-	// Migrate plain text bearer tokens to CLI format
-	if err := migrateBearerToken(&config); err != nil {
-		return nil, fmt.Errorf("failed to migrate bearer token: %w", err)
+		// Migrate plain text bearer tokens to CLI format
+		if _, err := migrateBearerToken(&config, true); err != nil {
+			return nil, fmt.Errorf("failed to migrate bearer token: %w", err)
+		}
 	}
 
 	// Repair legacy serialized auth middleware in memory without rewriting the source config.
@@ -452,6 +475,50 @@ func ReadJSON(r io.Reader) (*RunConfig, error) {
 	degradeNetworkIsolation(&config)
 
 	return &config, nil
+}
+
+// MigrateCredentials converts legacy plaintext OAuth client secrets and bearer
+// tokens in c to CLI secret references in memory without writing RunConfig
+// state to disk. It returns the list of newly created secret names so callers
+// can delete them if a subsequent import step fails. If the second migration
+// fails after the first created a secret, the first secret is deleted before
+// returning.
+func (c *RunConfig) MigrateCredentials() ([]string, error) {
+	if c == nil {
+		return nil, nil
+	}
+	var created []string
+	oauthSecret, err := migrateOAuthClientSecret(c, false)
+	if err != nil {
+		return nil, fmt.Errorf("failed to migrate OAuth client secret: %w", err)
+	}
+	if oauthSecret != "" {
+		created = append(created, oauthSecret)
+	}
+	bearerSecret, err := migrateBearerToken(c, false)
+	if err != nil {
+		cleanupCreatedSecrets(created)
+		return nil, fmt.Errorf("failed to migrate bearer token: %w", err)
+	}
+	if bearerSecret != "" {
+		created = append(created, bearerSecret)
+	}
+	return created, nil
+}
+
+func cleanupCreatedSecrets(secretNames []string) {
+	if len(secretNames) == 0 {
+		return
+	}
+	secretManager, err := authsecrets.GetSecretsManager()
+	if err != nil || !secretManager.Capabilities().CanDelete {
+		return
+	}
+	for _, name := range secretNames {
+		if delErr := secretManager.DeleteSecret(context.Background(), name); delErr != nil {
+			slog.Warn("failed to clean up partially migrated secret", "secret", name, "error", delErr)
+		}
+	}
 }
 
 // degradeNetworkIsolation drops network isolation from a loaded config when its
@@ -485,18 +552,18 @@ func degradeNetworkIsolation(config *RunConfig) {
 
 // migrateOAuthClientSecret migrates plain text OAuth client secrets to CLI format
 // This handles the transition from storing plain text secrets to CLI format references
-func migrateOAuthClientSecret(config *RunConfig) error {
+func migrateOAuthClientSecret(config *RunConfig, persist bool) (string, error) {
 	if config.RemoteAuthConfig == nil {
-		return nil // No OAuth config to migrate
+		return "", nil // No OAuth config to migrate
 	}
 
 	if config.RemoteAuthConfig.ClientSecret == "" {
-		return nil
+		return "", nil
 	}
 
 	// Check if the client secret is already in CLI format
 	if _, err := secrets.ParseSecretParameter(config.RemoteAuthConfig.ClientSecret); err == nil {
-		return nil // Already in CLI format, no migration needed
+		return "", nil // Already in CLI format, no migration needed
 	}
 
 	// The client secret is in plain text format - migrate it
@@ -506,36 +573,42 @@ func migrateOAuthClientSecret(config *RunConfig) error {
 		authsecrets.TokenTypeOAuthClientSecret,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to process OAuth client secret: %w", err)
+		return "", fmt.Errorf("failed to process OAuth client secret: %w", err)
 	}
 
 	// Update the RunConfig to use the CLI format reference
 	config.RemoteAuthConfig.ClientSecret = cliFormatSecret
-
-	// Save the migrated RunConfig back to disk so migration only happens once
-	if err := config.SaveState(context.Background()); err != nil {
-		// Log error without potentially sensitive details - only log error type and message
-		slog.Warn("failed to save migrated RunConfig for workload", "name", config.Name, "error", err)
-		// Don't fail the migration - the secret is already stored and the config is updated in memory
+	var createdName string
+	if parsed, parseErr := secrets.ParseSecretParameter(cliFormatSecret); parseErr == nil {
+		createdName = parsed.Name
 	}
 
-	return nil
+	if persist {
+		// Save the migrated RunConfig back to disk so migration only happens once
+		if err := config.SaveState(context.Background()); err != nil {
+			// Log error without potentially sensitive details - only log error type and message
+			slog.Warn("failed to save migrated RunConfig for workload", "name", config.Name, "error", err)
+			// Don't fail the migration - the secret is already stored and the config is updated in memory
+		}
+	}
+
+	return createdName, nil
 }
 
 // migrateBearerToken migrates plain text bearer tokens to CLI format
 // This handles the transition from storing plain text tokens to CLI format references
-func migrateBearerToken(config *RunConfig) error {
+func migrateBearerToken(config *RunConfig, persist bool) (string, error) {
 	if config.RemoteAuthConfig == nil {
-		return nil // No remote auth config to migrate
+		return "", nil // No remote auth config to migrate
 	}
 
 	if config.RemoteAuthConfig.BearerToken == "" {
-		return nil
+		return "", nil
 	}
 
 	// Check if the bearer token is already in CLI format
 	if _, err := secrets.ParseSecretParameter(config.RemoteAuthConfig.BearerToken); err == nil {
-		return nil // Already in CLI format, no migration needed
+		return "", nil // Already in CLI format, no migration needed
 	}
 
 	// The bearer token is in plain text format - migrate it
@@ -545,20 +618,26 @@ func migrateBearerToken(config *RunConfig) error {
 		authsecrets.TokenTypeBearerToken,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to process bearer token: %w", err)
+		return "", fmt.Errorf("failed to process bearer token: %w", err)
 	}
 
 	// Update the RunConfig to use the CLI format reference
 	config.RemoteAuthConfig.BearerToken = cliFormatToken
-
-	// Save the migrated RunConfig back to disk so migration only happens once
-	if err := config.SaveState(context.Background()); err != nil {
-		// Log error without potentially sensitive details - only log error type and message
-		slog.Warn("failed to save migrated RunConfig for workload", "name", config.Name, "error", err)
-		// Don't fail the migration - the secret is already stored and the config is updated in memory
+	var createdName string
+	if parsed, parseErr := secrets.ParseSecretParameter(cliFormatToken); parseErr == nil {
+		createdName = parsed.Name
 	}
 
-	return nil
+	if persist {
+		// Save the migrated RunConfig back to disk so migration only happens once
+		if err := config.SaveState(context.Background()); err != nil {
+			// Log error without potentially sensitive details - only log error type and message
+			slog.Warn("failed to save migrated RunConfig for workload", "name", config.Name, "error", err)
+			// Don't fail the migration - the secret is already stored and the config is updated in memory
+		}
+	}
+
+	return createdName, nil
 }
 
 // NewRunConfig creates a new RunConfig with default values
@@ -853,8 +932,24 @@ func (c *RunConfig) GetBaseName() string {
 	return c.BaseName
 }
 
+// MarshalStateJSON normalizes persisted runtime metadata and serializes the
+// run configuration to the exact JSON bytes written by SaveState.
+func (c *RunConfig) MarshalStateJSON() ([]byte, error) {
+	if c.RemoteURL == "" && c.ContainerRuntime == "" && c.Deployer != nil {
+		c.ContainerRuntime = rt.Family(c.Deployer)
+	}
+	var buf bytes.Buffer
+	if err := c.WriteJSON(&buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // SaveState saves the run configuration to the state store
 func (c *RunConfig) SaveState(ctx context.Context) error {
+	if c.RemoteURL == "" && c.ContainerRuntime == "" && c.Deployer != nil {
+		c.ContainerRuntime = rt.Family(c.Deployer)
+	}
 	return state.SaveRunConfig(ctx, c)
 }
 

@@ -254,6 +254,72 @@ type HostGatewayResolver interface {
 	HostGateway(ctx context.Context) (string, error)
 }
 
+// OrphanCleaner is an optional capability interface implemented by runtimes
+// whose isolated sidecars and networks can outlive an externally deleted
+// primary container. Implementations must only remove verified auxiliary
+// resources belonging to containerName, must never delete a primary workload
+// container, and must return an error if a primary container belonging to
+// workloadName appears (for example from a concurrent deployment).
+type OrphanCleaner interface {
+	CleanupOrphanedResources(ctx context.Context, workloadName, containerName string) error
+}
+
+// AtomicDeployRollback is an optional capability interface implemented by
+// runtimes whose DeployWorkload rolls back all resources it created (including
+// post-creation failures) using deployment-scoped ownership checks. Callers
+// should not run generic DeleteWorkloads cleanup when DeployWorkload fails on
+// such a runtime, because that could delete a concurrent winning deployment.
+type AtomicDeployRollback interface {
+	HasAtomicDeployRollback() bool
+}
+
+// ExactContainerRuntime is an optional capability interface implemented by
+// runtimes that can inspect, attach, stream logs, stop, or remove a workload
+// by its exact resolved container ID while verifying its expected canonical
+// workload basename. This avoids ambiguous basename-first re-resolution across
+// manager, transport, and monitor boundaries when one workload's container ID
+// collides with another workload's basename.
+type ExactContainerRuntime interface {
+	StopContainerByID(ctx context.Context, containerID, expectedBaseName string) error
+	RemoveContainerByID(ctx context.Context, containerID, expectedBaseName string) error
+	AttachToContainerByID(ctx context.Context, containerID, expectedBaseName string) (io.WriteCloser, io.ReadCloser, error)
+	IsContainerRunningByID(ctx context.Context, containerID, expectedBaseName string) (bool, error)
+	GetContainerInfoByID(ctx context.Context, containerID, expectedBaseName string) (ContainerInfo, error)
+	GetContainerLogsByID(ctx context.Context, containerID, expectedBaseName string, follow bool, lines int) (string, error)
+}
+
+// Typer is an optional capability interface implemented by runtimes that
+// report their concrete runtime.Type.
+type Typer interface {
+	RuntimeType() Type
+}
+
+// FamilyName returns the registered runtime family name for t ("docker" for
+// Docker-compatible runtimes, "apple" for Apple container, "kubernetes" for
+// Kubernetes), or "" when unknown.
+func (t Type) FamilyName() string {
+	switch t {
+	case TypeDocker, TypePodman, TypeColima:
+		return string(TypeDocker)
+	case TypeApple:
+		return string(TypeApple)
+	case TypeKubernetes:
+		return string(TypeKubernetes)
+	default:
+		return ""
+	}
+}
+
+// Family returns the registered runtime family name for rt ("docker",
+// "apple", "kubernetes"), or "" if rt does not implement Typer.
+func Family(rt any) string {
+	typer, ok := rt.(Typer)
+	if !ok {
+		return ""
+	}
+	return typer.RuntimeType().FamilyName()
+}
+
 // MountType represents the type of mount
 type MountType string
 
@@ -301,6 +367,15 @@ const IngressRefusedHeader = "X-ToolHive-Ingress-Refused"
 // These options control how the workload is deployed, including networking,
 // platform-specific configurations, and communication settings.
 type DeployWorkloadOptions struct {
+	// TargetPort is the container port serving the MCP HTTP/SSE transport.
+	// Zero for stdio workloads or callers that do not set it explicitly.
+	TargetPort int
+
+	// Auxiliary marks a trusted internal auxiliary deployment (such as the MCP
+	// Inspector or local TEI embedding container) that is permitted to carry the
+	// toolhive-auxiliary label. Never set by ordinary workload deploys.
+	Auxiliary bool
+
 	// ExposedPorts is a map of container ports to expose
 	// The key is in the format "port/protocol" (e.g., "8080/tcp")
 	// The value is an empty struct (not used)

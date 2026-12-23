@@ -58,6 +58,7 @@ type StdioTransport struct {
 	host              string
 	proxyPort         int
 	containerName     string
+	containerBaseName string
 	deployer          rt.Deployer
 	debug             bool
 	middlewares       []types.NamedMiddleware
@@ -200,6 +201,35 @@ func (t *StdioTransport) setContainerName(containerName string) {
 	t.containerName = containerName
 }
 
+// setContainerBaseName configures the transport with the canonical workload
+// base name so exact-ID runtime operations can verify container ownership.
+func (t *StdioTransport) setContainerBaseName(baseName string) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.containerBaseName = baseName
+}
+
+func (t *StdioTransport) attachToContainer(ctx context.Context) (io.WriteCloser, io.ReadCloser, error) {
+	if exactRT, ok := t.deployer.(rt.ExactContainerRuntime); ok {
+		return exactRT.AttachToContainerByID(ctx, t.containerName, t.containerBaseName)
+	}
+	return t.deployer.AttachToWorkload(ctx, t.containerName)
+}
+
+func (t *StdioTransport) isContainerRunning(ctx context.Context) (bool, error) {
+	if exactRT, ok := t.deployer.(rt.ExactContainerRuntime); ok {
+		return exactRT.IsContainerRunningByID(ctx, t.containerName, t.containerBaseName)
+	}
+	return t.deployer.IsWorkloadRunning(ctx, t.containerName)
+}
+
+func (t *StdioTransport) stopContainer(ctx context.Context) error {
+	if exactRT, ok := t.deployer.(rt.ExactContainerRuntime); ok {
+		return exactRT.StopContainerByID(ctx, t.containerName, t.containerBaseName)
+	}
+	return t.deployer.StopWorkload(ctx, t.containerName)
+}
+
 // setTargetURI configures the transport with the target URI for proxying.
 // For stdio transport, this is a no-op as stdio doesn't use a target URI.
 // This is an unexported method used by the option pattern.
@@ -223,7 +253,7 @@ func (t *StdioTransport) Start(ctx context.Context) error {
 
 	// Attach to the container
 	var err error
-	t.stdin, t.stdout, err = t.deployer.AttachToWorkload(ctx, t.containerName)
+	t.stdin, t.stdout, err = t.attachToContainer(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to attach to container: %w", err)
 	}
@@ -251,12 +281,15 @@ func (t *StdioTransport) Start(ctx context.Context) error {
 	// Start processing messages in a goroutine
 	go t.processMessages(ctx, t.stdin, t.stdout)
 
-	// Create a container monitor
-	monitorRuntime, err := container.NewFactory().Create(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to create container monitor: %w", err)
+	// Create a container monitor (reuse deployer when it already implements Runtime)
+	monitorRuntime, ok := t.deployer.(rt.Runtime)
+	if !ok {
+		monitorRuntime, err = container.NewFactory().Create(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to create container monitor: %w", err)
+		}
 	}
-	t.monitor = container.NewMonitor(monitorRuntime, t.containerName)
+	t.monitor = container.NewMonitorWithBaseName(monitorRuntime, t.containerName, t.containerBaseName)
 
 	// Start monitoring the container
 	t.errorCh, err = t.monitor.StartMonitoring(ctx)
@@ -361,13 +394,13 @@ func (t *StdioTransport) Stop(ctx context.Context) error {
 	// Stop the container if deployer is available and we haven't already stopped it
 	if t.deployer != nil && t.containerName != "" {
 		// Check if the workload is still running before trying to stop it
-		running, err := t.deployer.IsWorkloadRunning(ctx, t.containerName)
+		running, err := t.isContainerRunning(ctx)
 		if err != nil {
 			// If there's an error checking the workload status, it might be gone already
 			slog.Warn("failed to check workload status", "error", err)
 		} else if running {
 			// Only try to stop the workload if it's still running
-			if err := t.deployer.StopWorkload(ctx, t.containerName); err != nil {
+			if err := t.stopContainer(ctx); err != nil {
 				slog.Warn("failed to stop workload", "error", err)
 			}
 		}
@@ -522,7 +555,7 @@ func (t *StdioTransport) attemptReattachment(ctx context.Context, stdout io.Read
 		default:
 		}
 
-		running, checkErr := t.deployer.IsWorkloadRunning(ctx, t.containerName)
+		running, checkErr := t.isContainerRunning(ctx)
 		if checkErr != nil {
 			// Check if error is due to Docker being unavailable
 			if isDockerSocketError(checkErr) {
@@ -544,7 +577,7 @@ func (t *StdioTransport) attemptReattachment(ctx context.Context, stdout io.Read
 		slog.Warn("container is still running after stdout EOF, attempting to re-attach")
 
 		// Try to re-attach to the container
-		newStdin, newStdout, attachErr := t.deployer.AttachToWorkload(ctx, t.containerName)
+		newStdin, newStdout, attachErr := t.attachToContainer(ctx)
 		if attachErr != nil {
 			if errors.Is(attachErr, rt.ErrReattachNotSupported) {
 				// Retrying cannot help; the failure is logged once below.
@@ -870,4 +903,12 @@ func (t *StdioTransport) ShouldRestart() bool {
 	// Don't restart if container was removed or restarted by Docker (use typed error check)
 	return !errors.Is(t.containerExitErr, rt.ErrContainerRemoved) &&
 		!errors.Is(t.containerExitErr, rt.ErrContainerRestarted)
+}
+
+// WasContainerRemoved reports whether the container monitor explicitly observed
+// that the container was removed from the runtime.
+func (t *StdioTransport) WasContainerRemoved() bool {
+	t.exitErrMutex.Lock()
+	defer t.exitErrMutex.Unlock()
+	return errors.Is(t.containerExitErr, rt.ErrContainerRemoved)
 }

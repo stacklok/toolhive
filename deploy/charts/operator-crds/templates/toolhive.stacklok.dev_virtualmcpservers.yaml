@@ -1124,6 +1124,9 @@ spec:
                   upstreamProviders:
                     items:
                       properties:
+                        displayName:
+                          maxLength: 80
+                          type: string
                         name:
                           maxLength: 63
                           minLength: 1
@@ -5504,6 +5507,19 @@ spec:
                         rule fails admission instead of silently demanding the OAuth2 shape. When
                         adding a new type, extend both this rule and validateUpstreamProvider.
                       properties:
+                        displayName:
+                          description: |-
+                            DisplayName is an optional human-readable label for this upstream, shown to
+                            end users on the consent page ("You will sign in with ... next.") in place
+                            of Name. The page presents it as trusted text, so anyone allowed to edit
+                            this resource controls what users are told about where they sign in.
+                            It is display-only: never compared, used for routing, or persisted by the
+                            auth server, so it can change without invalidating sessions or remembered
+                            consent. The page strips control and format characters and trims
+                            whitespace at render time; when the result is empty, it shows Name.
+                            The maximum length matches the cap the consent page applies.
+                          maxLength: 80
+                          type: string
                         name:
                           description: |-
                             Name uniquely identifies this upstream provider.
@@ -6818,7 +6834,7 @@ spec:
                                 but remain available in the routing table for composite tools to use.
                                 This enables selective exposure of backend tools while allowing composite
                                 workflows to orchestrate all backend capabilities.
-                                Only used if ToolConfigRef is not specified.
+                                When ToolConfigRef is set and Filter is empty, the referenced toolsFilter is used.
                               items:
                                 type: string
                               type: array
@@ -6874,12 +6890,14 @@ spec:
                                 Overrides is an inline map of tool overrides for renaming and description changes.
                                 Overrides are applied to tools before conflict resolution and affect both
                                 advertising and routing (the overridden name is used everywhere).
-                                Only used if ToolConfigRef is not specified.
+                                When ToolConfigRef is set, the referenced toolsOverride fills tools
+                                without an inline override.
                               type: object
                             toolConfigRef:
                               description: |-
                                 ToolConfigRef references an MCPToolConfig resource for tool filtering and renaming.
-                                If specified, Filter and Overrides are ignored.
+                                The referenced values fill the gaps: toolsFilter is used when Filter is empty,
+                                and toolsOverride applies only to tools without an inline override.
                                 Only used when running in Kubernetes with the operator.
                               properties:
                                 name:
@@ -8868,7 +8886,8 @@ spec:
                           PerUser is a token bucket applied independently to each authenticated user
                           at the server level. Requires authentication to be enabled.
                           Each unique userID creates Redis keys that expire after 2x refillPeriod.
-                          Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.
+                          Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys,
+                          plus one more key per user when the server's MCP Events requests are limited.
                         properties:
                           maxTokens:
                             description: |-

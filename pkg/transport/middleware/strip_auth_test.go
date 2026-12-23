@@ -4,14 +4,17 @@
 package middleware
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 	typesmocks "github.com/stacklok/toolhive/pkg/transport/types/mocks"
 )
@@ -61,4 +64,82 @@ func TestStripAuthMiddleware(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, rec.Code)
 
 	assert.NoError(t, registered.Close())
+}
+
+// TestStripAuthMiddlewareRefusesEventsWebhook pins the MCP Events rule on a
+// workload that strips client credentials: the backend cannot tell callers
+// apart, so in the chain strip-auth -> mcp.ParsingMiddleware an events/subscribe
+// is refused with Forbidden (-32024) and never reaches the backend handler,
+// while any other method is forwarded with its credentials removed.
+func TestStripAuthMiddlewareRefusesEventsWebhook(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		body        string
+		wantForward bool
+		wantStatus  int
+	}{
+		{
+			name: "events/subscribe is refused",
+			body: `{"jsonrpc":"2.0","id":"sub-1","method":"events/subscribe",` +
+				`"params":{"name":"clock-tick","delivery":{"mode":"webhook","url":"https://hook.example","secret":"s"}}}`,
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "events/unsubscribe is refused",
+			body:       `{"jsonrpc":"2.0","id":"sub-1","method":"events/unsubscribe","params":{"name":"clock-tick"}}`,
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:        "tools/call is forwarded",
+			body:        `{"jsonrpc":"2.0","id":"sub-1","method":"tools/call","params":{"name":"echo"}}`,
+			wantForward: true,
+			wantStatus:  http.StatusNoContent,
+		},
+		{
+			name:        "events/poll is forwarded",
+			body:        `{"jsonrpc":"2.0","id":"sub-1","method":"events/poll","params":{"name":"clock-tick"}}`,
+			wantForward: true,
+			wantStatus:  http.StatusNoContent,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var captured *http.Request
+			backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				captured = r
+				w.WriteHeader(http.StatusNoContent)
+			})
+			chain := (&StripAuthMiddleware{}).Handler()(mcp.ParsingMiddleware(backend))
+
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer toolhive-jwt")
+			rec := httptest.NewRecorder()
+			chain.ServeHTTP(rec, req)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			if tt.wantForward {
+				require.NotNil(t, captured, "the request must reach the backend handler")
+				assert.Empty(t, captured.Header.Get("Authorization"), "Authorization must be stripped")
+				return
+			}
+
+			assert.Nil(t, captured, "a refused events webhook request must never reach the backend handler")
+			var got struct {
+				ID    string `json:"id"`
+				Error *struct {
+					Code int64 `json:"code"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got), "body: %s", rec.Body.String())
+			assert.Equal(t, "sub-1", got.ID)
+			require.NotNil(t, got.Error)
+			assert.Equal(t, mcp.CodeEventsForbidden, got.Error.Code)
+		})
+	}
 }

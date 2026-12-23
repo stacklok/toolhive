@@ -18,6 +18,7 @@ import (
 
 	"authelia.com/provider/oauth2"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -80,13 +81,16 @@ func (h *Handler) DeviceAuthorizationHandler(w http.ResponseWriter, req *http.Re
 
 	req.Body = http.MaxBytesReader(w, req.Body, MaxDCRBodySize)
 	if err := req.ParseForm(); err != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "failed to parse request body")
+		h.refuseDeviceAuthorization(w, req, coreaudit.NewAnonymousActor(),
+			http.StatusBadRequest, "invalid_request", "failed to parse request body")
 		return
 	}
 
 	clientID := req.PostForm.Get("client_id")
+	claimed := claimedClientActor(clientID)
 	if clientID == "" {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "The client_id parameter is required.")
+		h.refuseDeviceAuthorization(w, req, claimed,
+			http.StatusBadRequest, "invalid_request", "The client_id parameter is required.")
 		return
 	}
 
@@ -96,6 +100,7 @@ func (h *Handler) DeviceAuthorizationHandler(w http.ResponseWriter, req *http.Re
 	// the client's retry of the same assertion fail with invalid_client.
 	if h.deviceAuthorizationLimiter != nil && h.deviceAuthorizationLimiter.Tokens() < 1 {
 		writeDeviceAuthorizationRateLimited(w)
+		h.auditDeviceAuthorization(req, claimed, coreaudit.OutcomeDenied, reasonRateLimited, "", nil)
 		return
 	}
 
@@ -105,22 +110,25 @@ func (h *Handler) DeviceAuthorizationHandler(w http.ResponseWriter, req *http.Re
 		// *fosite.Fosite. A test double substituting h.provider without this
 		// method would hit this path.
 		slog.Error("device authorization: provider does not support client authentication", "client_id", clientID)
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to authenticate client")
+		h.refuseDeviceAuthorization(w, req, claimed,
+			http.StatusInternalServerError, "server_error", "failed to authenticate client")
 		return
 	}
 	client, _, err := authenticator.AuthenticateClient(ctx, req, req.PostForm)
 	if err != nil {
 		if errors.Is(err, storage.ErrCIMDRateLimited) {
 			writeCIMDRateLimitedOAuth(w)
+			h.auditDeviceAuthorization(req, claimed, coreaudit.OutcomeDenied, reasonCIMDRateLimited, "", nil)
 			return
 		}
 		rfcErr := oauth2.ErrorToRFC6749Error(err)
 		slog.Debug("device authorization: client authentication failed", "client_id", clientID, "error", err)
-		writeOAuthError(w, rfcErr.CodeField, rfcErr.ErrorField, rfcErr.GetDescription())
+		h.refuseDeviceAuthorization(w, req, claimed, rfcErr.CodeField, rfcErr.ErrorField, rfcErr.GetDescription())
 		return
 	}
+	actor := h.deviceClientActor(client)
 	if !client.GetGrantTypes().Has(oauthproto.GrantTypeDeviceCode) {
-		writeOAuthError(w, http.StatusBadRequest, "unauthorized_client",
+		h.refuseDeviceAuthorization(w, req, actor, http.StatusBadRequest, "unauthorized_client",
 			"The OAuth 2.0 Client is not allowed to use authorization grant 'urn:ietf:params:oauth:grant-type:device_code'.")
 		return
 	}
@@ -128,7 +136,7 @@ func (h *Handler) DeviceAuthorizationHandler(w http.ResponseWriter, req *http.Re
 	requestedScopes := strings.Fields(req.PostForm.Get("scope"))
 	scopes, _, dcrErr := registration.ValidateScopes(requestedScopes, h.config.ScopesSupported)
 	if dcrErr != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_scope", dcrErr.ErrorDescription)
+		h.refuseDeviceAuthorization(w, req, actor, http.StatusBadRequest, "invalid_scope", dcrErr.ErrorDescription)
 		return
 	}
 
@@ -138,13 +146,15 @@ func (h *Handler) DeviceAuthorizationHandler(w http.ResponseWriter, req *http.Re
 	// flow is disabled or in tests that construct Handler directly.
 	if h.deviceAuthorizationLimiter != nil && !h.deviceAuthorizationLimiter.Allow() {
 		writeDeviceAuthorizationRateLimited(w)
+		h.auditDeviceAuthorization(req, actor, coreaudit.OutcomeDenied, reasonRateLimited, "", nil)
 		return
 	}
 
 	device, err := h.storeNewDeviceRequest(ctx, client.GetID(), scopes, client.GetAudience())
 	if err != nil {
 		slog.Error("device authorization: failed to store device request", "client_id", clientID, "error", err)
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to create device authorization request")
+		h.refuseDeviceAuthorization(w, req, actor,
+			http.StatusInternalServerError, "server_error", "failed to create device authorization request")
 		return
 	}
 
@@ -172,6 +182,7 @@ func (h *Handler) DeviceAuthorizationHandler(w http.ResponseWriter, req *http.Re
 	if err := json.NewEncoder(w).Encode(response); err != nil {
 		slog.Error("failed to encode device authorization response", "error", err)
 	}
+	h.auditDeviceAuthorization(req, actor, coreaudit.OutcomeSuccess, "", device.DeviceCode, scopes)
 }
 
 // storeNewDeviceRequest generates a fresh device_code/user_code pair and
@@ -253,6 +264,17 @@ func generateUserCode() (string, error) {
 		i++
 	}
 	return string(idx[:userCodeGroupLength]) + "-" + string(idx[userCodeGroupLength:]), nil
+}
+
+// refuseDeviceAuthorization answers a device authorization request by actor
+// with the OAuth error errorCode, description and statusCode, and writes its
+// audit event: a refusal with errorCode as the reason, or outcome error for a
+// 5xx.
+func (h *Handler) refuseDeviceAuthorization(
+	w http.ResponseWriter, req *http.Request, actor coreaudit.Actor, statusCode int, errorCode, description string,
+) {
+	writeOAuthError(w, statusCode, errorCode, description)
+	h.auditDeviceAuthorization(req, actor, refusalOutcome(statusCode), errorCode, "", nil)
 }
 
 // writeOAuthError writes a bare RFC 6749-shaped JSON error body. Unlike

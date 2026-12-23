@@ -5,6 +5,7 @@ package audit
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -16,8 +17,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 )
 
-// AuthServerAuditor is the embedded authorization server's token auditor.
-var _ authaudit.TokenAuditor = (*AuthServerAuditor)(nil)
+// AuthServerAuditor is the embedded authorization server's auditor.
+var _ authaudit.Auditor = (*AuthServerAuditor)(nil)
 
 // AuthServerAuditor writes the audit events of ToolHive's embedded
 // authorization server. Unlike the Auditor it is not HTTP middleware: the
@@ -30,12 +31,19 @@ var _ authaudit.TokenAuditor = (*AuthServerAuditor)(nil)
 // toolhive-core audit.RefusalLimiter, which bounds them: anonymous events
 // share one budget per minute per limiter, so a flood of refused requests
 // cannot flood the audit log, and past the budget they are only counted in an
-// overflow summary. Other events go to the auditor's logger every time.
+// overflow summary. The exception is a successful anonymous event on an
+// endpoint open by design (authaudit.Event.OpenEndpoint): it is not a
+// refusal, so the limiter writes it straight through, unbounded and
+// uncounted, and the endpoint's own rate limit bounds its volume. Other events
+// go to the auditor's logger every time.
 //
 // Events record identifiers only: never a token, an authorization code, a
-// PKCE verifier or a client secret. A success event, and an error event for a
-// user actor, record the address of the connection the request arrived on
-// (RemoteAddr). Refusals and every event for an anonymous actor go through the
+// device or user code, a PKCE verifier, an assertion or a client secret. An
+// event built from a request records the address of the connection the
+// request arrived on (RemoteAddr): a success event, including an anonymous
+// success on an open endpoint, and a failure or error event for a user actor.
+// An event Record writes without a request has the builder's local source.
+// Refusals and the other events for an anonymous actor go through the
 // limiter, which gives them its local source. Every event carries
 // the request id the request context holds (toolhive-core's
 // audit.ContextWithRequestID) as metadata.extra.request_id.
@@ -131,72 +139,65 @@ func (a *AuthServerAuditor) Close() error {
 	return a.closeErr
 }
 
-// TokenIssued writes eventType with outcome success for the access token the
-// token request r issued to actor. tokenID is the token's jti claim, and
-// details are written as the target's extra keys; they must hold identifiers
-// only, never a token or a secret.
-func (a *AuthServerAuditor) TokenIssued(
-	r *http.Request, eventType string, actor coreaudit.Actor, tokenID string, details map[string]string,
-) {
-	a.log(r, eventType, OutcomeSuccess, actor, coreaudit.Target{
-		Type:  targetTypeAccessToken,
-		ID:    tokenID,
-		Extra: details,
-	}, "")
-}
-
-// TokenRefused writes eventType as a refusal of the token request r by actor,
-// with reason, such as an OAuth error code, when it is a valid reason token.
-// For a request the server could not tie to a user, actor is anonymous, and
-// any client id it names is the client's claim.
-func (a *AuthServerAuditor) TokenRefused(r *http.Request, eventType string, actor coreaudit.Actor, reason string) {
-	a.log(r, eventType, OutcomeDenied, actor, coreaudit.Target{Type: targetTypeTokenEndpoint}, reason)
-}
-
-// TokenFailed writes eventType with outcome error for the token request r,
-// which the server failed to serve, with reason when it is a valid reason
-// token.
-func (a *AuthServerAuditor) TokenFailed(r *http.Request, eventType string, actor coreaudit.Actor, reason string) {
-	a.log(r, eventType, OutcomeError, actor, coreaudit.Target{Type: targetTypeTokenEndpoint}, reason)
-}
-
-// log builds and writes one event. A denied outcome is built as a refusal.
-// Refusals and anonymous events go through the limiter; the rest go to the
+// Record builds and writes event. r is the request that caused it, whose
+// connection is the event's source, or nil, in which case the event has the
+// builder's local source; ctx carries the request id. An event with outcome
+// denied is built as a refusal, and an anonymous success with OpenEndpoint
+// set is built with toolhive-core's audit.WithOpenEndpoint, so the anonymous
+// actor may have outcome success; any other event ignores OpenEndpoint. Refusals and anonymous events go through the limiter (see
+// the type comment for the open-endpoint exception); the rest go to the
 // logger. An event that cannot be built is logged at WARN and not written:
 // every input that could make the build fail comes from the server, not from
 // the caller, so this cannot be driven at request rate. Nothing here can
 // change the response the request gets.
-func (a *AuthServerAuditor) log(
-	r *http.Request, eventType, outcome string, actor coreaudit.Actor, target coreaudit.Target, reason string,
-) {
-	if a == nil || !a.config.ShouldAuditEvent(eventType) {
+func (a *AuthServerAuditor) Record(ctx context.Context, r *http.Request, event authaudit.Event) {
+	if a == nil || !a.config.ShouldAuditEvent(event.Type) {
 		return
 	}
-	ctx := r.Context()
-	opts := []coreaudit.EventOption{
-		coreaudit.WithActor(actor),
-		coreaudit.WithSource(networkSource(r)),
+	opts := []coreaudit.EventOption{coreaudit.WithActor(event.Actor)}
+	if r != nil {
+		opts = append(opts, coreaudit.WithSource(networkSource(r)))
 	}
-	if coreaudit.IsValidReason(reason) {
-		opts = append(opts, coreaudit.WithReason(reason))
+	if coreaudit.IsValidReason(event.Reason) {
+		opts = append(opts, coreaudit.WithReason(event.Reason))
+	}
+	if event.Delegation != nil {
+		// The server parses a chain with the default depth; apply this
+		// config's limit, as the MCP auditors do, without changing the
+		// caller's chain.
+		opts = append(opts, coreaudit.WithDelegation(
+			rebindDelegationChain(event.Delegation, a.config.MaxDelegationDepthOrDefault()),
+		))
+	}
+	// The mark is what lets an anonymous actor record outcome success, so it
+	// is set on that event only: a refusal, or an event of a known actor, is
+	// written without it even when the caller set OpenEndpoint.
+	if event.OpenEndpoint && event.Outcome == OutcomeSuccess &&
+		event.Actor.Kind() == coreaudit.PrincipalKindAnonymous {
+		opts = append(opts, coreaudit.WithOpenEndpoint())
+	}
+	if event.SuppressedRepeats > 0 {
+		opts = append(opts, coreaudit.WithExtra(map[string]any{
+			MetadataExtraKeySuppressedRepeats: event.SuppressedRepeats,
+		}))
 	}
 
-	refusal := outcome == OutcomeDenied
+	refusal := event.Outcome == OutcomeDenied
 	events, err := func() ([]*AuditEvent, error) {
 		if refusal {
-			return a.builder.NewRefusal(ctx, eventType, target, opts...)
+			return a.builder.NewRefusal(ctx, event.Type, event.Target, opts...)
 		}
-		return a.builder.NewEvent(ctx, eventType, target, outcome, opts...)
+		return a.builder.NewEvent(ctx, event.Type, event.Target, event.Outcome, opts...)
 	}()
 	if err != nil {
 		slog.Warn("failed to build auth server audit event",
-			"event_type", eventType,
-			"outcome", outcome,
+			"event_type", event.Type,
+			"outcome", event.Outcome,
 			"error", err,
 		)
 		return
 	}
-	if refusal || actor.Kind() == coreaudit.PrincipalKindAnonymous {
+	if refusal || event.Actor.Kind() == coreaudit.PrincipalKindAnonymous {
 		a.limiter.LogEvents(ctx, events)
 		return
 	}

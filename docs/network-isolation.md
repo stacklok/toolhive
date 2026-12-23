@@ -1,7 +1,8 @@
 # Network isolation
 
 This page covers what a client or operator sees from a network-isolated
-workload (`--isolate-network`, on by default) on Docker or Podman. For the design, see
+workload (`--isolate-network`, on by default) on Docker, Podman, or Apple
+container (macOS 26+). For the design, see
 [RunConfig and Permissions](arch/05-runconfig-and-permissions.md#network-isolation).
 
 ## Reaching the MCP server
@@ -41,8 +42,33 @@ source subnet. Anything else that sends requests through it, such as another
 workload's container, gets `403 Forbidden`.
 
 A workload without network isolation has no ingress proxy. In bridge mode (the
-default) it joins the `toolhive-external` network, and its container port stays
-reachable from other containers on that network.
+default) it joins the `toolhive-external` network (or the default vmnet network
+on Apple container), and its container port stays reachable from other
+containers on that network.
+
+Implicit container backend port publications bind to host loopback
+(`127.0.0.1`, or `::1` for IPv6 loopback) whenever `--target-host` is default,
+loopback, or wildcard (`0.0.0.0`, `::`), so binding the authenticated proxy
+runner to a non-loopback `--host` address (such as `0.0.0.0` or a vmnet gateway
+IP) never exposes the unauthenticated backend container port on non-loopback
+host interfaces. Pairing an explicit non-loopback, non-wildcard `--target-host`
+(such as `host.docker.internal` from a Linux devcontainer) with a literal
+`--host` IP publishes the backend on that host IP so the proxy can reach it.
+When `--host` is set to a specific non-loopback address (not `0.0.0.0` or `::`),
+readiness probes and registered client URLs target that configured host address
+instead of `localhost`.
+
+On Apple container (macOS 26+), `--isolate-network` uses an internal `vmnet`
+(`hostOnly`) network. Direct external egress, the default vmnet gateway, and
+host loopback (`127.0.0.1`) listeners are blocked, and proxied traffic refuses
+gateway IPs; however, macOS host services listening on any non-loopback
+address (wildcard `0.0.0.0` or `::`, a LAN address, or a VPN interface address)
+remain directly reachable from the container without traversing Squid or
+Envoy. Binding a service to a specific LAN IP does not avoid this. ToolHive logs a one-time warning when enabling
+network isolation on Apple container. If published HTTP/SSE ports fail to connect
+while the container is running (for example, `No route to host` / errno 65 in
+Apple's port forwarder), check macOS **System Settings → Privacy & Security →
+Local Network** permissions.
 
 ## Private and metadata destinations
 
@@ -125,6 +151,16 @@ checks the address it connects to. Run workloads where this matters with
 [Private and metadata destinations](arch/05-runconfig-and-permissions.md#private-and-metadata-destinations)
 for the details of each backend.
 
+## DNS is not restricted by the profile
+
+On Docker and Podman, an isolated workload resolves names through its
+`<name>-dns` sidecar, which does not read the permission profile. The profile
+limits HTTP(S) egress through the proxy, not DNS lookups, so a workload can
+still resolve arbitrary names and send data out in query names. Resolving a
+name does not let it connect there. See
+[DNS is not restricted by the permission profile](arch/05-runconfig-and-permissions.md#dns-is-not-restricted-by-the-permission-profile)
+and [#7537](https://github.com/stacklok/toolhive/issues/7537).
+
 ## Refused network modes
 
 A workload fails to deploy, with or without network isolation, when its network
@@ -137,6 +173,9 @@ or network that ToolHive manages:
 - A ToolHive network: `toolhive-external`, a network ToolHive labelled, or any
   network whose name starts with `toolhive-`. The error ends with
   `it names a network managed by ToolHive`.
+- On Apple container, `host` networking and any `container:<name>` mode are
+  always refused because Apple's `container` CLI does not support sharing the
+  host or another container's network namespace.
 
 A saved run configuration with such a mode fails the same way on its next
 `thv start`. Use `bridge` (the default), or a network or container that ToolHive

@@ -715,14 +715,22 @@ func newExternalIssuerConfig(ctx context.Context, ti TrustedIssuer) (*externalIs
 	// defeating the point of splitting the two flags per issuer.
 	//
 	// Keep-alive connections are disabled: this client dials jwks_uri, a host taken
-	// from an untrusted discovery document, only on the fixed
-	// jwksRefreshInterval schedule plus occasional on-demand refreshes —
-	// no hot path here to trade the per-dial SSRF check away for.
+	// from a discovery document, only on the fixed jwksRefreshInterval
+	// schedule plus occasional on-demand refreshes — no hot path here to
+	// trade the per-dial SSRF check away for.
+	//
+	// The trusted issuer is operator-configured, so the client honors
+	// HTTP(S)_PROXY / NO_PROXY. Accepted trade-off: when a proxy applies, a
+	// jwks_uri hostname is not resolved locally, so the per-dial private-IP
+	// check does not see it and only the proxy's egress policy stands between
+	// it and an internal address. IP literals and loopback names are still
+	// refused before they reach the proxy.
 	builder := networking.NewHttpClientBuilder().
 		WithInsecureAllowHTTP(ti.InsecureAllowHTTP).
 		WithPrivateIPs(ti.AllowPrivateIPs).
 		WithTimeout(httpTimeout).
-		WithDisableKeepAlives(true)
+		WithDisableKeepAlives(true).
+		WithProxyFromEnvironment(true)
 	if ti.CAFilePath != "" {
 		builder = builder.WithSystemRootsPlusCABundle(ti.CAFilePath)
 	}
@@ -897,7 +905,7 @@ var errIssuerKeysUnavailable = errors.New("issuer signing keys unavailable")
 func (v *MultiIssuerTokenValidator) verifyExternalSignature(
 	ctx context.Context, rawToken string, issuerConfig *externalIssuerConfig,
 ) (*jwt.JSONWebToken, verifiedClaims, error) {
-	parsedToken, err := parseSignedJWT(rawToken)
+	parsedToken, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return nil, verifiedClaims{}, fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}
@@ -1333,7 +1341,7 @@ func (*MultiIssuerTokenValidator) refreshOnUnknownKid(ctx context.Context, issue
 
 // peekIssuer parses a JWT without signature verification to extract the "iss" claim.
 func peekIssuer(rawToken string) (string, error) {
-	token, err := parseSignedJWT(rawToken)
+	token, err := server.ParseSignedJWT(rawToken)
 	if err != nil {
 		return "", fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}

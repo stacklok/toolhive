@@ -490,6 +490,14 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	// and handed to the upstream refresh guard, ensuring every path shares one
 	// process-local singleflight.Group keyed by opaque storage-row identity.
 	refresher := newUpstreamTokenRefresher(upstreams, stor, cfg.RefreshTokenLifespan)
+	if refresher != nil {
+		failures, failuresErr := newRefreshFailureAudit(refreshFailureAuditMaxEntries, refreshFailureAuditWindow, time.Now)
+		if failuresErr != nil {
+			// Only reachable if the refreshFailureAudit* constants are changed to invalid values.
+			panic(failuresErr)
+		}
+		refresher.audit = upstreamAudit{auditor: cfg.Auditor, issuer: cfg.Issuer, failures: failures}
+	}
 	refresherIface := refresherInterface(refresher)
 
 	// Create fosite provider with the configured storage decorators.
@@ -1232,6 +1240,7 @@ func refreshGrantValidatorChain(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create upstream refresh guard: %w", err)
 	}
+	guard.audit = upstreamAudit{auditor: cfg.Auditor, issuer: cfg.Issuer}
 	return append([]oauth2.TokenEndpointHandler{guard}, cfg.RefreshGrantHandlers...), nil
 }
 
@@ -1361,7 +1370,7 @@ func buildHandlerOptions(
 	consentExemptClientIDs []string,
 	connectEntryPoint bool,
 	connectReturnURL string,
-	auditor authaudit.TokenAuditor,
+	auditor authaudit.Auditor,
 ) []handlers.Option {
 	opts := []handlers.Option{handlers.WithUpstreamRefresher(refresher)}
 	if filter != nil {

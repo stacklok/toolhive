@@ -170,16 +170,25 @@ variables, use `runner.NewEmbeddedAuthServer` (or
 ### Audit events
 
 Set `Config.Auditor` (or pass `runner.WithAuditor` to the embedded server) to
-an `authaudit.TokenAuditor`, such as `audit.AuthServerAuditor`, and the token
-endpoint writes an
-`auth_server.token.issue` event for each `authorization_code` request and an
-`auth_server.token.refresh` event for each `refresh_token` request: outcome
-`success` when it issues a token, `denied` when it refuses the request, and
-`error` when it fails. A nil `Auditor`, the default, writes no events; set it
-only to a non-nil value, since a nil pointer held in the interface is not nil.
-Other grants and endpoints write none yet. The interface and the event types
-live in `pkg/authserver/authaudit`, which imports only toolhive-core and
-`net/http`, so an embedder can supply its own implementation.
+an `authaudit.Auditor`, such as `audit.AuthServerAuditor`, and the server
+writes the `auth_server.*` events: the token endpoint's grants
+(`auth_server.token.issue`, `.refresh` and `.exchange`, with outcome `success`
+when it issues a token, `denied` when it refuses the request, and `error` when
+it fails), logins (`auth_server.user.create`,
+`auth_server.upstream_login.complete`, `auth_server.auth_code.issue`), the
+open endpoints (`auth_server.client.register`,
+`auth_server.authorization.request`, `auth_server.consent.decide`,
+`auth_server.device_authorization.request`; their successes carry the
+anonymous actor with outcome `success`, except a confidential client's
+device authorization, which names its service account), device-flow
+approval (`auth_server.device_authorization.approve`), upstream token refresh
+(`auth_server.upstream_token.refresh`) and the refresh guard's revocations
+(`auth_server.grant.revoke`). `docs/middleware.md` describes each. A nil
+`Auditor`, the default, writes no events; set it only to a non-nil value,
+since a nil pointer held in the interface is not nil. The interface and the
+event types live in `pkg/authserver/authaudit`, which imports only
+toolhive-core and the standard library, so an embedder can supply its own
+implementation.
 
 ```go
 auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: "/var/log/audit.log"})
@@ -200,8 +209,10 @@ two options:
 - `audit.WithRefusalLimiter` writes refusals and anonymous events through your
   own toolhive-core `audit.RefusalLimiter`, which you close. Without it the
   auditor builds a limiter on its own logger and closes it on `Close`. Every
-  anonymous auth server event shares the limiter's one budget per minute, so
-  keep one auditor per process, across rebuilds of the server.
+  anonymous auth server refusal and error shares the limiter's one budget per
+  minute, so keep one auditor per process, across rebuilds of the server. An
+  open endpoint's anonymous success is not a refusal and does not spend that
+  budget; the endpoint's own rate limit bounds it.
 
 To select these events in a log, match the `auth_server.` prefix of the event
 `type` rather than the component, which the audit config can change (the vMCP

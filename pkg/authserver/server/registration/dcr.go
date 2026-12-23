@@ -94,7 +94,7 @@ const (
 // control or format runes (newlines, NUL, bidi overrides, zero-width
 // characters) or with leading or trailing whitespace, including
 // whitespace-only names that would display blank.
-// It mirrors the consent page's displayClientName stripping
+// It mirrors the consent page's stripControlAndFormatRunes stripping
 // (pkg/authserver/server/handlers) as a rejection instead of a silent
 // strip, so a bad value fails fast at admission, reconcile, and run-config
 // time. An empty name is valid: it selects the default client name.

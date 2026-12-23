@@ -166,6 +166,9 @@ func (s *GroupsRoutes) getGroup(w http.ResponseWriter, r *http.Request) error {
 //	@Param			with-workloads	query	bool	false	"Delete all workloads in the group (default: false, moves workloads to default group)"
 //	@Success		204		{string}	string	"No Content"
 //	@Failure		404		{string}	string	"Not Found"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Failure		500		{string}	string	"Internal Server Error"
 //	@Router			/api/v1beta/groups/{name} [delete]
 func (s *GroupsRoutes) deleteGroup(w http.ResponseWriter, r *http.Request) error {

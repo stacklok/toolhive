@@ -99,16 +99,6 @@ const (
 	reasonAuthorizationDetailsToken = "authorization_details_token"
 )
 
-// isRefreshTokenExchange reports whether a token-exchange request involves the
-// refresh-token type, as the requested or the subject token type.
-// RefreshTokenHandler claims these requests and Handler claims all others, so
-// the two cannot both handle one request. A request that names the refresh
-// token as its subject and asks for an ID-JAG belongs here too.
-func isRefreshTokenExchange(form url.Values) bool {
-	return form.Get("requested_token_type") == oauthproto.TokenTypeRefreshToken ||
-		form.Get("subject_token_type") == oauthproto.TokenTypeRefreshToken
-}
-
 // selfIssuedValidator validates this server's own access tokens and can also
 // verify, without the exp/aud/shape checks, that a token was signed by this
 // server. The second method may only be used to refuse a token, never to accept one.
@@ -279,10 +269,10 @@ func RefreshTokenFactory(
 }
 
 // CanHandleTokenEndpointRequest claims token-exchange requests that involve the
-// refresh-token type; see isRefreshTokenExchange.
+// refresh-token type; see server.IsRefreshTokenExchange.
 func (*RefreshTokenHandler) CanHandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeTokenExchange) &&
-		isRefreshTokenExchange(requester.GetRequestForm())
+		server.IsRefreshTokenExchange(requester.GetRequestForm())
 }
 
 // CanSkipClientAuth always returns false: token exchange requires client

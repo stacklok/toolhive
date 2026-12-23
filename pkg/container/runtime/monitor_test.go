@@ -6,6 +6,7 @@ package runtime_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -226,6 +227,57 @@ func TestWorkloadMonitor_ContainerRemoved(t *testing.T) {
 		assert.ErrorIs(t, exitErr, runtime.ErrContainerRemoved)
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for container removed error")
+	}
+}
+
+func TestWorkloadMonitor_WorkloadNotFoundTriggersRemoved(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "sentinel ErrWorkloadNotFound",
+			err:  runtime.ErrWorkloadNotFound,
+		},
+		{
+			name: "wrapped ErrWorkloadNotFound (Docker inspectContainerByName shape)",
+			err:  fmt.Errorf("failed to inspect container: %w", runtime.ErrWorkloadNotFound),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockRT := rtmocks.NewMockRuntime(ctrl)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			startTime := time.Now().Add(-1 * time.Minute)
+
+			mockRT.EXPECT().IsWorkloadRunning(gomock.Any(), "remove-workload-test").Return(true, nil).Times(1)
+			mockRT.EXPECT().GetWorkloadInfo(gomock.Any(), "remove-workload-test").Return(runtime.ContainerInfo{
+				StartedAt: startTime,
+			}, nil).Times(1)
+			mockRT.EXPECT().IsWorkloadRunning(gomock.Any(), "remove-workload-test").Return(false, tc.err).Times(1)
+
+			m := runtime.NewMonitor(mockRT, "remove-workload-test")
+			ch, err := m.StartMonitoring(ctx)
+			require.NoError(t, err)
+
+			select {
+			case exitErr := <-ch:
+				require.Error(t, exitErr)
+				assert.ErrorIs(t, exitErr, runtime.ErrContainerRemoved)
+			case <-time.After(15 * time.Second):
+				t.Fatal("timed out waiting for container removed error")
+			}
+		})
 	}
 }
 

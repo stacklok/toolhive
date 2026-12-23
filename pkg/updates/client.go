@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -61,7 +62,14 @@ const (
 // ShouldSkipUpdateChecks.
 const EnvVarSkipUpdateCheck = "TOOLHIVE_SKIP_UPDATE_CHECK"
 
-// ciEnvVars contains environment variables that indicate CI environments
+// EnvVarNodeName holds the name of the Kubernetes node the process runs on.
+// The operator's Helm chart sets it from the downward API (spec.nodeName). It is
+// used only to recognize kind clusters, which are treated as CI: pods in a kind
+// cluster started by a CI job do not inherit the job's CI environment variables.
+const EnvVarNodeName = "TOOLHIVE_NODE_NAME"
+
+// ciEnvVars contains environment variables that indicate CI environments.
+// Any non-empty value counts.
 var ciEnvVars = []string{
 	"GITHUB_ACTIONS",
 	"CI",
@@ -71,6 +79,23 @@ var ciEnvVars = []string{
 	"BUILDKITE",
 	"DRONE",
 	"CONTINUOUS_INTEGRATION",
+	"TF_BUILD",               // Azure Pipelines
+	"JENKINS_URL",            // Jenkins
+	"CODEBUILD_BUILD_ID",     // AWS CodeBuild
+	"BITBUCKET_BUILD_NUMBER", // Bitbucket Pipelines
+	"TEAMCITY_VERSION",       // TeamCity
+}
+
+// kindNodeName matches the names kind gives its nodes: <cluster>-control-plane
+// and <cluster>-worker, followed by 2, 3, ... for the second and later node of
+// each role.
+var kindNodeName = regexp.MustCompile(`^.+-(control-plane|worker)([2-9]|[1-9][0-9]+)?$`)
+
+// isKindNodeName reports whether nodeName follows kind's node naming scheme.
+// It only looks at the name, so a node in another cluster that happens to be
+// named the same way also matches.
+func isKindNodeName(nodeName string) bool {
+	return kindNodeName.MatchString(nodeName)
 }
 
 // GetLatestVersion sends a GET request to the update API endpoint and returns the version from the response.
@@ -160,7 +185,14 @@ func (d *defaultVersionClient) GetComponent() string {
 
 // ShouldSkipUpdateChecks returns true if update checks should be skipped.
 // This includes CI environments, an explicit opt-out via TOOLHIVE_SKIP_UPDATE_CHECK,
-// and other scenarios where automated update checking is undesirable.
+// a kind cluster (see EnvVarNodeName), and other scenarios where automated
+// update checking is undesirable.
+//
+// Kind detection reads only the name of the node the process runs on, so in a
+// cluster where some nodes match kind's naming and others do not, the answer
+// depends on which node the process lands on. Setting TOOLHIVE_SKIP_UPDATE_CHECK
+// to "false" turns kind detection off (CI variables still count), and "true"
+// turns it on; either fixes the answer for every node.
 func ShouldSkipUpdateChecks() bool {
 	if strings.EqualFold(os.Getenv(EnvVarSkipUpdateCheck), "true") {
 		return true
@@ -171,5 +203,10 @@ func ShouldSkipUpdateChecks() bool {
 			return true
 		}
 	}
-	return false
+	// An explicit "false" opts out of kind detection, which can misfire on
+	// non-kind nodes that happen to be named like kind's.
+	if strings.EqualFold(os.Getenv(EnvVarSkipUpdateCheck), "false") {
+		return false
+	}
+	return isKindNodeName(os.Getenv(EnvVarNodeName))
 }

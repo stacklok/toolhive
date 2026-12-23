@@ -29,6 +29,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive/pkg/audit"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
@@ -1216,6 +1218,56 @@ func TestNewServer_UpstreamRefresherSharedInstance(t *testing.T) {
 	// value wired into the handler via WithUpstreamRefresher in newServer.
 	assert.Same(t, srv.upstreamRefresher, first,
 		"accessor must return the stored instance shared with the handler")
+}
+
+// TestNewServer_UpstreamRefreshFailuresAreBounded pins that newServer gives
+// the shared refresher the failure bound: through the server's refresher, a
+// failure that repeats inside the window writes one event.
+func TestNewServer_UpstreamRefreshFailuresAreBounded(t *testing.T) {
+	t.Parallel()
+
+	mockUpstream := upstreammocks.NewMockOAuth2Provider(gomock.NewController(t))
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = stor.Close() })
+	auditor, log := newBufferedAuditAuditor(t)
+
+	cfg := Config{
+		Issuer:           "https://example.com",
+		KeyProvider:      keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+		HMACSecrets:      &servercrypto.HMACSecrets{Current: validHMACSecret()},
+		Upstreams:        []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()}},
+		AllowedAudiences: []string{"https://mcp.example.com"},
+		Auditor:          auditor,
+		UpstreamFactory: func(_ context.Context, _ *UpstreamConfig) (upstream.OAuth2Provider, error) {
+			return mockUpstream, nil
+		},
+	}
+	srv, err := newServer(context.Background(), cfg, stor)
+	require.NoError(t, err)
+	require.NotNil(t, srv.upstreamRefresher)
+
+	row := &storage.UpstreamTokens{
+		ProviderID:       "default",
+		AccessToken:      "old-access-token-value",
+		RefreshToken:     "old-refresh-token-value",
+		ExpiresAt:        time.Now().Add(-time.Minute),
+		SessionExpiresAt: time.Now().Add(time.Hour),
+		UserID:           "user-1",
+		UpstreamSubject:  "upstream-subject",
+	}
+	require.NoError(t, stor.StoreUpstreamTokens(context.Background(), "session-1", "default", row))
+	mockUpstream.EXPECT().RefreshTokens(gomock.Any(), row.RefreshToken, row.UpstreamSubject).
+		Return(nil, fmt.Errorf("upstream %q: %w", "default", upstream.ErrUpstreamUnavailable)).Times(3)
+
+	ctx := coreaudit.ContextWithRequestID(context.Background(), "refresh-request")
+	for range 3 {
+		_, err := srv.upstreamRefresher.RefreshAndStore(ctx, "session-1", row)
+		require.Error(t, err)
+	}
+	events := log.events(t)
+	require.Len(t, events, 1, "the server's refresher writes a repeated failure once per window")
+	assert.Equal(t, audit.EventTypeAuthServerUpstreamTokenRefresh, events[0]["type"])
+	assert.Equal(t, audit.OutcomeFailure, events[0]["outcome"])
 }
 
 // TestNewUpstreamTokenRefresher_NilWhenNoUpstreams verifies that with no

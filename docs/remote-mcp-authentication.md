@@ -250,14 +250,15 @@ When no client credentials are provided ([`pkg/oauthproto/dcr.go`](../pkg/oauthp
 
 ToolHive implements the OAuth 2.0 Resource Indicators (RFC 8707) as required by the MCP specification:
 
-**Location**: [`pkg/auth/remote/handler.go:52-69`](../pkg/auth/remote/handler.go#L52)
+**Location**: [`getRemoteAuthFromRunFlags`](../cmd/thv/app/run_flags.go) in `cmd/thv/app/run_flags.go` and [`DefaultResourceIndicator`](../pkg/auth/remote/config.go) in `pkg/auth/remote/config.go`
 
-### Automatic Defaulting
-When no explicit `--remote-auth-resource` flag is provided, ToolHive automatically:
-1. Defaults the resource parameter to the remote server URL (the canonical URI of the MCP server)
-2. Validates the URI format according to MCP specification requirements
-3. Normalizes the URI (lowercase scheme/host, strips fragments, preserves trailing slashes)
-4. If the resource parameter cannot be derived, then it will not be sent
+### Resource Selection
+The `resource` parameter is **not** sent by default. It is only sent when:
+1. `--remote-auth-resource` is set explicitly (for both direct URL and registry server runs)
+2. For registry servers, the registry metadata provides a `resource` value
+3. For direct URL runs, `--resource-url` is set, in which case the resource parameter is derived from the remote server URL
+
+When derived from the remote URL, the URI is validated according to MCP specification requirements and normalized (lowercase scheme/host, strips fragments, preserves trailing slashes). If the resource parameter cannot be derived, then it will not be sent.
 
 ### Validation Rules
 The resource parameter must conform to MCP canonical URI requirements:
@@ -265,21 +266,22 @@ The resource parameter must conform to MCP canonical URI requirements:
 - **Must** include a host
 - **Must not** contain fragments (#)
 
-When the resource parameter is **defaulted** from the remote URL:
+When the resource parameter is **derived** from the remote URL (only with `--resource-url`):
 - Scheme and host are normalized to lowercase
 - Fragments are stripped (not allowed in resource indicators per spec)
 - Trailing slashes are preserved (we cannot determine semantic significance)
 
-When the resource parameter is **explicitly provided** by the user:
+When configured, the resource parameter is **explicitly provided** by the user:
 - Value is validated but **not modified**
 - Returns an error if the value is invalid
 - User must provide a properly formatted canonical URI
 
 ### Examples
 ```bash
-# Automatic resource parameter (defaults and normalizes to remote URL)
+# No resource parameter is sent by default
 thv run https://MCP.Example.COM/api#section
-# Resource defaults to: https://mcp.example.com/api (normalized, fragment stripped)
+# No resource is sent unless --remote-auth-resource or --resource-url is given
+# (with --resource-url, the resource is derived and normalized from the remote URL)
 
 # Explicit resource parameter (not modified, must be valid)
 thv run https://mcp.example.com/api \
@@ -360,9 +362,9 @@ issuer). If the stored URI is on another host, renewal fails, and once the
 secret has expired ToolHive starts a new login.
 
 ### HTTPS Enforcement
-- All OAuth endpoints must use HTTPS
-- Exception for localhost/127.0.0.1 for development
-- Validates all discovered URLs
+- OAuth endpoints must have a hostname and use HTTPS by default. HTTP is also accepted on loopback hosts for local development.
+- An explicit development opt-out (such as `INSECURE_DISABLE_URL_VALIDATION=true`) skips endpoint validation so remote HTTP endpoints can be used in development. Callers that need structural checks, such as the JWT bearer and XAA token-endpoint validators, still apply them after the opt-out.
+- Before ToolHive opens an authorization link or prints it for headless login, the link must be `http` or `https` with a hostname. This check does not depend on the opt-out.
 
 ### Trust in Discovered Endpoints and Client Secrets
 
@@ -569,7 +571,7 @@ The `oauth_config` section supports:
 | OAuth 2.1 PKCE | ✅ Compliant | Enabled by default |
 | WWW-Authenticate Parsing | ✅ Compliant | Supports Bearer with realm/resource_metadata |
 | Multiple Auth Servers | ✅ Compliant | Iterates and validates all servers |
-| Resource Parameter (RFC 8707) | ✅ Compliant | Automatically defaults to remote server URL, validated and normalized |
+| Resource Parameter (RFC 8707) | ✅ Compliant | Sent when set explicitly, via registry metadata, or derived from the remote URL with `--resource-url`; validated and normalized |
 | Token Audience Validation | ⚠️ Partial | Server-side validation support ready |
 
 

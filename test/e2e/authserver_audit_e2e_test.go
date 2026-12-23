@@ -32,8 +32,8 @@ import (
 // its upstream identity provider, and audit enabled with a log file. It logs a
 // user in through the auth server, exchanges the code, refreshes the token,
 // calls the MCP server with it, and reads the audit log: the auth server's
-// token events and the MCP events must be in the same log and name the same
-// user.
+// login and token events and the MCP events must be in the same log and name
+// the same user.
 var _ = Describe("Embedded auth server audit", Label("middleware", "audit", "authserver", "e2e"), Serial, func() {
 	var (
 		config       *e2e.TestConfig
@@ -110,6 +110,8 @@ var _ = Describe("Embedded auth server audit", Label("middleware", "audit", "aut
 			}
 			return types
 		}, 10*time.Second, 500*time.Millisecond).Should(ContainElements(
+			audit.EventTypeAuthServerUserCreate, audit.EventTypeAuthServerUpstreamLoginComplete,
+			audit.EventTypeAuthServerAuthCodeIssue,
 			audit.EventTypeAuthServerTokenIssue, audit.EventTypeAuthServerTokenRefresh, audit.EventTypeMCPInitialize))
 
 		var issue, refresh, initialize map[string]any
@@ -136,6 +138,15 @@ var _ = Describe("Embedded auth server audit", Label("middleware", "audit", "aut
 		Expect(refresh["subjects"].(map[string]any)["user_id"]).To(Equal(userID))
 		Expect(initialize["subjects"].(map[string]any)["user_id"]).To(Equal(userID),
 			"the MCP event names the user the token was issued to")
+		for _, event := range events {
+			switch event["type"] {
+			case audit.EventTypeAuthServerUserCreate, audit.EventTypeAuthServerUpstreamLoginComplete,
+				audit.EventTypeAuthServerAuthCodeIssue:
+				Expect(event["outcome"]).To(Equal(audit.OutcomeSuccess))
+				Expect(event["subjects"].(map[string]any)["user_id"]).To(Equal(userID),
+					"the login events name the user the token was issued to")
+			}
+		}
 
 		raw, err := os.ReadFile(auditLogFile)
 		Expect(err).ToNot(HaveOccurred())

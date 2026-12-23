@@ -145,10 +145,11 @@ func (l *Lister) listRemoteWorkloads(
 func remoteWorkload(name string, runConfig RunConfig, status core.Workload) core.Workload {
 	proxyURL := ""
 	if runConfig.Port > 0 {
+		host := transporttypes.EffectiveProxyHost(runConfig.Host, transporttypes.LocalhostIPv4)
 		proxyURL = transporttypes.GenerateMCPServerURL(
 			runConfig.Transport.String(),
 			string(runConfig.ProxyMode),
-			transporttypes.LocalhostIPv4,
+			host,
 			runConfig.Port,
 			name,
 			runConfig.RemoteURL,

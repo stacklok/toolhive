@@ -3,6 +3,8 @@ operator:
   toolhiveRunnerImage: ko.local/thv-proxyrunner:ci-test
   vmcpImage: ko.local/vmcp:ci-test
   env:
+  - name: TOOLHIVE_SKIP_UPDATE_CHECK
+    value: "true"
   - name: TEST_ENV_VAR
     value: "my-test-env-var"
   - name: ANOTHER_TEST_ENV_VAR

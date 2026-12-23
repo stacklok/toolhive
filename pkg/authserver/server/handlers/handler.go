@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/time/rate"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authaudit"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
@@ -205,9 +206,9 @@ type Handler struct {
 	// flow is disabled, and in tests that construct Handler directly, which
 	// skips the limit.
 	deviceLoginLimiter *rate.Limiter
-	// auditor writes the token endpoint's audit events. Nil, the default,
+	// auditor writes the handlers' audit events. Nil, the default,
 	// writes none. Set with WithAuditor.
-	auditor authaudit.TokenAuditor
+	auditor authaudit.Auditor
 }
 
 // DefaultRegisterRate and DefaultRegisterBurst bound /oauth/register when no
@@ -322,7 +323,7 @@ func WithConnectEntryPoint() Option {
 // WithAuditor makes the handler write audit events through auditor. Without
 // it the handler writes no events. Pass only a non-nil auditor, since a nil
 // pointer held in the interface is not nil.
-func WithAuditor(auditor authaudit.TokenAuditor) Option {
+func WithAuditor(auditor authaudit.Auditor) Option {
 	return func(h *Handler) {
 		h.auditor = auditor
 	}
@@ -485,6 +486,7 @@ func (h *Handler) rateLimitRegister(next http.HandlerFunc) http.HandlerFunc {
 		if h.registerLimiter != nil && !h.registerLimiter.Allow() {
 			w.Header().Set("Retry-After", strconv.Itoa(limiterRetryAfterSeconds(h.registerLimiter)))
 			http.Error(w, "rate limit exceeded, retry later", http.StatusTooManyRequests)
+			h.auditRegistrationRefused(req, coreaudit.OutcomeDenied, reasonRateLimited)
 			return
 		}
 		next(w, req)

@@ -1320,7 +1320,6 @@ const docTemplate = `{
             },
             "github_com_stacklok_toolhive_pkg_client.ClientApp": {
                 "enum": [
-                    "roo-code",
                     "cline",
                     "cursor",
                     "vscode-insider",
@@ -1350,7 +1349,6 @@ const docTemplate = `{
                 ],
                 "type": "string",
                 "x-enum-varnames": [
-                    "RooCode",
                     "Cline",
                     "Cursor",
                     "VSCodeInsider",
@@ -1990,6 +1988,10 @@ const docTemplate = `{
                     },
                     "container_name": {
                         "description": "ContainerName is the name of the container",
+                        "type": "string"
+                    },
+                    "container_runtime": {
+                        "description": "ContainerRuntime records the container runtime family that owns this\nworkload (for example, \"docker\", \"apple\", or \"kubernetes\") so subsequent\nlifecycle commands do not misclassify or remove state under a different\nruntime when auto-detection order changes.",
                         "type": "string"
                     },
                     "debug": {
@@ -5777,6 +5779,15 @@ const docTemplate = `{
                 },
                 "type": "object"
             },
+            "storage.AzureEntraRunConfig": {
+                "properties": {
+                    "username": {
+                        "description": "Username overrides the Redis username. When empty it defaults to the\nobject ID (oid claim) of the identity the token was issued to.",
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
             "storage.RedisRunConfig": {
                 "properties": {
                     "acl_user_config": {
@@ -5788,8 +5799,12 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "auth_type": {
-                        "description": "AuthType selects the Redis authentication mode. \"aclUser\" is the only\nauthenticated mode. Leave it empty, with a nil ACLUserConfig, for a\nno-auth connection to a Redis/Valkey instance that has no authentication\nconfigured. Setting AuthType to \"aclUser\" declares authenticated intent:\nthe conversion rejects that pairing with a nil ACLUserConfig rather than\ndowngrading to no-auth. Otherwise presence of ACLUserConfig is what\nenables authentication.",
+                        "description": "AuthType selects the Redis authentication mode: \"aclUser\" (static\ncredentials) or \"azureEntra\" (Azure Managed Redis with an Entra\nidentity). Leave it empty, with a nil ACLUserConfig, for a\nno-auth connection to a Redis/Valkey instance that has no authentication\nconfigured. Setting AuthType to \"aclUser\" declares authenticated intent:\nthe conversion rejects that pairing with a nil ACLUserConfig rather than\ndowngrading to no-auth. Setting it to \"azureEntra\" authenticates with an\nEntra token and needs no ACLUserConfig. Any other value is rejected.\nWith an empty AuthType, presence of ACLUserConfig is what enables\nauthentication.",
                         "type": "string"
+                    },
+                    "azure_entra_config": {
+                        "$ref": "#/components/schemas/storage.AzureEntraRunConfig",
+                        "description": "AzureEntraConfig optionally tunes Azure Entra ID authentication. It is\nonly valid when AuthType is \"azureEntra\"; a nil value uses the defaults.\nAzure Entra ID authentication requires TLS and excludes ACLUserConfig."
                     },
                     "cluster_mode": {
                         "description": "ClusterMode enables the Redis Cluster protocol. Requires Addr to be set.",
@@ -6344,7 +6359,7 @@ const docTemplate = `{
                 "properties": {
                     "perUser": {
                         "$ref": "#/components/schemas/types.RateLimitBucket",
-                        "description": "PerUser is a token bucket applied independently to each authenticated user\nat the server level. Requires authentication to be enabled.\nEach unique userID creates Redis keys that expire after 2x refillPeriod.\nMemory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.\n+optional"
+                        "description": "PerUser is a token bucket applied independently to each authenticated user\nat the server level. Requires authentication to be enabled.\nEach unique userID creates Redis keys that expire after 2x refillPeriod.\nMemory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys,\nplus one more key per user when the server's MCP Events requests are limited.\n+optional"
                     },
                     "shared": {
                         "$ref": "#/components/schemas/types.RateLimitBucket",
@@ -6789,6 +6804,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     },
                     "500": {
                         "content": {
@@ -9711,6 +9736,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Bad Request"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Delete workloads in bulk",
@@ -9755,6 +9790,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Bad Request"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Restart workloads in bulk",
@@ -9799,6 +9844,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Bad Request"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Stop workloads in bulk",
@@ -9910,6 +9965,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Delete a workload",
@@ -10015,6 +10080,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Update workload",
@@ -10109,6 +10184,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Get logs for a specific workload",
@@ -10213,6 +10298,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Restart a workload",
@@ -10307,6 +10402,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Stop a workload",

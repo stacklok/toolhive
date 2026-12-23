@@ -66,6 +66,11 @@ type Config struct {
 // (pkg/vmcp/auth/strategies), which both validate OAuth token endpoints.
 func ValidateTokenURL(label, endpoint string, insecureAllowHTTP bool) error {
 	if err := networking.ValidateEndpointURLWithInsecure(endpoint, insecureAllowHTTP); err != nil {
+		// A hostless URL is reported by the shared parser; keep the field-level
+		// wording so call sites still see "<label> must include a host".
+		if errors.Is(err, networking.ErrURLHostRequired) {
+			return fmt.Errorf("%s must include a host", label)
+		}
 		return fmt.Errorf("%s: %w", label, err)
 	}
 	u, err := url.Parse(endpoint)

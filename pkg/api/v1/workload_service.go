@@ -91,8 +91,8 @@ func (s *WorkloadService) CreateWorkloadFromRequest(ctx context.Context, req *cr
 		return nil, fmt.Errorf("server creation blocked by policy: %w", err)
 	}
 
-	// Save the workload state
-	if err := runConfig.SaveState(ctx); err != nil {
+	// Save the workload state with import-lock and cross-runtime ownership coordination.
+	if err := workloads.SaveRunConfigCoordinated(ctx, s.workloadManager, runConfig); err != nil {
 		slog.Error("failed to save workload config", "error", err)
 		return nil, fmt.Errorf("failed to save workload config: %w", err)
 	}

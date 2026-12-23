@@ -1575,6 +1575,7 @@ func TestOIDCProvider_RefreshTokens(t *testing.T) {
 		_, err = provider.RefreshTokens(ctx, "old-refresh-token", "user-123")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "ID token validation failed")
+		assert.ErrorIs(t, err, ErrIDTokenInvalid, "callers classify the failure with errors.Is")
 		assert.NotErrorIs(t, err, ErrSubjectMismatch)
 		assert.Equal(t, int32(1), tokenCalls.Load(), "token endpoint must not be retried")
 	})

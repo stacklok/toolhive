@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -821,9 +822,13 @@ func newCallbackRequest(query string, cookies ...*http.Cookie) *http.Request {
 	return newCallbackRequestAt(CallbackPath, query, cookies...)
 }
 
-// newCallbackRequestAt builds GET <route>?<query> carrying cookies.
+// newCallbackRequestAt builds GET <route>?<query> carrying cookies, with the
+// request id auditTestRequestID on its context as the server's request id
+// middleware would set it. Any GET route works, the connect entry point
+// included.
 func newCallbackRequestAt(route, query string, cookies ...*http.Cookie) *http.Request {
 	req := httptest.NewRequest(http.MethodGet, route+"?"+query, nil)
+	req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), auditTestRequestID))
 	for _, c := range cookies {
 		req.AddCookie(c)
 	}

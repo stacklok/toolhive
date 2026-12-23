@@ -91,7 +91,7 @@ func TestRememberConsentOnCompletedFlow(t *testing.T) {
 				Scopes: []string{"openid"}, Resource: "https://api.example.com", UpstreamProviderName: "test-upstream",
 				PKCEChallenge: strings.Repeat("A", 43), PKCEMethod: "S256", RememberConsent: tt.remember, FirstProviderSubject: tt.first, ConsentStage: storage.ConsentStageApproved}
 			w := httptest.NewRecorder()
-			require.NoError(t, h.writeAuthorizationResponse(context.Background(), w, pending, "sid", "user", "", ""))
+			require.NoError(t, h.writeAuthorizationResponse(context.Background(), w, httptest.NewRequest(http.MethodGet, "/oauth/callback", nil), pending, "sid", "user", "", ""))
 			cookie := w.Result().Cookies()
 			var consentCookieFound bool
 			for _, c := range cookie {
@@ -147,7 +147,7 @@ func TestRememberStorageFailureStillIssuesCode(t *testing.T) {
 			Scopes: []string{"openid"}, Resource: "https://api.example.com", UpstreamProviderName: "test-upstream",
 			PKCEChallenge: strings.Repeat("A", 43), PKCEMethod: "S256", RememberConsent: true, FirstProviderSubject: "sub", ConsentStage: storage.ConsentStageApproved}
 		w := httptest.NewRecorder()
-		require.NoError(t, h.writeAuthorizationResponse(context.Background(), w, pending, "sid", "user", "", ""))
+		require.NoError(t, h.writeAuthorizationResponse(context.Background(), w, httptest.NewRequest(http.MethodGet, "/oauth/callback", nil), pending, "sid", "user", "", ""))
 		require.Contains(t, w.Header().Get("Location"), "code=")
 		for _, cookie := range w.Result().Cookies() {
 			require.NotEqual(t, h.consentCookieName(), cookie.Name)

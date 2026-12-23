@@ -6,8 +6,10 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -51,6 +53,16 @@ const (
 	// can tell a value was clamped.
 	labelTruncationMarker = "..."
 )
+
+// longLivedStreamMethods are the MCP methods whose request is a push stream
+// that stays open until the client closes it. They are left out of the
+// request-duration histograms. The exclusion is by method, so an answer that
+// is not a stream (a denial, a JSON-RPC error) is left out too, which keeps
+// the histograms free of these methods altogether.
+var longLivedStreamMethods = map[string]bool{
+	"events/stream":        true,
+	"subscriptions/listen": true,
+}
 
 // MCPHistogramBuckets are the bucket boundaries defined by the MCP OTEL semantic conventions
 // for MCP server histograms (e.g. mcp.server.operation.duration).
@@ -152,7 +164,9 @@ func NewHTTPMiddleware(
 // Handler implements the middleware function that wraps HTTP handlers.
 // This middleware should be placed after the MCP parsing middleware in the chain
 // to leverage the parsed MCP data.
-// Note: Panic recovery is handled by the dedicated recovery middleware.
+// Note: Panic recovery is handled by the dedicated recovery middleware. This
+// middleware recovers a panic only to finalize the span and metrics, then
+// re-raises it.
 func (m *HTTPMiddleware) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -221,13 +235,13 @@ func (m *HTTPMiddleware) Handler(next http.Handler) http.Handler {
 			fmt.Sprintf("%s %s", r.Method, r.URL.Path),
 			trace.WithSpanKind(trace.SpanKindServer),
 		)
-		defer span.End()
 
 		// Create a response writer wrapper to capture response details
 		rw := &responseWriter{
 			ResponseWriter: w,
 			statusCode:     http.StatusOK,
 			bytesWritten:   0,
+			requestCtx:     r.Context(),
 		}
 
 		// Add HTTP attributes
@@ -239,22 +253,92 @@ func (m *HTTPMiddleware) Handler(next http.Handler) http.Handler {
 		// Record request start time
 		startTime := time.Now()
 
+		// Finalize in a defer so a request that ends in a panic is still named,
+		// attributed, and counted. httputil.ReverseProxy panics with
+		// http.ErrAbortHandler when the client goes away, which is how every
+		// HTTP push stream ends; any other panic is re-raised as well, so the
+		// HTTP server still sees it. A deferred span.End records the panic that
+		// unwinds through it as an exception event: the span of a client abort
+		// is ended before the panic is re-raised, so it gets none.
+		defer func() {
+			rec := recover()
+			if m.finishRequest(ctx, span, r, rw, parsedHolder, time.Since(startTime), rec) {
+				span.End()
+			} else {
+				defer span.End()
+			}
+			if rec != nil {
+				panic(rec)
+			}
+		}()
+
 		// Call the next handler with the instrumented context
 		next.ServeHTTP(rw, r.WithContext(ctx))
-
-		// A mutating webhook publishes its replacement parse through the shared
-		// holder. Use that final parse for all MCP identity exported by telemetry.
-		finalCtx := contextWithFinalParsedMCPRequest(ctx, parsedHolder)
-		if spanName := m.createSpanName(finalCtx); spanName != "" {
-			span.SetName(spanName)
-		}
-		m.addMCPAttributes(finalCtx, span, r)
-
-		// Record completion metrics and finalize span.
-		duration := time.Since(startTime)
-		m.finalizeSpan(span, rw, duration)
-		m.recordMetrics(finalCtx, r, rw, duration)
 	})
+}
+
+// finishRequest names the span, adds the MCP attributes, finalizes the span,
+// and records the request metrics once the inner chain has returned or
+// panicked with rec. It reports whether the client aborted the request.
+func (m *HTTPMiddleware) finishRequest(
+	ctx context.Context,
+	span trace.Span,
+	r *http.Request,
+	rw *responseWriter,
+	parsedHolder *mcpparser.ParsedRequestHolder,
+	duration time.Duration,
+	rec any,
+) bool {
+	// A mutating webhook publishes its replacement parse through the shared
+	// holder. Use that final parse for all MCP identity exported by telemetry.
+	finalCtx := contextWithFinalParsedMCPRequest(ctx, parsedHolder)
+	if spanName := m.createSpanName(finalCtx); spanName != "" {
+		span.SetName(spanName)
+	}
+	m.addMCPAttributes(finalCtx, span, r)
+
+	// net/http cancels the request context when the client goes away, and on
+	// HTTP/1 in the very Write to the connection that fails. A write error with
+	// the context live came from a wrapping writer, such as a middleware that
+	// withholds the response: a server-side failure, not a client abort.
+	clientAborted := false
+	clientGone := isCanceled(r.Context())
+	switch {
+	case rec != nil && (!isAbortPanic(rec) || !clientGone):
+		// Any other panic is a server fault, whatever status was written
+		// before it: record it as the 500 the recovery middleware would have
+		// answered, not as the default 200. So is http.ErrAbortHandler with the
+		// client still there: httputil.ReverseProxy also raises it when the
+		// upstream body fails mid-copy.
+		rw.statusCode = http.StatusInternalServerError
+	case rec != nil:
+		clientAborted = true
+	default:
+		// The client left before the response started: nothing was written,
+		// or only what the handler wrote once it saw the client gone, such as
+		// the transparent proxy's 502. A context canceled after the response
+		// started, for example once an SSE answer is complete, is not an abort.
+		clientAborted = isCanceled(r.Context()) && (!rw.headerWritten || rw.startedAfterCancel)
+	}
+	if clientAborted {
+		span.SetAttributes(attribute.Bool("mcp.request.client_aborted", true))
+	}
+	m.finalizeSpan(span, rw, duration, clientAborted)
+	m.recordMetrics(finalCtx, r, rw, duration)
+	return clientAborted
+}
+
+// isCanceled reports whether ctx was canceled, which net/http does when the
+// client goes away.
+func isCanceled(ctx context.Context) bool {
+	return ctx != nil && errors.Is(ctx.Err(), context.Canceled)
+}
+
+// isAbortPanic reports whether rec is the http.ErrAbortHandler panic that
+// httputil.ReverseProxy raises when the client disconnects.
+func isAbortPanic(rec any) bool {
+	err, ok := rec.(error)
+	return ok && errors.Is(err, http.ErrAbortHandler)
 }
 
 func contextWithFinalParsedMCPRequest(
@@ -651,8 +735,11 @@ func formatRequestID(id interface{}) string {
 	}
 }
 
-// finalizeSpan adds response attributes and sets the span status.
-func (m *HTTPMiddleware) finalizeSpan(span trace.Span, rw *responseWriter, duration time.Duration) {
+// finalizeSpan adds response attributes and sets the span status. The status
+// follows the HTTP status, except that a 5xx answer to a client that went away
+// (clientAborted) leaves it Unset: the transparent proxy answers 502 when the
+// client leaves before the upstream does, which is not a server fault.
+func (m *HTTPMiddleware) finalizeSpan(span trace.Span, rw *responseWriter, duration time.Duration, clientAborted bool) {
 	// New OTEL HTTP semantic convention response attributes (always emitted)
 	span.SetAttributes(
 		attribute.Int("http.response.status_code", rw.statusCode),
@@ -669,13 +756,19 @@ func (m *HTTPMiddleware) finalizeSpan(span trace.Span, rw *responseWriter, durat
 	}
 
 	// Set span status based on HTTP status code per OTEL semconv
-	if rw.statusCode >= 500 {
+	switch {
+	case rw.statusCode >= 500 && clientAborted:
+		// Abandoned by the client: leave the status Unset, with no error.type.
+	case rw.statusCode >= 500:
 		// 5xx: Server errors set span status to Error with error.type
 		span.SetStatus(codes.Error, fmt.Sprintf("HTTP %d", rw.statusCode))
 		span.SetAttributes(attribute.String("error.type", strconv.Itoa(rw.statusCode)))
-	} else if rw.statusCode >= 400 {
+	case rw.statusCode >= 400:
 		// 4xx: Client errors leave span status Unset (not server errors per OTEL semconv)
-	} else {
+	case clientAborted && (!rw.headerWritten || rw.startedAfterCancel):
+		// The client left before any response, or the response started after
+		// it left: nobody got the 200, so the span does not claim a success.
+	default:
 		// 2xx/3xx: Success
 		span.SetStatus(codes.Ok, "")
 	}
@@ -687,6 +780,19 @@ type responseWriter struct {
 	statusCode    int
 	bytesWritten  int64
 	headerWritten bool // Guard against double WriteHeader calls
+
+	// requestCtx is the incoming request's context, and startedAfterCancel
+	// records whether it was already canceled when the response started, so
+	// a response written after the client left is told apart from one the
+	// client received in full.
+	requestCtx         context.Context
+	startedAfterCancel bool
+}
+
+// startResponse marks the response as started.
+func (rw *responseWriter) startResponse() {
+	rw.headerWritten = true
+	rw.startedAfterCancel = isCanceled(rw.requestCtx)
 }
 
 // WriteHeader captures the status code. Guards against duplicate calls which
@@ -695,7 +801,7 @@ func (rw *responseWriter) WriteHeader(statusCode int) {
 	if rw.headerWritten {
 		return // Silently ignore duplicate WriteHeader calls
 	}
-	rw.headerWritten = true
+	rw.startResponse()
 	rw.statusCode = statusCode
 	rw.ResponseWriter.WriteHeader(statusCode)
 }
@@ -714,7 +820,7 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 	// not forcing a status code. Mark headers as written to prevent subsequent WriteHeader()
 	// calls from panicking.
 	if !rw.headerWritten {
-		rw.headerWritten = true
+		rw.startResponse()
 		rw.statusCode = http.StatusOK // Write() implicitly uses 200 - this is what actually happened
 	}
 
@@ -726,6 +832,9 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 // Flush implements http.Flusher if the underlying ResponseWriter supports it.
 func (rw *responseWriter) Flush() {
 	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
+		if !rw.headerWritten { // net/http commits a 200 on a flush before any header
+			rw.startResponse()
+		}
 		flusher.Flush()
 	}
 }
@@ -760,6 +869,13 @@ func truncateLabelValue(s string) string {
 		limit--
 	}
 	return s[:limit] + labelTruncationMarker
+}
+
+// isGETEventStream reports whether the request is a standalone SSE stream (a GET
+// with no MCP request), as long-lived as a push stream.
+func isGETEventStream(r *http.Request, rw *responseWriter) bool {
+	mediaType, _, _ := mime.ParseMediaType(rw.Header().Get("Content-Type"))
+	return r.Method == http.MethodGet && mediaType == "text/event-stream"
 }
 
 // recordMetrics records request metrics.
@@ -798,8 +914,15 @@ func (m *HTTPMiddleware) recordMetrics(ctx context.Context, r *http.Request, rw 
 	// Record request count
 	m.requestCounter.Add(ctx, 1, attrs)
 
+	// A push stream lasts as long as the client keeps it open, minutes to
+	// days, so its duration would skew the percentiles of every other method.
+	// It is counted above and tracked by the active-connections gauge instead.
+	recordDuration := !longLivedStreamMethods[mcpMethod] && !isGETEventStream(r, rw)
+
 	// Record request duration
-	m.requestDuration.Record(ctx, duration.Seconds(), attrs)
+	if recordDuration {
+		m.requestDuration.Record(ctx, duration.Seconds(), attrs)
+	}
 
 	// Record OTEL MCP spec mcp.server.operation.duration for actual MCP requests.
 	// Only POST requests carry a JSON-RPC body; GET (SSE stream open) and DELETE
@@ -807,7 +930,9 @@ func (m *HTTPMiddleware) recordMetrics(ctx context.Context, r *http.Request, rw 
 	// MCP method to record. An unknown method on a POST indicates either a
 	// misconfigured middleware chain (see #3687) or a parse failure.
 	if mcpMethod != "unknown" {
-		m.recordOperationDuration(ctx, r, mcpMethod, mcpResourceID, rw.statusCode, duration)
+		if recordDuration {
+			m.recordOperationDuration(ctx, r, mcpMethod, mcpResourceID, rw.statusCode, duration)
+		}
 	} else if r.Method == http.MethodPost {
 		//nolint:gosec // G706: HTTP method and URL path from request
 		slog.Warn("mcp method could not be determined, middleware may be misconfigured",

@@ -734,7 +734,8 @@ type WorkloadToolConfig struct {
 	Workload string `json:"workload" yaml:"workload"`
 
 	// ToolConfigRef references an MCPToolConfig resource for tool filtering and renaming.
-	// If specified, Filter and Overrides are ignored.
+	// The referenced values fill the gaps: toolsFilter is used when Filter is empty,
+	// and toolsOverride applies only to tools without an inline override.
 	// Only used when running in Kubernetes with the operator.
 	// +optional
 	ToolConfigRef *ToolConfigRef `json:"toolConfigRef,omitempty" yaml:"toolConfigRef,omitempty"`
@@ -744,14 +745,15 @@ type WorkloadToolConfig struct {
 	// but remain available in the routing table for composite tools to use.
 	// This enables selective exposure of backend tools while allowing composite
 	// workflows to orchestrate all backend capabilities.
-	// Only used if ToolConfigRef is not specified.
+	// When ToolConfigRef is set and Filter is empty, the referenced toolsFilter is used.
 	// +optional
 	Filter []string `json:"filter,omitempty" yaml:"filter,omitempty"`
 
 	// Overrides is an inline map of tool overrides for renaming and description changes.
 	// Overrides are applied to tools before conflict resolution and affect both
 	// advertising and routing (the overridden name is used everywhere).
-	// Only used if ToolConfigRef is not specified.
+	// When ToolConfigRef is set, the referenced toolsOverride fills tools
+	// without an inline override.
 	// +optional
 	Overrides map[string]*ToolOverride `json:"overrides,omitempty" yaml:"overrides,omitempty"`
 

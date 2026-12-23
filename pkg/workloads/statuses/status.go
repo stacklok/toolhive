@@ -47,6 +47,35 @@ type StatusManager interface {
 	GetWorkloadPID(ctx context.Context, workloadName string) (int, error)
 }
 
+// PIDCreateTimeProvider is an optional capability interface implemented by
+// StatusManager implementations that also persist the OS process start
+// timestamp alongside the workload PID so callers can detect PID reuse.
+type PIDCreateTimeProvider interface {
+	GetWorkloadPIDWithCreateTime(ctx context.Context, workloadName string) (pid int, createTime int64, err error)
+}
+
+// StatusSnapshot holds a workload's persisted status and supervisor process
+// identity captured from a single locked read of the status store.
+type StatusSnapshot struct {
+	Status            rt.WorkloadStatus
+	ProcessID         int
+	ProcessCreateTime int64
+}
+
+// StatusWithPIDSetter is an optional capability interface implemented by
+// StatusManager implementations that can atomically update a workload's status
+// and supervisor PID (with OS process start timestamp) in a single locked write.
+type StatusWithPIDSetter interface {
+	SetWorkloadStatusWithPID(ctx context.Context, workloadName string, status rt.WorkloadStatus, contextMsg string, pid int) error
+}
+
+// StatusSnapshotProvider is an optional capability interface implemented by
+// StatusManager implementations that can read status and supervisor PID
+// identity together under one lock.
+type StatusSnapshotProvider interface {
+	GetWorkloadStatusSnapshot(ctx context.Context, workloadName string) (snapshot StatusSnapshot, exists bool, err error)
+}
+
 // NewStatusManagerFromRuntime creates a new instance of StatusManager from an existing runtime.
 func NewStatusManagerFromRuntime(runtime rt.Runtime, runConfigStore state.Store) StatusManager {
 	return &runtimeStatusManager{

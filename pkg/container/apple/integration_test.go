@@ -8,22 +8,28 @@ package apple
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/stacklok/toolhive-core/permissions"
+	"github.com/stacklok/toolhive/pkg/container/internal/netproxy"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	lb "github.com/stacklok/toolhive/pkg/labels"
 )
@@ -101,6 +107,141 @@ func startTestHTTPListener(ctx context.Context, addr string) (int, func(), error
 	}()
 
 	return tcpAddr.Port, func() { _ = listener.Close() }, nil
+}
+
+// startTestHTTPServer starts a proper net/http server on listenAddr that reads
+// requests before returning 200 "ok", avoiding premature TCP resets on proxies.
+func startTestHTTPServer(ctx context.Context, listenAddr string) (int, func(), error) {
+	var listenCfg net.ListenConfig
+	listener, err := listenCfg.Listen(ctx, "tcp", listenAddr)
+	if err != nil {
+		return 0, nil, err
+	}
+	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = listener.Close()
+		return 0, nil, fmt.Errorf("unexpected listener address type %T", listener.Addr())
+	}
+
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "ok")
+		}),
+	}
+	go func() {
+		_ = srv.Serve(listener)
+	}()
+
+	return tcpAddr.Port, func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}, nil
+}
+
+// buildMatchingDNSAResponse parses query and, if it is a single IN/A question
+// matching expectedFQDN (with trailing dot), returns an RFC 1035 A-record
+// response pointing at answerIPv4. Non-matching or malformed datagrams return
+// matched=false.
+func buildMatchingDNSAResponse(query []byte, expectedFQDN string, answerIPv4 [4]byte) ([]byte, bool) {
+	var p dnsmessage.Parser
+	header, err := p.Start(query)
+	if err != nil || header.Response {
+		return nil, false
+	}
+	q, err := p.Question()
+	if err != nil {
+		return nil, false
+	}
+	// Reject queries with extra questions.
+	if _, extraErr := p.Question(); !errors.Is(extraErr, dnsmessage.ErrSectionDone) {
+		return nil, false
+	}
+	if !strings.EqualFold(q.Name.String(), expectedFQDN) ||
+		q.Type != dnsmessage.TypeA ||
+		q.Class != dnsmessage.ClassINET {
+		return nil, false
+	}
+
+	respHeader := dnsmessage.Header{
+		ID:                 header.ID,
+		Response:           true,
+		RecursionDesired:   header.RecursionDesired,
+		RecursionAvailable: true,
+		RCode:              dnsmessage.RCodeSuccess,
+	}
+	b := dnsmessage.NewBuilder(nil, respHeader)
+	if err := b.StartQuestions(); err != nil {
+		return nil, false
+	}
+	if err := b.Question(q); err != nil {
+		return nil, false
+	}
+	if err := b.StartAnswers(); err != nil {
+		return nil, false
+	}
+	if err := b.AResource(
+		dnsmessage.ResourceHeader{
+			Name:  q.Name,
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+			TTL:   60,
+		},
+		dnsmessage.AResource{A: answerIPv4},
+	); err != nil {
+		return nil, false
+	}
+	resp, err := b.Finish()
+	if err != nil {
+		return nil, false
+	}
+	return resp, true
+}
+
+// startDropFirstDNSResponder starts a UDP DNS server on listenAddr that drops
+// the first matching IN/A query for expectedFQDN (simulating cold Apple VM UDP
+// packet loss) and answers subsequent matching queries with answerIPv4.
+func startDropFirstDNSResponder(
+	ctx context.Context,
+	listenAddr string,
+	expectedFQDN string,
+	answerIPv4 [4]byte,
+) (int, *atomic.Int32, func(), error) {
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(ctx, "udp4", listenAddr)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	udpAddr, ok := pc.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		_ = pc.Close()
+		return 0, nil, nil, fmt.Errorf("unexpected packet listener address type %T", pc.LocalAddr())
+	}
+
+	var queryCount atomic.Int32
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, remoteAddr, readErr := pc.ReadFrom(buf)
+			if readErr != nil {
+				return
+			}
+			resp, matched := buildMatchingDNSAResponse(buf[:n], expectedFQDN, answerIPv4)
+			if !matched {
+				continue
+			}
+			if queryCount.Add(1) == 1 {
+				// Drop the first matching UDP DNS packet to exercise c-ares retry within Envoy's DFP timeout.
+				continue
+			}
+			_, _ = pc.WriteTo(resp, remoteAddr)
+		}
+	}()
+
+	return udpAddr.Port, &queryCount, func() { _ = pc.Close() }, nil
 }
 
 func integrationLabels(workloadName string) map[string]string {
@@ -649,6 +790,151 @@ wait
 	It("enforces network isolation via Envoy sidecar when TOOLHIVE_NETWORK_PROXY=envoy", func() {
 		GinkgoT().Setenv("TOOLHIVE_NETWORK_PROXY", "envoy")
 		verifyEgressIsolation("envoy")
+	})
+
+	It("recovers from a dropped first UDP DNS query through Envoy egress proxy on macOS 26+", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), integrationTimeout)
+		defer cancel()
+
+		if err := checkMacOSVersionForIsolation(ctx, execCommandRunner{}); err != nil {
+			Skip(err.Error())
+		}
+
+		defaultGW, err := client.HostGateway(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		gwAddr, err := netip.ParseAddr(defaultGW)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gwAddr.Is4()).To(BeTrue())
+
+		targetPort, closeTarget, err := startTestHTTPServer(ctx, net.JoinHostPort(defaultGW, "0"))
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(closeTarget)
+
+		dnsPort, queryCount, closeDNS, err := startDropFirstDNSResponder(
+			ctx,
+			net.JoinHostPort(defaultGW, "0"),
+			"cold-dns.test.",
+			gwAddr.As4(),
+		)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(closeDNS)
+
+		workloadName := uniqueWorkloadName("envoy-dns-retry")
+		internalNet := internalNetworkName(workloadName)
+		proxyName := egressContainerName(workloadName)
+		clientName := boundedResourceName("", workloadName, "-probe")
+
+		DeferCleanup(func() {
+			if CurrentSpecReport().Failed() {
+				logCtx, logCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				if out, logErr := (execCommandRunner{}).Run(logCtx, containerBinary, "logs", "--", proxyName); logErr == nil {
+					_, _ = fmt.Fprintf(GinkgoWriter, "\n--- envoy dns retry logs (%s) ---\n%s\n", proxyName, string(out))
+				}
+				logCancel()
+			}
+
+			probeCtx, probeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_, _ = (execCommandRunner{}).Run(probeCtx, containerBinary, "delete", "--force", "--", clientName)
+			probeCancel()
+
+			proxyCtx, proxyCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = client.removeManagedProxySidecar(proxyCtx, proxyName, workloadName, proxyRoleEgress)
+			proxyCancel()
+
+			netCtx, netCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = client.deleteInternalNetwork(netCtx, workloadName, internalNet)
+			netCancel()
+		})
+
+		Expect(client.createInternalNetwork(ctx, workloadName, internalNet, "", false, "", nil)).To(Succeed())
+
+		gateways, bridgeSubnets, internalSubnets, err := client.discoverIsolationNetworkInfo(ctx, internalNet)
+		Expect(err).NotTo(HaveOccurred())
+
+		spec := netproxy.Spec{
+			WorkloadName:       workloadName,
+			AllowDockerGateway: true,
+			GatewayIPs:         gateways,
+			BridgeSubnets:      bridgeSubnets,
+			InternalSubnets:    internalSubnets,
+			Permissions: &permissions.NetworkPermissions{
+				Outbound: &permissions.OutboundNetworkPermissions{
+					AllowHost: []string{"cold-dns.test"},
+					AllowPort: []int{targetPort},
+				},
+			},
+		}
+
+		// Use the production Envoy egress bootstrap and inject only the local
+		// drop-first UDP resolver address into c-ares so the production
+		// dns_query_timeout, query_timeout_seconds, and query_tries are exercised.
+		bootstrap := netproxy.BuildEgressBootstrap(spec)
+		resolvers := []netproxy.EnvoyAddress{{
+			SocketAddress: netproxy.EnvoySocketAddress{Address: defaultGW, PortValue: dnsPort},
+		}}
+		hcm, ok := bootstrap.StaticResources.Listeners[0].FilterChains[0].Filters[0].TypedConfig.(*netproxy.EnvoyHCM)
+		Expect(ok).To(BeTrue())
+		dfpFilter, ok := hcm.HTTPFilters[len(hcm.HTTPFilters)-2].TypedConfig.(*netproxy.EnvoyDFPFilter)
+		Expect(ok).To(BeTrue())
+		filterCares, ok := dfpFilter.DNSCacheConfig.TypedDNSResolverConfig.TypedConfig.(*netproxy.EnvoyCaresDNSResolverConfig)
+		Expect(ok).To(BeTrue())
+		filterCares.Resolvers = resolvers
+
+		dfpCluster, ok := bootstrap.StaticResources.Clusters[0].ClusterType.TypedConfig.(*netproxy.EnvoyDFPClusterConfig)
+		Expect(ok).To(BeTrue())
+		clusterCares, ok := dfpCluster.DNSCacheConfig.TypedDNSResolverConfig.TypedConfig.(*netproxy.EnvoyCaresDNSResolverConfig)
+		Expect(ok).To(BeTrue())
+		clusterCares.Resolvers = resolvers
+
+		data, err := json.MarshalIndent(bootstrap, "", "  ")
+		Expect(err).NotTo(HaveOccurred())
+
+		configDir, err := writeProxyConfigDir(envoyDirPrefix, envoyConfigFileName, data)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { cleanupProxyConfigDir(configDir) })
+
+		envoyImage := netproxy.GetEnvoyImage()
+		Expect(client.ensureProxyImage(ctx, envoyImage)).To(Succeed())
+
+		proxyArgs := buildProxyRunArgs(
+			proxyName, workloadName, proxyRoleEgress, "", netproxy.BackendEnvoy, envoyImage, internalNet, true,
+			configDir, envoyConfigMountDir, "", 0,
+			[]string{"-c", path.Join(envoyConfigMountDir, envoyConfigFileName)},
+			client.cliVersion.supportsTmpfsOptions(),
+		)
+		_, err = (execCommandRunner{}).Run(ctx, containerBinary, proxyArgs...)
+		Expect(err).NotTo(HaveOccurred())
+
+		egressIP, err := client.getContainerNetworkIP(ctx, proxyName, internalNet)
+		Expect(err).NotTo(HaveOccurred())
+
+		proxyURL := fmt.Sprintf("http://%s:3128", egressIP)
+		targetURL := fmt.Sprintf("http://cold-dns.test:%d/", targetPort)
+		probeScript := fmt.Sprintf(`
+set -u
+export HTTP_PROXY=%q http_proxy=%q
+i=0
+while [ "$i" -lt 30 ]; do
+  if nc -z -w 1 %q 3128 2>/dev/null; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.2
+done
+wget -S -T 10 -O - %q 2>&1
+`, proxyURL, proxyURL, egressIP, targetURL)
+
+		out, err := (execCommandRunner{}).Run(
+			ctx, containerBinary,
+			"run", "--rm", "--name", clientName,
+			"--network", internalNet,
+			"--", image, "sh", "-c", probeScript,
+		)
+		Expect(err).NotTo(HaveOccurred(), "first proxied request after dropped UDP DNS query failed: %s", string(out))
+		Expect(string(out)).To(MatchRegexp(`HTTP/1\.[01] 200`))
+		Expect(string(out)).To(ContainSubstring("ok"))
+		Expect(queryCount.Load()).To(BeNumerically(">=", 2),
+			"expected c-ares to retry after the first UDP DNS packet was dropped")
 	})
 
 	It("serves HTTP traffic through isolated ingress proxy on macOS 26+", func() {

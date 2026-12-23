@@ -174,6 +174,64 @@ func TestBuildEnvoyBootstraps(t *testing.T) {
 	assert.Equal(t, 8080, addr.PortValue)
 }
 
+func TestBuildDFPDNSCache_DNSRetryConfig(t *testing.T) {
+	t.Parallel()
+
+	spec := Spec{
+		WorkloadName:    "my-mcp",
+		GatewayIPs:      []netip.Addr{netip.MustParseAddr("192.168.64.1")},
+		InternalSubnets: []netip.Prefix{netip.MustParsePrefix("192.168.65.0/24")},
+		Permissions: &permissions.NetworkPermissions{
+			Outbound: &permissions.OutboundNetworkPermissions{
+				AllowHost: []string{"example.com"},
+			},
+		},
+	}
+
+	cache := BuildDFPDNSCache(spec)
+	assert.Equal(t, DFPCacheName, cache.Name)
+	assert.Equal(t, "V4_ONLY", cache.DNSLookupFamily)
+	assert.Equal(t, "10s", cache.DNSQueryTimeout)
+	require.NotNil(t, cache.DNSFailureRefreshRate)
+	assert.Equal(t, &EnvoyRefreshRate{
+		BaseInterval: "5s",
+		MaxInterval:  "30s",
+	}, cache.DNSFailureRefreshRate)
+	require.NotNil(t, cache.TypedDNSResolverConfig)
+	assert.Equal(t, CaresDNSResolverName, cache.TypedDNSResolverConfig.Name)
+	caresCfg, ok := cache.TypedDNSResolverConfig.TypedConfig.(*EnvoyCaresDNSResolverConfig)
+	require.True(t, ok, "TypedDNSResolverConfig.TypedConfig must be *EnvoyCaresDNSResolverConfig")
+	assert.Equal(t, &EnvoyCaresDNSResolverConfig{
+		Type:                TypeCaresDNSResolver,
+		QueryTimeoutSeconds: 2,
+		QueryTries:          5,
+	}, caresCfg)
+	assert.Empty(t, caresCfg.Resolvers, "production config must not override /etc/resolv.conf")
+
+	// Envoy requires the DFP HTTP filter and cluster to carry identical named DNS cache configs.
+	egress := BuildEgressBootstrap(spec)
+	require.Len(t, egress.StaticResources.Listeners, 1)
+	require.Len(t, egress.StaticResources.Clusters, 1)
+	hcm, ok := egress.StaticResources.Listeners[0].FilterChains[0].Filters[0].TypedConfig.(*EnvoyHCM)
+	require.True(t, ok)
+	dfpFilter, ok := hcm.HTTPFilters[len(hcm.HTTPFilters)-2].TypedConfig.(*EnvoyDFPFilter)
+	require.True(t, ok)
+	dfpCluster, ok := egress.StaticResources.Clusters[0].ClusterType.TypedConfig.(*EnvoyDFPClusterConfig)
+	require.True(t, ok)
+	assert.Equal(t, dfpFilter.DNSCacheConfig, dfpCluster.DNSCacheConfig)
+
+	raw, err := json.Marshal(cache)
+	require.NoError(t, err)
+	s := string(raw)
+	assert.Contains(t, s, `"dns_query_timeout":"10s"`)
+	assert.Contains(t, s, `"dns_failure_refresh_rate":{"base_interval":"5s","max_interval":"30s"}`)
+	assert.Contains(t, s, `"typed_dns_resolver_config":{"name":"envoy.network.dns_resolver.cares"`)
+	assert.Contains(t, s, `"@type":"`+TypeCaresDNSResolver+`"`)
+	assert.Contains(t, s, `"query_timeout_seconds":2`)
+	assert.Contains(t, s, `"query_tries":5`)
+	assert.NotContains(t, s, `"resolvers"`)
+}
+
 func TestProxyConfigTempFiles(t *testing.T) {
 	t.Parallel()
 

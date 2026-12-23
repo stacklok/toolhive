@@ -574,6 +574,9 @@ func TestBuildEgressCluster_DFPConfig(t *testing.T) {
 	assert.Equal(t, typeDFPCluster, dfp.Type)
 	assert.Equal(t, dfpCacheName, dfp.DNSCacheConfig.Name)
 	assert.Equal(t, "V4_ONLY", dfp.DNSCacheConfig.DNSLookupFamily)
+	assert.Equal(t, "10s", dfp.DNSCacheConfig.DNSQueryTimeout)
+	require.NotNil(t, dfp.DNSCacheConfig.DNSFailureRefreshRate)
+	require.NotNil(t, dfp.DNSCacheConfig.TypedDNSResolverConfig)
 	require.NotNil(t, dfp.DNSCacheConfig.ResolvedAddressFilter)
 	assert.Equal(t, []envoyCIDRRange{
 		{AddressPrefix: "172.17.0.1", PrefixLen: 32},

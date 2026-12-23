@@ -31,6 +31,36 @@ const (
 	TypeDFPCluster = "type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig"
 	// TypeStdoutAccessLog is the Envoy protobuf type URL for StdoutAccessLog.
 	TypeStdoutAccessLog = "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog"
+	// TypeCaresDNSResolver is the Envoy protobuf type URL for CaresDnsResolverConfig.
+	TypeCaresDNSResolver = "type.googleapis.com/envoy.extensions.network.dns_resolver.cares.v3.CaresDnsResolverConfig"
+
+	// CaresDNSResolverName is the Envoy extension name for the c-ares DNS resolver.
+	CaresDNSResolverName = "envoy.network.dns_resolver.cares"
+
+	// dfpDNSQueryTimeout bounds the overall DFP DNS lookup duration across
+	// c-ares retries. Must exceed caresQueryTimeoutSeconds so c-ares can
+	// retransmit a dropped UDP query before Envoy aborts with 503 DF.
+	dfpDNSQueryTimeout = "10s"
+	// dfpDNSFailureRefreshBase and dfpDNSFailureRefreshMax configure
+	// exponential backoff for retrying failed DNS cache entries instead of
+	// Envoy's 60s fixed default. The base matches Envoy's dns_min_refresh_rate
+	// default (5s), which floors the backoff, so a smaller base would never
+	// take effect.
+	dfpDNSFailureRefreshBase = "5s"
+	dfpDNSFailureRefreshMax  = "30s"
+	// caresQueryTimeoutSeconds sets the initial per-try UDP timeout in c-ares.
+	// Envoy overrides c-ares's 2s library default back to 5s, which matches
+	// DFP's default 5s dns_query_timeout and starves retries when a single
+	// cold-start UDP DNS packet is dropped (for example on Apple container
+	// vmnet startup).
+	caresQueryTimeoutSeconds uint64 = 2
+	// caresQueryTries caps c-ares resolution attempts per nameserver. It is
+	// above Envoy's default of 4 so slow lookups do not fail faster than on
+	// main: once c-ares has seen a few responses, the per-try timeout drops to
+	// max(250ms, 5 x average latency), so the 2s initial timeout above applies
+	// only to the first lookups. Retransmission timing is bounded overall by
+	// dfpDNSQueryTimeout.
+	caresQueryTries uint32 = 5
 
 	// DFPCacheName is the shared DNS cache config name used by both the DFP
 	// HTTP filter and the DFP cluster extension.
@@ -255,9 +285,35 @@ type EnvoyDFPFilter struct {
 // EnvoyDNSCache is the shared DNS cache config referenced by both the DFP
 // HTTP filter and the DFP cluster extension.
 type EnvoyDNSCache struct {
-	Name                  string               `json:"name"`
-	DNSLookupFamily       string               `json:"dns_lookup_family"`
-	ResolvedAddressFilter *EnvoyAddressMatcher `json:"resolved_address_filter,omitempty"`
+	Name                   string                     `json:"name"`
+	DNSLookupFamily        string                     `json:"dns_lookup_family"`
+	DNSQueryTimeout        string                     `json:"dns_query_timeout,omitempty"`
+	DNSFailureRefreshRate  *EnvoyRefreshRate          `json:"dns_failure_refresh_rate,omitempty"`
+	TypedDNSResolverConfig *EnvoyTypedExtensionConfig `json:"typed_dns_resolver_config,omitempty"`
+	ResolvedAddressFilter  *EnvoyAddressMatcher       `json:"resolved_address_filter,omitempty"`
+}
+
+// EnvoyRefreshRate configures jittered exponential backoff for DNS failure
+// refreshes (envoy.config.cluster.v3.Cluster.RefreshRate).
+type EnvoyRefreshRate struct {
+	BaseInterval string `json:"base_interval"`
+	MaxInterval  string `json:"max_interval,omitempty"`
+}
+
+// EnvoyTypedExtensionConfig wraps a named Envoy extension with its protobuf-JSON
+// typed_config (envoy.config.core.v3.TypedExtensionConfig).
+type EnvoyTypedExtensionConfig struct {
+	Name        string `json:"name"`
+	TypedConfig any    `json:"typed_config"`
+}
+
+// EnvoyCaresDNSResolverConfig is the typed config for envoy.network.dns_resolver.cares.
+// Resolvers is intentionally omitted in production so c-ares reads /etc/resolv.conf.
+type EnvoyCaresDNSResolverConfig struct {
+	Type                string         `json:"@type"`
+	Resolvers           []EnvoyAddress `json:"resolvers,omitempty"`
+	QueryTimeoutSeconds uint64         `json:"query_timeout_seconds,omitempty"`
+	QueryTries          uint32         `json:"query_tries,omitempty"`
 }
 
 // EnvoyAddressMatcher filters resolved DNS addresses against exact gateway CIDRs.
@@ -431,7 +487,29 @@ func embeddedIPv4Forms(prefixes []netip.Prefix) []netip.Prefix {
 // gateways, so they stay reachable (except under a profile that allows any
 // host, where the listed hosts get no exemption, as on Squid).
 func BuildDFPDNSCache(spec Spec) EnvoyDNSCache {
-	cache := EnvoyDNSCache{Name: DFPCacheName, DNSLookupFamily: "V4_ONLY"}
+	// Configure c-ares with a shorter initial per-try timeout (2s, 5 tries) inside a
+	// 10s DFP query timeout. By default Envoy sets both DFP dns_query_timeout
+	// and c-ares query_timeout_seconds to 5s, so a single dropped UDP DNS
+	// packet (such as on Apple container cold VM boot) aborts with 503 DF
+	// before c-ares can complete its first retry, and caches the failure for
+	// the 60s dns_refresh_rate default.
+	cache := EnvoyDNSCache{
+		Name:            DFPCacheName,
+		DNSLookupFamily: "V4_ONLY",
+		DNSQueryTimeout: dfpDNSQueryTimeout,
+		DNSFailureRefreshRate: &EnvoyRefreshRate{
+			BaseInterval: dfpDNSFailureRefreshBase,
+			MaxInterval:  dfpDNSFailureRefreshMax,
+		},
+		TypedDNSResolverConfig: &EnvoyTypedExtensionConfig{
+			Name: CaresDNSResolverName,
+			TypedConfig: &EnvoyCaresDNSResolverConfig{
+				Type:                TypeCaresDNSResolver,
+				QueryTimeoutSeconds: caresQueryTimeoutSeconds,
+				QueryTries:          caresQueryTries,
+			},
+		},
+	}
 	destinations := spec.BlockedDestinations(EnvoyNilProfileAllowsAll)
 	var exempt []netip.Addr
 	if !spec.AllowsAnyHost(EnvoyNilProfileAllowsAll) {

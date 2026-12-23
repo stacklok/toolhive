@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/adrg/xdg"
 	"github.com/stretchr/testify/assert"
@@ -21,7 +22,10 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive-core/permissions"
 	regtypes "github.com/stacklok/toolhive-core/registry/types"
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
+	"github.com/stacklok/toolhive/pkg/authz"
 	"github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/container/templates"
 	groupsmocks "github.com/stacklok/toolhive/pkg/groups/mocks"
@@ -32,6 +36,9 @@ import (
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
 	"github.com/stacklok/toolhive/pkg/transport/types"
+	"github.com/stacklok/toolhive/pkg/webhook"
+	"github.com/stacklok/toolhive/pkg/webhook/mutating"
+	"github.com/stacklok/toolhive/pkg/webhook/validating"
 	"github.com/stacklok/toolhive/pkg/workloads"
 	workloadsmocks "github.com/stacklok/toolhive/pkg/workloads/mocks"
 )
@@ -604,6 +611,85 @@ func TestBuildFullRunConfig_KeepsPersistedInstructions(t *testing.T) {
 			})
 			assert.Equal(t, tt.want != nil, hasMiddleware)
 		})
+	}
+}
+
+// TestUpdateWorkloadFromRequest_KeepsAuthzAuditTokenExchangeAndWebhooks verifies
+// that a GET-then-PUT round trip keeps the protections the API cannot set
+// itself: authorization, audit, token exchange and webhooks.
+//
+//nolint:paralleltest // SaveState/LoadState use process-wide XDG state settings; keep sequential.
+func TestUpdateWorkloadFromRequest_KeepsAuthzAuditTokenExchangeAndWebhooks(t *testing.T) {
+	t.Cleanup(xdg.Reload)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	xdg.Reload()
+
+	const (
+		workloadName = "test-workload"
+		testImage    = "test-image"
+	)
+	authzPath := filepath.Join(t.TempDir(), "authz.json")
+	require.NoError(t, os.WriteFile(authzPath, []byte(`{"version":"1.0","type":"cedarv1","cedar":`+
+		`{"policies":["permit(principal, action == Action::\"call_tool\", resource == Tool::\"weather\");"],`+
+		`"entities_json":"[]"}}`), 0600))
+
+	persisted := runner.NewRunConfig()
+	persisted.Name = workloadName
+	persisted.BaseName = workloadName
+	persisted.ContainerName = workloadName
+	persisted.Image = testImage
+	persisted.AuthzConfigPath = authzPath
+	persisted.AuditConfig = audit.DefaultConfig()
+	persisted.TokenExchangeConfig = &tokenexchange.Config{
+		TokenURL: "https://issuer.example.com/token", ClientID: "client", ClientSecret: "secret", Audience: "aud",
+	}
+	hooks := []webhook.Config{{Name: "hook", URL: "https://hook.example.com", Timeout: time.Second}}
+	persisted.ValidatingWebhooks = hooks
+	persisted.MutatingWebhooks = hooks
+	require.NoError(t, persisted.SaveState(context.Background()))
+
+	request := runConfigToCreateRequest(persisted)
+	require.NotNil(t, request)
+	assert.Equal(t, authzPath, request.AuthzConfig, "GET must return the authz config path")
+	request.EnvVars = map[string]string{"FOO": "bar"}
+
+	ctrl := gomock.NewController(t)
+	mockGroupManager := groupsmocks.NewMockManager(ctrl)
+	mockGroupManager.EXPECT().Exists(gomock.Any(), "default").Return(true, nil)
+	mockWorkloadManager := workloadsmocks.NewMockManager(ctrl)
+	mockWorkloadManager.EXPECT().UpdateWorkload(gomock.Any(), workloadName, gomock.Any()).Return(nil, nil)
+
+	service := &WorkloadService{
+		workloadManager: mockWorkloadManager,
+		groupManager:    mockGroupManager,
+		imageRetriever: func(
+			_ context.Context, _ string, _ string, _ string, _ string, _ *templates.RuntimeConfig,
+		) (string, regtypes.ServerMetadata, error) {
+			return testImage, &regtypes.ImageMetadata{Image: testImage}, nil
+		},
+		imagePuller:       func(_ context.Context, _ string) error { return nil },
+		configProvider:    config.NewDefaultProvider(),
+		imageVerification: retriever.VerifyImageWarn,
+	}
+
+	runConfig, err := service.UpdateWorkloadFromRequest(context.Background(), workloadName, request, 0)
+	require.NoError(t, err)
+
+	assert.Equal(t, authzPath, runConfig.AuthzConfigPath)
+	assert.Equal(t, persisted.AuditConfig, runConfig.AuditConfig)
+	assert.Equal(t, persisted.TokenExchangeConfig, runConfig.TokenExchangeConfig)
+	assert.Equal(t, hooks, runConfig.ValidatingWebhooks)
+	assert.Equal(t, hooks, runConfig.MutatingWebhooks)
+
+	var got []string
+	for _, mw := range runConfig.MiddlewareConfigs {
+		got = append(got, mw.Type)
+	}
+	for _, want := range []string{
+		authz.MiddlewareType, audit.MiddlewareType, tokenexchange.MiddlewareType,
+		validating.MiddlewareType, mutating.MiddlewareType,
+	} {
+		assert.Contains(t, got, want)
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	httpval "github.com/stacklok/toolhive-core/validation/http"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/container/templates"
@@ -127,41 +128,20 @@ func (s *WorkloadService) UpdateWorkloadFromRequest(ctx context.Context, name st
 	// the policy gate below evaluates it - a policy can't be bypassed by
 	// echoing an unchanged config back.
 	//
-	// Only load state when an echo or a write-only OIDC secret is even
-	// possible, to keep the extra I/O off requests that don't need it.
-	// Missing state falls through with persisted left nil - the workload
-	// exists (the handler already checked), only its state file doesn't,
-	// so this can't be an echo and the protocol-scheme guard below is the
-	// correct 400, not a 404. Likewise, an absent stored OIDC config cannot
-	// supply a secret. Any other load error (corrupt file, cancelled context)
-	// is surfaced instead of silently disabling the echo check and producing
-	// a misleading 400.
-	// runtimeConfigFromRequest is called again in BuildFullRunConfig; it's
-	// pure (Clone-then-normalize), so the duplicate call just decides whether
-	// a state read is needed at all. Gating on it rather than the raw
-	// req.RuntimeConfig != nil means a request with an empty/whitespace-only
-	// runtime_config (which normalizes away to nothing) never reads state.
-	persisted, err := func() (*runner.RunConfig, error) {
-		runtimeConfig := runtimeConfigFromRequest(req)
-		needsRuntimeConfig := runtimeConfig != nil &&
-			(req.URL != "" || !runner.IsImageProtocolScheme(req.Image))
-		needsOIDCSecret := hasOIDCValidatorConfig(req.OIDC) && req.OIDC.ClientSecret == ""
-		if !needsRuntimeConfig && !needsOIDCSecret {
-			return nil, nil
-		}
-		p, err := runner.LoadState(ctx, name)
-		switch {
-		case err == nil:
-			return p, nil
-		case errors.Is(err, wterrors.ErrRunConfigNotFound):
-			// No persisted state to echo against or retrieve a secret from.
-			return nil, nil
-		default:
-			return nil, fmt.Errorf("failed to load persisted state for workload %q: %w", name, err)
-		}
-	}()
-	if err != nil {
-		return nil, err
+	// State is always loaded: besides the echo and OIDC secret cases above, an
+	// edit keeps the authorization, audit, token exchange and webhook settings
+	// the API cannot express. Missing state falls through with persisted nil -
+	// the workload exists (the handler already checked), only its state file
+	// doesn't, so this can't be an echo and the protocol-scheme guard is the
+	// correct 400, not a 404. Any other load error (corrupt file, cancelled
+	// context) is surfaced instead of silently dropping those protections.
+	persisted, err := runner.LoadState(ctx, name)
+	switch {
+	case err == nil:
+	case errors.Is(err, wterrors.ErrRunConfigNotFound):
+		persisted = nil
+	default:
+		return nil, fmt.Errorf("failed to load persisted state for workload %q: %w", name, err)
 	}
 
 	// Build the full run config
@@ -479,17 +459,39 @@ func (s *WorkloadService) BuildFullRunConfig(
 		options = append(options, runner.WithInstructions(persisted.Instructions))
 	}
 
+	// Authorization, audit, token exchange and webhooks cannot be set through
+	// the API, so an edit keeps the persisted ones, as the upgrade applier does.
+	// An authz config path in the request replaces the persisted one. These
+	// options must come before the middleware options, which read them.
+	authzConfigPath := req.AuthzConfig
+	var tokenExchangeConfig *tokenexchange.Config
+	enableAudit, auditConfigPath := false, ""
+	if persisted != nil {
+		if authzConfigPath == "" {
+			authzConfigPath = persisted.AuthzConfigPath
+			options = append(options, runner.WithAuthzConfig(persisted.AuthzConfig))
+		}
+		tokenExchangeConfig = persisted.TokenExchangeConfig
+		options = append(options,
+			runner.WithTokenExchangeConfig(persisted.TokenExchangeConfig),
+			runner.WithAuditConfigPath(persisted.AuditConfigPath),
+			runner.WithValidatingWebhooks(persisted.ValidatingWebhooks),
+			runner.WithMutatingWebhooks(persisted.MutatingWebhooks),
+		)
+		enableAudit, auditConfigPath = persisted.AuditConfig != nil, persisted.AuditConfigPath
+	}
+
 	// Configure middleware from flags
 	options = append(options,
 		runner.WithMiddlewareFromFlags(
 			apiOIDCConfig,
-			nil, // tokenExchangeConfig - not supported via API yet
+			tokenExchangeConfig,
 			req.ToolsFilter,
 			toolsOverride,
 			telemetryConfig,
-			req.AuthzConfig,
-			false,
-			"",
+			authzConfigPath,
+			enableAudit,
+			auditConfigPath,
 			req.Name,
 			transportType,
 			cfg.DisableUsageMetrics,
@@ -500,6 +502,10 @@ func (s *WorkloadService) BuildFullRunConfig(
 	if err != nil {
 		slog.Error("failed to build run config", "error", err)
 		return nil, fmt.Errorf("%w: Failed to build run config: %w", retriever.ErrInvalidRunConfig, err)
+	}
+
+	if persisted != nil {
+		runConfig.WithAudit(persisted.AuditConfig)
 	}
 
 	// Enforce policy gate and pull image before returning. The policy check

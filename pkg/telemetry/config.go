@@ -338,16 +338,13 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 // handler, so consumers that start a metrics listener from it (such as the
 // vMCP server's diagnostics listener) start none; the caller keeps serving its
 // own scrape endpoint. Shutdown is a no-op: the caller shuts the composite
-// down.
-func NewProviderFromComposite(config Config, composite *providers.CompositeProvider) (*Provider, error) {
-	if composite == nil {
-		return nil, fmt.Errorf("composite provider is required")
-	}
+// down. composite must be non-nil.
+func NewProviderFromComposite(config Config, composite *providers.CompositeProvider) *Provider {
 	return &Provider{
 		config:         config,
 		tracerProvider: composite.TracerProvider(),
 		meterProvider:  composite.MeterProvider(),
-	}, nil
+	}
 }
 
 // mergeRegisteredResourceAttributes overlays the caller's custom attributes on

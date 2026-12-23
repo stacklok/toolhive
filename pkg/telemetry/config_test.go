@@ -389,8 +389,7 @@ func TestNewProviderFromComposite(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = composite.Shutdown(ctx) })
 
-	provider, err := NewProviderFromComposite(Config{ServiceName: "test-service"}, composite)
-	require.NoError(t, err)
+	provider := NewProviderFromComposite(Config{ServiceName: "test-service"}, composite)
 
 	assert.Equal(t, composite.MeterProvider(), provider.MeterProvider())
 	assert.Equal(t, composite.TracerProvider(), provider.TracerProvider())
@@ -399,12 +398,4 @@ func TestNewProviderFromComposite(t *testing.T) {
 	assert.Nil(t, provider.PrometheusHandler(), "wrapper must not start a second metrics listener")
 	assert.NoError(t, provider.Shutdown(ctx))
 	assert.NotNil(t, provider.Middleware("github", "stdio"))
-}
-
-func TestNewProviderFromComposite_NilComposite(t *testing.T) {
-	t.Parallel()
-
-	provider, err := NewProviderFromComposite(Config{}, nil)
-	require.Error(t, err)
-	assert.Nil(t, provider)
 }

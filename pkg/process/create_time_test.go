@@ -4,6 +4,7 @@
 package process
 
 import (
+	"math"
 	"os"
 	"testing"
 
@@ -17,6 +18,12 @@ func TestCreateTimeAndIsAliveWithCreateTime(t *testing.T) {
 	assert.Equal(t, int64(0), CreateTime(-1))
 	assert.False(t, IsAliveWithCreateTime(0, 0))
 	assert.False(t, IsAliveWithCreateTime(-1, 0))
+	if math.MaxInt > math.MaxInt32 {
+		maxInt32 := math.MaxInt32
+		overMax := maxInt32 + 1
+		assert.Equal(t, int64(0), CreateTime(overMax))
+		assert.False(t, IsAliveWithCreateTime(overMax, 0))
+	}
 
 	selfPID := os.Getpid()
 	ct := CreateTime(selfPID)

@@ -3,17 +3,21 @@
 
 package process
 
-import gopsutilprocess "github.com/shirou/gopsutil/v4/process"
+import (
+	"math"
+
+	gopsutilprocess "github.com/shirou/gopsutil/v4/process"
+)
 
 // CreateTime returns the OS process start timestamp in Unix milliseconds for
 // pid, or 0 if it cannot be queried. Storing this alongside a PID allows
 // callers to distinguish the original process from an unrelated process that
 // later reused the same PID (for example, after a crash or system reboot).
 func CreateTime(pid int) int64 {
-	if pid <= 0 {
+	if pid <= 0 || pid > math.MaxInt32 {
 		return 0
 	}
-	p, err := gopsutilprocess.NewProcess(int32(pid)) //nolint:gosec // G115: PID fits in int32 on all supported platforms
+	p, err := gopsutilprocess.NewProcess(int32(pid))
 	if err != nil {
 		return 0
 	}
@@ -27,7 +31,7 @@ func CreateTime(pid int) int64 {
 // IsAliveWithCreateTime reports whether pid is currently running and, when
 // expectedCreateTime > 0, matches that recorded process start timestamp.
 func IsAliveWithCreateTime(pid int, expectedCreateTime int64) bool {
-	if pid <= 0 {
+	if pid <= 0 || pid > math.MaxInt32 {
 		return false
 	}
 	found, err := FindProcess(pid)

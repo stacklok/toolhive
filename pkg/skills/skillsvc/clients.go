@@ -89,21 +89,27 @@ func (s *service) resolveAndValidateClients(
 // expandToExistingClients merges existingClients into requestedClients and
 // resolves paths for any existing client not already in clientDirs. This
 // ensures upgrades write new files to all clients, not just the requested set.
+// Existing clients that ToolHive no longer supports are dropped.
 func (s *service) expandToExistingClients(
 	existingClients, requestedClients []string,
 	clientDirs map[string]string,
 	skillName string, scope skills.Scope, projectRoot string,
 ) ([]string, map[string]string, error) {
-	allClients := mergeClientLists(requestedClients, existingClients)
-	allDirs := make(map[string]string, len(allClients))
+	merged := mergeClientLists(requestedClients, existingClients)
+	allClients := make([]string, 0, len(merged))
+	allDirs := make(map[string]string, len(merged))
 	for k, v := range clientDirs {
 		allDirs[k] = v
 	}
-	for _, ct := range allClients {
+	for _, ct := range merged {
 		if _, ok := allDirs[ct]; ok {
+			allClients = append(allClients, ct)
 			continue
 		}
 		dir, err := s.pathResolver.GetSkillPath(ct, skillName, scope, projectRoot)
+		if errors.Is(err, client.ErrUnsupportedClientType) {
+			continue
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("resolving skill path for existing client %q: %w", ct, err)
 		}
@@ -111,9 +117,29 @@ func (s *service) expandToExistingClients(
 		if err := validateResolvedDir(dir); err != nil {
 			return nil, nil, fmt.Errorf("resolved path for client %q is unsafe: %w", ct, err)
 		}
+		allClients = append(allClients, ct)
 		allDirs[ct] = dir
 	}
 	return allClients, allDirs, nil
+}
+
+// dropUnsupportedClients returns clients without those ToolHive no longer
+// supports, which an older record can still list. Call it only after the no-op
+// checks, which read an empty list as a legacy record that is already satisfied.
+func (s *service) dropUnsupportedClients(
+	clients []string, clientDirs map[string]string,
+	skillName string, scope skills.Scope, projectRoot string,
+) []string {
+	if s.pathResolver == nil {
+		return clients
+	}
+	return slices.DeleteFunc(slices.Clone(clients), func(ct string) bool {
+		if _, ok := clientDirs[ct]; ok {
+			return false // already resolved for this install
+		}
+		_, err := s.pathResolver.GetSkillPath(ct, skillName, scope, projectRoot)
+		return errors.Is(err, client.ErrUnsupportedClientType)
+	})
 }
 
 // validateResolvedDir ensures a directory path is absolute and free of

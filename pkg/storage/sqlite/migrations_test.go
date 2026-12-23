@@ -13,6 +13,8 @@ import (
 	"github.com/pressly/goose/v3/database"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stacklok/toolhive/pkg/skills"
 )
 
 func TestMigrationsApply(t *testing.T) {
@@ -344,4 +346,103 @@ func TestMigrations_PluginSigstoreBundleAppliesOverPriorState(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, count, "sigstore_bundle column should be dropped by 006 Down")
 	assert.True(t, tableExists(t, db.DB(), "installed_plugins"), "installed_plugins table itself must remain")
+}
+
+// TestMigrations_RooCodeClientRemovedFromPriorState verifies migration 007
+// removes the roo-code client from installed_skills.client_apps in rows written
+// by an earlier version, and leaves every other row as it was, including rows
+// that list only roo-code.
+func TestMigrations_RooCodeClientRemovedFromPriorState(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+
+	db, err := Open(ctx, dbPath)
+	require.NoError(t, err)
+	defer db.Close()
+
+	provider := newGooseProvider(t, db.DB())
+
+	// Roll back to just after migration 006, before roo-code was purged.
+	_, err = provider.DownTo(ctx, 6)
+	require.NoError(t, err)
+
+	rows := []struct {
+		name        string
+		clientApps  any    // JSON passed to jsonb(), or nil for SQL NULL
+		wantType    string // SQLite storage type: "blob" for JSONB, "null" for SQL NULL
+		wantClients []string
+	}{
+		{
+			name:        "roo-code-in-middle",
+			clientApps:  `["vscode","roo-code","claude-code","cursor"]`,
+			wantType:    "blob",
+			wantClients: []string{"vscode", "claude-code", "cursor"},
+		},
+		{
+			// An empty list would mean "all detected clients" to the skills service.
+			name:        "roo-code-only",
+			clientApps:  `["roo-code"]`,
+			wantType:    "blob",
+			wantClients: []string{"roo-code"},
+		},
+		{
+			name:        "without-roo-code",
+			clientApps:  `["vscode","claude-code"]`,
+			wantType:    "blob",
+			wantClients: []string{"vscode", "claude-code"},
+		},
+		{
+			// The store writes nil clients as a JSON null, not a SQL NULL.
+			name:        "json-null",
+			clientApps:  `null`,
+			wantType:    "blob",
+			wantClients: nil,
+		},
+		{
+			name:        "sql-null",
+			clientApps:  nil,
+			wantType:    "null",
+			wantClients: nil,
+		},
+	}
+	for i, row := range rows {
+		entryID := i + 1
+		_, err = db.DB().Exec(`INSERT INTO entries (id, entry_type, name) VALUES (?, 'skill', ?)`, entryID, row.name)
+		require.NoError(t, err)
+		_, err = db.DB().Exec(
+			`INSERT INTO installed_skills (entry_id, scope, client_apps) VALUES (?, 'user', jsonb(?))`,
+			entryID, row.clientApps,
+		)
+		require.NoError(t, err)
+	}
+
+	store := NewSkillStore(db)
+	assertMigrated := func(stage string) {
+		for i, row := range rows {
+			var gotType string
+			err := db.DB().QueryRow(
+				`SELECT typeof(client_apps) FROM installed_skills WHERE entry_id = ?`, i+1,
+			).Scan(&gotType)
+			require.NoError(t, err, "%s: %s", stage, row.name)
+			assert.Equal(t, row.wantType, gotType, "%s: %s storage type", stage, row.name)
+
+			// assert.Equal tells an empty list apart from nil.
+			got, err := store.Get(ctx, row.name, skills.ScopeUser, "")
+			require.NoError(t, err, "%s: %s", stage, row.name)
+			assert.Equal(t, row.wantClients, got.Clients, "%s: %s clients", stage, row.name)
+		}
+	}
+
+	_, err = provider.Up(ctx)
+	require.NoError(t, err)
+	assertMigrated("first Up")
+
+	// 007's Down is a no-op, so rolling back and re-applying runs its UPDATE
+	// against already migrated rows. Up alone would skip it.
+	_, err = provider.DownTo(ctx, 6)
+	require.NoError(t, err)
+	_, err = provider.Up(ctx)
+	require.NoError(t, err)
+	assertMigrated("second Up")
 }

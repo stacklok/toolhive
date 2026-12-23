@@ -3609,7 +3609,6 @@ func (*CheckWorkloadsForUpgradesNotFoundApplicationJSON) checkWorkloadsForUpgrad
 type ClientClientApp string
 
 const (
-	ClientClientAppRooCode           ClientClientApp = "roo-code"
 	ClientClientAppCline             ClientClientApp = "cline"
 	ClientClientAppCursor            ClientClientApp = "cursor"
 	ClientClientAppVscodeInsider     ClientClientApp = "vscode-insider"
@@ -3641,7 +3640,6 @@ const (
 // AllValues returns all ClientClientApp values.
 func (ClientClientApp) AllValues() []ClientClientApp {
 	return []ClientClientApp{
-		ClientClientAppRooCode,
 		ClientClientAppCline,
 		ClientClientAppCursor,
 		ClientClientAppVscodeInsider,
@@ -3674,8 +3672,6 @@ func (ClientClientApp) AllValues() []ClientClientApp {
 // MarshalText implements encoding.TextMarshaler.
 func (s ClientClientApp) MarshalText() ([]byte, error) {
 	switch s {
-	case ClientClientAppRooCode:
-		return []byte(s), nil
 	case ClientClientAppCline:
 		return []byte(s), nil
 	case ClientClientAppCursor:
@@ -3736,9 +3732,6 @@ func (s ClientClientApp) MarshalText() ([]byte, error) {
 // UnmarshalText implements encoding.TextUnmarshaler.
 func (s *ClientClientApp) UnmarshalText(data []byte) error {
 	switch ClientClientApp(data) {
-	case ClientClientAppRooCode:
-		*s = ClientClientAppRooCode
-		return nil
 	case ClientClientAppCline:
 		*s = ClientClientAppCline
 		return nil

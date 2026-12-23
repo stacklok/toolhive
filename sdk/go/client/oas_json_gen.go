@@ -7280,8 +7280,6 @@ func (s *ClientClientApp) Decode(d *jx.Decoder) error {
 	}
 	// Try to use constant string.
 	switch ClientClientApp(v) {
-	case ClientClientAppRooCode:
-		*s = ClientClientAppRooCode
 	case ClientClientAppCline:
 		*s = ClientClientAppCline
 	case ClientClientAppCursor:

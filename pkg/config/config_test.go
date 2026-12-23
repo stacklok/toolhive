@@ -111,7 +111,7 @@ func TestSave(t *testing.T) {
 			},
 			Clients: Clients{
 				RegisteredClients: []string{
-					"vscode", "cursor", "roo-code", "cline", "claude-code", "amp-cli",
+					"vscode", "cursor", "cline", "claude-code", "amp-cli",
 				},
 			},
 		}

@@ -328,19 +328,21 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 	return setGlobalProvidersAndReturn(telemetryProviders, config)
 }
 
-// NewProviderFromComposite wraps a composite provider the caller already built
+// NewProviderFromOTel wraps tracer and meter providers the caller already built
 // and owns, so a host that runs its own telemetry stack (its own exporters,
 // Prometheus endpoint and process-wide providers) can hand ToolHive components
-// a Provider without a second set of exporters.
+// a Provider without a second set of exporters. A host holding a
+// toolhive-core CompositeProvider passes its TracerProvider() and
+// MeterProvider().
 //
 // Unlike NewProvider, it neither builds exporters nor installs the global
 // tracer, meter or propagator. The returned Provider carries no Prometheus
 // handler, so consumers that start a metrics listener from it (such as the
 // vMCP server's diagnostics listener) start none; the caller keeps serving its
-// own scrape endpoint. Shutdown is a no-op: the caller shuts the composite
+// own scrape endpoint. Shutdown is a no-op: the caller shuts the providers
 // down.
 //
-// The composite already carries the exporters and resource, so the Config
+// The providers already carry the exporters and resource, so the Config
 // fields that build them (ServiceName, Endpoint, SamplingRate,
 // CustomAttributes, EnablePrometheusMetricsPath and the like) are ignored here.
 // Only the settings the request middleware reads, UseLegacyAttributes and
@@ -354,15 +356,17 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 // otel.GetMeterProvider(). Without them, inbound trace context is dropped,
 // backend spans start new traces, and those metrics are not recorded.
 //
-// composite must be non-nil; a nil composite panics.
-func NewProviderFromComposite(config Config, composite *providers.CompositeProvider) *Provider {
-	if composite == nil {
-		panic("telemetry: NewProviderFromComposite requires a non-nil composite provider")
+// tracerProvider and meterProvider must be non-nil; a nil one panics.
+func NewProviderFromOTel(
+	config Config, tracerProvider trace.TracerProvider, meterProvider metric.MeterProvider,
+) *Provider {
+	if tracerProvider == nil || meterProvider == nil {
+		panic("telemetry: NewProviderFromOTel requires non-nil tracer and meter providers")
 	}
 	return &Provider{
 		config:         config,
-		tracerProvider: composite.TracerProvider(),
-		meterProvider:  composite.MeterProvider(),
+		tracerProvider: tracerProvider,
+		meterProvider:  meterProvider,
 	}
 }
 

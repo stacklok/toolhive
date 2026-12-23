@@ -15,8 +15,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
-
-	"github.com/stacklok/toolhive-core/telemetry/providers"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 // TestTelemetryProviderValidation tests the five main telemetry configuration scenarios
@@ -373,40 +373,37 @@ func TestConfigString_EnvironmentVariablesRedaction(t *testing.T) {
 	assert.NotContains(t, output, "HOME")
 }
 
-// TestNewProviderFromComposite verifies the wrapper reuses the caller's
-// providers, leaves the process-wide providers alone, exposes no scrape
-// handler, and does not own the composite's lifecycle.
-func TestNewProviderFromComposite(t *testing.T) {
+// TestNewProviderFromOTel verifies the wrapper reuses the caller's providers,
+// leaves the process-wide providers alone, exposes no scrape handler, and does
+// not own the providers' lifecycle.
+func TestNewProviderFromOTel(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
+	tp := sdktrace.NewTracerProvider()
+	mp := sdkmetric.NewMeterProvider()
 
-	composite, err := providers.NewCompositeProvider(ctx,
-		providers.WithServiceName("test-service"),
-		providers.WithServiceVersion("1.0.0"),
-		providers.WithEnablePrometheusMetricsPath(true),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = composite.Shutdown(ctx) })
+	provider := NewProviderFromOTel(Config{}, tp, mp)
 
-	provider := NewProviderFromComposite(Config{}, composite)
-
-	assert.Equal(t, composite.MeterProvider(), provider.MeterProvider())
-	assert.Equal(t, composite.TracerProvider(), provider.TracerProvider())
-	assert.NotEqual(t, composite.MeterProvider(), otel.GetMeterProvider(), "must not install the composite as the global meter provider")
-	assert.NotNil(t, composite.PrometheusHandler(), "composite serves its own handler")
+	assert.Equal(t, tp, provider.TracerProvider())
+	assert.Equal(t, mp, provider.MeterProvider())
+	assert.NotEqual(t, mp, otel.GetMeterProvider(), "must not install the meter provider as the global")
 	assert.Nil(t, provider.PrometheusHandler(), "wrapper must not start a second metrics listener")
 	require.NoError(t, provider.Shutdown(ctx))
-	// The composite must still be running: a delegated Shutdown would make
-	// this second call return an error.
-	require.NoError(t, composite.Shutdown(ctx), "provider.Shutdown must leave the composite running")
+	// A delegated Shutdown would make this first real shutdown return an error.
+	require.NoError(t, mp.Shutdown(ctx), "provider.Shutdown must leave the meter provider running")
+	require.NoError(t, tp.Shutdown(ctx), "provider.Shutdown must leave the tracer provider running")
 	assert.NotNil(t, provider.Middleware("github", "stdio"))
 }
 
-func TestNewProviderFromComposite_NilComposite(t *testing.T) {
+func TestNewProviderFromOTel_NilProviders(t *testing.T) {
 	t.Parallel()
 
-	assert.PanicsWithValue(t,
-		"telemetry: NewProviderFromComposite requires a non-nil composite provider",
-		func() { NewProviderFromComposite(Config{}, nil) })
+	const msg = "telemetry: NewProviderFromOTel requires non-nil tracer and meter providers"
+	assert.PanicsWithValue(t, msg, func() {
+		NewProviderFromOTel(Config{}, nil, sdkmetric.NewMeterProvider())
+	})
+	assert.PanicsWithValue(t, msg, func() {
+		NewProviderFromOTel(Config{}, sdktrace.NewTracerProvider(), nil)
+	})
 }

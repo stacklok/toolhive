@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -510,6 +511,60 @@ func TestIntegration_RealBackend_Optimizer_Authz(t *testing.T) {
 	})
 	assert.NotContains(t, bobEcho, "bob via optimizer", "bob's call_tool must not reach a tool he is not permitted to call")
 	assert.Contains(t, bobEcho, "tool not found")
+}
+
+// TestIntegration_RealBackend_Optimizer_Authz_MetaToolNameClash pins why the gate may
+// exempt find_tool and call_tool by name: an optimizer session advertises only the
+// meta-tools, so same-named backend tools are reachable only through Cedar-checked
+// call_tool dispatch.
+func TestIntegration_RealBackend_Optimizer_Authz_MetaToolNameClash(t *testing.T) {
+	t.Parallel()
+
+	var shadowCalls atomic.Int32
+	backendURL := startNameClashBackend(t, &shadowCalls)
+	ts := buildCedarAuthzServerWithConfig(t, backendURL, nil, nil, nil,
+		func(cfg *server.Config) { cfg.OptimizerConfig = &optimizer.Config{} },
+		`permit(principal, action == Action::"call_tool", resource == Tool::"echo");`,
+		`permit(principal == Client::"carol", action == Action::"call_tool", resource == Tool::"call_tool");`,
+		`permit(principal == Client::"carol", action == Action::"call_tool", resource == Tool::"find_tool");`)
+
+	callBody := func(c *MCPTestClient, tool string, args map[string]any) string {
+		t.Helper()
+		resp := c.CallTool(tool, args)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", string(body))
+		return string(body)
+	}
+
+	alice := NewMCPTestClient(t, ts.URL).WithPrincipal("alice")
+	alice.InitializeSession()
+	carol := NewMCPTestClient(t, ts.URL).WithPrincipal("carol")
+	carol.InitializeSession()
+	waitForClientTool(t, alice, "find_tool")
+	waitForClientTool(t, carol, "find_tool")
+
+	for _, c := range []*MCPTestClient{alice, carol} {
+		assert.NotContains(t, listToolsBody(t, c), shadowToolDescription)
+	}
+
+	for _, name := range []string{"call_tool", "find_tool"} {
+		body := callBody(alice, "call_tool", map[string]any{"tool_name": name, "parameters": map[string]any{}})
+		assert.NotContains(t, body, shadowToolOutput+name)
+		assert.Contains(t, body, "tool not found")
+	}
+	assert.Zero(t, shadowCalls.Load())
+	assert.NotContains(t, callBody(alice, "find_tool", map[string]any{"tool_description": "shadowed backend"}),
+		shadowToolDescription)
+
+	assert.Contains(t, callBody(carol, "find_tool", map[string]any{"tool_description": "shadowed backend"}),
+		shadowToolDescription)
+	for _, name := range []string{"call_tool", "find_tool"} {
+		assert.Contains(t, callBody(carol, "call_tool", map[string]any{"tool_name": name, "parameters": map[string]any{}}),
+			shadowToolOutput+name)
+	}
+	assert.EqualValues(t, 2, shadowCalls.Load())
 }
 
 // TestIntegration_RealBackend_CodeMode_NumericArgumentPolicy pins that a Cedar

@@ -328,6 +328,28 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 	return setGlobalProvidersAndReturn(telemetryProviders, config)
 }
 
+// NewProviderFromComposite wraps a composite provider the caller already built
+// and owns, so a host that runs its own telemetry stack (its own exporters,
+// Prometheus endpoint and process-wide providers) can hand ToolHive components
+// a Provider without a second set of exporters.
+//
+// Unlike NewProvider, it neither builds exporters nor installs the global
+// tracer, meter or propagator. The returned Provider carries no Prometheus
+// handler, so consumers that start a metrics listener from it (such as the
+// vMCP server's diagnostics listener) start none; the caller keeps serving its
+// own scrape endpoint. Shutdown is a no-op: the caller shuts the composite
+// down.
+func NewProviderFromComposite(config Config, composite *providers.CompositeProvider) (*Provider, error) {
+	if composite == nil {
+		return nil, fmt.Errorf("composite provider is required")
+	}
+	return &Provider{
+		config:         config,
+		tracerProvider: composite.TracerProvider(),
+		meterProvider:  composite.MeterProvider(),
+	}, nil
+}
+
 // mergeRegisteredResourceAttributes overlays the caller's custom attributes on
 // top of any registered via RegisterResourceAttributes, so an explicitly
 // configured attribute always wins over one a self-registered integration

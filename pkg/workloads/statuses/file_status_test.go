@@ -700,10 +700,12 @@ func TestFileStatusManager_ListWorkloads(t *testing.T) {
 			name: "auth_retrying workload is visible with listAll=false",
 			setup: func(f *fileStatusManager) error {
 				ctx := context.Background()
-				// Workloads in the AuthRetrying state are still functional
-				// and self-recovering, so default `thv list` should surface
-				// them alongside Running. Other non-Running statuses
-				// (Unhealthy, Unauthenticated, etc.) remain hidden.
+				// fileStatusManager.ListWorkloads handles non-remote workloads
+				// (remote workloads are dropped before filtering and listed in
+				// pkg/workloads/lister). In this container-side filter,
+				// AuthRetrying is surfaced alongside Running while other
+				// non-Running statuses (Unhealthy, Unauthenticated, etc.)
+				// remain hidden.
 				if err := f.SetWorkloadStatus(ctx, "retrying-workload", rt.WorkloadStatusStarting, ""); err != nil {
 					return err
 				}

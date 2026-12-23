@@ -188,13 +188,13 @@ operator:
   # -- Role-based access control (RBAC) settings for the operator.
   rbac:
     # -- Permission scope for the operator. `cluster` creates a
-    # ClusterRoleBinding for cluster-wide access. `namespace` creates a
-    # RoleBinding to the operator ClusterRole in each entry of
-    # `allowedNamespaces` and limits watches to those namespaces. Namespace
+    # ClusterRole and ClusterRoleBinding for cluster-wide access. `namespace`
+    # creates a Role and RoleBinding in each entry of `allowedNamespaces`, no
+    # cluster-scoped RBAC, and limits watches to those namespaces. Namespace
     # scope requires `operator.features.storageVersionMigrator=false`.
     scope: cluster
     # -- Namespaces to watch and manage when `scope` is `namespace`. Each
-    # namespace receives a RoleBinding to the operator ClusterRole.
+    # namespace receives a Role and a RoleBinding to it.
     allowedNamespaces: []
 
   # -- ServiceAccount settings for the operator.

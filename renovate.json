@@ -143,7 +143,7 @@
       "customType": "regex",
       "description": "Synchronize the pinned Envoy image",
       "managerFilePatterns": [
-        "pkg/container/docker/envoy.go",
+        "pkg/container/internal/netproxy/proxy.go",
         "pkg/container/docker/envoy_test.go",
         ".github/workflows/e2e-tests.yml"
       ],

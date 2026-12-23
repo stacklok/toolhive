@@ -16,6 +16,8 @@ import (
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stacklok/toolhive/pkg/container/internal/netproxy"
 )
 
 func TestNewIngressTokenIsRandomHex(t *testing.T) {
@@ -45,7 +47,7 @@ func TestWriteProxyFileIsPrivate(t *testing.T) {
 
 	assert.NotEqual(t, filepath.Dir(first), filepath.Dir(second),
 		"a new path on every deployment makes the proxy container be recreated")
-	root, err := filepath.EvalSymlinks(proxyFileRoot)
+	root, err := filepath.EvalSymlinks(netproxy.ProxyFileRoot)
 	require.NoError(t, err)
 	assert.Equal(t, root, filepath.Dir(filepath.Dir(first)))
 	info, err := os.Stat(filepath.Dir(first))

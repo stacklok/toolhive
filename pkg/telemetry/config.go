@@ -338,8 +338,27 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 // handler, so consumers that start a metrics listener from it (such as the
 // vMCP server's diagnostics listener) start none; the caller keeps serving its
 // own scrape endpoint. Shutdown is a no-op: the caller shuts the composite
-// down. composite must be non-nil.
+// down.
+//
+// The composite already carries the exporters and resource, so the Config
+// fields that build them (ServiceName, Endpoint, SamplingRate,
+// CustomAttributes, EnablePrometheusMetricsPath and the like) are ignored here.
+// Only the settings the request middleware reads, UseLegacyAttributes and
+// EnvironmentVariables, take effect.
+//
+// Because the process-wide OpenTelemetry state is left untouched, the caller
+// must install its own global TextMapPropagator (TraceContext and Baggage)
+// and, to record vMCP's backend metrics, its own global MeterProvider before
+// constructing vMCP components. The HTTP middleware and the vMCP backend
+// client read otel.GetTextMapPropagator(), and the backend telemetry reads
+// otel.GetMeterProvider(). Without them, inbound trace context is dropped,
+// backend spans start new traces, and those metrics are not recorded.
+//
+// composite must be non-nil; a nil composite panics.
 func NewProviderFromComposite(config Config, composite *providers.CompositeProvider) *Provider {
+	if composite == nil {
+		panic("telemetry: NewProviderFromComposite requires a non-nil composite provider")
+	}
 	return &Provider{
 		config:         config,
 		tracerProvider: composite.TracerProvider(),

@@ -389,13 +389,24 @@ func TestNewProviderFromComposite(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = composite.Shutdown(ctx) })
 
-	provider := NewProviderFromComposite(Config{ServiceName: "test-service"}, composite)
+	provider := NewProviderFromComposite(Config{}, composite)
 
 	assert.Equal(t, composite.MeterProvider(), provider.MeterProvider())
 	assert.Equal(t, composite.TracerProvider(), provider.TracerProvider())
 	assert.NotEqual(t, composite.MeterProvider(), otel.GetMeterProvider(), "must not install the composite as the global meter provider")
 	assert.NotNil(t, composite.PrometheusHandler(), "composite serves its own handler")
 	assert.Nil(t, provider.PrometheusHandler(), "wrapper must not start a second metrics listener")
-	assert.NoError(t, provider.Shutdown(ctx))
+	require.NoError(t, provider.Shutdown(ctx))
+	// The composite must still be running: a delegated Shutdown would make
+	// this second call return an error.
+	require.NoError(t, composite.Shutdown(ctx), "provider.Shutdown must leave the composite running")
 	assert.NotNil(t, provider.Middleware("github", "stdio"))
+}
+
+func TestNewProviderFromComposite_NilComposite(t *testing.T) {
+	t.Parallel()
+
+	assert.PanicsWithValue(t,
+		"telemetry: NewProviderFromComposite requires a non-nil composite provider",
+		func() { NewProviderFromComposite(Config{}, nil) })
 }

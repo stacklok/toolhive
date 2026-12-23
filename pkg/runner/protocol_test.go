@@ -5,6 +5,8 @@ package runner
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -737,4 +739,207 @@ func TestCreateTemplateDataRejectsInjectedPackageName(t *testing.T) {
 			})
 		}
 	}
+}
+
+type recordingImageManager struct {
+	onBuild func(contextDir, imageName string)
+}
+
+func (*recordingImageManager) ImageExists(_ context.Context, _ string) (bool, error) {
+	return false, nil
+}
+
+func (*recordingImageManager) PullImage(_ context.Context, _ string) error {
+	return nil
+}
+
+func (m *recordingImageManager) BuildImage(_ context.Context, contextDir, imageName string) error {
+	if m.onBuild != nil {
+		m.onBuild(contextDir, imageName)
+	}
+	return nil
+}
+
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+	return root
+}
+
+//nolint:paralleltest // mutates working directory via t.Chdir
+func TestBuildImageFromTemplateSkipsAuthFilesForExistingDockerfile(t *testing.T) {
+	checkoutDir := t.TempDir()
+	existingDockerfile := "FROM scratch\nCOPY . /app\n"
+	require.NoError(t, os.WriteFile(filepath.Join(checkoutDir, dockerfileName), []byte(existingDockerfile), 0600))
+	t.Chdir(checkoutDir)
+
+	var netrcExistsDuringBuild bool
+	var dockerfileDuringBuild string
+	mgr := &recordingImageManager{
+		onBuild: func(contextDir, _ string) {
+			_, err := os.Lstat(filepath.Join(contextDir, ".netrc"))
+			netrcExistsDuringBuild = err == nil
+			content, readErr := os.ReadFile(filepath.Join(contextDir, dockerfileName))
+			require.NoError(t, readErr)
+			dockerfileDuringBuild = string(content)
+		},
+	}
+
+	_, err := buildImageFromTemplateWithName(
+		context.Background(),
+		mgr,
+		templates.TransportTypeGO,
+		".",
+		templates.TemplateData{
+			MCPPackage:     ".",
+			IsLocalPath:    true,
+			BuildAuthFiles: map[string]string{"netrc": "machine example.com login user password secret\n"},
+		},
+		"example.com/test/mcp:latest",
+	)
+	require.NoError(t, err)
+	assert.False(t, netrcExistsDuringBuild, "auth files must not be written when reusing checkout Dockerfile")
+	assert.Equal(t, existingDockerfile, dockerfileDuringBuild)
+
+	after, err := os.ReadFile(filepath.Join(checkoutDir, dockerfileName))
+	require.NoError(t, err)
+	assert.Equal(t, existingDockerfile, string(after))
+	_, err = os.Lstat(filepath.Join(checkoutDir, ".netrc"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+//nolint:paralleltest // mutates working directory via t.Chdir
+func TestBuildImageFromTemplateWritesAndCleansUpGeneratedFiles(t *testing.T) {
+	checkoutDir := t.TempDir()
+	t.Chdir(checkoutDir)
+
+	var netrcExistsDuringBuild bool
+	var dockerfileExistsDuringBuild bool
+	mgr := &recordingImageManager{
+		onBuild: func(contextDir, _ string) {
+			_, err := os.Lstat(filepath.Join(contextDir, ".netrc"))
+			netrcExistsDuringBuild = err == nil
+			_, err = os.Lstat(filepath.Join(contextDir, dockerfileName))
+			dockerfileExistsDuringBuild = err == nil
+		},
+	}
+
+	_, err := buildImageFromTemplateWithName(
+		context.Background(),
+		mgr,
+		templates.TransportTypeGO,
+		".",
+		templates.TemplateData{
+			MCPPackage:     ".",
+			IsLocalPath:    true,
+			BuildAuthFiles: map[string]string{"netrc": "machine example.com login user password secret\n"},
+		},
+		"example.com/test/mcp:latest",
+	)
+	require.NoError(t, err)
+	assert.True(t, dockerfileExistsDuringBuild)
+	assert.True(t, netrcExistsDuringBuild)
+
+	_, err = os.Lstat(filepath.Join(checkoutDir, dockerfileName))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Lstat(filepath.Join(checkoutDir, ".netrc"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestWriteBuildContextRejectsSymlinksAndExistingFiles(t *testing.T) {
+	t.Parallel()
+
+	t.Run("writeDockerfile rejects symlink to external file", func(t *testing.T) {
+		t.Parallel()
+		ctxDir := t.TempDir()
+		outsideDir := t.TempDir()
+		target := filepath.Join(outsideDir, "victim")
+		require.NoError(t, os.WriteFile(target, []byte("original"), 0600))
+		require.NoError(t, os.Symlink(target, filepath.Join(ctxDir, dockerfileName)))
+
+		root := openTestRoot(t, ctxDir)
+		_, err := writeDockerfile(root, ctxDir, "FROM scratch\n", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+
+		got, readErr := os.ReadFile(target)
+		require.NoError(t, readErr)
+		assert.Equal(t, "original", string(got))
+	})
+
+	t.Run("writeDockerfile rejects dangling symlink", func(t *testing.T) {
+		t.Parallel()
+		ctxDir := t.TempDir()
+		outsideDir := t.TempDir()
+		target := filepath.Join(outsideDir, "created-outside")
+		require.NoError(t, os.Symlink(target, filepath.Join(ctxDir, dockerfileName)))
+
+		root := openTestRoot(t, ctxDir)
+		_, err := writeDockerfile(root, ctxDir, "FROM scratch\n", true)
+		require.Error(t, err)
+		_, statErr := os.Lstat(target)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("writeAuthFiles rejects symlink and cleans up earlier files", func(t *testing.T) {
+		t.Parallel()
+		ctxDir := t.TempDir()
+		outsideDir := t.TempDir()
+		target := filepath.Join(outsideDir, "netrc-target")
+		require.NoError(t, os.Symlink(target, filepath.Join(ctxDir, ".netrc")))
+
+		root := openTestRoot(t, ctxDir)
+		_, err := writeAuthFiles(root, ctxDir, map[string]string{
+			"npmrc": "//registry.example.com/:_authToken=token\n",
+			"netrc": "machine example.com login user password secret\n",
+		}, true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+		_, statErr := os.Lstat(target)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+		_, npmrcErr := os.Lstat(filepath.Join(ctxDir, ".npmrc"))
+		assert.ErrorIs(t, npmrcErr, os.ErrNotExist)
+	})
+
+	t.Run("writeCACertificate rejects symlink to external file", func(t *testing.T) {
+		t.Parallel()
+		ctxDir := t.TempDir()
+		outsideDir := t.TempDir()
+		target := filepath.Join(outsideDir, "ca-target")
+		require.NoError(t, os.WriteFile(target, []byte("keep"), 0600))
+		require.NoError(t, os.Symlink(target, filepath.Join(ctxDir, caCertFileName)))
+
+		root := openTestRoot(t, ctxDir)
+		_, err := writeCACertificate(root, ctxDir, "CERT", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+
+		got, readErr := os.ReadFile(target)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep", string(got))
+	})
+
+	t.Run("writeAuthFiles and writeCACertificate refuse to overwrite existing regular files", func(t *testing.T) {
+		t.Parallel()
+		ctxDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(ctxDir, ".netrc"), []byte("user-netrc"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(ctxDir, caCertFileName), []byte("user-ca"), 0600))
+
+		root := openTestRoot(t, ctxDir)
+		_, err := writeAuthFiles(root, ctxDir, map[string]string{"netrc": "new-netrc"}, true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "overwrite")
+		gotNetrc, readErr := os.ReadFile(filepath.Join(ctxDir, ".netrc"))
+		require.NoError(t, readErr)
+		assert.Equal(t, "user-netrc", string(gotNetrc))
+
+		_, err = writeCACertificate(root, ctxDir, "new-ca", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "overwrite")
+		gotCA, readErr := os.ReadFile(filepath.Join(ctxDir, caCertFileName))
+		require.NoError(t, readErr)
+		assert.Equal(t, "user-ca", string(gotCA))
+	})
 }

@@ -104,8 +104,7 @@ func virtualToolInputSchema() map[string]any {
 // inner call is re-authorized by its real name through inner.CallTool, so Cedar policies
 // are fully enforced on what a script does. The execute_tool_script meta-tool itself is
 // NOT represented in the core admission seam — a Cedar policy cannot allow/deny code mode
-// per-principal — so unlike the optimizer's meta-tools (which server.New makes mutually
-// exclusive with Authz), code mode is intentionally allowed to coexist with Authz: the
+// per-principal — so, like the optimizer's meta-tools, code mode coexists with Authz: the
 // per-VirtualMCPServer config flag is the grant for the feature, while Cedar remains the
 // grant for every tool the feature can call. This is safe precisely because code mode adds
 // no reachability beyond the caller's already-authorized tool set.

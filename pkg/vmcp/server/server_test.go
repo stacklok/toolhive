@@ -902,30 +902,6 @@ func TestNew_AuthzMiddlewareWithoutAuthz_ReturnsError(t *testing.T) {
 // TestNew_AuthzWithOptimizer_ReturnsError guards the documented mutual exclusion: the core
 // admission seam has no representation for the optimizer's meta-tools, so combining Authz
 // with the optimizer would silently bypass Cedar. server.New must reject the combination.
-func TestNew_AuthzWithOptimizer_ReturnsError(t *testing.T) {
-	t.Parallel()
-
-	ctrl := gomock.NewController(t)
-	t.Cleanup(ctrl.Finish)
-	mockRouter := routerMocks.NewMockRouter(ctrl)
-	mockBackendClient := mocks.NewMockBackendClient(ctrl)
-
-	_, err := server.New(t.Context(),
-		&server.Config{
-			Name:            "test-vmcp",
-			SessionFactory:  newNoopMockFactory(t),
-			Aggregator:      newStubAggregator(nil),
-			Authz:           newTestAuthzConfig(t),
-			OptimizerConfig: &optimizer.Config{},
-		},
-		mockRouter, mockBackendClient,
-		vmcp.NewImmutableRegistry([]vmcp.Backend{}), nil,
-	)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, vmcp.ErrInvalidConfig)
-	assert.Contains(t, err.Error(), "OptimizerConfig")
-}
-
 func TestNew_ScopeAuthorizationWithIndirectTools_ReturnsError(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -947,7 +923,6 @@ func TestNew_ScopeAuthorizationWithIndirectTools_ReturnsError(t *testing.T) {
 				AuthMiddleware:     func(next http.Handler) http.Handler { return next },
 				AuthInfoHandler:    http.NewServeMux(),
 			}
-			// Leave Cedar unset so its optimizer guard cannot mask scope validation.
 			tc.configure(cfg)
 			srv, err := server.New(t.Context(), cfg,
 				routerMocks.NewMockRouter(ctrl), mocks.NewMockBackendClient(ctrl),

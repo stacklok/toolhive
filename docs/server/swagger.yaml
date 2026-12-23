@@ -1,6 +1,128 @@
 components:
   schemas:
-    audit.Config:
+    core.Workload:
+      properties:
+        created_at:
+          description: CreatedAt is the timestamp when the workload was created.
+          type: string
+        group:
+          description: Group is the name of the group this workload belongs to, if
+            any.
+          type: string
+        labels:
+          additionalProperties:
+            type: string
+          description: Labels are the container labels (excluding standard ToolHive
+            labels)
+          type: object
+        name:
+          description: |-
+            Name is the name of the workload.
+            It is used as a unique identifier.
+          type: string
+        package:
+          description: Package specifies the Workload Package used to create this
+            Workload.
+          type: string
+        port:
+          description: |-
+            Port is the port on which the workload is exposed.
+            This is embedded in the URL.
+          type: integer
+        proxy_mode:
+          description: |-
+            ProxyMode is the proxy mode that clients should use to connect.
+            For stdio transports, this will be the proxy mode (sse or streamable-http).
+            For direct transports (sse/streamable-http), this will be the same as TransportType.
+          type: string
+        remote:
+          description: Remote indicates whether this is a remote workload (true) or
+            a container workload (false).
+          type: boolean
+        started_at:
+          description: StartedAt is when the container was last started (changes on
+            restart)
+          type: string
+        status:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_container_runtime.WorkloadStatus'
+          description: Status is the current status of the workload.
+        status_context:
+          description: |-
+            StatusContext provides additional context about the workload's status.
+            The exact meaning is determined by the status and the underlying runtime.
+          type: string
+        tools:
+          description: ToolsFilter is the filter on tools applied to the workload.
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        transport_type:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_transport_types.TransportType'
+          description: TransportType is the type of transport used for this workload.
+        url:
+          description: URL is the URL of the workload exposed by the ToolHive proxy.
+          type: string
+      type: object
+    github_com_stacklok_toolhive-core_registry_types.Registry:
+      properties:
+        groups:
+          description: Groups is a slice of group definitions containing related MCP
+            servers
+          items:
+            $ref: '#/components/schemas/registry.Group'
+          type: array
+          uniqueItems: false
+        last_updated:
+          description: LastUpdated is the timestamp when the registry was last updated,
+            in RFC3339 format
+          type: string
+        remote_servers:
+          additionalProperties:
+            $ref: '#/components/schemas/registry.RemoteServerMetadata'
+          description: |-
+            RemoteServers is a map of server names to their corresponding remote server definitions
+            These are MCP servers accessed via HTTP/HTTPS using the thv proxy command
+          type: object
+        servers:
+          additionalProperties:
+            $ref: '#/components/schemas/registry.ImageMetadata'
+          description: Servers is a map of server names to their corresponding server
+            definitions
+          type: object
+        version:
+          description: Version is the schema version of the registry
+          type: string
+      type: object
+    github_com_stacklok_toolhive_cmd_thv-operator_api_v1beta1.RateLimitConfig:
+      properties:
+        perUser:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_ratelimit_types.RateLimitBucket'
+          description: |-
+            PerUser is a token bucket applied independently to each authenticated user
+            at the server level. Requires authentication to be enabled.
+            Each unique userID creates Redis keys that expire after 2x refillPeriod.
+            Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.
+            +optional
+        shared:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_ratelimit_types.RateLimitBucket'
+          description: |-
+            Shared is a token bucket shared across all users for the entire server.
+            +optional
+        tools:
+          description: |-
+            Tools defines per-tool rate limit overrides.
+            Each entry applies additional rate limits to calls targeting a specific tool name.
+            A request must pass both the server-level limit and the per-tool limit.
+            +listType=map
+            +listMapKey=name
+            +optional
+          items:
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_ratelimit_types.ToolRateLimitConfig'
+          type: array
+          uniqueItems: false
+      type: object
+    github_com_stacklok_toolhive_pkg_audit.Config:
       properties:
         component:
           description: |-
@@ -74,7 +196,7 @@ components:
             +optional
           type: integer
       type: object
-    auth.TokenValidatorConfig:
+    github_com_stacklok_toolhive_pkg_auth.TokenValidatorConfig:
       properties:
         allowPrivateIP:
           description: AllowPrivateIP allows JWKS/OIDC endpoints on private IP addresses
@@ -135,7 +257,195 @@ components:
             type: string
           type: array
       type: object
-    authserver.CIMDRunConfig:
+    github_com_stacklok_toolhive_pkg_auth_awssts.Config:
+      properties:
+        fallback_role_arn:
+          description: FallbackRoleArn is the IAM role ARN to assume when no role
+            mapping matches.
+          type: string
+        region:
+          description: Region is the AWS region for STS and SigV4 signing.
+          type: string
+        role_claim:
+          description: 'RoleClaim is the JWT claim to use for role mapping (default:
+            "groups").'
+          type: string
+        role_mappings:
+          description: RoleMappings maps JWT claim values to IAM roles with priority.
+          items:
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_auth_awssts.RoleMapping'
+          type: array
+          uniqueItems: false
+        service:
+          description: 'Service is the AWS service name for SigV4 signing (default:
+            "aws-mcp").'
+          type: string
+        session_duration:
+          description: 'SessionDuration is the duration in seconds for assumed role
+            credentials (default: 3600).'
+          type: integer
+        session_name_claim:
+          description: 'SessionNameClaim is the JWT claim to use for role session
+            name (default: "sub").'
+          type: string
+        subject_provider_name:
+          description: |-
+            SubjectProviderName identifies which upstream provider's access token to use
+            for STS AssumeRoleWithWebIdentity. Used by vMCP only. When empty, the bearer
+            token from the incoming HTTP request is used.
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_auth_awssts.RoleMapping:
+      properties:
+        claim:
+          description: |-
+            Claim is the simple claim value to match (e.g., group name).
+            Internally compiles to a CEL expression: "<claim_value>" in claims["<role_claim>"]
+            Mutually exclusive with Matcher.
+          type: string
+        matcher:
+          description: |-
+            Matcher is a CEL expression for complex matching against JWT claims.
+            The expression has access to a "claims" variable containing all JWT claims.
+            Examples:
+              - "admins" in claims["groups"]
+              - claims["sub"] == "user123" && !("act" in claims)
+            An expression outside the shape rules described in
+            docs/arch/17-token-exchange-delegation.md (macros range only over
+            claims fields, no empty [] or {} literals, nesting at most 24 levels
+            deep) is rejected when the role mapper is built.
+            Mutually exclusive with Claim.
+          type: string
+        priority:
+          description: |-
+            Priority determines selection order (lower number = higher priority).
+            When multiple mappings match, the one with the lowest priority is selected.
+            When nil (omitted), the mapping has the lowest possible priority, and
+            configuration order acts as tie-breaker via stable sort.
+          type: integer
+        role_arn:
+          description: RoleArn is the IAM role ARN to assume when this mapping matches.
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_auth_remote.Config:
+      properties:
+        authorize_url:
+          type: string
+        bearer_token:
+          description: Bearer token configuration (alternative to OAuth)
+          type: string
+        bearer_token_file:
+          type: string
+        cached_cimd_client_id:
+          description: |-
+            CachedCIMDClientID stores the CIMD metadata URL used as client_id when CIMD
+            authentication was used. Kept separate from CachedClientID (which holds
+            DCR-issued IDs) so the two can have independent lifecycles — DCR credential
+            rotation clears CachedClientID without touching the stable CIMD URL.
+            Read by resolveClientCredentials to send the correct client_id on token refresh.
+          type: string
+        cached_client_id:
+          description: |-
+            Cached DCR client credentials for persistence across restarts.
+            These are obtained during Dynamic Client Registration and needed to refresh tokens.
+            ClientID is stored as plain text since it's public information.
+          type: string
+        cached_client_secret_ref:
+          type: string
+        cached_dcr_callback_port:
+          description: |-
+            CachedDCRCallbackPort is the callback port that was actually registered
+            during DCR. It may differ from CallbackPort when the requested port was
+            unavailable and a fallback port was selected.
+          type: integer
+        cached_refresh_token_ref:
+          description: |-
+            Cached OAuth token reference for persistence across restarts.
+            The refresh token is stored securely in the secret manager, and this field
+            contains the reference to retrieve it (e.g., "OAUTH_REFRESH_TOKEN_workload").
+            This enables session restoration without requiring a new browser-based login.
+          type: string
+        cached_reg_client_uri:
+          description: |-
+            CachedRegClientURI is the registration_client_uri from the DCR response.
+            This is the endpoint used for RFC 7592 client read/update/delete operations.
+            Stored as plain text since it is not sensitive.
+          type: string
+        cached_reg_token_ref:
+          description: |-
+            CachedRegTokenRef is a secret manager reference to the registration_access_token
+            returned in the DCR response. Used for RFC 7592 client update operations.
+            Stored as a secret reference since it's sensitive.
+          type: string
+        cached_secret_expiry:
+          description: |-
+            ClientSecretExpiresAt indicates when the client secret expires (if provided by the DCR server).
+            A zero value means the secret does not expire.
+          type: string
+        cached_token_auth_method:
+          description: |-
+            CachedTokenEndpointAuthMethod is the auth method used for the token endpoint
+            (e.g., "client_secret_basic", "none"). Persisted for RFC 7592 updates.
+          type: string
+        cached_token_expiry:
+          type: string
+        callback_port:
+          type: integer
+        client_id:
+          type: string
+        client_secret:
+          type: string
+        client_secret_file:
+          type: string
+        issuer:
+          description: OAuth endpoint configuration (from registry)
+          type: string
+        oauth_params:
+          additionalProperties:
+            type: string
+          description: OAuth parameters for server-specific customization
+          type: object
+        resource:
+          description: Resource is the OAuth 2.0 resource indicator (RFC 8707).
+          type: string
+        scope_param_name:
+          description: |-
+            ScopeParamName overrides the query parameter name used to send scopes in the
+            authorization URL. When empty, the standard "scope" parameter is used.
+            Some providers require a non-standard name (e.g., Slack uses "user_scope").
+          type: string
+        scopes:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        skip_browser:
+          type: boolean
+        timeout:
+          example: 5m
+          type: string
+        token_url:
+          type: string
+        use_pkce:
+          type: boolean
+      type: object
+    github_com_stacklok_toolhive_pkg_auth_upstreamswap.Config:
+      properties:
+        custom_header_name:
+          description: CustomHeaderName is the header name when HeaderStrategy is
+            "custom".
+          type: string
+        header_strategy:
+          description: 'HeaderStrategy determines how to inject the token: "replace"
+            (default) or "custom".'
+          type: string
+        provider_name:
+          description: |-
+            ProviderName identifies which upstream provider's tokens to retrieve for injection.
+            This is required and must match a configured upstream provider name.
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_authserver.CIMDRunConfig:
       properties:
         cache_fallback_ttl:
           description: |-
@@ -154,7 +464,7 @@ components:
           description: Enabled activates CIMD client lookup when true.
           type: boolean
       type: object
-    authserver.DCRUpstreamConfig:
+    github_com_stacklok_toolhive_pkg_authserver.DCRUpstreamConfig:
       properties:
         client_name:
           description: |-
@@ -287,7 +597,7 @@ components:
             server trusts.
           type: string
       type: object
-    authserver.DelegateClientExchangeRefreshTokens:
+    github_com_stacklok_toolhive_pkg_authserver.DelegateClientExchangeRefreshTokens:
       properties:
         id_jag_max_lifetime:
           description: |-
@@ -302,18 +612,18 @@ components:
             value; validation rejects refresh_token_max_lifetime without it.
           type: string
       type: object
-    authserver.DelegateClientIDJAG:
+    github_com_stacklok_toolhive_pkg_authserver.DelegateClientIDJAG:
       properties:
         targets:
           description: |-
             Targets are the authorization servers the client may ask for an ID-JAG
             for. At least one is required.
           items:
-            $ref: '#/components/schemas/authserver.DelegateClientIDJAGTarget'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.DelegateClientIDJAGTarget'
           type: array
           uniqueItems: false
       type: object
-    authserver.DelegateClientIDJAGTarget:
+    github_com_stacklok_toolhive_pkg_authserver.DelegateClientIDJAGTarget:
       properties:
         client_id:
           description: ClientID is this client's client_id at the other authorization
@@ -350,7 +660,7 @@ components:
           type: array
           uniqueItems: false
       type: object
-    authserver.DelegateClientRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.DelegateClientRunConfig:
       properties:
         access_token_lifespan:
           description: |-
@@ -442,7 +752,7 @@ components:
             that disagree must set it.
           type: string
         token_exchange:
-          $ref: '#/components/schemas/authserver.DelegateClientTokenExchange'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.DelegateClientTokenExchange'
           description: |-
             TokenExchange is the client's token-exchange policy. Its
             SelfIssuedSubjectTokens field selects which self-issued subject tokens
@@ -452,7 +762,7 @@ components:
             and may exchange any self-issued token. A client that sets GrantTypes or
             uses private_key_jwt must declare the block.
       type: object
-    authserver.DelegateClientTokenExchange:
+    github_com_stacklok_toolhive_pkg_authserver.DelegateClientTokenExchange:
       properties:
         allowed_source_clients:
           description: |-
@@ -471,27 +781,27 @@ components:
           type: array
           uniqueItems: false
         exchange_refresh_tokens:
-          $ref: '#/components/schemas/authserver.DelegateClientExchangeRefreshTokens'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.DelegateClientExchangeRefreshTokens'
           description: |-
             ExchangeRefreshTokens enables refresh-token issuance through token
             exchange for this client. Presence of the block enables it; a nil block
             refuses both grant kinds. Valid only with restricted, and requires
             SubjectTokenAudiences and offline_access or offline in scopes_supported.
         id_jag:
-          $ref: '#/components/schemas/authserver.DelegateClientIDJAG'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.DelegateClientIDJAG'
           description: |-
             IDJAG lists the authorization servers this client may ask for an
             Identity Assertion JWT Authorization Grant (ID-JAG) for. Valid only with
             restricted, with exchange_refresh_tokens.id_jag_max_lifetime set, and with
             token exchange enabled.
         self_issued_subject_tokens:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SelfIssuedSubjectTokens'
           description: |-
             SelfIssuedSubjectTokens is any or restricted, and is required. With
             restricted, a self-issued subject token must carry the client's own
             client_id or one of AllowedSourceClients, and a may_act claim naming
             this client does not lift that restriction. With any, the client may
             exchange any self-issued token.
-          type: string
         subject_token_audiences:
           description: |-
             SubjectTokenAudiences are the audiences a self-issued subject token must
@@ -510,7 +820,7 @@ components:
       required:
       - self_issued_subject_tokens
       type: object
-    authserver.IdentityFromTokenRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.IdentityFromTokenRunConfig:
       properties:
         email_path:
           description: EmailPath is the dot-notation path to the email address field.
@@ -524,33 +834,33 @@ components:
             Required when IdentityFromToken is set.
           type: string
       type: object
-    authserver.InboundGrantsRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.InboundGrantsRunConfig:
       properties:
         jwt_bearer:
-          $ref: '#/components/schemas/authserver.JWTBearerInboundGrantRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.JWTBearerInboundGrantRunConfig'
           description: JWTBearer configures RFC 7523 issuer policies.
         spiffe_client_auth:
           description: |-
             SPIFFEClientAuth associates SPIFFE principal patterns with explicit OAuth
             client identities and permissions. See SPIFFEClientAuthRunConfig.
           items:
-            $ref: '#/components/schemas/authserver.SPIFFEClientAuthRunConfig'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SPIFFEClientAuthRunConfig'
           type: array
           uniqueItems: false
         token_exchange:
-          $ref: '#/components/schemas/authserver.TokenExchangeInboundGrantRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.TokenExchangeInboundGrantRunConfig'
           description: TokenExchange configures RFC 8693 inbound clients and issuer
             policies.
       type: object
-    authserver.JWTBearerInboundGrantRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.JWTBearerInboundGrantRunConfig:
       properties:
         issuer_policies:
           items:
-            $ref: '#/components/schemas/authserver.JWTBearerIssuerPolicyRunConfig'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.JWTBearerIssuerPolicyRunConfig'
           type: array
           uniqueItems: false
       type: object
-    authserver.JWTBearerIssuerPolicyRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.JWTBearerIssuerPolicyRunConfig:
       properties:
         accepted_assertion_types:
           description: |-
@@ -583,7 +893,7 @@ components:
             TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
             of the same names for the canonical config path.
       type: object
-    authserver.OAuth2UpstreamRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.OAuth2UpstreamRunConfig:
       properties:
         additional_authorization_params:
           additionalProperties:
@@ -638,7 +948,7 @@ components:
             Mutually exclusive with ClientSecretEnvVar. Optional for public clients using PKCE.
           type: string
         dcr_config:
-          $ref: '#/components/schemas/authserver.DCRUpstreamConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.DCRUpstreamConfig'
           description: |-
             DCRConfig enables RFC 7591 Dynamic Client Registration against the
             upstream authorization server. When set, the client credentials are
@@ -646,7 +956,7 @@ components:
             ClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.
             Mutually exclusive with ClientID.
         identity_from_token:
-          $ref: '#/components/schemas/authserver.IdentityFromTokenRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.IdentityFromTokenRunConfig'
           description: |-
             IdentityFromToken extracts user identity (subject, name, email) directly from the
             OAuth2 token-endpoint response body using gjson dot-notation paths. When set, the
@@ -739,13 +1049,13 @@ components:
             method is replaced with a new one at the next start.
           type: string
         token_response_mapping:
-          $ref: '#/components/schemas/authserver.TokenResponseMappingRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.TokenResponseMappingRunConfig'
           description: |-
             TokenResponseMapping configures custom field extraction from non-standard token responses.
             When set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using
             the configured dot-notation paths.
         userinfo:
-          $ref: '#/components/schemas/authserver.UserInfoRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.UserInfoRunConfig'
           description: |-
             UserInfo contains configuration for fetching user information.
             Optional: when nil, the upstream OAuth2 provider derives a deterministic
@@ -753,7 +1063,7 @@ components:
             of calling a userinfo endpoint. OIDC providers always derive Subject from
             the ID token and are unaffected.
       type: object
-    authserver.OIDCUpstreamRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.OIDCUpstreamRunConfig:
       properties:
         additional_authorization_params:
           additionalProperties:
@@ -798,7 +1108,7 @@ components:
             Mutually exclusive with ClientSecretEnvVar. Optional for public clients using PKCE.
           type: string
         dcr_config:
-          $ref: '#/components/schemas/authserver.DCRUpstreamConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.DCRUpstreamConfig'
           description: |-
             DCRConfig enables RFC 7591 Dynamic Client Registration against the
             upstream authorization server. When set, the client credentials are
@@ -867,12 +1177,12 @@ components:
             stable per user (e.g. Entra/Azure AD's "oid"). See upstream.OIDCConfig.
           type: string
         userinfo_override:
-          $ref: '#/components/schemas/authserver.UserInfoRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.UserInfoRunConfig'
           description: |-
             UserInfoOverride allows customizing UserInfo fetching behavior for OIDC providers.
             By default, the UserInfo endpoint is discovered automatically via OIDC discovery.
       type: object
-    authserver.RegistrationRateLimitRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.RegistrationRateLimitRunConfig:
       properties:
         burst:
           description: |-
@@ -884,7 +1194,7 @@ components:
             be positive.
           type: number
       type: object
-    authserver.RunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.RunConfig:
       properties:
         allow_confidential_client_registration:
           description: |-
@@ -950,7 +1260,7 @@ components:
           type: array
           uniqueItems: false
         cimd:
-          $ref: '#/components/schemas/authserver.CIMDRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.CIMDRunConfig'
           description: |-
             CIMD controls client_id metadata document support. When enabled, the
             embedded authorization server accepts HTTPS URLs as client_id values
@@ -972,7 +1282,7 @@ components:
 
             See DelegateClientRunConfig for the per-client field reference.
           items:
-            $ref: '#/components/schemas/authserver.DelegateClientRunConfig'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.DelegateClientRunConfig'
           type: array
           uniqueItems: false
         delegation_token_lifespan:
@@ -1046,7 +1356,7 @@ components:
           type: array
           uniqueItems: false
         inbound_grants:
-          $ref: '#/components/schemas/authserver.InboundGrantsRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.InboundGrantsRunConfig'
           description: |-
             InboundGrants declares canonical inbound grant configuration, including
             SPIFFE client authentication, delegate clients, and issuer policy. A
@@ -1084,7 +1394,7 @@ components:
             Must be a valid HTTPS URL (or HTTP for localhost) without query, fragment, or trailing slash.
           type: string
         registration_rate_limit:
-          $ref: '#/components/schemas/authserver.RegistrationRateLimitRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.RegistrationRateLimitRunConfig'
           description: |-
             RegistrationRateLimit bounds the unauthenticated /oauth/register
             endpoint. If omitted, defaults to 1 registration per second with a
@@ -1107,7 +1417,7 @@ components:
           type: array
           uniqueItems: false
         signing_key_config:
-          $ref: '#/components/schemas/authserver.SigningKeyRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SigningKeyRunConfig'
           description: |-
             SigningKeyConfig configures the signing key provider for JWT operations.
             If nil or empty, an ephemeral signing key will be auto-generated (development only).
@@ -1116,21 +1426,21 @@ components:
             SPIFFETrustDomains declares SPIFFE trust roots. Each declaration must be
             referenced by an InboundGrants.SPIFFEClientAuth entry.
           items:
-            $ref: '#/components/schemas/authserver.SPIFFETrustDomainRunConfig'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SPIFFETrustDomainRunConfig'
           type: array
           uniqueItems: false
         storage:
-          $ref: '#/components/schemas/storage.RunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_storage.RunConfig'
           description: |-
             Storage configures the storage backend for the auth server.
             If nil, defaults to in-memory storage.
         tls_listener:
-          $ref: '#/components/schemas/authserver.TLSListenerRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.TLSListenerRunConfig'
           description: |-
             TLSListener serves the auth server routes over TLS on port 8443, in
             addition to the MCP port. Required for spiffe_x509 client authentication.
         token_lifespans:
-          $ref: '#/components/schemas/authserver.TokenLifespanRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.TokenLifespanRunConfig'
           description: |-
             TokenLifespans configures the duration that various tokens are valid.
             If nil, defaults are applied (access: 1h, refresh: 7d, authCode: 10m).
@@ -1148,11 +1458,11 @@ components:
             subject namespace qualification, required client binding) that aren't
             visible from the config shape alone.
           items:
-            $ref: '#/components/schemas/tokenexchange.TrustedIssuer'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.TrustedIssuer'
           type: array
           uniqueItems: false
         upstream_filter:
-          $ref: '#/components/schemas/upstreamfilter.GroupBasedFilterConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_upstreamfilter.GroupBasedFilterConfig'
           description: |-
             UpstreamFilter configures an optional group-based filter that narrows the
             multi-upstream authorization chain per-request based on the first
@@ -1173,35 +1483,61 @@ components:
             (also under InboundGrants.JWTBearer).
             Multiple upstreams are supported for sequential authorization chains.
           items:
-            $ref: '#/components/schemas/authserver.UpstreamRunConfig'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.UpstreamRunConfig'
           type: array
           uniqueItems: false
       type: object
-    authserver.SPIFFEBundleEndpointSourceRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.SPIFFEAuthenticationMethod:
+      enum:
+      - spiffe_x509
+      - spiffe_jwt
+      type: string
+      x-enum-varnames:
+      - SPIFFEAuthenticationMethodX509
+      - SPIFFEAuthenticationMethodJWT
+    github_com_stacklok_toolhive_pkg_authserver.SPIFFEBundleEndpointProfile:
+      enum:
+      - https_web
+      - https_spiffe
+      type: string
+      x-enum-varnames:
+      - SPIFFEBundleEndpointProfileHTTPSWeb
+      - SPIFFEBundleEndpointProfileHTTPSSPIFFE
+    github_com_stacklok_toolhive_pkg_authserver.SPIFFEBundleEndpointSourceRunConfig:
       properties:
         profile:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SPIFFEBundleEndpointProfile'
           description: |-
             Profile selects how the endpoint's TLS connection is authenticated:
             SPIFFEBundleEndpointProfileHTTPSWeb (Web PKI) or
             SPIFFEBundleEndpointProfileHTTPSSPIFFE (a separately distributed
             X.509-SVID root). Required, since an endpoint loader needs this profile
             to choose the trust anchor for its initial connection.
-          type: string
         url:
           type: string
       type: object
-    authserver.SPIFFEBundleSourceRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.SPIFFEBundleSourceRunConfig:
       properties:
         endpoint:
-          $ref: '#/components/schemas/authserver.SPIFFEBundleEndpointSourceRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SPIFFEBundleEndpointSourceRunConfig'
         file:
-          $ref: '#/components/schemas/authserver.SPIFFEFileBundleSourceRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SPIFFEFileBundleSourceRunConfig'
         type:
-          type: string
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SPIFFEBundleSourceType'
         workload_api:
-          $ref: '#/components/schemas/authserver.SPIFFEWorkloadAPIBundleSourceRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SPIFFEWorkloadAPIBundleSourceRunConfig'
       type: object
-    authserver.SPIFFEClientAuthRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.SPIFFEBundleSourceType:
+      enum:
+      - bundle_endpoint
+      - file
+      - workload_api
+      type: string
+      x-enum-varnames:
+      - SPIFFEBundleSourceTypeEndpoint
+      - SPIFFEBundleSourceTypeFile
+      - SPIFFEBundleSourceTypeWorkloadAPI
+    github_com_stacklok_toolhive_pkg_authserver.SPIFFEClientAuthRunConfig:
       properties:
         audiences:
           description: |-
@@ -1227,7 +1563,7 @@ components:
           uniqueItems: false
         methods:
           items:
-            type: string
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SPIFFEAuthenticationMethod'
           type: array
           uniqueItems: false
         principal_pattern:
@@ -1262,15 +1598,15 @@ components:
             this association policy.
           type: string
       type: object
-    authserver.SPIFFEFileBundleSourceRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.SPIFFEFileBundleSourceRunConfig:
       properties:
         path:
           type: string
       type: object
-    authserver.SPIFFETrustDomainRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.SPIFFETrustDomainRunConfig:
       properties:
         bundle_source:
-          $ref: '#/components/schemas/authserver.SPIFFEBundleSourceRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SPIFFEBundleSourceRunConfig'
           description: |-
             BundleSource declares exactly one trust-bundle source and is validated for
             shape here. Only the file source is loaded in this build; bundle_endpoint
@@ -1280,7 +1616,7 @@ components:
             Methods explicitly enables the supported credential types for this trust
             domain. No authentication method is enabled when the list is empty.
           items:
-            type: string
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.SPIFFEAuthenticationMethod'
           type: array
           uniqueItems: false
         name:
@@ -1292,9 +1628,17 @@ components:
           description: TrustDomain is the SPIFFE trust domain accepted by this declaration.
           type: string
       type: object
-    authserver.SPIFFEWorkloadAPIBundleSourceRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.SPIFFEWorkloadAPIBundleSourceRunConfig:
       type: object
-    authserver.SigningKeyRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.SelfIssuedSubjectTokens:
+      enum:
+      - any
+      - restricted
+      type: string
+      x-enum-varnames:
+      - SelfIssuedSubjectTokensAny
+      - SelfIssuedSubjectTokensRestricted
+    github_com_stacklok_toolhive_pkg_authserver.SigningKeyRunConfig:
       properties:
         fallback_key_files:
           description: |-
@@ -1317,27 +1661,27 @@ components:
             This key is used for signing new tokens.
           type: string
       type: object
-    authserver.TLSListenerRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.TLSListenerRunConfig:
       properties:
         cert_file:
           type: string
         key_file:
           type: string
       type: object
-    authserver.TokenExchangeInboundGrantRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.TokenExchangeInboundGrantRunConfig:
       properties:
         delegate_clients:
           items:
-            $ref: '#/components/schemas/authserver.DelegateClientRunConfig'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.DelegateClientRunConfig'
           type: array
           uniqueItems: false
         issuer_policies:
           items:
-            $ref: '#/components/schemas/authserver.TokenExchangeIssuerPolicyRunConfig'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.TokenExchangeIssuerPolicyRunConfig'
           type: array
           uniqueItems: false
       type: object
-    authserver.TokenExchangeIssuerPolicyRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.TokenExchangeIssuerPolicyRunConfig:
       properties:
         actor_claim:
           type: string
@@ -1368,7 +1712,7 @@ components:
         issuer_ref:
           type: string
       type: object
-    authserver.TokenLifespanRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.TokenLifespanRunConfig:
       properties:
         access_token_lifespan:
           description: |-
@@ -1386,7 +1730,7 @@ components:
             If empty, defaults to 7 days (168h).
           type: string
       type: object
-    authserver.TokenResponseMappingRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.TokenResponseMappingRunConfig:
       properties:
         access_token_path:
           description: |-
@@ -1415,7 +1759,15 @@ components:
             When nothing is at the path, the top-level scope is used.
           type: string
       type: object
-    authserver.UpstreamRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.UpstreamProviderType:
+      enum:
+      - oidc
+      - oauth2
+      type: string
+      x-enum-varnames:
+      - UpstreamProviderTypeOIDC
+      - UpstreamProviderTypeOAuth2
+    github_com_stacklok_toolhive_pkg_authserver.UpstreamRunConfig:
       properties:
         display_name:
           description: |-
@@ -1432,12 +1784,12 @@ components:
             If empty when only one upstream is configured, defaults to "default".
           type: string
         oauth2_config:
-          $ref: '#/components/schemas/authserver.OAuth2UpstreamRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.OAuth2UpstreamRunConfig'
           description: |-
             OAuth2Config contains OAuth 2.0-specific configuration.
             Required when Type is "oauth2", must be nil when Type is "oidc".
         oidc_config:
-          $ref: '#/components/schemas/authserver.OIDCUpstreamRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.OIDCUpstreamRunConfig'
           description: |-
             OIDCConfig contains OIDC-specific configuration.
             Required when Type is "oidc", must be nil when Type is "oauth2".
@@ -1450,10 +1802,10 @@ components:
             docs/arch/10-virtual-mcp-architecture.md.
           type: boolean
         type:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.UpstreamProviderType'
           description: 'Type specifies the provider type: "oidc" or "oauth2".'
-          type: string
       type: object
-    authserver.UserInfoFieldMappingRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.UserInfoFieldMappingRunConfig:
       properties:
         email_fields:
           description: |-
@@ -1483,7 +1835,7 @@ components:
           type: array
           uniqueItems: false
       type: object
-    authserver.UserInfoRunConfig:
+    github_com_stacklok_toolhive_pkg_authserver.UserInfoRunConfig:
       properties:
         additional_headers:
           additionalProperties:
@@ -1496,7 +1848,7 @@ components:
           description: EndpointURL is the URL of the userinfo endpoint.
           type: string
         field_mapping:
-          $ref: '#/components/schemas/authserver.UserInfoFieldMappingRunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.UserInfoFieldMappingRunConfig'
           description: |-
             FieldMapping contains custom field mapping configuration for non-standard providers.
             If nil, standard OIDC field names are used ("sub", "name", "email").
@@ -1504,173 +1856,6 @@ components:
           description: |-
             HTTPMethod is the HTTP method to use for the userinfo request.
             If not specified, defaults to GET.
-          type: string
-      type: object
-    core.Workload:
-      properties:
-        created_at:
-          description: CreatedAt is the timestamp when the workload was created.
-          type: string
-        group:
-          description: Group is the name of the group this workload belongs to, if
-            any.
-          type: string
-        labels:
-          additionalProperties:
-            type: string
-          description: Labels are the container labels (excluding standard ToolHive
-            labels)
-          type: object
-        name:
-          description: |-
-            Name is the name of the workload.
-            It is used as a unique identifier.
-          type: string
-        package:
-          description: Package specifies the Workload Package used to create this
-            Workload.
-          type: string
-        port:
-          description: |-
-            Port is the port on which the workload is exposed.
-            This is embedded in the URL.
-          type: integer
-        proxy_mode:
-          description: |-
-            ProxyMode is the proxy mode that clients should use to connect.
-            For stdio transports, this will be the proxy mode (sse or streamable-http).
-            For direct transports (sse/streamable-http), this will be the same as TransportType.
-          type: string
-        remote:
-          description: Remote indicates whether this is a remote workload (true) or
-            a container workload (false).
-          type: boolean
-        started_at:
-          description: StartedAt is when the container was last started (changes on
-            restart)
-          type: string
-        status:
-          description: Status is the current status of the workload.
-          enum:
-          - running
-          - stopped
-          - error
-          - starting
-          - stopping
-          - unhealthy
-          - removing
-          - unknown
-          - unauthenticated
-          - auth_retrying
-          - policy_stopped
-          type: string
-        status_context:
-          description: |-
-            StatusContext provides additional context about the workload's status.
-            The exact meaning is determined by the status and the underlying runtime.
-          type: string
-        tools:
-          description: ToolsFilter is the filter on tools applied to the workload.
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        transport_type:
-          description: TransportType is the type of transport used for this workload.
-          enum:
-          - stdio
-          - sse
-          - streamable-http
-          - inspector
-          type: string
-        url:
-          description: URL is the URL of the workload exposed by the ToolHive proxy.
-          type: string
-      type: object
-    github_com_stacklok_toolhive_pkg_auth_awssts.Config:
-      properties:
-        fallback_role_arn:
-          description: FallbackRoleArn is the IAM role ARN to assume when no role
-            mapping matches.
-          type: string
-        region:
-          description: Region is the AWS region for STS and SigV4 signing.
-          type: string
-        role_claim:
-          description: 'RoleClaim is the JWT claim to use for role mapping (default:
-            "groups").'
-          type: string
-        role_mappings:
-          description: RoleMappings maps JWT claim values to IAM roles with priority.
-          items:
-            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_auth_awssts.RoleMapping'
-          type: array
-          uniqueItems: false
-        service:
-          description: 'Service is the AWS service name for SigV4 signing (default:
-            "aws-mcp").'
-          type: string
-        session_duration:
-          description: 'SessionDuration is the duration in seconds for assumed role
-            credentials (default: 3600).'
-          type: integer
-        session_name_claim:
-          description: 'SessionNameClaim is the JWT claim to use for role session
-            name (default: "sub").'
-          type: string
-        subject_provider_name:
-          description: |-
-            SubjectProviderName identifies which upstream provider's access token to use
-            for STS AssumeRoleWithWebIdentity. Used by vMCP only. When empty, the bearer
-            token from the incoming HTTP request is used.
-          type: string
-      type: object
-    github_com_stacklok_toolhive_pkg_auth_awssts.RoleMapping:
-      properties:
-        claim:
-          description: |-
-            Claim is the simple claim value to match (e.g., group name).
-            Internally compiles to a CEL expression: "<claim_value>" in claims["<role_claim>"]
-            Mutually exclusive with Matcher.
-          type: string
-        matcher:
-          description: |-
-            Matcher is a CEL expression for complex matching against JWT claims.
-            The expression has access to a "claims" variable containing all JWT claims.
-            Examples:
-              - "admins" in claims["groups"]
-              - claims["sub"] == "user123" && !("act" in claims)
-            An expression outside the shape rules described in
-            docs/arch/17-token-exchange-delegation.md (macros range only over
-            claims fields, no empty [] or {} literals, nesting at most 24 levels
-            deep) is rejected when the role mapper is built.
-            Mutually exclusive with Claim.
-          type: string
-        priority:
-          description: |-
-            Priority determines selection order (lower number = higher priority).
-            When multiple mappings match, the one with the lowest priority is selected.
-            When nil (omitted), the mapping has the lowest possible priority, and
-            configuration order acts as tie-breaker via stable sort.
-          type: integer
-        role_arn:
-          description: RoleArn is the IAM role ARN to assume when this mapping matches.
-          type: string
-      type: object
-    github_com_stacklok_toolhive_pkg_auth_upstreamswap.Config:
-      properties:
-        custom_header_name:
-          description: CustomHeaderName is the header name when HeaderStrategy is
-            "custom".
-          type: string
-        header_strategy:
-          description: 'HeaderStrategy determines how to inject the token: "replace"
-            (default) or "custom".'
-          type: string
-        provider_name:
-          description: |-
-            ProviderName identifies which upstream provider's tokens to retrieve for injection.
-            This is required and must match a configured upstream provider name.
           type: string
       type: object
     github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerAssertionType:
@@ -1690,6 +1875,71 @@ components:
         value:
           type: string
       type: object
+    github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerGrantPolicy:
+      properties:
+        accepted_assertion_types:
+          description: |-
+            AcceptedAssertionTypes selects which assertion form(s) this issuer's
+            jwt-bearer grant accepts. nil/empty accepts both jwt_bearer and id_jag
+            (the behavior before this field existed). Set {id_jag} to restrict an IdP
+            issuer to Cross-App-Access grants so its other signed JWTs cannot be
+            redeemed on the credential-free plain path; set {jwt_bearer} to refuse
+            ID-JAG. Listing id_jag explicitly requires this AS's issuer to be
+            accepted: AcceptedAudiences, when set, must include it, and when empty
+            the issuer must not also be an allowed audience. wag is opt-in only and
+            never part of the default; listing it triggers the same issuer-audience
+            rule, and listing it together with jwt_bearer requires an empty
+            AcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require
+            accepted_assertion_types of exactly [wag]. A policy that lists wag must set
+            exactly one of TenantClaim and SingleTenantIssuer. See
+            docs/arch/17-token-exchange-delegation.md.
+          items:
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerAssertionType'
+          type: array
+          uniqueItems: false
+        accepted_audiences:
+          description: |-
+            AcceptedAudiences is the set of "this AS" identity strings an
+            assertion's "aud" claim must intersect — e.g. to support migrating
+            this server's issuer/token-endpoint URL, or exposing it under more
+            than one valid name. Each value uniquely identifies this
+            authorization server for this grant; it is NOT a resource/API
+            identifier — a bare resource audience is deliberately not accepted
+            here, that would let any RFC 8707 resource-scoped token satisfy the
+            grant instead of only tokens minted for this AS. When empty, the plain
+            JWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG
+            grants accept the token endpoint and this server's issuer identifier,
+            unless the issuer is also an allowed resource audience. A configured
+            list replaces those defaults for every enabled assertion form, plain
+            included, and must be empty when both jwt_bearer and wag are listed.
+            The plain JWT-bearer grant accepts a multi-valued "aud" when one value
+            matches; the ID-JAG and WAG grants refuse any "aud" array with more
+            than one value.
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        max_assertion_age:
+          type: string
+        single_tenant_issuer:
+          description: |-
+            SingleTenantIssuer states that the issuer signs WAGs for this server's
+            tenant only, so no claim is required. It changes no redemption behaviour.
+          type: boolean
+        subject_bindings:
+          items:
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding'
+          type: array
+          uniqueItems: false
+        tenant_claim:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch'
+          description: |-
+            TenantClaim names this server's tenant at a shared agent platform. A WAG
+            must carry it as a JSON string exactly equal to Value (case-sensitive, no
+            trimming; arrays and non-strings never match) before any binding is
+            evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
+            that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
+      type: object
     github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding:
       properties:
         allowed_resources:
@@ -1698,7 +1948,7 @@ components:
           type: array
           uniqueItems: false
         claim:
-          $ref: '#/components/schemas/tokenexchange.JWTBearerClaimMatch'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch'
         scopes:
           description: |-
             Scopes are the scopes this binding may grant for each of its
@@ -1710,6 +1960,308 @@ components:
           uniqueItems: false
         subject:
           type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.TrustedIssuer:
+      properties:
+        actor_claim:
+          description: |-
+            ActorClaim names the claim identifying the client that requested the
+            subject token from THIS EXTERNAL ISSUER (used by AllowedActors below).
+            Values are in the external issuer's namespace, NOT ToolHive client
+            IDs. Defaults to "azp"; use "appid" for Microsoft Entra v1, "cid" for
+            Okta. The special value "client_id" reads ValidatedClaims.ClientID
+            instead of Extra (assignClaim routes it to that field) — it is still
+            the external token's client_id claim, not a ToolHive one.
+          type: string
+        actor_matcher:
+          description: |-
+            ActorMatcher is a CEL expression evaluated against the complete
+            signature-verified JWT claims map as "claims". A true result
+            authorizes delegation alongside AllowedActors. A syntax or type error
+            fails configuration validation, as does an expression outside the
+            shape rules described in docs/arch/17-token-exchange-delegation.md
+            (macros range only over claims fields, no empty [] or {} literals,
+            nesting at most 24 levels deep). An expression that
+            compiles but does not return bool is NOT caught at that point,
+            though — it compiles successfully and is only rejected the first time
+            it is evaluated against a real token, denying that token (and every
+            one after it, since the expression will never return bool). Any other
+            runtime evaluation error denies the token the same way.
+          type: string
+        allow_may_act:
+          description: |-
+            AllowMayAct permits this external issuer's may_act claim to authorize
+            delegation. It defaults to false; external issuers must be opted in
+            explicitly because may_act bypasses AllowedActors and ActorMatcher. It
+            does not affect self-issued subject tokens. When enabled,
+            AllowedDelegateClients must name specific ToolHive clients rather than
+            use the wildcard.
+          type: boolean
+        allow_private_ips:
+          description: |-
+            AllowPrivateIPs permits OIDC discovery and JWKS fetches for THIS
+            issuer to resolve to a private or loopback address. Use only when the
+            issuer is hosted inside the same cluster and has no public endpoint.
+          type: boolean
+        allowed_actors:
+          description: |-
+            AllowedActors is the allowlist of ActorClaim values authorized to
+            exchange a subject token from this issuer when it carries no
+            "may_act" claim. ActorMatcher can additionally authorize a token by
+            matching its complete verified claims map; either signal is sufficient.
+            When both are empty, only may_act-bearing tokens are accepted, and only
+            if AllowMayAct is also true for this issuer. By itself names no
+            ToolHive client — see AllowedDelegateClients and
+            docs/arch/17-token-exchange-delegation.md ("Accepted limitations" #1).
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        allowed_delegate_clients:
+          description: |-
+            AllowedDelegateClients restricts which ToolHive client IDs may
+            exchange a subject token from this issuer, for BOTH consent paths.
+            Required (validateTrustedIssuer rejects empty/absent); "*" permits
+            any confidential client holding the grant. See
+            docs/arch/17-token-exchange-delegation.md ("Accepted limitations" #1).
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        ca_file_path:
+          description: |-
+            CAFilePath is the path to a PEM CA bundle added to the system roots when
+            fetching this issuer's OIDC discovery document and JWKS. Trust is additive
+            and scoped to this issuer: the public roots still apply, and no other
+            issuer's client is affected.
+          type: string
+        expected_audience:
+          description: |-
+            ExpectedAudience is the expected "aud" claim value that must appear
+            in an RFC 8693 subject token's audience list (a resource/API identifier,
+            not a client ID — required for delegation unless JWTBearerGrant is
+            configured; see looksLikeResourceIdentifier). RFC 7523 assertions use
+            the token endpoint as their audience instead.
+
+            This legacy field is deprecated; configure RFC 8693 policy under
+            inbound_grants.token_exchange.issuer_policies.
+            See docs/arch/17-token-exchange-delegation.md ("ID/access-token
+            discrimination") for why and its limits.
+          type: string
+        insecure_allow_http:
+          description: |-
+            InsecureAllowHTTP permits plain-HTTP OIDC discovery and JWKS fetches
+            for THIS issuer only. Development and testing only — never set in
+            production. Does not relax the private-IP guard; see AllowPrivateIPs.
+            Deliberately per-issuer: this server's own InsecureAllowHTTP must not
+            silently permit plaintext discovery for every trusted external issuer
+            too — a network attacker who can intercept that traffic could
+            substitute a JWKS and forge subject tokens for that issuer's
+            namespace.
+          type: boolean
+        issuer_url:
+          description: IssuerURL is the expected "iss" claim value (exact match).
+          type: string
+        jwks_url:
+          description: |-
+            JWKSURL is the URL to fetch the issuer's JSON Web Key Set from.
+            If empty, it is resolved via OIDC discovery at {IssuerURL}/.well-known/openid-configuration.
+          type: string
+        jwt_bearer_grant:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerGrantPolicy'
+          description: |-
+            JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
+            It accepts assertions from this issuer without client authentication and
+            limits their maximum age, subjects, and RFC 8707 resources. It is
+            independent from RFC 8693 delegation policy.
+
+            This legacy field is deprecated; configure RFC 7523 policy under
+            inbound_grants.jwt_bearer.issuer_policies.
+        name:
+          description: Name optionally identifies this trust declaration for canonical
+            issuer_ref references.
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_authserver_storage.ACLUserRunConfig:
+      properties:
+        password_env_var:
+          description: PasswordEnvVar is the environment variable containing the Redis
+            password.
+          type: string
+        username_env_var:
+          description: UsernameEnvVar is the environment variable containing the Redis
+            username.
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_authserver_storage.RedisRunConfig:
+      properties:
+        acl_user_config:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_storage.ACLUserRunConfig'
+          description: |-
+            ACLUserConfig contains ACL user authentication configuration.
+            A nil value is a valid no-auth configuration: the store connects without
+            credentials. A populated block whose password resolves to empty is a
+            misconfiguration (mis-keyed or unsynced secret) and is rejected rather
+            than silently downgraded to an unauthenticated connection.
+        addr:
+          description: |-
+            Addr is the Redis server address (host:port). Required for standalone and cluster modes.
+            Mutually exclusive with SentinelConfig.
+          type: string
+        auth_type:
+          description: |-
+            AuthType selects the Redis authentication mode. "aclUser" is the only
+            authenticated mode. Leave it empty, with a nil ACLUserConfig, for a
+            no-auth connection to a Redis/Valkey instance that has no authentication
+            configured. Setting AuthType to "aclUser" declares authenticated intent:
+            the conversion rejects that pairing with a nil ACLUserConfig rather than
+            downgrading to no-auth. Otherwise presence of ACLUserConfig is what
+            enables authentication.
+          type: string
+        cluster_mode:
+          description: ClusterMode enables the Redis Cluster protocol. Requires Addr
+            to be set.
+          type: boolean
+        dial_timeout:
+          description: DialTimeout is the timeout for establishing connections (e.g.,
+            "5s").
+          type: string
+        key_prefix:
+          description: KeyPrefix for multi-tenancy, typically "thv:auth:{ns}:{name}:".
+          type: string
+        read_timeout:
+          description: ReadTimeout is the timeout for read operations (e.g., "3s").
+          type: string
+        sentinel_config:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_storage.SentinelRunConfig'
+          description: |-
+            SentinelConfig contains Sentinel-specific configuration.
+            Mutually exclusive with Addr.
+        sentinel_tls:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_storage.RedisTLSRunConfig'
+          description: SentinelTLS configures TLS for Sentinel connections. Only applies
+            when SentinelConfig is set.
+        tls:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_storage.RedisTLSRunConfig'
+          description: TLS configures TLS for Redis/Valkey master or cluster node
+            connections.
+        write_timeout:
+          description: WriteTimeout is the timeout for write operations (e.g., "3s").
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_authserver_storage.RedisTLSRunConfig:
+      properties:
+        ca_cert_file:
+          description: CACertFile is the path to a PEM-encoded CA certificate file.
+          type: string
+        insecure_skip_verify:
+          description: InsecureSkipVerify skips certificate verification.
+          type: boolean
+      type: object
+    github_com_stacklok_toolhive_pkg_authserver_storage.RunConfig:
+      properties:
+        max_dcr_clients:
+          description: |-
+            MaxDCRClients caps the number of live clients created by
+            /oauth/register. At the cap, registration fails with HTTP 503 until a
+            client expires; no existing client is evicted. If omitted, defaults to
+            10000; 0 means unlimited, and a negative value is rejected. On Redis the
+            count is shared by every replica.
+
+            Sizing: a client never used for a token exchange lives 24 hours, so a
+            caller registering at the full rate keeps up to rate x replicas x 86400
+            unused clients alive. At the default rate of 1/s that is about 86400 per
+            replica: one replica fills the default cap in about 2.8 hours, and new
+            registrations then get 503 for up to 24 hours after the traffic stops.
+            A client promoted by a token exchange holds its slot for 30 days. The
+            operator sets it from the embedded auth server's storage.maxDCRClients.
+          type: integer
+        redis_config:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_storage.RedisRunConfig'
+          description: RedisConfig is the Redis-specific configuration when Type is
+            "redis".
+        type:
+          description: Type specifies the storage backend type. Defaults to "memory".
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_authserver_storage.SentinelRunConfig:
+      properties:
+        db:
+          description: 'DB is the Redis database number (default: 0).'
+          type: integer
+        master_name:
+          description: MasterName is the name of the Redis Sentinel master.
+          type: string
+        sentinel_addrs:
+          description: SentinelAddrs is the list of Sentinel addresses (host:port).
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+      type: object
+    github_com_stacklok_toolhive_pkg_authserver_upstreamfilter.GroupBasedFilterConfig:
+      properties:
+        claim:
+          description: |-
+            Claim is the exact, top-level JWT/OIDC claim name to read group
+            membership from. Defaults to "groups" when empty. The claim value MUST be
+            a JSON array of strings; other shapes (missing, non-array, mixed types)
+            fail the authorization. Nested claims (e.g. Keycloak's realm_access.roles)
+            must be flattened by the identity provider — nested paths are not
+            supported in this implementation.
+
+            The value is read from upstream.Identity.Claims as the first upstream
+            resolves it: an OIDC upstream fills that map from the validated ID
+            token, a pure OAuth2 upstream from the userinfo response. The
+            identityFromToken and synthesized-identity paths leave it empty, and
+            groups carried only in an access token never reach it. A missing claim
+            fails the authorization — DefaultUpstreams covers a valid-but-empty
+            claim and unmatched groups, not an absent one.
+          type: string
+        defaultUpstreams:
+          description: |-
+            DefaultUpstreams is used when the claim is a valid empty array or when no
+            rule matches. When empty or omitted, no optional upstreams are added —
+            the mandatory first upstream remains but the authorization walks no
+            further.
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        rules:
+          description: |-
+            Rules assigns groups to upstream provider subsets. A principal matches a
+            rule if any of the principal's group values appears in the rule's Groups
+            list (any-of / OR semantics). Multiple matching rules are combined by
+            union: the effective upstream chain contains every UpstreamProviders
+            value from every matching rule, deduplicated.
+          items:
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_upstreamfilter.GroupRule'
+          type: array
+          uniqueItems: false
+      type: object
+    github_com_stacklok_toolhive_pkg_authserver_upstreamfilter.GroupRule:
+      properties:
+        groups:
+          description: |-
+            Groups is the set of principal group names this rule matches. Matching
+            is case-sensitive and exact. Empty and duplicate values are rejected at
+            configuration validation time.
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        upstreamProviders:
+          description: |-
+            UpstreamProviders lists the non-first upstream provider names to include
+            in the chain when this rule matches. All names must reference a
+            configured non-first upstream. Empty and duplicate values, references to
+            the mandatory first upstream, and references to undeclared upstreams are
+            rejected at configuration validation time.
+          items:
+            type: string
+          type: array
+          uniqueItems: false
       type: object
     github_com_stacklok_toolhive_pkg_authz.Config:
       properties:
@@ -1808,6 +2360,76 @@ components:
         name:
           $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_client.ClientApp'
       type: object
+    github_com_stacklok_toolhive_pkg_container_runtime.WorkloadStatus:
+      enum:
+      - running
+      - stopped
+      - error
+      - starting
+      - stopping
+      - unhealthy
+      - removing
+      - unknown
+      - unauthenticated
+      - auth_retrying
+      - policy_stopped
+      type: string
+      x-enum-varnames:
+      - WorkloadStatusRunning
+      - WorkloadStatusStopped
+      - WorkloadStatusError
+      - WorkloadStatusStarting
+      - WorkloadStatusStopping
+      - WorkloadStatusUnhealthy
+      - WorkloadStatusRemoving
+      - WorkloadStatusUnknown
+      - WorkloadStatusUnauthenticated
+      - WorkloadStatusAuthRetrying
+      - WorkloadStatusPolicyStopped
+    github_com_stacklok_toolhive_pkg_container_templates.RuntimeConfig:
+      properties:
+        additional_packages:
+          description: |-
+            AdditionalPackages lists extra packages to install in the builder and
+            runtime stages.
+            Examples for Alpine: ["git", "make", "gcc"]
+            Examples for Debian: ["git", "build-essential"]
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        build_with:
+          description: |-
+            BuildWith lists build-time dependency constraints, interpreted per
+            package ecosystem. For uvx:// builds these are PEP 508 requirement
+            specifiers passed to `uv tool install --with`, used to constrain
+            transitive dependencies the package itself leaves unbounded
+            (e.g. "mcp<2"). Ecosystems without constraint support (npx://, go://)
+            reject a non-empty BuildWith at build time.
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        builder_image:
+          description: |-
+            BuilderImage is the full image reference for the builder stage.
+            An empty string signals "use the default for this transport type" during config merging.
+            Examples: "golang:1.27-alpine", "node:24-alpine", "python:3.14-slim"
+          type: string
+        runtime_env:
+          additionalProperties:
+            type: string
+          description: |-
+            RuntimeEnv contains environment variables to inject into the Dockerfile's
+            final runtime stage. Unlike BuildEnv (pkg/container/templates.TemplateData.BuildEnv),
+            which only affects the builder stage, these variables are baked into the
+            shipped image and are present in the running container's process
+            environment at startup. Use this for values a packaged MCP server reads at
+            process start (e.g. feature flags, cache backend selection), not for
+            build-time package manager configuration.
+            Keys must be uppercase with underscores, values are validated for safety.
+          type: object
+      type: object
     github_com_stacklok_toolhive_pkg_groups.Group:
       properties:
         name:
@@ -1828,6 +2450,62 @@ components:
           type: array
           uniqueItems: false
       type: object
+    github_com_stacklok_toolhive_pkg_ignore.Config:
+      properties:
+        loadGlobal:
+          description: Whether to load global ignore patterns
+          type: boolean
+        printOverlays:
+          description: Whether to print resolved overlay paths for debugging
+          type: boolean
+      type: object
+    github_com_stacklok_toolhive_pkg_mcp.ToolAnnotationsOverride:
+      properties:
+        destructiveHint:
+          type: boolean
+        idempotentHint:
+          type: boolean
+        openWorldHint:
+          type: boolean
+        readOnlyHint:
+          type: boolean
+        title:
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_mcp_instructions.Config:
+      properties:
+        mode:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_mcp_instructions.Mode'
+          description: |-
+            Mode says how value combines with the instructions the server returns.
+            replace returns value alone. append returns the server's instructions,
+            a blank line, and value. prepend returns value, a blank line, and the
+            server's instructions. When the server returns no instructions, every
+            mode returns value alone.
+            +kubebuilder:validation:Enum=replace;append;prepend
+            +kubebuilder:default=append
+            +optional
+        value:
+          description: |-
+            Value is the text that mode combines with the server's instructions.
+            Leading and trailing ASCII white space (tab, LF, FF, CR, space) is
+            dropped, and a value that is only such white space is rejected.
+            +kubebuilder:validation:Required
+            +kubebuilder:validation:MinLength=1
+            +kubebuilder:validation:MaxLength=65536
+            +kubebuilder:validation:Pattern=`\S`
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_mcp_instructions.Mode:
+      enum:
+      - replace
+      - append
+      - prepend
+      type: string
+      x-enum-varnames:
+      - ModeReplace
+      - ModeAppend
+      - ModePrepend
     github_com_stacklok_toolhive_pkg_plugins.BuildResult:
       properties:
         reference:
@@ -2215,6 +2893,61 @@ components:
           type: array
           uniqueItems: false
       type: object
+    github_com_stacklok_toolhive_pkg_ratelimit_types.RateLimitBucket:
+      properties:
+        maxTokens:
+          description: |-
+            MaxTokens is the maximum number of tokens (bucket capacity).
+            This is also the burst size: the maximum number of requests that can be served
+            instantaneously before the bucket is depleted.
+            +kubebuilder:validation:Required
+            +kubebuilder:validation:Minimum=1
+            +kubebuilder:validation:Maximum=2147483647
+          type: integer
+        refillPeriod:
+          $ref: '#/components/schemas/v1.Duration'
+          description: |-
+            RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
+            The effective refill rate is maxTokens / refillPeriod tokens per second.
+            Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+            +kubebuilder:validation:Required
+            +kubebuilder:validation:Type=string
+            +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+            +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="refillPeriod must be a positive duration"
+      type: object
+    github_com_stacklok_toolhive_pkg_ratelimit_types.ToolRateLimitConfig:
+      properties:
+        name:
+          description: |-
+            Name is the MCP tool name this limit applies to.
+            +kubebuilder:validation:Required
+            +kubebuilder:validation:MinLength=1
+          type: string
+        perUser:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_ratelimit_types.RateLimitBucket'
+          description: |-
+            PerUser token bucket configuration for this tool.
+            +optional
+        shared:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_ratelimit_types.RateLimitBucket'
+          description: |-
+            Shared token bucket for this specific tool.
+            +optional
+      type: object
+    github_com_stacklok_toolhive_pkg_redisconfig.TLSConfig:
+      properties:
+        caCertFile:
+          description: |-
+            CACertFile is the path to a PEM-encoded CA bundle. When configured, this
+            bundle replaces the system roots used to verify the Redis server.
+            +optional
+          type: string
+        insecureSkipVerify:
+          description: |-
+            InsecureSkipVerify skips server certificate and hostname verification.
+            +optional
+          type: boolean
+      type: object
     github_com_stacklok_toolhive_pkg_registry.OAuthPublicConfig:
       properties:
         audience:
@@ -2268,7 +3001,7 @@ components:
             second instance of that middleware to the chain; the seam does not validate
             against this.
           items:
-            $ref: '#/components/schemas/types.MiddlewareConfig'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_transport_types.MiddlewareConfig'
           type: array
           uniqueItems: false
         allow_docker_gateway:
@@ -2300,7 +3033,7 @@ components:
           type: array
           uniqueItems: false
         audit_config:
-          $ref: '#/components/schemas/audit.Config'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_audit.Config'
           description: |-
             DEPRECATED: Middleware configuration.
             AuditConfig contains the audit logging configuration
@@ -2344,7 +3077,7 @@ components:
           description: Debug indicates whether debug mode is enabled
           type: boolean
         embedded_auth_server_config:
-          $ref: '#/components/schemas/authserver.RunConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver.RunConfig'
           description: |-
             EmbeddedAuthServerConfig contains configuration for the embedded OAuth2/OIDC authorization server.
             When set, the proxy runner will start an embedded auth server that delegates to upstream IDPs.
@@ -2376,13 +3109,13 @@ components:
           description: Host is the host for the HTTP proxy
           type: string
         ignore_config:
-          $ref: '#/components/schemas/ignore.Config'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_ignore.Config'
           description: IgnoreConfig contains configuration for ignore processing
         image:
           description: Image is the Docker image to run
           type: string
         instructions:
-          $ref: '#/components/schemas/instructions.Config'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_mcp_instructions.Config'
           description: |-
             Instructions sets the instructions clients receive in the server's
             initialize and server/discover results.
@@ -2418,7 +3151,7 @@ components:
             MiddlewareConfigs contains the list of middleware to apply to the transport
             and the configuration for each middleware.
           items:
-            $ref: '#/components/schemas/types.MiddlewareConfig'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_transport_types.MiddlewareConfig'
           type: array
           uniqueItems: false
         mutating_webhooks:
@@ -2433,7 +3166,7 @@ components:
           description: Name is the name of the MCP server
           type: string
         oidc_config:
-          $ref: '#/components/schemas/auth.TokenValidatorConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_auth.TokenValidatorConfig'
           description: |-
             DEPRECATED: Middleware configuration.
             OIDCConfig contains OIDC configuration
@@ -2445,15 +3178,12 @@ components:
           description: Port is the port for the HTTP proxy to listen on (host port)
           type: integer
         proxy_mode:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_transport_types.ProxyMode'
           description: |-
             ProxyMode is the effective HTTP protocol the proxy uses.
             For stdio transports, this is the configured mode (sse or streamable-http).
             For direct transports (sse/streamable-http), this matches the transport type.
             Note: "sse" is deprecated; use "streamable-http" instead.
-          enum:
-          - sse
-          - streamable-http
-          type: string
         proxy_read_timeout:
           description: |-
             ProxyReadTimeout bounds reading the entire request (headers + body) on the
@@ -2470,7 +3200,7 @@ components:
           type: array
           uniqueItems: false
         rate_limit_config:
-          $ref: '#/components/schemas/v1beta1.RateLimitConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_cmd_thv-operator_api_v1beta1.RateLimitConfig'
           description: |-
             RateLimitConfig contains the CRD rate limiting configuration.
             When set, rate limiting middleware is added to the proxy middleware chain.
@@ -2501,14 +3231,14 @@ components:
             Empty when the server was not discovered via registry lookup.
           type: string
         remote_auth_config:
-          $ref: '#/components/schemas/remote.Config'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_auth_remote.Config'
           description: RemoteAuthConfig contains OAuth configuration for remote MCP
             servers
         remote_url:
           description: RemoteURL is the URL of the remote MCP server (if running remotely)
           type: string
         runtime_config:
-          $ref: '#/components/schemas/templates.RuntimeConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_container_templates.RuntimeConfig'
           description: |-
             RuntimeConfig allows overriding the default runtime configuration
             for this specific workload (base images and packages)
@@ -2562,7 +3292,7 @@ components:
             to SSE transport)
           type: integer
         telemetry_config:
-          $ref: '#/components/schemas/telemetry.Config'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_telemetry.Config'
           description: |-
             DEPRECATED: Middleware configuration.
             TelemetryConfig contains the OpenTelemetry configuration
@@ -2591,13 +3321,8 @@ components:
             ToolsOverride is a map from an actual tool to its overridden name and/or description
           type: object
         transport:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_transport_types.TransportType'
           description: Transport is the transport mode (stdio, sse, or streamable-http)
-          enum:
-          - stdio
-          - sse
-          - streamable-http
-          - inspector
-          type: string
         trust_proxy_headers:
           description: TrustProxyHeaders indicates whether to trust X-Forwarded-*
             headers from reverse proxies
@@ -2659,7 +3384,7 @@ components:
             a prefix scoped to the MCPServer or MCPRemoteProxy.
           type: string
         tls:
-          $ref: '#/components/schemas/redisconfig.TLSConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_redisconfig.TLSConfig'
           description: |-
             TLS enables TLS for session storage and rate limiting. An empty
             configuration verifies the Redis server using system roots.
@@ -2667,12 +3392,21 @@ components:
     github_com_stacklok_toolhive_pkg_runner.ToolOverride:
       properties:
         annotations:
-          $ref: '#/components/schemas/mcp.ToolAnnotationsOverride'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_mcp.ToolAnnotationsOverride'
+          description: Annotations replaces only the specified backend annotation
+            fields.
         description:
           description: Description is the redefined description of the tool
           type: string
         name:
           description: Name is the redefined name of the tool
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_secrets.SecretParameter:
+      properties:
+        name:
+          type: string
+        target:
           type: string
       type: object
     github_com_stacklok_toolhive_pkg_skills.BuildResult:
@@ -3116,6 +3850,166 @@ components:
           type: array
           uniqueItems: false
       type: object
+    github_com_stacklok_toolhive_pkg_telemetry.Config:
+      properties:
+        caCertPath:
+          description: |-
+            CACertPath is the file path to a CA certificate bundle for the OTLP endpoint.
+            When set, the OTLP exporters use this CA to verify the collector's TLS certificate
+            instead of relying solely on the system CA pool.
+            +optional
+          type: string
+        customAttributes:
+          additionalProperties:
+            type: string
+          description: |-
+            CustomAttributes contains custom resource attributes to be added to all telemetry signals.
+            These are parsed from CLI flags (--otel-custom-attributes) or environment variables
+            (OTEL_RESOURCE_ATTRIBUTES) as key=value pairs.
+            +optional
+          type: object
+        enablePrometheusMetricsPath:
+          description: |-
+            EnablePrometheusMetricsPath controls whether to expose Prometheus-style /metrics endpoint.
+            The metrics are served at /metrics on a dedicated diagnostics port rather than on the
+            main transport port, so the endpoint can be restricted by port and is not routed
+            alongside application traffic. The endpoint is unauthenticated either way.
+            See PrometheusPort and pkg/diagnostics.
+            This is separate from OTLP metrics which are sent to the Endpoint.
+            +kubebuilder:default=false
+            +optional
+          type: boolean
+        endpoint:
+          description: |-
+            Endpoint is the OTLP endpoint URL
+            +optional
+          type: string
+        environmentVariables:
+          description: |-
+            EnvironmentVariables is a list of environment variable names that should be
+            included in telemetry spans as attributes. Only variables in this list will
+            be read from the host machine and included in spans for observability.
+            Example: ["NODE_ENV", "DEPLOYMENT_ENV", "SERVICE_VERSION"]
+            +optional
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        headers:
+          additionalProperties:
+            type: string
+          description: |-
+            Headers contains authentication headers for the OTLP endpoint.
+            +optional
+          type: object
+        insecure:
+          description: |-
+            Insecure indicates whether to use HTTP instead of HTTPS for the OTLP endpoint.
+            +kubebuilder:default=false
+            +optional
+          type: boolean
+        metricsEnabled:
+          description: |-
+            MetricsEnabled controls whether OTLP metrics are enabled.
+            When false, OTLP metrics are not sent even if an endpoint is configured.
+            This is independent of EnablePrometheusMetricsPath.
+            +kubebuilder:default=false
+            +optional
+          type: boolean
+        metricsOnTransportPort:
+          description: |-
+            MetricsOnTransportPort controls whether /metrics is ALSO served on the main
+            transport port, in addition to the diagnostics port. It exists to give
+            deployments a migration window: while true, an existing scrape configuration
+            aimed at the transport port keeps working, and a new one aimed at
+            PrometheusPort works too, so a scraper can be moved and verified before the
+            old location goes away. See https://github.com/stacklok/toolhive/issues/6384 for
+            the removal timeline.
+
+            +optional
+          type: boolean
+        prometheusPort:
+          description: |-
+            PrometheusPort is the port the Prometheus /metrics endpoint is served on when
+            EnablePrometheusMetricsPath is true. It is deliberately not the main transport port,
+            so that access can be restricted with a NetworkPolicy: NetworkPolicy matches on port,
+            not on HTTP path, so a shared port makes "allow MCP traffic, deny metrics scraping"
+            impossible to express. The endpoint itself is unauthenticated, so restricting who can
+            reach this port is how it is protected.
+
+            Zero selects the default diagnostics port (9464, the OpenTelemetry specification's
+            Prometheus exporter default). If that port is taken the listener falls back to an
+            available one and logs the resolved address. Do not route this port publicly.
+            +optional
+          type: integer
+        samplingRate:
+          description: |-
+            SamplingRate is the trace sampling rate (0.0-1.0) as a string.
+            Only used when TracingEnabled is true.
+            Example: "0.05" for 5% sampling.
+            +kubebuilder:default="0.05"
+            +optional
+          type: string
+        serviceName:
+          description: |-
+            ServiceName is the service name for telemetry.
+            When omitted, defaults to the server name (e.g., VirtualMCPServer name).
+            +optional
+          type: string
+        serviceVersion:
+          description: |-
+            ServiceVersion is the service version for telemetry.
+            When omitted, defaults to the ToolHive version.
+            +optional
+          type: string
+        tracingEnabled:
+          description: |-
+            TracingEnabled controls whether distributed tracing is enabled.
+            When false, no tracer provider is created even if an endpoint is configured.
+            +kubebuilder:default=false
+            +optional
+          type: boolean
+        useLegacyAttributes:
+          description: |-
+            UseLegacyAttributes controls whether legacy (pre-MCP OTEL semconv) attribute names
+            are emitted alongside the new standard attribute names. When true, spans include both
+            old and new attribute names for backward compatibility with existing dashboards.
+            Currently defaults to true; this will change to false in a future release.
+            +kubebuilder:default=true
+            +optional
+          type: boolean
+      type: object
+    github_com_stacklok_toolhive_pkg_transport_types.MiddlewareConfig:
+      properties:
+        parameters:
+          description: |-
+            Parameters is a JSON object containing the middleware parameters.
+            It is stored as a raw message to allow flexible parameter types.
+          type: object
+        type:
+          description: Type is a string representing the middleware type.
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_transport_types.ProxyMode:
+      enum:
+      - sse
+      - streamable-http
+      type: string
+      x-enum-varnames:
+      - ProxyModeSSE
+      - ProxyModeStreamableHTTP
+    github_com_stacklok_toolhive_pkg_transport_types.TransportType:
+      enum:
+      - stdio
+      - sse
+      - streamable-http
+      - inspector
+      type: string
+      x-enum-varnames:
+      - TransportTypeStdio
+      - TransportTypeSSE
+      - TransportTypeStreamableHTTP
+      - TransportTypeInspector
     github_com_stacklok_toolhive_pkg_webhook.Config:
       properties:
         failure_policy:
@@ -3277,53 +4171,6 @@ components:
       - StatusNotRegistrySourced
       - StatusServerNotFound
       - StatusUnknown
-    ignore.Config:
-      properties:
-        loadGlobal:
-          description: Whether to load global ignore patterns
-          type: boolean
-        printOverlays:
-          description: Whether to print resolved overlay paths for debugging
-          type: boolean
-      type: object
-    instructions.Config:
-      properties:
-        mode:
-          description: |-
-            Mode says how value combines with the instructions the server returns.
-            replace returns value alone. append returns the server's instructions,
-            a blank line, and value. prepend returns value, a blank line, and the
-            server's instructions. When the server returns no instructions, every
-            mode returns value alone.
-            +kubebuilder:validation:Enum=replace;append;prepend
-            +kubebuilder:default=append
-            +optional
-          type: string
-        value:
-          description: |-
-            Value is the text that mode combines with the server's instructions.
-            Leading and trailing ASCII white space (tab, LF, FF, CR, space) is
-            dropped, and a value that is only such white space is rejected.
-            +kubebuilder:validation:Required
-            +kubebuilder:validation:MinLength=1
-            +kubebuilder:validation:MaxLength=65536
-            +kubebuilder:validation:Pattern=`\S`
-          type: string
-      type: object
-    mcp.ToolAnnotationsOverride:
-      description: Annotations replaces only the specified backend annotation fields.
-      properties:
-        destructiveHint:
-          type: boolean
-        idempotentHint:
-          type: boolean
-        openWorldHint:
-          type: boolean
-        readOnlyHint:
-          type: boolean
-        title:
-          type: string
-      type: object
     model.Argument:
       properties:
         choices:
@@ -3884,7 +4731,7 @@ components:
             from (e.g. "default").
           type: string
         runtime_config:
-          $ref: '#/components/schemas/templates.RuntimeConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_container_templates.RuntimeConfig'
           description: |-
             RuntimeConfig is accepted on create/update when image is a protocol
             URI such as go://, npx://, or uvx://. GET responses may include
@@ -3896,7 +4743,7 @@ components:
         secrets:
           description: Secret parameters to inject
           items:
-            $ref: '#/components/schemas/secrets.SecretParameter'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_secrets.SecretParameter'
           type: array
           uniqueItems: false
         server:
@@ -3991,7 +4838,7 @@ components:
           description: Name of the registry
           type: string
         registry:
-          $ref: '#/components/schemas/registry.Registry'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive-core_registry_types.Registry'
           description: Full registry data
         server_count:
           description: Number of servers in the registry
@@ -4423,7 +5270,7 @@ components:
             non-OIDC OAuth)
           type: string
         bearer_token:
-          $ref: '#/components/schemas/secrets.SecretParameter'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_secrets.SecretParameter'
           description: Bearer token for authentication (alternative to OAuth)
         callback_port:
           description: Specific port for OAuth callback server
@@ -4432,7 +5279,7 @@ components:
           description: OAuth client ID for authentication
           type: string
         client_secret:
-          $ref: '#/components/schemas/secrets.SecretParameter'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_secrets.SecretParameter'
         issuer:
           description: OAuth/OIDC issuer URL (e.g., https://accounts.google.com)
           type: string
@@ -4704,7 +5551,7 @@ components:
             Only applicable to Docker/Podman deployments.
           type: boolean
         runtime_config:
-          $ref: '#/components/schemas/templates.RuntimeConfig'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_container_templates.RuntimeConfig'
           description: |-
             RuntimeConfig is accepted on create/update when image is a protocol
             URI such as go://, npx://, or uvx://. GET responses may include
@@ -4716,7 +5563,7 @@ components:
         secrets:
           description: Secret parameters to inject
           items:
-            $ref: '#/components/schemas/secrets.SecretParameter'
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_secrets.SecretParameter'
           type: array
           uniqueItems: false
         target_port:
@@ -4931,34 +5778,8 @@ components:
       description: Response containing workload status information
       properties:
         status:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_container_runtime.WorkloadStatus'
           description: Current status of the workload
-          enum:
-          - running
-          - stopped
-          - error
-          - starting
-          - stopping
-          - unhealthy
-          - removing
-          - unknown
-          - unauthenticated
-          - auth_retrying
-          - policy_stopped
-          type: string
-      type: object
-    redisconfig.TLSConfig:
-      properties:
-        caCertFile:
-          description: |-
-            CACertFile is the path to a PEM-encoded CA bundle. When configured, this
-            bundle replaces the system roots used to verify the Redis server.
-            +optional
-          type: string
-        insecureSkipVerify:
-          description: |-
-            InsecureSkipVerify skips server certificate and hostname verification.
-            +optional
-          type: boolean
       type: object
     registry.EnvVar:
       properties:
@@ -5322,36 +6143,6 @@ components:
         sigstore_url:
           type: string
       type: object
-    registry.Registry:
-      properties:
-        groups:
-          description: Groups is a slice of group definitions containing related MCP
-            servers
-          items:
-            $ref: '#/components/schemas/registry.Group'
-          type: array
-          uniqueItems: false
-        last_updated:
-          description: LastUpdated is the timestamp when the registry was last updated,
-            in RFC3339 format
-          type: string
-        remote_servers:
-          additionalProperties:
-            $ref: '#/components/schemas/registry.RemoteServerMetadata'
-          description: |-
-            RemoteServers is a map of server names to their corresponding remote server definitions
-            These are MCP servers accessed via HTTP/HTTPS using the thv proxy command
-          type: object
-        servers:
-          additionalProperties:
-            $ref: '#/components/schemas/registry.ImageMetadata'
-          description: Servers is a map of server names to their corresponding server
-            definitions
-          type: object
-        version:
-          description: Version is the schema version of the registry
-          type: string
-      type: object
     registry.RemoteServerMetadata:
       properties:
         custom_metadata:
@@ -5593,405 +6384,6 @@ components:
         predicate_type:
           type: string
       type: object
-    remote.Config:
-      properties:
-        authorize_url:
-          type: string
-        bearer_token:
-          description: Bearer token configuration (alternative to OAuth)
-          type: string
-        bearer_token_file:
-          type: string
-        cached_cimd_client_id:
-          description: |-
-            CachedCIMDClientID stores the CIMD metadata URL used as client_id when CIMD
-            authentication was used. Kept separate from CachedClientID (which holds
-            DCR-issued IDs) so the two can have independent lifecycles — DCR credential
-            rotation clears CachedClientID without touching the stable CIMD URL.
-            Read by resolveClientCredentials to send the correct client_id on token refresh.
-          type: string
-        cached_client_id:
-          description: |-
-            Cached DCR client credentials for persistence across restarts.
-            These are obtained during Dynamic Client Registration and needed to refresh tokens.
-            ClientID is stored as plain text since it's public information.
-          type: string
-        cached_client_secret_ref:
-          type: string
-        cached_dcr_callback_port:
-          description: |-
-            CachedDCRCallbackPort is the callback port that was actually registered
-            during DCR. It may differ from CallbackPort when the requested port was
-            unavailable and a fallback port was selected.
-          type: integer
-        cached_refresh_token_ref:
-          description: |-
-            Cached OAuth token reference for persistence across restarts.
-            The refresh token is stored securely in the secret manager, and this field
-            contains the reference to retrieve it (e.g., "OAUTH_REFRESH_TOKEN_workload").
-            This enables session restoration without requiring a new browser-based login.
-          type: string
-        cached_reg_client_uri:
-          description: |-
-            CachedRegClientURI is the registration_client_uri from the DCR response.
-            This is the endpoint used for RFC 7592 client read/update/delete operations.
-            Stored as plain text since it is not sensitive.
-          type: string
-        cached_reg_token_ref:
-          description: |-
-            CachedRegTokenRef is a secret manager reference to the registration_access_token
-            returned in the DCR response. Used for RFC 7592 client update operations.
-            Stored as a secret reference since it's sensitive.
-          type: string
-        cached_secret_expiry:
-          description: |-
-            ClientSecretExpiresAt indicates when the client secret expires (if provided by the DCR server).
-            A zero value means the secret does not expire.
-          type: string
-        cached_token_auth_method:
-          description: |-
-            CachedTokenEndpointAuthMethod is the auth method used for the token endpoint
-            (e.g., "client_secret_basic", "none"). Persisted for RFC 7592 updates.
-          type: string
-        cached_token_expiry:
-          type: string
-        callback_port:
-          type: integer
-        client_id:
-          type: string
-        client_secret:
-          type: string
-        client_secret_file:
-          type: string
-        issuer:
-          description: OAuth endpoint configuration (from registry)
-          type: string
-        oauth_params:
-          additionalProperties:
-            type: string
-          description: OAuth parameters for server-specific customization
-          type: object
-        resource:
-          description: Resource is the OAuth 2.0 resource indicator (RFC 8707).
-          type: string
-        scope_param_name:
-          description: |-
-            ScopeParamName overrides the query parameter name used to send scopes in the
-            authorization URL. When empty, the standard "scope" parameter is used.
-            Some providers require a non-standard name (e.g., Slack uses "user_scope").
-          type: string
-        scopes:
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        skip_browser:
-          type: boolean
-        timeout:
-          example: 5m
-          type: string
-        token_url:
-          type: string
-        use_pkce:
-          type: boolean
-      type: object
-    secrets.SecretParameter:
-      properties:
-        name:
-          type: string
-        target:
-          type: string
-      type: object
-    storage.ACLUserRunConfig:
-      properties:
-        password_env_var:
-          description: PasswordEnvVar is the environment variable containing the Redis
-            password.
-          type: string
-        username_env_var:
-          description: UsernameEnvVar is the environment variable containing the Redis
-            username.
-          type: string
-      type: object
-    storage.RedisRunConfig:
-      properties:
-        acl_user_config:
-          $ref: '#/components/schemas/storage.ACLUserRunConfig'
-          description: |-
-            ACLUserConfig contains ACL user authentication configuration.
-            A nil value is a valid no-auth configuration: the store connects without
-            credentials. A populated block whose password resolves to empty is a
-            misconfiguration (mis-keyed or unsynced secret) and is rejected rather
-            than silently downgraded to an unauthenticated connection.
-        addr:
-          description: |-
-            Addr is the Redis server address (host:port). Required for standalone and cluster modes.
-            Mutually exclusive with SentinelConfig.
-          type: string
-        auth_type:
-          description: |-
-            AuthType selects the Redis authentication mode. "aclUser" is the only
-            authenticated mode. Leave it empty, with a nil ACLUserConfig, for a
-            no-auth connection to a Redis/Valkey instance that has no authentication
-            configured. Setting AuthType to "aclUser" declares authenticated intent:
-            the conversion rejects that pairing with a nil ACLUserConfig rather than
-            downgrading to no-auth. Otherwise presence of ACLUserConfig is what
-            enables authentication.
-          type: string
-        cluster_mode:
-          description: ClusterMode enables the Redis Cluster protocol. Requires Addr
-            to be set.
-          type: boolean
-        dial_timeout:
-          description: DialTimeout is the timeout for establishing connections (e.g.,
-            "5s").
-          type: string
-        key_prefix:
-          description: KeyPrefix for multi-tenancy, typically "thv:auth:{ns}:{name}:".
-          type: string
-        read_timeout:
-          description: ReadTimeout is the timeout for read operations (e.g., "3s").
-          type: string
-        sentinel_config:
-          $ref: '#/components/schemas/storage.SentinelRunConfig'
-          description: |-
-            SentinelConfig contains Sentinel-specific configuration.
-            Mutually exclusive with Addr.
-        sentinel_tls:
-          $ref: '#/components/schemas/storage.RedisTLSRunConfig'
-          description: SentinelTLS configures TLS for Sentinel connections. Only applies
-            when SentinelConfig is set.
-        tls:
-          $ref: '#/components/schemas/storage.RedisTLSRunConfig'
-          description: TLS configures TLS for Redis/Valkey master or cluster node
-            connections.
-        write_timeout:
-          description: WriteTimeout is the timeout for write operations (e.g., "3s").
-          type: string
-      type: object
-    storage.RedisTLSRunConfig:
-      properties:
-        ca_cert_file:
-          description: CACertFile is the path to a PEM-encoded CA certificate file.
-          type: string
-        insecure_skip_verify:
-          description: InsecureSkipVerify skips certificate verification.
-          type: boolean
-      type: object
-    storage.RunConfig:
-      properties:
-        max_dcr_clients:
-          description: |-
-            MaxDCRClients caps the number of live clients created by
-            /oauth/register. At the cap, registration fails with HTTP 503 until a
-            client expires; no existing client is evicted. If omitted, defaults to
-            10000; 0 means unlimited, and a negative value is rejected. On Redis the
-            count is shared by every replica.
-
-            Sizing: a client never used for a token exchange lives 24 hours, so a
-            caller registering at the full rate keeps up to rate x replicas x 86400
-            unused clients alive. At the default rate of 1/s that is about 86400 per
-            replica: one replica fills the default cap in about 2.8 hours, and new
-            registrations then get 503 for up to 24 hours after the traffic stops.
-            A client promoted by a token exchange holds its slot for 30 days. The
-            operator sets it from the embedded auth server's storage.maxDCRClients.
-          type: integer
-        redis_config:
-          $ref: '#/components/schemas/storage.RedisRunConfig'
-          description: RedisConfig is the Redis-specific configuration when Type is
-            "redis".
-        type:
-          description: Type specifies the storage backend type. Defaults to "memory".
-          type: string
-      type: object
-    storage.SentinelRunConfig:
-      properties:
-        db:
-          description: 'DB is the Redis database number (default: 0).'
-          type: integer
-        master_name:
-          description: MasterName is the name of the Redis Sentinel master.
-          type: string
-        sentinel_addrs:
-          description: SentinelAddrs is the list of Sentinel addresses (host:port).
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-      type: object
-    telemetry.Config:
-      properties:
-        caCertPath:
-          description: |-
-            CACertPath is the file path to a CA certificate bundle for the OTLP endpoint.
-            When set, the OTLP exporters use this CA to verify the collector's TLS certificate
-            instead of relying solely on the system CA pool.
-            +optional
-          type: string
-        customAttributes:
-          additionalProperties:
-            type: string
-          description: |-
-            CustomAttributes contains custom resource attributes to be added to all telemetry signals.
-            These are parsed from CLI flags (--otel-custom-attributes) or environment variables
-            (OTEL_RESOURCE_ATTRIBUTES) as key=value pairs.
-            +optional
-          type: object
-        enablePrometheusMetricsPath:
-          description: |-
-            EnablePrometheusMetricsPath controls whether to expose Prometheus-style /metrics endpoint.
-            The metrics are served at /metrics on a dedicated diagnostics port rather than on the
-            main transport port, so the endpoint can be restricted by port and is not routed
-            alongside application traffic. The endpoint is unauthenticated either way.
-            See PrometheusPort and pkg/diagnostics.
-            This is separate from OTLP metrics which are sent to the Endpoint.
-            +kubebuilder:default=false
-            +optional
-          type: boolean
-        endpoint:
-          description: |-
-            Endpoint is the OTLP endpoint URL
-            +optional
-          type: string
-        environmentVariables:
-          description: |-
-            EnvironmentVariables is a list of environment variable names that should be
-            included in telemetry spans as attributes. Only variables in this list will
-            be read from the host machine and included in spans for observability.
-            Example: ["NODE_ENV", "DEPLOYMENT_ENV", "SERVICE_VERSION"]
-            +optional
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        headers:
-          additionalProperties:
-            type: string
-          description: |-
-            Headers contains authentication headers for the OTLP endpoint.
-            +optional
-          type: object
-        insecure:
-          description: |-
-            Insecure indicates whether to use HTTP instead of HTTPS for the OTLP endpoint.
-            +kubebuilder:default=false
-            +optional
-          type: boolean
-        metricsEnabled:
-          description: |-
-            MetricsEnabled controls whether OTLP metrics are enabled.
-            When false, OTLP metrics are not sent even if an endpoint is configured.
-            This is independent of EnablePrometheusMetricsPath.
-            +kubebuilder:default=false
-            +optional
-          type: boolean
-        metricsOnTransportPort:
-          description: |-
-            MetricsOnTransportPort controls whether /metrics is ALSO served on the main
-            transport port, in addition to the diagnostics port. It exists to give
-            deployments a migration window: while true, an existing scrape configuration
-            aimed at the transport port keeps working, and a new one aimed at
-            PrometheusPort works too, so a scraper can be moved and verified before the
-            old location goes away. See https://github.com/stacklok/toolhive/issues/6384 for
-            the removal timeline.
-
-            +optional
-          type: boolean
-        prometheusPort:
-          description: |-
-            PrometheusPort is the port the Prometheus /metrics endpoint is served on when
-            EnablePrometheusMetricsPath is true. It is deliberately not the main transport port,
-            so that access can be restricted with a NetworkPolicy: NetworkPolicy matches on port,
-            not on HTTP path, so a shared port makes "allow MCP traffic, deny metrics scraping"
-            impossible to express. The endpoint itself is unauthenticated, so restricting who can
-            reach this port is how it is protected.
-
-            Zero selects the default diagnostics port (9464, the OpenTelemetry specification's
-            Prometheus exporter default). If that port is taken the listener falls back to an
-            available one and logs the resolved address. Do not route this port publicly.
-            +optional
-          type: integer
-        samplingRate:
-          description: |-
-            SamplingRate is the trace sampling rate (0.0-1.0) as a string.
-            Only used when TracingEnabled is true.
-            Example: "0.05" for 5% sampling.
-            +kubebuilder:default="0.05"
-            +optional
-          type: string
-        serviceName:
-          description: |-
-            ServiceName is the service name for telemetry.
-            When omitted, defaults to the server name (e.g., VirtualMCPServer name).
-            +optional
-          type: string
-        serviceVersion:
-          description: |-
-            ServiceVersion is the service version for telemetry.
-            When omitted, defaults to the ToolHive version.
-            +optional
-          type: string
-        tracingEnabled:
-          description: |-
-            TracingEnabled controls whether distributed tracing is enabled.
-            When false, no tracer provider is created even if an endpoint is configured.
-            +kubebuilder:default=false
-            +optional
-          type: boolean
-        useLegacyAttributes:
-          description: |-
-            UseLegacyAttributes controls whether legacy (pre-MCP OTEL semconv) attribute names
-            are emitted alongside the new standard attribute names. When true, spans include both
-            old and new attribute names for backward compatibility with existing dashboards.
-            Currently defaults to true; this will change to false in a future release.
-            +kubebuilder:default=true
-            +optional
-          type: boolean
-      type: object
-    templates.RuntimeConfig:
-      properties:
-        additional_packages:
-          description: |-
-            AdditionalPackages lists extra packages to install in the builder and
-            runtime stages.
-            Examples for Alpine: ["git", "make", "gcc"]
-            Examples for Debian: ["git", "build-essential"]
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        build_with:
-          description: |-
-            BuildWith lists build-time dependency constraints, interpreted per
-            package ecosystem. For uvx:// builds these are PEP 508 requirement
-            specifiers passed to `uv tool install --with`, used to constrain
-            transitive dependencies the package itself leaves unbounded
-            (e.g. "mcp<2"). Ecosystems without constraint support (npx://, go://)
-            reject a non-empty BuildWith at build time.
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        builder_image:
-          description: |-
-            BuilderImage is the full image reference for the builder stage.
-            An empty string signals "use the default for this transport type" during config merging.
-            Examples: "golang:1.27-alpine", "node:24-alpine", "python:3.14-slim"
-          type: string
-        runtime_env:
-          additionalProperties:
-            type: string
-          description: |-
-            RuntimeEnv contains environment variables to inject into the Dockerfile's
-            final runtime stage. Unlike BuildEnv (pkg/container/templates.TemplateData.BuildEnv),
-            which only affects the builder stage, these variables are baked into the
-            shipped image and are present in the running container's process
-            environment at startup. Use this for values a packaged MCP server reads at
-            process start (e.g. feature flags, cache backend selection), not for
-            build-time package manager configuration.
-            Keys must be uppercase with underscores, values are validated for safety.
-          type: object
-      type: object
     tokenexchange.Config:
       properties:
         audience:
@@ -6027,340 +6419,6 @@ components:
         token_url:
           description: TokenURL is the OAuth 2.0 token endpoint URL
           type: string
-      type: object
-    tokenexchange.JWTBearerClaimMatch:
-      properties:
-        name:
-          type: string
-        value:
-          type: string
-      type: object
-    tokenexchange.JWTBearerGrantPolicy:
-      properties:
-        accepted_assertion_types:
-          description: |-
-            AcceptedAssertionTypes selects which assertion form(s) this issuer's
-            jwt-bearer grant accepts. nil/empty accepts both jwt_bearer and id_jag
-            (the behavior before this field existed). Set {id_jag} to restrict an IdP
-            issuer to Cross-App-Access grants so its other signed JWTs cannot be
-            redeemed on the credential-free plain path; set {jwt_bearer} to refuse
-            ID-JAG. Listing id_jag explicitly requires this AS's issuer to be
-            accepted: AcceptedAudiences, when set, must include it, and when empty
-            the issuer must not also be an allowed audience. wag is opt-in only and
-            never part of the default; listing it triggers the same issuer-audience
-            rule, and listing it together with jwt_bearer requires an empty
-            AcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require
-            accepted_assertion_types of exactly [wag]. A policy that lists wag must set
-            exactly one of TenantClaim and SingleTenantIssuer. See
-            docs/arch/17-token-exchange-delegation.md.
-          items:
-            enum:
-            - jwt_bearer
-            - id_jag
-            - wag
-            type: string
-          type: array
-          uniqueItems: false
-        accepted_audiences:
-          description: |-
-            AcceptedAudiences is the set of "this AS" identity strings an
-            assertion's "aud" claim must intersect — e.g. to support migrating
-            this server's issuer/token-endpoint URL, or exposing it under more
-            than one valid name. Each value uniquely identifies this
-            authorization server for this grant; it is NOT a resource/API
-            identifier — a bare resource audience is deliberately not accepted
-            here, that would let any RFC 8707 resource-scoped token satisfy the
-            grant instead of only tokens minted for this AS. When empty, the plain
-            JWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG
-            grants accept the token endpoint and this server's issuer identifier,
-            unless the issuer is also an allowed resource audience. A configured
-            list replaces those defaults for every enabled assertion form, plain
-            included, and must be empty when both jwt_bearer and wag are listed.
-            The plain JWT-bearer grant accepts a multi-valued "aud" when one value
-            matches; the ID-JAG and WAG grants refuse any "aud" array with more
-            than one value.
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        max_assertion_age:
-          type: string
-        single_tenant_issuer:
-          description: |-
-            SingleTenantIssuer states that the issuer signs WAGs for this server's
-            tenant only, so no claim is required. It changes no redemption behaviour.
-          type: boolean
-        subject_bindings:
-          items:
-            $ref: '#/components/schemas/tokenexchange.JWTBearerSubjectBinding'
-          type: array
-          uniqueItems: false
-        tenant_claim:
-          $ref: '#/components/schemas/tokenexchange.JWTBearerClaimMatch'
-          description: |-
-            TenantClaim names this server's tenant at a shared agent platform. A WAG
-            must carry it as a JSON string exactly equal to Value (case-sensitive, no
-            trimming; arrays and non-strings never match) before any binding is
-            evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
-            that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
-      type: object
-    tokenexchange.JWTBearerSubjectBinding:
-      properties:
-        allowed_resources:
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        claim:
-          $ref: '#/components/schemas/tokenexchange.JWTBearerClaimMatch'
-        scopes:
-          description: |-
-            Scopes are the scopes this binding may grant for each of its
-            AllowedResources. Only a policy whose accepted_assertion_types is
-            exactly [wag] may set it. Every value must be in scopes_supported.
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        subject:
-          type: string
-      type: object
-    tokenexchange.TrustedIssuer:
-      properties:
-        actor_claim:
-          description: |-
-            ActorClaim names the claim identifying the client that requested the
-            subject token from THIS EXTERNAL ISSUER (used by AllowedActors below).
-            Values are in the external issuer's namespace, NOT ToolHive client
-            IDs. Defaults to "azp"; use "appid" for Microsoft Entra v1, "cid" for
-            Okta. The special value "client_id" reads ValidatedClaims.ClientID
-            instead of Extra (assignClaim routes it to that field) — it is still
-            the external token's client_id claim, not a ToolHive one.
-          type: string
-        actor_matcher:
-          description: |-
-            ActorMatcher is a CEL expression evaluated against the complete
-            signature-verified JWT claims map as "claims". A true result
-            authorizes delegation alongside AllowedActors. A syntax or type error
-            fails configuration validation, as does an expression outside the
-            shape rules described in docs/arch/17-token-exchange-delegation.md
-            (macros range only over claims fields, no empty [] or {} literals,
-            nesting at most 24 levels deep). An expression that
-            compiles but does not return bool is NOT caught at that point,
-            though — it compiles successfully and is only rejected the first time
-            it is evaluated against a real token, denying that token (and every
-            one after it, since the expression will never return bool). Any other
-            runtime evaluation error denies the token the same way.
-          type: string
-        allow_may_act:
-          description: |-
-            AllowMayAct permits this external issuer's may_act claim to authorize
-            delegation. It defaults to false; external issuers must be opted in
-            explicitly because may_act bypasses AllowedActors and ActorMatcher. It
-            does not affect self-issued subject tokens. When enabled,
-            AllowedDelegateClients must name specific ToolHive clients rather than
-            use the wildcard.
-          type: boolean
-        allow_private_ips:
-          description: |-
-            AllowPrivateIPs permits OIDC discovery and JWKS fetches for THIS
-            issuer to resolve to a private or loopback address. Use only when the
-            issuer is hosted inside the same cluster and has no public endpoint.
-          type: boolean
-        allowed_actors:
-          description: |-
-            AllowedActors is the allowlist of ActorClaim values authorized to
-            exchange a subject token from this issuer when it carries no
-            "may_act" claim. ActorMatcher can additionally authorize a token by
-            matching its complete verified claims map; either signal is sufficient.
-            When both are empty, only may_act-bearing tokens are accepted, and only
-            if AllowMayAct is also true for this issuer. By itself names no
-            ToolHive client — see AllowedDelegateClients and
-            docs/arch/17-token-exchange-delegation.md ("Accepted limitations" #1).
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        allowed_delegate_clients:
-          description: |-
-            AllowedDelegateClients restricts which ToolHive client IDs may
-            exchange a subject token from this issuer, for BOTH consent paths.
-            Required (validateTrustedIssuer rejects empty/absent); "*" permits
-            any confidential client holding the grant. See
-            docs/arch/17-token-exchange-delegation.md ("Accepted limitations" #1).
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        ca_file_path:
-          description: |-
-            CAFilePath is the path to a PEM CA bundle added to the system roots when
-            fetching this issuer's OIDC discovery document and JWKS. Trust is additive
-            and scoped to this issuer: the public roots still apply, and no other
-            issuer's client is affected.
-          type: string
-        expected_audience:
-          description: |-
-            ExpectedAudience is the expected "aud" claim value that must appear
-            in an RFC 8693 subject token's audience list (a resource/API identifier,
-            not a client ID — required for delegation unless JWTBearerGrant is
-            configured; see looksLikeResourceIdentifier). RFC 7523 assertions use
-            the token endpoint as their audience instead.
-
-            This legacy field is deprecated; configure RFC 8693 policy under
-            inbound_grants.token_exchange.issuer_policies.
-            See docs/arch/17-token-exchange-delegation.md ("ID/access-token
-            discrimination") for why and its limits.
-          type: string
-        insecure_allow_http:
-          description: |-
-            InsecureAllowHTTP permits plain-HTTP OIDC discovery and JWKS fetches
-            for THIS issuer only. Development and testing only — never set in
-            production. Does not relax the private-IP guard; see AllowPrivateIPs.
-            Deliberately per-issuer: this server's own InsecureAllowHTTP must not
-            silently permit plaintext discovery for every trusted external issuer
-            too — a network attacker who can intercept that traffic could
-            substitute a JWKS and forge subject tokens for that issuer's
-            namespace.
-          type: boolean
-        issuer_url:
-          description: IssuerURL is the expected "iss" claim value (exact match).
-          type: string
-        jwks_url:
-          description: |-
-            JWKSURL is the URL to fetch the issuer's JSON Web Key Set from.
-            If empty, it is resolved via OIDC discovery at {IssuerURL}/.well-known/openid-configuration.
-          type: string
-        jwt_bearer_grant:
-          $ref: '#/components/schemas/tokenexchange.JWTBearerGrantPolicy'
-          description: |-
-            JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
-            It accepts assertions from this issuer without client authentication and
-            limits their maximum age, subjects, and RFC 8707 resources. It is
-            independent from RFC 8693 delegation policy.
-
-            This legacy field is deprecated; configure RFC 7523 policy under
-            inbound_grants.jwt_bearer.issuer_policies.
-        name:
-          description: Name optionally identifies this trust declaration for canonical
-            issuer_ref references.
-          type: string
-      type: object
-    types.MiddlewareConfig:
-      properties:
-        parameters:
-          description: |-
-            Parameters is a JSON object containing the middleware parameters.
-            It is stored as a raw message to allow flexible parameter types.
-          type: object
-        type:
-          description: Type is a string representing the middleware type.
-          type: string
-      type: object
-    types.RateLimitBucket:
-      properties:
-        maxTokens:
-          description: |-
-            MaxTokens is the maximum number of tokens (bucket capacity).
-            This is also the burst size: the maximum number of requests that can be served
-            instantaneously before the bucket is depleted.
-            +kubebuilder:validation:Required
-            +kubebuilder:validation:Minimum=1
-            +kubebuilder:validation:Maximum=2147483647
-          type: integer
-        refillPeriod:
-          $ref: '#/components/schemas/v1.Duration'
-          description: |-
-            RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
-            The effective refill rate is maxTokens / refillPeriod tokens per second.
-            Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
-            +kubebuilder:validation:Required
-            +kubebuilder:validation:Type=string
-            +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
-            +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="refillPeriod must be a positive duration"
-      type: object
-    types.ToolRateLimitConfig:
-      properties:
-        name:
-          description: |-
-            Name is the MCP tool name this limit applies to.
-            +kubebuilder:validation:Required
-            +kubebuilder:validation:MinLength=1
-          type: string
-        perUser:
-          $ref: '#/components/schemas/types.RateLimitBucket'
-          description: |-
-            PerUser token bucket configuration for this tool.
-            +optional
-        shared:
-          $ref: '#/components/schemas/types.RateLimitBucket'
-          description: |-
-            Shared token bucket for this specific tool.
-            +optional
-      type: object
-    upstreamfilter.GroupBasedFilterConfig:
-      properties:
-        claim:
-          description: |-
-            Claim is the exact, top-level JWT/OIDC claim name to read group
-            membership from. Defaults to "groups" when empty. The claim value MUST be
-            a JSON array of strings; other shapes (missing, non-array, mixed types)
-            fail the authorization. Nested claims (e.g. Keycloak's realm_access.roles)
-            must be flattened by the identity provider — nested paths are not
-            supported in this implementation.
-
-            The value is read from upstream.Identity.Claims as the first upstream
-            resolves it: an OIDC upstream fills that map from the validated ID
-            token, a pure OAuth2 upstream from the userinfo response. The
-            identityFromToken and synthesized-identity paths leave it empty, and
-            groups carried only in an access token never reach it. A missing claim
-            fails the authorization — DefaultUpstreams covers a valid-but-empty
-            claim and unmatched groups, not an absent one.
-          type: string
-        defaultUpstreams:
-          description: |-
-            DefaultUpstreams is used when the claim is a valid empty array or when no
-            rule matches. When empty or omitted, no optional upstreams are added —
-            the mandatory first upstream remains but the authorization walks no
-            further.
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        rules:
-          description: |-
-            Rules assigns groups to upstream provider subsets. A principal matches a
-            rule if any of the principal's group values appears in the rule's Groups
-            list (any-of / OR semantics). Multiple matching rules are combined by
-            union: the effective upstream chain contains every UpstreamProviders
-            value from every matching rule, deduplicated.
-          items:
-            $ref: '#/components/schemas/upstreamfilter.GroupRule'
-          type: array
-          uniqueItems: false
-      type: object
-    upstreamfilter.GroupRule:
-      properties:
-        groups:
-          description: |-
-            Groups is the set of principal group names this rule matches. Matching
-            is case-sensitive and exact. Empty and duplicate values are rejected at
-            configuration validation time.
-          items:
-            type: string
-          type: array
-          uniqueItems: false
-        upstreamProviders:
-          description: |-
-            UpstreamProviders lists the non-first upstream provider names to include
-            in the chain when this rule matches. All names must reference a
-            configured non-first upstream. Empty and duplicate values, references to
-            the mandatory first upstream, and references to undeclared upstreams are
-            rejected at configuration validation time.
-          items:
-            type: string
-          type: array
-          uniqueItems: false
       type: object
     v0.ServerJSON:
       properties:
@@ -6422,34 +6480,6 @@ components:
           type: object
       type: object
     v1.Duration:
-      type: object
-    v1beta1.RateLimitConfig:
-      properties:
-        perUser:
-          $ref: '#/components/schemas/types.RateLimitBucket'
-          description: |-
-            PerUser is a token bucket applied independently to each authenticated user
-            at the server level. Requires authentication to be enabled.
-            Each unique userID creates Redis keys that expire after 2x refillPeriod.
-            Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.
-            +optional
-        shared:
-          $ref: '#/components/schemas/types.RateLimitBucket'
-          description: |-
-            Shared is a token bucket shared across all users for the entire server.
-            +optional
-        tools:
-          description: |-
-            Tools defines per-tool rate limit overrides.
-            Each entry applies additional rate limits to calls targeting a specific tool name.
-            A request must pass both the server-level limit and the per-tool limit.
-            +listType=map
-            +listMapKey=name
-            +optional
-          items:
-            $ref: '#/components/schemas/types.ToolRateLimitConfig'
-          type: array
-          uniqueItems: false
       type: object
 externalDocs:
   description: ""

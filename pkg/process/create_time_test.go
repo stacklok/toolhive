@@ -30,6 +30,10 @@ func TestCreateTimeAndIsAliveWithCreateTime(t *testing.T) {
 	assert.Greater(t, ct, int64(0))
 	assert.True(t, IsAliveWithCreateTime(selfPID, 0))
 	assert.True(t, IsAliveWithCreateTime(selfPID, ct))
-	assert.False(t, IsAliveWithCreateTime(selfPID, ct-1))
-	assert.False(t, IsAliveWithCreateTime(selfPID, ct+1))
+	assert.True(t, IsAliveWithCreateTime(selfPID, ct-1000))
+	assert.True(t, IsAliveWithCreateTime(selfPID, ct+1000))
+	assert.True(t, IsAliveWithCreateTime(selfPID, ct-createTimeToleranceMs))
+	assert.True(t, IsAliveWithCreateTime(selfPID, ct+createTimeToleranceMs))
+	assert.False(t, IsAliveWithCreateTime(selfPID, ct-createTimeToleranceMs-1))
+	assert.False(t, IsAliveWithCreateTime(selfPID, ct+createTimeToleranceMs+1))
 }

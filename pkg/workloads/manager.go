@@ -538,6 +538,23 @@ func (d *DefaultManager) stopContainerWorkloadWithOwnership(
 	return d.stopSingleContainerWorkload(ctx, &container, runConfig)
 }
 
+func (d *DefaultManager) setSupervisorPIDBestEffort(ctx context.Context, baseName string) {
+	if err := d.statuses.SetWorkloadPID(ctx, baseName, os.Getpid()); err != nil {
+		slog.Warn("failed to set workload PID", "workload", baseName, "error", err)
+	}
+}
+
+func (d *DefaultManager) recordForegroundSupervisorPID(ctx context.Context, baseName string) func() {
+	d.setSupervisorPIDBestEffort(ctx, baseName)
+	return func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if err := d.statuses.ResetWorkloadPIDIfMatch(cleanupCtx, baseName, os.Getpid()); err != nil {
+			slog.Warn("failed to reset workload PID", "workload", baseName, "error", err)
+		}
+	}
+}
+
 // RunWorkload runs a workload in the foreground with automatic restart on container exit.
 func (d *DefaultManager) RunWorkload(ctx context.Context, runConfig *runner.RunConfig) error {
 	// Ensure that the workload has a status entry before starting the process.
@@ -545,6 +562,10 @@ func (d *DefaultManager) RunWorkload(ctx context.Context, runConfig *runner.RunC
 		// Failure to create the initial state is a fatal error.
 		return fmt.Errorf("failed to create workload status: %w", err)
 	}
+	// Record the foreground supervisor PID immediately (before image pull or
+	// deploy) so concurrent `--from-config` imports see this live supervisor
+	// rather than 0 or a stale dead PID from a previous run.
+	defer d.recordForegroundSupervisorPID(ctx, runConfig.BaseName)()
 
 	// Retry loop with exponential backoff for container restarts
 	cfg := d.retryConfigOrDefault()
@@ -605,6 +626,9 @@ func (d *DefaultManager) RunWorkload(ctx context.Context, runConfig *runner.RunC
 				if statusErr != nil {
 					slog.Warn("failed to set workload status to starting", "workload", runConfig.BaseName, "error", statusErr)
 				}
+				// Re-record this supervisor's PID because mcpRunner.Run's
+				// cleanup defer resets it on exit before the retry backoff.
+				d.setSupervisorPIDBestEffort(ctx, runConfig.BaseName)
 
 				// Without this reset of the attempt count, sustained external
 				// disruption (Docker daemon flap, host sleep/wake) exhausts the
@@ -1582,14 +1606,23 @@ func (d *DefaultManager) stopProcess(ctx context.Context, name string) bool {
 		return false
 	}
 
-	// Try to read the PID and kill the process
-	pid, err := d.statuses.GetWorkloadPID(ctx, name)
+	// Try to read the PID (and recorded process start time, when available)
+	// and kill the process.
+	pid, createTime, err := d.WorkloadPIDWithCreateTime(ctx, name)
 	if err != nil {
 		slog.Debug("no PID found, proxy may not be running in detached mode", "workload", name)
 		return false
 	}
 	if pid == os.Getpid() {
 		slog.Debug("skipping self-termination of current supervisor process", "workload", name, "pid", pid)
+		return false
+	}
+	if pid > 0 && createTime > 0 && !process.IsAliveWithCreateTime(pid, createTime) {
+		slog.Warn("recorded workload PID no longer matches original supervisor process; skipping signal and clearing stale PID",
+			"workload", name, "pid", pid)
+		if resetErr := d.statuses.ResetWorkloadPID(ctx, name); resetErr != nil {
+			slog.Warn("failed to reset stale workload PID", "workload", name, "error", resetErr)
+		}
 		return false
 	}
 

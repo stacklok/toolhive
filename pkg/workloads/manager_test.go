@@ -27,6 +27,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	runtimeMocks "github.com/stacklok/toolhive/pkg/container/runtime/mocks"
 	"github.com/stacklok/toolhive/pkg/core"
+	"github.com/stacklok/toolhive/pkg/process"
 	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/state"
 	"github.com/stacklok/toolhive/pkg/state/importtx"
@@ -1102,9 +1103,11 @@ func TestDefaultManager_RunWorkload(t *testing.T) {
 				BaseName: "test-workload",
 			},
 			setupMocks: func(sm *statusMocks.MockStatusManager) {
-				// Expect starting status first, then error status when the runner fails
+				// Expect starting status and supervisor PID first, then error status and PID reset on exit
 				sm.EXPECT().SetWorkloadStatus(gomock.Any(), "test-workload", runtime.WorkloadStatusStarting, "").Return(nil)
+				sm.EXPECT().SetWorkloadPID(gomock.Any(), "test-workload", os.Getpid()).Return(nil)
 				sm.EXPECT().SetWorkloadStatus(gomock.Any(), "test-workload", runtime.WorkloadStatusError, gomock.Any()).Return(nil)
+				sm.EXPECT().ResetWorkloadPIDIfMatch(gomock.Any(), "test-workload", os.Getpid()).Return(nil)
 			},
 			expectError: true, // The runner will fail without proper setup
 		},
@@ -1277,6 +1280,14 @@ func TestDefaultManager_RunWorkload_RetryCounterReset(t *testing.T) {
 			mockStatusMgr := statusMocks.NewMockStatusManager(ctrl)
 			mockStatusMgr.EXPECT().
 				SetWorkloadStatus(gomock.Any(), "retry-test", gomock.Any(), gomock.Any()).
+				Return(nil).
+				AnyTimes()
+			mockStatusMgr.EXPECT().
+				SetWorkloadPID(gomock.Any(), "retry-test", os.Getpid()).
+				Return(nil).
+				AnyTimes()
+			mockStatusMgr.EXPECT().
+				ResetWorkloadPIDIfMatch(gomock.Any(), "retry-test", os.Getpid()).
 				Return(nil).
 				AnyTimes()
 
@@ -2077,9 +2088,15 @@ func TestDefaultManager_RunWorkload_ContainerExitHandling(t *testing.T) {
 
 	mockConfigProvider.EXPECT().GetConfig().Return(&config.Config{}).AnyTimes()
 
-	// Expect status to be set to starting
+	// Expect status to be set to starting and supervisor PID to be recorded
 	mockStatusMgr.EXPECT().
 		SetWorkloadStatus(gomock.Any(), "test-workload", runtime.WorkloadStatusStarting, "").
+		Return(nil)
+	mockStatusMgr.EXPECT().
+		SetWorkloadPID(gomock.Any(), "test-workload", os.Getpid()).
+		Return(nil)
+	mockStatusMgr.EXPECT().
+		ResetWorkloadPIDIfMatch(gomock.Any(), "test-workload", os.Getpid()).
 		Return(nil)
 
 	// Expect status to be set to error on failure
@@ -4085,4 +4102,44 @@ func TestDefaultManager_RemoteStopAndDeleteFallbackOnLoadStateFailure(t *testing
 		require.NoError(t, err)
 		assert.False(t, exists)
 	})
+}
+
+type statusManagerWithCreateTime struct {
+	statuses.StatusManager
+	pid        int
+	createTime int64
+	err        error
+}
+
+func (s statusManagerWithCreateTime) GetWorkloadPIDWithCreateTime(_ context.Context, _ string) (int, int64, error) {
+	return s.pid, s.createTime, s.err
+}
+
+func TestDefaultManager_StopProcess_SkipsReusedPID(t *testing.T) {
+	t.Parallel()
+
+	parentPID := os.Getppid()
+	if parentPID <= 0 || parentPID == os.Getpid() {
+		t.Skip("no distinct parent PID available")
+	}
+	parentCT := process.CreateTime(parentPID)
+	if parentCT <= 0 {
+		t.Skip("OS process create time unavailable")
+	}
+
+	ctrl := gomock.NewController(t)
+	mockStatus := statusMocks.NewMockStatusManager(ctrl)
+	mockStatus.EXPECT().ResetWorkloadPID(gomock.Any(), "reused-pid-app").Return(nil)
+
+	mgr := &DefaultManager{
+		statuses: statusManagerWithCreateTime{
+			StatusManager: mockStatus,
+			pid:           parentPID,
+			createTime:    parentCT - 10_000,
+		},
+	}
+
+	stopped := mgr.stopProcess(context.Background(), "reused-pid-app")
+	assert.False(t, stopped, "must not signal an unrelated process that reused the recorded PID")
+	assert.True(t, process.IsAliveWithCreateTime(parentPID, parentCT), "parent process must still be alive")
 }

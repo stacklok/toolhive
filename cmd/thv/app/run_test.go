@@ -942,12 +942,16 @@ func TestCheckImportedWorkloadNotActive_LocalStartingAndPIDReuse(t *testing.T) {
 		Status: runtime.WorkloadStatusStarting,
 	}, nil).AnyTimes()
 
-	// Dead/missing PID with local `starting` status must not block re-import.
+	// Dead recorded supervisor PID with local `starting` status must not block re-import.
 	deadPIDMgr := mockManagerWithPIDCreateTime{Manager: startingLocalMgr, pid: 999999999}
 	require.NoError(t, checkImportedWorkloadNotActive(ctx, deadPIDMgr, "killed-start-app"))
 
+	// Missing PID (0) with local `starting` status may belong to a live startup
+	// before its PID is persisted, so it must stay blocked.
 	zeroPIDMgr := mockManagerWithPIDCreateTime{Manager: startingLocalMgr, pid: 0}
-	require.NoError(t, checkImportedWorkloadNotActive(ctx, zeroPIDMgr, "killed-start-app"))
+	zeroErr := checkImportedWorkloadNotActive(ctx, zeroPIDMgr, "killed-start-app")
+	require.Error(t, zeroErr)
+	assert.Contains(t, zeroErr.Error(), "currently active")
 
 	parentPID := os.Getppid()
 	if parentPID > 0 && parentPID != os.Getpid() {
@@ -967,7 +971,7 @@ func TestCheckImportedWorkloadNotActive_LocalStartingAndPIDReuse(t *testing.T) {
 			reusedPIDMgr := mockManagerWithPIDCreateTime{
 				Manager:    startingLocalMgr,
 				pid:        parentPID,
-				createTime: parentCT - 1000,
+				createTime: parentCT - 10_000,
 			}
 			require.NoError(t, checkImportedWorkloadNotActive(ctx, reusedPIDMgr, "killed-start-app"))
 		}

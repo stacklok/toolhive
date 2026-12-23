@@ -816,6 +816,7 @@ func checkImportedWorkloadNotActive(
 		return nil
 	}
 	pid, createTime, pidErr := lookupImportedWorkloadPID(ctx, workloadManager, baseName)
+	deadRecordedSupervisor := false
 	if pidErr == nil && pid > 0 && pid != os.Getpid() {
 		if process.IsAliveWithCreateTime(pid, createTime) {
 			return fmt.Errorf(
@@ -823,21 +824,25 @@ func checkImportedWorkloadNotActive(
 				baseName, pid,
 			)
 		}
+		deadRecordedSupervisor = true
 	}
 	if wl, wlErr := workloadManager.GetWorkload(ctx, baseName); wlErr == nil {
 		// Remote proxies stay running in starting/running/unhealthy/auth_retrying/
 		// unauthenticated states and can be stopped with `thv stop`. Local
-		// container workloads that were killed while starting or stopped via
-		// foreground Ctrl-C can stay in `starting` or `unhealthy` with a dead
-		// supervisor PID and no running container, where `thv stop` is a no-op;
-		// for local workloads, treat `starting` as active only when its
-		// supervisor PID is alive (already rejected above), and reject `running`
-		// (container conflict validation also checks any running container directly).
+		// container workloads stopped via foreground Ctrl-C can drift to
+		// `unhealthy` with PID 0 and no running container, and local workloads
+		// killed while starting can stay in `starting` with a dead (or reused)
+		// supervisor PID. For local workloads, keep `running` active, treat
+		// `starting` as stale only when a recorded non-current supervisor PID
+		// is confirmed dead/reused (so a live startup with no PID yet stays
+		// blocked), and rely on the live-PID check above plus direct container
+		// conflict validation for `unhealthy`.
 		active := false
 		if wl.Remote {
 			active = workloads.IsActiveWorkloadStatus(wl.Status)
-		} else {
-			active = wl.Status == runtime.WorkloadStatusRunning
+		} else if wl.Status == runtime.WorkloadStatusRunning ||
+			(wl.Status == runtime.WorkloadStatusStarting && !deadRecordedSupervisor) {
+			active = true
 		}
 		if active {
 			return fmt.Errorf(

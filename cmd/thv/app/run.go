@@ -32,6 +32,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/state"
 	"github.com/stacklok/toolhive/pkg/state/importtx"
 	"github.com/stacklok/toolhive/pkg/workloads"
+	"github.com/stacklok/toolhive/pkg/workloads/statuses"
 	workloaderrors "github.com/stacklok/toolhive/pkg/workloads/types/errors"
 )
 
@@ -383,11 +384,11 @@ func runForeground(ctx context.Context, workloadManager workloads.Manager, runne
 // deployment-scoped rollback (so generic DeleteWorkloads cleanup is unneeded
 // and would risk deleting a concurrent winning deployment). Runtimes without
 // atomic post-creation rollback (such as Docker/Podman) still run cleanup.
-func shouldSkipForegroundCleanup(err error, deployer runtime.Deployer) bool {
+func shouldSkipForegroundCleanup(err error, target any) bool {
 	if !errors.Is(err, runner.ErrWorkloadSetupFailed) {
 		return false
 	}
-	rb, ok := deployer.(runtime.AtomicDeployRollback)
+	rb, ok := target.(runtime.AtomicDeployRollback)
 	return ok && rb.HasAtomicDeployRollback()
 }
 
@@ -567,6 +568,9 @@ func runImportedConfigNonPersistent(
 		runErr = workloadManager.RunWorkloadDetached(ctx, runConfig)
 	}
 	if runErr != nil && !errors.Is(runErr, runner.ErrContainerExitedRestartNeeded) {
+		if runFlags.Foreground && !process.IsDetached() && !shouldSkipForegroundCleanup(runErr, runConfig.Deployer) {
+			cleanupAndWait(workloadManager, runConfig.BaseName)
+		}
 		importtx.CleanupMigratedSecrets(ctx, migratedSecrets)
 	}
 	return runErr
@@ -584,7 +588,7 @@ func runImportedConfigForeground(
 	}
 	err = workloadManager.RunWorkload(ctx, runConfig)
 	if err != nil {
-		finishImportAfterFailure(ctx, runConfig.BaseName, tx.AttemptID, err)
+		finishImportAfterFailure(ctx, workloadManager, runConfig.Deployer, runConfig.BaseName, tx.AttemptID, err)
 		return err
 	}
 	importtx.Clear(runConfig.BaseName, tx.AttemptID)
@@ -804,6 +808,58 @@ func beginImportTransaction(
 	return beginImportTransactionLocked(ctx, runConfig, rt, workloadManager, detached)
 }
 
+func checkImportedWorkloadSupervisor(
+	ctx context.Context,
+	workloadManager workloads.Manager,
+	baseName string,
+) (staleLocalStarting bool, err error) {
+	// Prefer reading status and supervisor PID identity from a single locked
+	// status-file snapshot so a concurrent foreground startup (which atomically
+	// writes status=starting together with its live PID) can never be observed
+	// with a stale dead PID from an earlier run.
+	if snapProvider, ok := workloadManager.(workloadStatusSnapshotProvider); ok {
+		snap, exists, snapErr := snapProvider.WorkloadStatusSnapshot(ctx, baseName)
+		if snapErr == nil && exists {
+			return checkImportedWorkloadSnapshot(baseName, snap)
+		}
+	}
+
+	pid, createTime, pidErr := lookupImportedWorkloadPID(ctx, workloadManager, baseName)
+	if pidErr != nil || pid <= 0 || pid == os.Getpid() {
+		return false, nil
+	}
+	if process.IsAliveWithCreateTime(pid, createTime) {
+		return false, fmt.Errorf(
+			"workload %q has an active supervisor process (pid %d); stop it before importing a new configuration",
+			baseName, pid,
+		)
+	}
+	return true, nil
+}
+
+func checkImportedWorkloadSnapshot(baseName string, snap statuses.StatusSnapshot) (staleLocalStarting bool, err error) {
+	deadRecordedSupervisor := false
+	if snap.ProcessID > 0 && snap.ProcessID != os.Getpid() {
+		if process.IsAliveWithCreateTime(snap.ProcessID, snap.ProcessCreateTime) {
+			return false, fmt.Errorf(
+				"workload %q has an active supervisor process (pid %d); stop it before importing a new configuration",
+				baseName, snap.ProcessID,
+			)
+		}
+		deadRecordedSupervisor = true
+	}
+	if snap.Status == runtime.WorkloadStatusStarting {
+		if !deadRecordedSupervisor {
+			return false, fmt.Errorf(
+				"workload %q is currently active (status: %s); stop it before importing a new configuration",
+				baseName, snap.Status,
+			)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func checkImportedWorkloadNotActive(
 	ctx context.Context,
 	workloadManager workloads.Manager,
@@ -812,28 +868,30 @@ func checkImportedWorkloadNotActive(
 	if workloadManager == nil || baseName == "" {
 		return nil
 	}
-	if pidProvider, ok := workloadManager.(workloadPIDProvider); ok {
-		if pid, pidErr := pidProvider.WorkloadPID(ctx, baseName); pidErr == nil && pid > 0 && pid != os.Getpid() {
-			if alive, findErr := process.FindProcess(pid); findErr == nil && alive {
-				return fmt.Errorf(
-					"workload %q has an active supervisor process (pid %d); stop it before importing a new configuration",
-					baseName, pid,
-				)
-			}
-		}
+
+	staleLocalStarting, err := checkImportedWorkloadSupervisor(ctx, workloadManager, baseName)
+	if err != nil {
+		return err
 	}
+
 	if wl, wlErr := workloadManager.GetWorkload(ctx, baseName); wlErr == nil {
 		// Remote proxies stay running in starting/running/unhealthy/auth_retrying/
 		// unauthenticated states and can be stopped with `thv stop`. Local
-		// container workloads that have already stopped (no live supervisor PID
-		// above and no running container, checked by container conflict validation)
-		// can surface as `unhealthy` after a foreground Ctrl-C shutdown where
-		// `thv stop` is a no-op; only reject active local running/starting states.
+		// container workloads stopped via foreground Ctrl-C can drift to
+		// `unhealthy` with PID 0 and no running container, and local workloads
+		// killed while starting can stay in `starting` with a dead (or reused)
+		// supervisor PID. For local workloads, keep `running` active, treat
+		// `starting` as stale only when the same locked snapshot observed
+		// `starting` with a dead/reused non-current supervisor PID (so a live
+		// startup that began concurrently or has no PID yet stays blocked), and
+		// rely on the live-PID check above plus direct container conflict
+		// validation for `unhealthy`.
 		active := false
 		if wl.Remote {
 			active = workloads.IsActiveWorkloadStatus(wl.Status)
-		} else {
-			active = wl.Status == runtime.WorkloadStatusRunning || wl.Status == runtime.WorkloadStatusStarting
+		} else if wl.Status == runtime.WorkloadStatusRunning ||
+			(wl.Status == runtime.WorkloadStatusStarting && !staleLocalStarting) {
+			active = true
 		}
 		if active {
 			return fmt.Errorf(
@@ -843,6 +901,21 @@ func checkImportedWorkloadNotActive(
 		}
 	}
 	return nil
+}
+
+func lookupImportedWorkloadPID(
+	ctx context.Context,
+	workloadManager workloads.Manager,
+	baseName string,
+) (int, int64, error) {
+	if ctProvider, ok := workloadManager.(workloadPIDCreateTimeProvider); ok {
+		return ctProvider.WorkloadPIDWithCreateTime(ctx, baseName)
+	}
+	if pidProvider, ok := workloadManager.(workloadPIDProvider); ok {
+		pid, err := pidProvider.WorkloadPID(ctx, baseName)
+		return pid, 0, err
+	}
+	return 0, 0, nil
 }
 
 func beginImportTransactionLocked(
@@ -920,6 +993,14 @@ func beginImportTransactionLocked(
 
 type workloadPIDProvider interface {
 	WorkloadPID(ctx context.Context, workloadName string) (int, error)
+}
+
+type workloadPIDCreateTimeProvider interface {
+	WorkloadPIDWithCreateTime(ctx context.Context, workloadName string) (int, int64, error)
+}
+
+type workloadStatusSnapshotProvider interface {
+	WorkloadStatusSnapshot(ctx context.Context, workloadName string) (statuses.StatusSnapshot, bool, error)
 }
 
 func launchDetachedImport(

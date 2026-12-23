@@ -398,7 +398,9 @@ func (d *DefaultManager) stopSingleWorkload(ctx context.Context, name string) er
 			return ownErr
 		}
 		if ownership != nil && ownership.RemoteURL != "" {
-			return fmt.Errorf("failed to load saved configuration for remote workload %q: %w", name, err)
+			slog.Warn("failed to load full saved configuration for remote workload; stopping with minimal ownership metadata",
+				"workload", name, "error", err)
+			return d.stopRemoteWorkload(childCtx, name, minimalRemoteRunConfig(name, ownership))
 		}
 		return d.stopContainerWorkloadWithOwnership(childCtx, name, nil, ownership)
 	}
@@ -536,13 +538,39 @@ func (d *DefaultManager) stopContainerWorkloadWithOwnership(
 	return d.stopSingleContainerWorkload(ctx, &container, runConfig)
 }
 
+func (d *DefaultManager) setStartingStatusWithPID(ctx context.Context, baseName, contextMsg string) error {
+	pid := os.Getpid()
+	if setter, ok := d.statuses.(statuses.StatusWithPIDSetter); ok {
+		return setter.SetWorkloadStatusWithPID(ctx, baseName, rt.WorkloadStatusStarting, contextMsg, pid)
+	}
+	if err := d.statuses.SetWorkloadStatus(ctx, baseName, rt.WorkloadStatusStarting, contextMsg); err != nil {
+		return err
+	}
+	if err := d.statuses.SetWorkloadPID(ctx, baseName, pid); err != nil {
+		slog.Warn("failed to set workload PID", "workload", baseName, "error", err)
+	}
+	return nil
+}
+
+func (d *DefaultManager) resetForegroundSupervisorPID(baseName string) {
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cleanupCancel()
+	if err := d.statuses.ResetWorkloadPIDIfMatch(cleanupCtx, baseName, os.Getpid()); err != nil {
+		slog.Warn("failed to reset workload PID", "workload", baseName, "error", err)
+	}
+}
+
 // RunWorkload runs a workload in the foreground with automatic restart on container exit.
 func (d *DefaultManager) RunWorkload(ctx context.Context, runConfig *runner.RunConfig) error {
-	// Ensure that the workload has a status entry before starting the process.
-	if err := d.statuses.SetWorkloadStatus(ctx, runConfig.BaseName, rt.WorkloadStatusStarting, ""); err != nil {
+	// Atomically record both `starting` status and this foreground supervisor's
+	// PID (plus OS process start timestamp) before image pull or deploy so
+	// concurrent `--from-config` imports never observe `starting` paired with
+	// 0 or a stale dead PID from a previous run.
+	if err := d.setStartingStatusWithPID(ctx, runConfig.BaseName, ""); err != nil {
 		// Failure to create the initial state is a fatal error.
 		return fmt.Errorf("failed to create workload status: %w", err)
 	}
+	defer d.resetForegroundSupervisorPID(runConfig.BaseName)
 
 	// Retry loop with exponential backoff for container restarts
 	cfg := d.retryConfigOrDefault()
@@ -589,18 +617,14 @@ func (d *DefaultManager) RunWorkload(ctx context.Context, runConfig *runner.RunC
 				// failure rather than another tick of the current retry sequence.
 				stable := runDuration >= cfg.stableRunThreshold
 
-				// Set status to starting (since we're restarting)
+				// Atomically set status to starting and re-record this
+				// supervisor's PID (mcpRunner.Run's cleanup defer resets it on
+				// exit before the retry backoff).
 				statusReason := "Container exited, restarting"
 				if stable {
 					statusReason = "Container exited after stable run, restarting"
 				}
-				statusErr := d.statuses.SetWorkloadStatus(
-					ctx,
-					runConfig.BaseName,
-					rt.WorkloadStatusStarting,
-					statusReason,
-				)
-				if statusErr != nil {
+				if statusErr := d.setStartingStatusWithPID(ctx, runConfig.BaseName, statusReason); statusErr != nil {
 					slog.Warn("failed to set workload status to starting", "workload", runConfig.BaseName, "error", statusErr)
 				}
 
@@ -625,7 +649,7 @@ func (d *DefaultManager) RunWorkload(ctx context.Context, runConfig *runner.RunC
 
 				// Exhausted all retries
 				slog.Error("failed to restart after max attempts, giving up", "workload", runConfig.BaseName, "maxRetries", maxRetries)
-				statusErr = d.statuses.SetWorkloadStatus(
+				statusErr := d.statuses.SetWorkloadStatus(
 					ctx,
 					runConfig.BaseName,
 					rt.WorkloadStatusError,
@@ -935,7 +959,9 @@ func (d *DefaultManager) deleteWorkload(ctx context.Context, name string) error 
 			return ownErr
 		}
 		if ownership != nil && ownership.RemoteURL != "" {
-			return fmt.Errorf("failed to load saved configuration for remote workload %q: %w", name, err)
+			slog.Warn("failed to load full saved configuration for remote workload; removing with minimal ownership metadata",
+				"workload", name, "error", err)
+			return d.deleteRemoteWorkload(childCtx, name, minimalRemoteRunConfig(name, ownership))
 		}
 		return d.deleteContainerWorkloadWithOwnership(childCtx, name, nil, ownership)
 	}
@@ -977,12 +1003,28 @@ func (d *DefaultManager) deleteRemoteWorkload(ctx context.Context, name string, 
 }
 
 type savedWorkloadOwnership struct {
-	BaseName         string `json:"base_name"`
-	Name             string `json:"name"`
-	ContainerName    string `json:"container_name"`
-	ContainerRuntime string `json:"container_runtime"`
-	RemoteURL        string `json:"remote_url"`
-	IsolateNetwork   bool   `json:"isolate_network"`
+	BaseName         string          `json:"base_name"`
+	Name             string          `json:"name"`
+	ContainerName    string          `json:"container_name"`
+	ContainerRuntime string          `json:"container_runtime"`
+	RemoteURL        string          `json:"remote_url"`
+	Port             json.RawMessage `json:"port"`
+	IsolateNetwork   bool            `json:"isolate_network"`
+}
+
+func minimalRemoteRunConfig(name string, ownership *savedWorkloadOwnership) *runner.RunConfig {
+	cfg := &runner.RunConfig{
+		BaseName:  ownership.canonicalBase(name),
+		Name:      ownership.Name,
+		RemoteURL: ownership.RemoteURL,
+	}
+	if len(ownership.Port) > 0 {
+		var port int
+		if err := json.Unmarshal(ownership.Port, &port); err == nil && port > 0 {
+			cfg.Port = port
+		}
+	}
+	return cfg
 }
 
 func (o *savedWorkloadOwnership) canonicalBase(fallback string) string {
@@ -1072,12 +1114,44 @@ func (d *DefaultManager) RuntimeFamily() string {
 	return rt.Family(d.runtime)
 }
 
+// HasAtomicDeployRollback reports whether the manager's active container
+// runtime performs deployment-scoped rollback when DeployWorkload fails.
+func (d *DefaultManager) HasAtomicDeployRollback() bool {
+	rb, ok := d.runtime.(rt.AtomicDeployRollback)
+	return ok && rb.HasAtomicDeployRollback()
+}
+
 // WorkloadPID returns the tracked supervisor process ID for workloadName, if any.
 func (d *DefaultManager) WorkloadPID(ctx context.Context, name string) (int, error) {
 	if d.statuses == nil {
 		return 0, fmt.Errorf("status manager is not initialized")
 	}
 	return d.statuses.GetWorkloadPID(ctx, name)
+}
+
+// WorkloadPIDWithCreateTime returns the tracked supervisor PID and its recorded
+// OS process start timestamp (Unix milliseconds, or 0 if unavailable).
+func (d *DefaultManager) WorkloadPIDWithCreateTime(ctx context.Context, name string) (int, int64, error) {
+	if d.statuses == nil {
+		return 0, 0, fmt.Errorf("status manager is not initialized")
+	}
+	if provider, ok := d.statuses.(statuses.PIDCreateTimeProvider); ok {
+		return provider.GetWorkloadPIDWithCreateTime(ctx, name)
+	}
+	pid, err := d.statuses.GetWorkloadPID(ctx, name)
+	return pid, 0, err
+}
+
+// WorkloadStatusSnapshot returns a workload's persisted status and supervisor
+// PID identity read atomically under one lock when supported by the status store.
+func (d *DefaultManager) WorkloadStatusSnapshot(ctx context.Context, name string) (statuses.StatusSnapshot, bool, error) {
+	if d.statuses == nil {
+		return statuses.StatusSnapshot{}, false, fmt.Errorf("status manager is not initialized")
+	}
+	if provider, ok := d.statuses.(statuses.StatusSnapshotProvider); ok {
+		return provider.GetWorkloadStatusSnapshot(ctx, name)
+	}
+	return statuses.StatusSnapshot{}, false, nil
 }
 
 func (d *DefaultManager) stopResolvedContainer(ctx context.Context, containerName, expectedBaseName string) error {
@@ -1542,14 +1616,23 @@ func (d *DefaultManager) stopProcess(ctx context.Context, name string) bool {
 		return false
 	}
 
-	// Try to read the PID and kill the process
-	pid, err := d.statuses.GetWorkloadPID(ctx, name)
+	// Try to read the PID (and recorded process start time, when available)
+	// and kill the process.
+	pid, createTime, err := d.WorkloadPIDWithCreateTime(ctx, name)
 	if err != nil {
 		slog.Debug("no PID found, proxy may not be running in detached mode", "workload", name)
 		return false
 	}
 	if pid == os.Getpid() {
 		slog.Debug("skipping self-termination of current supervisor process", "workload", name, "pid", pid)
+		return false
+	}
+	if pid > 0 && createTime > 0 && !process.MatchesCreateTime(pid, createTime) {
+		slog.Warn("recorded workload PID no longer matches original supervisor process; skipping signal and clearing stale PID",
+			"workload", name, "pid", pid)
+		if resetErr := d.statuses.ResetWorkloadPIDIfMatch(ctx, name, pid); resetErr != nil {
+			slog.Warn("failed to reset stale workload PID", "workload", name, "error", resetErr)
+		}
 		return false
 	}
 
@@ -2322,7 +2405,7 @@ func (d *DefaultManager) moveSingleWorkloadToGroup(
 				alreadyRunning = wl.Status == rt.WorkloadStatusRunning
 			}
 		}
-		if err := importtx.PrepareLocked(ctx, workloadName, alreadyRunning); err != nil {
+		if err := importtx.CheckNoPendingLocked(workloadName, alreadyRunning); err != nil {
 			return err
 		}
 	}

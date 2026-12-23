@@ -189,6 +189,130 @@ func TestGetPermissionConfigFromProfile(t *testing.T) {
 		assert.Equal(t, []string{"/workspace", "/workspace/secrets"}, targets)
 		assert.False(t, cfg.Mounts[0].ReadOnly)
 	})
+
+	t.Run("rejects file bind mount alongside its immediate parent directory", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		projDir := filepath.Join(root, "proj")
+		subDir := filepath.Join(projDir, "sub")
+		require.NoError(t, os.MkdirAll(subDir, 0o750))
+
+		topFile := filepath.Join(projDir, "config.json")
+		deepFile := filepath.Join(subDir, "deep.txt")
+		require.NoError(t, os.WriteFile(topFile, []byte("{}"), 0o600))
+		require.NoError(t, os.WriteFile(deepFile, []byte("ok"), 0o600))
+
+		projAlias := filepath.Join(root, "proj-link")
+		require.NoError(t, os.Symlink(projDir, projAlias))
+
+		rejected := []struct {
+			name    string
+			profile *permissions.Profile
+		}{
+			{
+				name: "dir then direct child file to separate target",
+				profile: &permissions.Profile{
+					Read: []permissions.MountDeclaration{
+						permissions.MountDeclaration(projDir + ":/app"),
+						permissions.MountDeclaration(topFile + ":/etc/cfg.json"),
+					},
+				},
+			},
+			{
+				name: "direct child file then dir",
+				profile: &permissions.Profile{
+					Read: []permissions.MountDeclaration{
+						permissions.MountDeclaration(topFile + ":/etc/cfg.json"),
+						permissions.MountDeclaration(projDir + ":/app"),
+					},
+				},
+			},
+			{
+				name: "dir and direct child file nested under same target",
+				profile: &permissions.Profile{
+					Read: []permissions.MountDeclaration{
+						permissions.MountDeclaration(projDir + ":/app"),
+					},
+					Write: []permissions.MountDeclaration{
+						permissions.MountDeclaration(topFile + ":/app/config.json"),
+					},
+				},
+			},
+			{
+				name: "symlinked parent dir and direct child file",
+				profile: &permissions.Profile{
+					Read: []permissions.MountDeclaration{
+						permissions.MountDeclaration(projAlias + ":/app"),
+						permissions.MountDeclaration(topFile + ":/etc/cfg.json"),
+					},
+				},
+			},
+		}
+
+		for _, tc := range rejected {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				_, err := getPermissionConfigFromProfile(tc.profile, "stdio", nil)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "immediate parent directory")
+			})
+		}
+
+		t.Run("case-insensitive directory alias and direct child file", func(t *testing.T) {
+			t.Parallel()
+			upperProj := filepath.Join(filepath.Dir(projDir), "PROJ")
+			projInfo, err := os.Stat(projDir)
+			require.NoError(t, err)
+			upperInfo, err := os.Stat(upperProj)
+			if err != nil || !os.SameFile(projInfo, upperInfo) {
+				t.Skip("host filesystem is case-sensitive")
+			}
+			profile := &permissions.Profile{
+				Read: []permissions.MountDeclaration{
+					permissions.MountDeclaration(upperProj + ":/app"),
+					permissions.MountDeclaration(topFile + ":/etc/cfg.json"),
+				},
+			}
+			_, err = getPermissionConfigFromProfile(profile, "stdio", nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "immediate parent directory")
+		})
+
+		// Deeper files and nested subdirectories are unaffected by the apple/container bug.
+		allowed := []struct {
+			name    string
+			profile *permissions.Profile
+		}{
+			{
+				name: "dir and grandchild file",
+				profile: &permissions.Profile{
+					Read: []permissions.MountDeclaration{
+						permissions.MountDeclaration(projDir + ":/app"),
+						permissions.MountDeclaration(deepFile + ":/etc/cfg.json"),
+					},
+				},
+			},
+			{
+				name: "dir and nested subdirectory",
+				profile: &permissions.Profile{
+					Read: []permissions.MountDeclaration{
+						permissions.MountDeclaration(projDir + ":/app"),
+					},
+					Write: []permissions.MountDeclaration{
+						permissions.MountDeclaration(subDir + ":/app/sub"),
+					},
+				},
+			},
+		}
+
+		for _, tc := range allowed {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				_, err := getPermissionConfigFromProfile(tc.profile, "stdio", nil)
+				require.NoError(t, err)
+			})
+		}
+	})
 }
 
 func TestAppendMountArgs(t *testing.T) {

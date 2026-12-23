@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/adrg/xdg"
-	gopsutilprocess "github.com/shirou/gopsutil/v4/process"
 
 	"github.com/stacklok/toolhive-core/httperr"
 	authsecrets "github.com/stacklok/toolhive/pkg/auth/secrets"
@@ -171,11 +170,69 @@ func PrepareLocked(ctx context.Context, baseName string, alreadyRunning bool) er
 		)
 	}
 
-	if err := restoreIfOwnedLocked(ctx, pending); err != nil {
+	if _, _, err := restoreIfOwnedLocked(ctx, pending); err != nil {
 		return fmt.Errorf("failed to recover previous configuration for %q from pending import journal: %w", baseName, err)
 	}
 	removePendingFile(pendingPath)
 	return nil
+}
+
+// CheckNoPendingLocked verifies that no pending import journal blocks a
+// non-import mutation (such as MoveToGroup) while the caller holds
+// AcquireLock(baseName). Unlike PrepareLocked, CheckNoPendingLocked never rolls
+// back or deletes saved configurations: if an interrupted import journal is
+// present with a dead PID, it returns 409 Conflict and leaves both the saved
+// configuration and the journal untouched.
+func CheckNoPendingLocked(baseName string, alreadyRunning bool) error {
+	pending, pendingPath, err := readPending(baseName)
+	if err != nil {
+		if errors.Is(err, errCorruptPendingJournal) {
+			slog.Warn("removing corrupt pending import journal", "workload", baseName, "error", err)
+			removePendingFile(pendingPath)
+			return nil
+		}
+		return fmt.Errorf("failed to inspect pending import state for %q: %w", baseName, err)
+	}
+	if pending == nil {
+		return nil
+	}
+	if alreadyRunning {
+		removePendingFile(pendingPath)
+		return nil
+	}
+	if isTransactionOwnerAlive(pending) {
+		return httperr.WithCode(
+			fmt.Errorf(
+				"import for workload %q is already in progress (pid %d); wait for it to finish",
+				baseName, pending.PID,
+			),
+			http.StatusConflict,
+		)
+	}
+	return httperr.WithCode(
+		fmt.Errorf(
+			"workload %q has an interrupted pending import (pid %d is no longer running); "+
+				"retry the import or start/remove the workload before modifying it",
+			baseName, pending.PID,
+		),
+		http.StatusConflict,
+	)
+}
+
+// RollbackOutcome describes the result of rolling back an import attempt while
+// holding the per-workload import lock.
+type RollbackOutcome struct {
+	// Restored is true only when attemptID was still the active pending
+	// transaction, still owned the persisted saved configuration (not
+	// superseded by another writer or live supervisor), and rollback completed
+	// without error.
+	Restored bool
+	// HadPrev is true when a previous saved configuration existed before the
+	// rolled-back import attempt.
+	HadPrev bool
+	// IsRemote is true when the rolled-back saved configuration had a non-empty
+	// remote_url (so no local container could have been deployed by this attempt).
+	IsRemote bool
 }
 
 // StageLocked writes a durable write-ahead recovery journal—including the
@@ -277,7 +334,7 @@ func RecordLocked(ctx context.Context, in RecordInput) (*Transaction, error) {
 	}
 	if err := writePending(tx); err != nil {
 		writeErr := fmt.Errorf("failed to record pending import journal: %w", err)
-		if restoreErr := restoreIfOwnedLocked(ctx, tx); restoreErr != nil {
+		if _, _, restoreErr := restoreIfOwnedLocked(ctx, tx); restoreErr != nil {
 			slog.Warn("failed to restore saved config after journal write failure", "workload", in.BaseName, "error", restoreErr)
 			return nil, fmt.Errorf("%w (rollback also failed: %w)", writeErr, restoreErr)
 		}
@@ -444,19 +501,28 @@ func Clear(baseName, attemptID string) {
 // restoration fails, the pending journal is retained so its recovery snapshot
 // is not lost.
 func Rollback(baseName, attemptID string) error {
+	_, err := RollbackWithOutcome(baseName, attemptID)
+	return err
+}
+
+// RollbackWithOutcome performs Rollback under AcquireLock(baseName) and returns
+// a RollbackOutcome describing whether attemptID actually owned and restored
+// the workload's persisted configuration. Callers use this outcome to decide
+// whether container cleanup is safe without a TOCTOU gap outside the lock.
+func RollbackWithOutcome(baseName, attemptID string) (RollbackOutcome, error) {
 	if baseName == "" || attemptID == "" {
-		return nil
+		return RollbackOutcome{}, nil
 	}
 	opCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
 	defer cancel()
 	releaseLock, err := AcquireLock(opCtx, baseName)
 	if err != nil {
 		slog.Warn("failed to acquire import lock for rollback", "workload", baseName, "error", err)
-		return err
+		return RollbackOutcome{}, err
 	}
 	defer releaseLock()
 
-	return RollbackLocked(opCtx, baseName, attemptID)
+	return RollbackLockedWithOutcome(opCtx, baseName, attemptID)
 }
 
 // RollbackLocked performs the compare-and-swap rollback for attemptID while
@@ -464,26 +530,38 @@ func Rollback(baseName, attemptID string) error {
 // removed once restoration succeeds or a superseding write/deletion is
 // confirmed.
 func RollbackLocked(ctx context.Context, baseName, attemptID string) error {
+	_, err := RollbackLockedWithOutcome(ctx, baseName, attemptID)
+	return err
+}
+
+// RollbackLockedWithOutcome performs RollbackLocked and returns the atomic
+// ownership and restoration outcome.
+func RollbackLockedWithOutcome(ctx context.Context, baseName, attemptID string) (RollbackOutcome, error) {
 	pending, pendingPath, err := readPending(baseName)
 	if err != nil {
 		if errors.Is(err, errCorruptPendingJournal) {
 			slog.Warn("removing corrupt pending import journal during rollback", "workload", baseName, "error", err)
 			removePendingFile(pendingPath)
-			return nil
+			return RollbackOutcome{}, nil
 		}
 		slog.Warn("failed to read pending import journal for rollback", "workload", baseName, "error", err)
-		return err
+		return RollbackOutcome{}, err
 	}
 	if pending == nil || pending.AttemptID != attemptID {
-		return nil
+		return RollbackOutcome{}, nil
 	}
-	if err := restoreIfOwnedLocked(ctx, pending); err != nil {
+	restored, isRemote, err := restoreIfOwnedLocked(ctx, pending)
+	if err != nil {
 		slog.Warn("failed to restore saved config during import rollback; retaining recovery journal",
 			"workload", baseName, "error", err)
-		return err
+		return RollbackOutcome{}, err
 	}
 	removePendingFile(pendingPath)
-	return nil
+	return RollbackOutcome{
+		Restored: restored,
+		HadPrev:  pending.HadPrev,
+		IsRemote: isRemote,
+	}, nil
 }
 
 // ReadCurrentSavedConfigBytes returns the raw bytes of the persisted RunConfig
@@ -539,34 +617,48 @@ func RestoreState(ctx context.Context, baseName string, prevBytes []byte, hadPre
 	return nil
 }
 
-func restoreIfOwnedLocked(ctx context.Context, tx *Transaction) error {
+func isRemoteRunConfigBytes(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	var meta struct {
+		RemoteURL string `json:"remote_url"`
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return false
+	}
+	return len(bytes.TrimSpace([]byte(meta.RemoteURL))) > 0
+}
+
+func restoreIfOwnedLocked(ctx context.Context, tx *Transaction) (restored bool, isRemote bool, err error) {
 	if tx == nil || tx.BaseName == "" {
-		return nil
+		return false, false, nil
 	}
 	currentBytes, exists, err := ReadCurrentSavedConfigBytes(ctx, tx.BaseName)
 	if err != nil {
-		return fmt.Errorf("failed to inspect current saved config for %q before rollback: %w", tx.BaseName, err)
+		return false, false, fmt.Errorf("failed to inspect current saved config for %q before rollback: %w", tx.BaseName, err)
 	}
 	owned, needsConfigRestore := evaluateConfigRestore(tx, currentBytes, exists)
 	if !owned {
-		return nil
+		return false, false, nil
 	}
 	if needsConfigRestore {
 		superseded, err := restoreStatusFileIfOwned(ctx, tx)
 		if err != nil {
-			return err
+			return false, false, err
 		}
 		if superseded {
 			// Another live supervisor owns this workload; skip restoring/deleting
 			// its saved RunConfig and migrated secrets.
-			return nil
+			return false, false, nil
 		}
+		isRemote = isRemoteRunConfigBytes(currentBytes)
 		if err := RestoreState(ctx, tx.BaseName, tx.PrevBytes, tx.HadPrev); err != nil {
-			return err
+			return false, false, err
 		}
 	}
 	cleanupMigratedSecretsFn(ctx, tx.MigratedSecrets)
-	return nil
+	return needsConfigRestore, isRemote, nil
 }
 
 func evaluateConfigRestore(tx *Transaction, currentBytes []byte, exists bool) (owned, needsRestore bool) {
@@ -701,13 +793,15 @@ func statusOwnedByOtherLiveSupervisor(statusPath string, txPID int) (bool, error
 		return false, err
 	}
 	var currentStatus struct {
-		ProcessID int `json:"process_id"`
+		ProcessID         int   `json:"process_id"`
+		ProcessCreateTime int64 `json:"process_create_time,omitempty"`
 	}
 	if json.Unmarshal(currentData, &currentStatus) != nil || currentStatus.ProcessID <= 0 {
 		return false, nil
 	}
 	pid := currentStatus.ProcessID
-	return pid != txPID && pid != os.Getpid() && isProcessAlive(pid), nil
+	return pid != txPID && pid != os.Getpid() &&
+		process.IsAliveWithCreateTime(pid, currentStatus.ProcessCreateTime), nil
 }
 
 func statusFilePaths(baseName string) (string, string, error) {
@@ -829,43 +923,15 @@ func removePendingFile(path string) {
 	}
 }
 
-func isProcessAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	found, err := process.FindProcess(pid)
-	return err == nil && found
-}
-
-// processCreateTime returns the OS process start timestamp in Unix milliseconds,
-// or 0 if it cannot be queried. Storing this alongside PID distinguishes the
-// original import process from an unrelated process that later reused the PID
-// (for example, after a crash or system reboot).
 func processCreateTime(pid int) int64 {
-	if pid <= 0 {
-		return 0
-	}
-	p, err := gopsutilprocess.NewProcess(int32(pid)) //nolint:gosec // G115: PID fits in int32 on all supported platforms
-	if err != nil {
-		return 0
-	}
-	created, err := p.CreateTime()
-	if err != nil || created <= 0 {
-		return 0
-	}
-	return created
+	return process.CreateTime(pid)
 }
 
 func isTransactionOwnerAlive(tx *Transaction) bool {
-	if tx == nil || !isProcessAlive(tx.PID) {
+	if tx == nil {
 		return false
 	}
-	if tx.ProcessCreateTime > 0 {
-		if currentCreateTime := processCreateTime(tx.PID); currentCreateTime > 0 && currentCreateTime != tx.ProcessCreateTime {
-			return false
-		}
-	}
-	return true
+	return process.IsAliveWithCreateTime(tx.PID, tx.ProcessCreateTime)
 }
 
 func sha256Hex(data []byte) string {

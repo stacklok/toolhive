@@ -1910,6 +1910,28 @@ func TestFileStatusManager_ResetWorkloadPIDIfMatch_NonExistentWorkload(t *testin
 	require.NoFileExists(t, statusFile)
 }
 
+func TestFileStatusManager_PIDCreateTimePersistence(t *testing.T) {
+	t.Parallel()
+	tempDir := t.TempDir()
+	manager := &fileStatusManager{baseDir: tempDir}
+	ctx := context.Background()
+
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "ct-workload", rt.WorkloadStatusRunning, ""))
+	selfPID := os.Getpid()
+	require.NoError(t, manager.SetWorkloadPID(ctx, "ct-workload", selfPID))
+
+	pid, ct, err := manager.GetWorkloadPIDWithCreateTime(ctx, "ct-workload")
+	require.NoError(t, err)
+	assert.Equal(t, selfPID, pid)
+	assert.Greater(t, ct, int64(0))
+
+	require.NoError(t, manager.ResetWorkloadPIDIfMatch(ctx, "ct-workload", selfPID))
+	pid, ct, err = manager.GetWorkloadPIDWithCreateTime(ctx, "ct-workload")
+	require.NoError(t, err)
+	assert.Equal(t, 0, pid)
+	assert.Equal(t, int64(0), ct)
+}
+
 // TestFileStatusManager_GetWorkload_PIDMigration tests PID migration from legacy PID files to status files
 func TestFileStatusManager_GetWorkload_PIDMigration(t *testing.T) {
 	t.Parallel()
@@ -2571,4 +2593,33 @@ func TestFileStatusManager_LegacyEmptyContainerRuntimeTreatedAsDockerUnderApple(
 	require.Len(t, list, 1)
 	assert.Equal(t, rt.WorkloadStatusRunning, list[0].Status, "legacy Docker workload must not be marked unhealthy under Apple runtime")
 	assert.Contains(t, list[0].StatusContext, "docker")
+}
+
+func TestFileStatusManager_SetWorkloadStatusWithPIDAndSnapshot(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, _, _ := newTestFileStatusManager(t, ctrl)
+	ctx := context.Background()
+
+	// Missing status file reports exists=false.
+	snap, exists, err := manager.GetWorkloadStatusSnapshot(ctx, "atomic-app")
+	require.NoError(t, err)
+	assert.False(t, exists)
+	assert.Zero(t, snap.ProcessID)
+
+	// Seed a crashed status with an old dead PID, then atomically transition
+	// to starting with the current process PID.
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "atomic-app", rt.WorkloadStatusError, "crashed"))
+	require.NoError(t, manager.SetWorkloadPID(ctx, "atomic-app", 999999999))
+
+	selfPID := os.Getpid()
+	require.NoError(t, manager.SetWorkloadStatusWithPID(ctx, "atomic-app", rt.WorkloadStatusStarting, "", selfPID))
+
+	snap, exists, err = manager.GetWorkloadStatusSnapshot(ctx, "atomic-app")
+	require.NoError(t, err)
+	assert.True(t, exists)
+	assert.Equal(t, rt.WorkloadStatusStarting, snap.Status)
+	assert.Equal(t, selfPID, snap.ProcessID)
+	assert.Greater(t, snap.ProcessCreateTime, int64(0))
 }

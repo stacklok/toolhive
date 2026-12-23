@@ -357,11 +357,12 @@ func (f *fileStatusManager) populateRemoteWorkloadData(ctx context.Context, work
 
 // workloadStatusFile represents the JSON structure stored on disk
 type workloadStatusFile struct {
-	Status        rt.WorkloadStatus `json:"status"`
-	StatusContext string            `json:"status_context,omitempty"`
-	CreatedAt     time.Time         `json:"created_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
-	ProcessID     int               `json:"process_id"`
+	Status            rt.WorkloadStatus `json:"status"`
+	StatusContext     string            `json:"status_context,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
+	ProcessID         int               `json:"process_id"`
+	ProcessCreateTime int64             `json:"process_create_time,omitempty"`
 }
 
 // GetWorkload retrieves the status of a workload by its name.
@@ -397,6 +398,7 @@ func (f *fileStatusManager) GetWorkload(ctx context.Context, workloadName string
 			if migratedPID, wasMigrated := f.migratePIDFromFile(workloadName, nil); wasMigrated {
 				// Update the status file with the migrated PID
 				statusFile.ProcessID = migratedPID
+				statusFile.ProcessCreateTime = process.CreateTime(migratedPID)
 				statusFile.UpdatedAt = time.Now()
 				if err := f.writeStatusFile(statusFilePath, *statusFile); err != nil {
 					slog.Warn("failed to write migrated PID", "workload", workloadName, "error", err)
@@ -567,6 +569,7 @@ func (f *fileStatusManager) setWorkloadStatusInternal(
 		// Only update PID if pidPtr is provided
 		if pidPtr != nil {
 			statusFile.ProcessID = *pidPtr
+			statusFile.ProcessCreateTime = process.CreateTime(*pidPtr)
 		}
 
 		if err = f.writeStatusFile(statusFilePath, *statusFile); err != nil {
@@ -599,6 +602,18 @@ func (f *fileStatusManager) SetWorkloadStatus(
 	contextMsg string,
 ) error {
 	return f.setWorkloadStatusInternal(ctx, workloadName, status, contextMsg, nil)
+}
+
+// SetWorkloadStatusWithPID atomically sets the status and supervisor PID (plus
+// OS process start timestamp) of a workload in a single locked status-file write.
+func (f *fileStatusManager) SetWorkloadStatusWithPID(
+	ctx context.Context,
+	workloadName string,
+	status rt.WorkloadStatus,
+	contextMsg string,
+	pid int,
+) error {
+	return f.setWorkloadStatusInternal(ctx, workloadName, status, contextMsg, &pid)
 }
 
 // DeleteWorkloadStatus removes the status of a workload by its name.
@@ -634,8 +649,9 @@ func (f *fileStatusManager) SetWorkloadPID(ctx context.Context, workloadName str
 			return fmt.Errorf("failed to read existing status for workload %s: %w", workloadName, err)
 		}
 
-		// Update only the PID and UpdatedAt timestamp
+		// Update only the PID, process start time, and UpdatedAt timestamp
 		statusFile.ProcessID = pid
+		statusFile.ProcessCreateTime = process.CreateTime(pid)
 		statusFile.UpdatedAt = time.Now()
 
 		if err = f.writeStatusFile(statusFilePath, *statusFile); err != nil {
@@ -694,6 +710,7 @@ func (f *fileStatusManager) ResetWorkloadPIDIfMatch(ctx context.Context, workloa
 		}
 
 		statusFile.ProcessID = 0
+		statusFile.ProcessCreateTime = 0
 		statusFile.UpdatedAt = time.Now()
 		return f.writeStatusFile(statusFilePath, *statusFile)
 	})
@@ -705,13 +722,32 @@ func (f *fileStatusManager) ResetWorkloadPIDIfMatch(ctx context.Context, workloa
 
 // GetWorkloadPID retrieves the PID of a workload from its status file.
 func (f *fileStatusManager) GetWorkloadPID(ctx context.Context, workloadName string) (int, error) {
-	var pid int
+	pid, _, err := f.GetWorkloadPIDWithCreateTime(ctx, workloadName)
+	return pid, err
+}
+
+// GetWorkloadPIDWithCreateTime retrieves the PID and recorded OS process start
+// timestamp (Unix milliseconds, or 0 if not recorded) from a workload's status file.
+func (f *fileStatusManager) GetWorkloadPIDWithCreateTime(ctx context.Context, workloadName string) (int, int64, error) {
+	snap, _, err := f.GetWorkloadStatusSnapshot(ctx, workloadName)
+	if err != nil {
+		return 0, 0, err
+	}
+	slog.Debug("workload PID retrieved",
+		"workload", workloadName, "pid", snap.ProcessID, "process_create_time", snap.ProcessCreateTime)
+	return snap.ProcessID, snap.ProcessCreateTime, nil
+}
+
+// GetWorkloadStatusSnapshot reads a workload's persisted status, supervisor
+// PID, and process start timestamp in a single locked read.
+func (f *fileStatusManager) GetWorkloadStatusSnapshot(ctx context.Context, workloadName string) (StatusSnapshot, bool, error) {
+	var (
+		snap   StatusSnapshot
+		exists bool
+	)
 
 	err := f.withFileReadLock(ctx, workloadName, func(statusFilePath string) error {
-		// Check if file exists
 		if _, err := os.Stat(statusFilePath); os.IsNotExist(err) {
-			// File doesn't exist, return 0
-			pid = 0
 			return nil
 		} else if err != nil {
 			return fmt.Errorf("failed to check status file for workload %s: %w", workloadName, err)
@@ -722,15 +758,18 @@ func (f *fileStatusManager) GetWorkloadPID(ctx context.Context, workloadName str
 			return fmt.Errorf("failed to read status file for workload %s: %w", workloadName, err)
 		}
 
-		pid = statusFile.ProcessID
+		exists = true
+		snap = StatusSnapshot{
+			Status:            statusFile.Status,
+			ProcessID:         statusFile.ProcessID,
+			ProcessCreateTime: statusFile.ProcessCreateTime,
+		}
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return StatusSnapshot{}, false, err
 	}
-
-	slog.Debug("workload PID retrieved", "workload", workloadName, "pid", pid)
-	return pid, nil
+	return snap, exists, nil
 }
 
 // migratePIDFromFile migrates PID from legacy PID file to status file if needed.
@@ -1072,6 +1111,7 @@ func (f *fileStatusManager) getWorkloadsFromFiles() (map[string]workloadWithPID,
 				if migratedPID, wasMigrated := f.migratePIDFromFile(workloadName, nil); wasMigrated {
 					// Update the status file with the migrated PID
 					statusFile.ProcessID = migratedPID
+					statusFile.ProcessCreateTime = process.CreateTime(migratedPID)
 					statusFile.UpdatedAt = time.Now()
 					pid = migratedPID
 					if err := f.writeStatusFile(statusFilePath, *statusFile); err != nil {

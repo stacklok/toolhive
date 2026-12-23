@@ -14,6 +14,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 // TestTelemetryProviderValidation tests the five main telemetry configuration scenarios
@@ -368,4 +371,39 @@ func TestConfigString_EnvironmentVariablesRedaction(t *testing.T) {
 	assert.NotContains(t, output, "dG9rZW46cHc=")
 	assert.NotContains(t, output, "OTEL_EXPORTER_OTLP_HEADERS")
 	assert.NotContains(t, output, "HOME")
+}
+
+// TestNewProviderFromOTel verifies the wrapper reuses the caller's providers,
+// leaves the process-wide providers alone, exposes no scrape handler, and does
+// not own the providers' lifecycle.
+func TestNewProviderFromOTel(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tp := sdktrace.NewTracerProvider()
+	mp := sdkmetric.NewMeterProvider()
+
+	provider := NewProviderFromOTel(Config{}, tp, mp)
+
+	assert.Equal(t, tp, provider.TracerProvider())
+	assert.Equal(t, mp, provider.MeterProvider())
+	assert.NotEqual(t, mp, otel.GetMeterProvider(), "must not install the meter provider as the global")
+	assert.Nil(t, provider.PrometheusHandler(), "wrapper must not start a second metrics listener")
+	require.NoError(t, provider.Shutdown(ctx))
+	// A delegated Shutdown would make this first real shutdown return an error.
+	require.NoError(t, mp.Shutdown(ctx), "provider.Shutdown must leave the meter provider running")
+	require.NoError(t, tp.Shutdown(ctx), "provider.Shutdown must leave the tracer provider running")
+	assert.NotNil(t, provider.Middleware("github", "stdio"))
+}
+
+func TestNewProviderFromOTel_NilProviders(t *testing.T) {
+	t.Parallel()
+
+	const msg = "telemetry: NewProviderFromOTel requires non-nil tracer and meter providers"
+	assert.PanicsWithValue(t, msg, func() {
+		NewProviderFromOTel(Config{}, nil, sdkmetric.NewMeterProvider())
+	})
+	assert.PanicsWithValue(t, msg, func() {
+		NewProviderFromOTel(Config{}, sdktrace.NewTracerProvider(), nil)
+	})
 }

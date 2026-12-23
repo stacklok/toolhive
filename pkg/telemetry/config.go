@@ -328,6 +328,48 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 	return setGlobalProvidersAndReturn(telemetryProviders, config)
 }
 
+// NewProviderFromOTel wraps tracer and meter providers the caller already built
+// and owns, so a host that runs its own telemetry stack (its own exporters,
+// Prometheus endpoint and process-wide providers) can hand ToolHive components
+// a Provider without a second set of exporters. A host holding a
+// toolhive-core CompositeProvider passes its TracerProvider() and
+// MeterProvider().
+//
+// Unlike NewProvider, it neither builds exporters nor installs the global
+// tracer, meter or propagator. The returned Provider carries no Prometheus
+// handler, so consumers that start a metrics listener from it (such as the
+// vMCP server's diagnostics listener) start none; the caller keeps serving its
+// own scrape endpoint. Shutdown is a no-op: the caller shuts the providers
+// down.
+//
+// The providers already carry the exporters and resource, so the Config
+// fields that build them (ServiceName, Endpoint, SamplingRate,
+// CustomAttributes, EnablePrometheusMetricsPath and the like) are ignored here.
+// Only the settings the request middleware reads, UseLegacyAttributes and
+// EnvironmentVariables, take effect.
+//
+// Because the process-wide OpenTelemetry state is left untouched, the caller
+// must install its own global TextMapPropagator (TraceContext and Baggage)
+// and, to record vMCP's backend metrics, its own global MeterProvider before
+// constructing vMCP components. The HTTP middleware and the vMCP backend
+// client read otel.GetTextMapPropagator(), and the backend telemetry reads
+// otel.GetMeterProvider(). Without them, inbound trace context is dropped,
+// backend spans start new traces, and those metrics are not recorded.
+//
+// tracerProvider and meterProvider must be non-nil; a nil one panics.
+func NewProviderFromOTel(
+	config Config, tracerProvider trace.TracerProvider, meterProvider metric.MeterProvider,
+) *Provider {
+	if tracerProvider == nil || meterProvider == nil {
+		panic("telemetry: NewProviderFromOTel requires non-nil tracer and meter providers")
+	}
+	return &Provider{
+		config:         config,
+		tracerProvider: tracerProvider,
+		meterProvider:  meterProvider,
+	}
+}
+
 // mergeRegisteredResourceAttributes overlays the caller's custom attributes on
 // top of any registered via RegisterResourceAttributes, so an explicitly
 // configured attribute always wins over one a self-registered integration

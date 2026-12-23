@@ -266,7 +266,11 @@ func deleteWorkloadsInGroup(
 	workloadManager workloads.Manager,
 	groupWorkloads []core.Workload,
 ) error {
-	// Extract workload names for deletion
+	// Extract workload names for deletion. Unlike `thv rm --group` (which skips
+	// workloads managed by another runtime), `thv group rm --with-workloads`
+	// intentionally does not filter them out: deleting the group record while
+	// leaving foreign-runtime workloads behind would orphan them, so
+	// DeleteWorkloads fails closed with a runtime conflict instead.
 	var workloadNames []string
 	for _, workload := range groupWorkloads {
 		workloadNames = append(workloadNames, workload.Name)

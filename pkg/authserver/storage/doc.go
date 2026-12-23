@@ -14,12 +14,12 @@
 
 /*
 Package storage provides storage interfaces and implementations for the OAuth
-authorization server. This package implements fosite's storage interfaces to
-persist OAuth tokens and related data.
+authorization server. This package implements the authelia.com/provider/oauth2
+storage interfaces to persist OAuth tokens and related data.
 
-# Fosite Storage Architecture
+# OAuth2 Provider Storage Architecture
 
-Fosite uses Interface Segregation Principle to split storage into focused interfaces.
+The OAuth2 provider uses Interface Segregation Principle to split storage into focused interfaces.
 Each OAuth feature (authorization codes, access tokens, refresh tokens, PKCE) has its
 own storage interface. This design allows:
 
@@ -27,18 +27,18 @@ own storage interface. This design allows:
   - Testing isolation: Mock only the interfaces relevant to your test
   - Clear contracts: Each interface documents exactly what it requires
 
-The main fosite storage interfaces we implement:
+The main provider storage interfaces we implement:
 
-  - oauth2.AuthorizeCodeStorage: Authorization code grant (RFC 6749 Section 4.1)
-  - oauth2.AccessTokenStorage: Access token persistence
-  - oauth2.RefreshTokenStorage: Refresh token persistence
-  - oauth2.TokenRevocationStorage: Token revocation (RFC 7009)
+  - hoauth2.AuthorizeCodeStorage: Authorization code grant (RFC 6749 Section 4.1)
+  - hoauth2.AccessTokenStorage: Access token persistence
+  - hoauth2.RefreshTokenStorage: Refresh token persistence
+  - hoauth2.TokenRevocationStorage: Token revocation (RFC 7009)
   - pkce.PKCERequestStorage: PKCE challenge storage (RFC 7636)
-  - fosite.ClientManager: OAuth client lookup and JWT assertion tracking
+  - oauth2.ClientManager: OAuth client lookup and JWT assertion tracking
 
-# fosite.Requester: The Central Type
+# oauth2.Requester: The Central Type
 
-fosite.Requester is the core abstraction representing an OAuth request context. All
+oauth2.Requester is the core abstraction representing an OAuth request context. All
 token storage methods store the full Requester, not just the token value, because:
 
   - Context preservation: Token validation requires the original request context
@@ -98,9 +98,9 @@ Our implementation stores tokens keyed by signature for O(1) token lookup, but
 revocation requires O(n) scan by request ID. Production implementations often
 maintain a reverse index (request_id -> signatures) for efficient revocation.
 
-# fosite.Session: Token Metadata Container
+# oauth2.Session: Token Metadata Container
 
-fosite.Session is an interface for storing session data between OAuth requests.
+oauth2.Session is an interface for storing session data between OAuth requests.
 Key design points:
 
 Why GetExpiresAt lives on Session:
@@ -108,7 +108,7 @@ Why GetExpiresAt lives on Session:
   - Different token types have different lifetimes (access: hours, refresh: days)
   - Expiration is metadata ABOUT the token, not the token itself
   - Session is the natural place for token metadata
-  - Usage: session.GetExpiresAt(fosite.AccessToken) vs session.GetExpiresAt(fosite.RefreshToken)
+  - Usage: session.GetExpiresAt(oauth2.AccessToken) vs session.GetExpiresAt(oauth2.RefreshToken)
 
 Session vs Requester:
 
@@ -116,22 +116,22 @@ Session vs Requester:
   - Requester: Full request context including Session, Client, scopes, etc.
   - Session is embedded in Requester: requester.GetSession() returns the Session
 
-Our session.Session type extends fosite's oauth2.JWTSession to add:
+Our session.Session type extends the provider's oauth2.JWTSession to add:
 
   - UpstreamSessionID: Links to tokens from our upstream IDP
   - JWT claims: Custom claims like "tsid" for token session lookup
 
-# fosite.Client vs fosite.Requester
+# oauth2.Client vs oauth2.Requester
 
 Client and Requester serve different roles in the OAuth lifecycle:
 
-fosite.Client represents the registered OAuth application:
+oauth2.Client represents the registered OAuth application:
 
   - Static data: client_id, client_secret, redirect_uris, allowed scopes/grants
-  - Loaded from ClientRegistry (our extension) or fosite.ClientManager
+  - Loaded from ClientRegistry (our extension) or oauth2.ClientManager
   - Used to validate incoming requests against client configuration
 
-fosite.Requester represents a specific authorization request:
+oauth2.Requester represents a specific authorization request:
 
   - Dynamic data: specific scopes requested/granted, session, form values
   - Created during authorization, stored with tokens
@@ -164,13 +164,13 @@ prototype to choose a deserialization type.
 
 # ToolHive Extensions
 
-Beyond fosite's interfaces, we add ToolHive-specific storage:
+Beyond the OAuth2 provider's interfaces, we add ToolHive-specific storage:
 
   - UpstreamTokenStorage: Store tokens from upstream IDPs for proxy token swap
   - PendingAuthorizationStorage: Track in-flight authorizations during IDP redirect
   - ClientRegistry: Dynamic client registration (RFC 7591) via RegisterClient
 
-These integrate with fosite's token storage to provide end-to-end OAuth proxy
+These integrate with the provider's token storage to provide end-to-end OAuth proxy
 functionality: store upstream tokens, link them to issued tokens via session IDs,
 and enable transparent token swap for backend requests.
 
@@ -188,8 +188,8 @@ and sessions on store and retrieval; the concrete Client reference remains share
 Other storage types have their own copying behavior.
 
 Error mapping: Storage errors are wrapped with both our sentinel errors (ErrNotFound,
-ErrExpired) and fosite errors (fosite.ErrNotFound) for compatibility with fosite's
-error handling.
+ErrExpired) and provider errors (oauth2.ErrNotFound) for compatibility with the
+OAuth2 provider's error handling.
 
 # References
 
@@ -198,6 +198,6 @@ error handling.
   - RFC 7636: Proof Key for Code Exchange (PKCE)
   - RFC 7591: OAuth 2.0 Dynamic Client Registration
   - RFC 7662: OAuth 2.0 Token Introspection
-  - Fosite documentation: https://github.com/ory/fosite
+  - Authelia OAuth2 Provider documentation: https://github.com/authelia/oauth2-provider
 */
 package storage

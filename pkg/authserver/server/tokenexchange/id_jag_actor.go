@@ -11,8 +11,8 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/actor"
 )
@@ -102,7 +102,7 @@ func (h *IDJAGHandler) checkActorPolicy(
 
 func (h *IDJAGHandler) refuseActor(ctx context.Context, issuer, clientID, reason string) error {
 	h.logActorRefusal(ctx, slog.LevelDebug, issuer, clientID, reason)
-	return errorsx.WithStack(redemptionRefusal(fosite.ErrAccessDenied.ErrorField, reasonActorDenied, ""))
+	return errorsx.WithStack(redemptionRefusal(oauth2.ErrAccessDenied.ErrorField, reasonActorDenied, ""))
 }
 
 // logActorRefusal logs one line for a refused actor check. A denial is logged

@@ -113,9 +113,10 @@ jobs:
           git diff --exit-code deploy/charts/operator-crds/templates || echo "crd-changes=true" >> $GITHUB_OUTPUT
           git diff --exit-code deploy/charts/operator/templates || echo "operator-changes=true" >> $GITHUB_OUTPUT
           git diff --exit-code deploy/charts/operator-crds/files/crds || echo "crds-files-changes=true" >> $GITHUB_OUTPUT
+          git diff --exit-code deploy/charts/operator/files/rbac || echo "rbac-files-changes=true" >> $GITHUB_OUTPUT
 
       - name: Fail if CRDs are not up to date
-        if: steps.git-check.outputs.crd-changes == 'true' || steps.git-check.outputs.operator-changes == 'true' || steps.git-check.outputs.crds-files-changes == 'true'
+        if: steps.git-check.outputs.crd-changes == 'true' || steps.git-check.outputs.operator-changes == 'true' || steps.git-check.outputs.crds-files-changes == 'true' || steps.git-check.outputs.rbac-files-changes == 'true'
         run: |
           echo "CRDs are not up to date. Please run 'task operator-manifests' and commit the changes."
           exit 1
@@ -173,10 +174,11 @@ jobs:
         # Before someone says it, yes we could just put the number here and not the full image name,
         # but we want to make sure renovate bumps the versions when new ones are released. Doing that with
         # just the number is a bit more difficult and i like simple things. The newest version appears in
-        # both lists so renovate keeps them in step.
+        # both lists so renovate keeps them in step. Renovate only bumps patch versions; rotate minors by hand
+        # here and in test-e2e-lifecycle.yml.
         version: ${{ github.event_name == 'pull_request'
-          && fromJSON('["kindest/node:v1.35.1"]')
-          || fromJSON('["kindest/node:v1.33.7", "kindest/node:v1.34.3", "kindest/node:v1.35.1"]') }}
+          && fromJSON('["kindest/node:v1.37.0"]')
+          || fromJSON('["kindest/node:v1.35.8", "kindest/node:v1.36.4", "kindest/node:v1.37.0"]') }}
     
     steps:
     - name: Checkout code

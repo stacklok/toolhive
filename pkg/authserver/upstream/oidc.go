@@ -125,6 +125,12 @@ var ErrNonceMismatch = errors.New("ID token nonce does not match expected value"
 // Per OIDC Core Section 12.2, the sub claim MUST be identical across refreshes.
 var ErrSubjectMismatch = errors.New("ID token subject does not match expected value")
 
+// ErrIDTokenInvalid is wrapped by the error a refresh returns when the
+// refreshed ID token fails validation (signature, issuer, audience or expiry),
+// so callers can tell it from a transport or token endpoint failure with
+// errors.Is.
+var ErrIDTokenInvalid = errors.New("ID token validation failed")
+
 // ErrNonceMissing is returned when the ID token does not contain a nonce claim
 // but one was expected (because a nonce was sent in the authorization request).
 var ErrNonceMissing = errors.New("ID token missing nonce claim when nonce was expected")
@@ -486,7 +492,7 @@ func (p *OIDCProviderImpl) validateRefreshedIDToken(
 		}
 		lastErr = err
 		if !isTransientIDTokenValidationError(err) {
-			return nil, fmt.Errorf("ID token validation failed: %w", err)
+			return nil, fmt.Errorf("%w: %w", ErrIDTokenInvalid, err)
 		}
 		slog.Warn("transient ID token validation failure after token refresh; retrying without re-exchanging",
 			"attempt", attempt,

@@ -58,6 +58,7 @@ type StdioTransport struct {
 	host              string
 	proxyPort         int
 	containerName     string
+	containerBaseName string
 	deployer          rt.Deployer
 	debug             bool
 	middlewares       []types.NamedMiddleware
@@ -200,6 +201,35 @@ func (t *StdioTransport) setContainerName(containerName string) {
 	t.containerName = containerName
 }
 
+// setContainerBaseName configures the transport with the canonical workload
+// base name so exact-ID runtime operations can verify container ownership.
+func (t *StdioTransport) setContainerBaseName(baseName string) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.containerBaseName = baseName
+}
+
+func (t *StdioTransport) attachToContainer(ctx context.Context) (io.WriteCloser, io.ReadCloser, error) {
+	if exactRT, ok := t.deployer.(rt.ExactContainerRuntime); ok {
+		return exactRT.AttachToContainerByID(ctx, t.containerName, t.containerBaseName)
+	}
+	return t.deployer.AttachToWorkload(ctx, t.containerName)
+}
+
+func (t *StdioTransport) isContainerRunning(ctx context.Context) (bool, error) {
+	if exactRT, ok := t.deployer.(rt.ExactContainerRuntime); ok {
+		return exactRT.IsContainerRunningByID(ctx, t.containerName, t.containerBaseName)
+	}
+	return t.deployer.IsWorkloadRunning(ctx, t.containerName)
+}
+
+func (t *StdioTransport) stopContainer(ctx context.Context) error {
+	if exactRT, ok := t.deployer.(rt.ExactContainerRuntime); ok {
+		return exactRT.StopContainerByID(ctx, t.containerName, t.containerBaseName)
+	}
+	return t.deployer.StopWorkload(ctx, t.containerName)
+}
+
 // setTargetURI configures the transport with the target URI for proxying.
 // For stdio transport, this is a no-op as stdio doesn't use a target URI.
 // This is an unexported method used by the option pattern.
@@ -223,7 +253,7 @@ func (t *StdioTransport) Start(ctx context.Context) error {
 
 	// Attach to the container
 	var err error
-	t.stdin, t.stdout, err = t.deployer.AttachToWorkload(ctx, t.containerName)
+	t.stdin, t.stdout, err = t.attachToContainer(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to attach to container: %w", err)
 	}
@@ -251,12 +281,15 @@ func (t *StdioTransport) Start(ctx context.Context) error {
 	// Start processing messages in a goroutine
 	go t.processMessages(ctx, t.stdin, t.stdout)
 
-	// Create a container monitor
-	monitorRuntime, err := container.NewFactory().Create(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to create container monitor: %w", err)
+	// Create a container monitor (reuse deployer when it already implements Runtime)
+	monitorRuntime, ok := t.deployer.(rt.Runtime)
+	if !ok {
+		monitorRuntime, err = container.NewFactory().Create(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to create container monitor: %w", err)
+		}
 	}
-	t.monitor = container.NewMonitor(monitorRuntime, t.containerName)
+	t.monitor = container.NewMonitorWithBaseName(monitorRuntime, t.containerName, t.containerBaseName)
 
 	// Start monitoring the container
 	t.errorCh, err = t.monitor.StartMonitoring(ctx)
@@ -361,13 +394,13 @@ func (t *StdioTransport) Stop(ctx context.Context) error {
 	// Stop the container if deployer is available and we haven't already stopped it
 	if t.deployer != nil && t.containerName != "" {
 		// Check if the workload is still running before trying to stop it
-		running, err := t.deployer.IsWorkloadRunning(ctx, t.containerName)
+		running, err := t.isContainerRunning(ctx)
 		if err != nil {
 			// If there's an error checking the workload status, it might be gone already
 			slog.Warn("failed to check workload status", "error", err)
 		} else if running {
 			// Only try to stop the workload if it's still running
-			if err := t.deployer.StopWorkload(ctx, t.containerName); err != nil {
+			if err := t.stopContainer(ctx); err != nil {
 				slog.Warn("failed to stop workload", "error", err)
 			}
 		}
@@ -475,8 +508,18 @@ func (t *StdioTransport) processMessages(ctx context.Context, _ io.WriteCloser, 
 			slog.Debug("processing incoming message and sending to container")
 			// Use t.stdin instead of parameter so it uses the current stdin after re-attachment
 			t.mutex.Lock()
+			select {
+			case <-t.shutdownCh:
+				t.mutex.Unlock()
+				return
+			default:
+			}
 			currentStdin := t.stdin
 			t.mutex.Unlock()
+			if currentStdin == nil {
+				slog.Debug("container stdin is closed, dropping message")
+				continue
+			}
 			if err := t.sendMessageToContainer(ctx, currentStdin, msg); err != nil {
 				slog.Error("error sending message to container", "error", err)
 			}
@@ -512,7 +555,7 @@ func (t *StdioTransport) attemptReattachment(ctx context.Context, stdout io.Read
 		default:
 		}
 
-		running, checkErr := t.deployer.IsWorkloadRunning(ctx, t.containerName)
+		running, checkErr := t.isContainerRunning(ctx)
 		if checkErr != nil {
 			// Check if error is due to Docker being unavailable
 			if isDockerSocketError(checkErr) {
@@ -534,8 +577,12 @@ func (t *StdioTransport) attemptReattachment(ctx context.Context, stdout io.Read
 		slog.Warn("container is still running after stdout EOF, attempting to re-attach")
 
 		// Try to re-attach to the container
-		newStdin, newStdout, attachErr := t.deployer.AttachToWorkload(ctx, t.containerName)
+		newStdin, newStdout, attachErr := t.attachToContainer(ctx)
 		if attachErr != nil {
+			if errors.Is(attachErr, rt.ErrReattachNotSupported) {
+				// Retrying cannot help; the failure is logged once below.
+				return nil, backoff.Permanent(attachErr)
+			}
 			slog.Error("failed to re-attach to container",
 				"attempt", attemptCount, "max_retries", maxRetries, "error", attachErr)
 			return nil, attachErr // Retry
@@ -573,15 +620,58 @@ func (t *StdioTransport) attemptReattachment(ctx context.Context, stdout io.Read
 	)
 
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case errors.Is(err, rt.ErrReattachNotSupported):
+			slog.Warn("container runtime does not support re-attaching stdio streams, shutting down transport for recovery",
+				"container", t.containerName, "error", err)
+			t.handleUnrecoverableTransportError(err)
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 			slog.Warn("re-attachment cancelled or timed out", "error", err)
-		} else {
+		default:
 			slog.Warn("failed to re-attach after all retry attempts")
 		}
 		return false
 	}
 
 	return true
+}
+
+// handleUnrecoverableTransportError records a restartable failure and triggers
+// transport shutdown when stdio attachment is permanently lost while the
+// container itself may still be running (for example when a runtime returns
+// ErrReattachNotSupported). Without this, the container monitor would never
+// report an exit and the proxy would stay running without an active stdout
+// reader.
+func (t *StdioTransport) handleUnrecoverableTransportError(err error) {
+	// Fast path: if an intentional shutdown is already underway, do not record
+	// a restartable failure or wait on t.mutex.
+	select {
+	case <-t.shutdownCh:
+		return
+	default:
+	}
+
+	t.mutex.Lock()
+	select {
+	case <-t.shutdownCh:
+		t.mutex.Unlock()
+		return
+	default:
+	}
+
+	t.exitErrMutex.Lock()
+	if t.containerExitErr == nil {
+		t.containerExitErr = err
+	}
+	t.exitErrMutex.Unlock()
+	t.mutex.Unlock()
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if stopErr := t.Stop(stopCtx); stopErr != nil {
+		slog.Error("error stopping transport after unrecoverable stdio failure", "error", stopErr)
+	}
 }
 
 // processStdout reads from the container's stdout and processes JSON-RPC messages.
@@ -724,6 +814,10 @@ func (t *StdioTransport) parseAndForwardJSONRPC(ctx context.Context, line string
 
 // sendMessageToContainer sends a JSON-RPC message to the container.
 func (*StdioTransport) sendMessageToContainer(_ context.Context, stdin io.Writer, msg jsonrpc2.Message) error {
+	if stdin == nil {
+		return fmt.Errorf("container stdin is not available")
+	}
+
 	// Serialize the message
 	data, err := jsonrpc2.EncodeMessage(msg)
 	if err != nil {
@@ -809,4 +903,12 @@ func (t *StdioTransport) ShouldRestart() bool {
 	// Don't restart if container was removed or restarted by Docker (use typed error check)
 	return !errors.Is(t.containerExitErr, rt.ErrContainerRemoved) &&
 		!errors.Is(t.containerExitErr, rt.ErrContainerRestarted)
+}
+
+// WasContainerRemoved reports whether the container monitor explicitly observed
+// that the container was removed from the runtime.
+func (t *StdioTransport) WasContainerRemoved() bool {
+	t.exitErrMutex.Lock()
+	defer t.exitErrMutex.Unlock()
+	return errors.Is(t.containerExitErr, rt.ErrContainerRemoved)
 }

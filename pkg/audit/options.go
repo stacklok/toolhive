@@ -32,7 +32,8 @@ type options struct {
 // With a logger the auditor opens no log writer, so Close releases nothing, and
 // a Config that sets LogFile is rejected: the logger decides where events go.
 //
-// It applies to the Auditor and the WorkflowAuditor only. Events logged through
+// It applies to the Auditor, the WorkflowAuditor and the AuthServerAuditor
+// only. Events logged through
 // a logger from NewAuditLogger, such as the OBO token-exchange events, do not
 // reach it.
 func WithLogger(logger *slog.Logger) Option {

@@ -134,6 +134,14 @@ func stopAllWorkloads(ctx context.Context, workloadManager workloads.Manager) er
 		return nil
 	}
 
+	workloadNames, skipped := filterWorkloadsForBulkOp(ctx, workloadManager, workloadNames, "stop")
+	if len(workloadNames) == 0 {
+		if skipped > 0 {
+			fmt.Println("No running workloads managed by the active runtime to stop")
+		}
+		return nil
+	}
+
 	// Stop all workloads using the bulk method
 	complete, err := workloadManager.StopWorkloads(ctx, workloadNames)
 	if err != nil {
@@ -184,6 +192,14 @@ func stopWorkloadsByGroup(ctx context.Context, workloadManager workloads.Manager
 	var workloadNames []string
 	for _, workload := range groupWorkloads {
 		workloadNames = append(workloadNames, workload.Name)
+	}
+
+	workloadNames, skipped := filterWorkloadsForBulkOp(ctx, workloadManager, workloadNames, "stop")
+	if len(workloadNames) == 0 {
+		if skipped > 0 {
+			fmt.Printf("No running MCP servers managed by the active runtime found in group '%s'\n", groupName)
+		}
+		return nil
 	}
 
 	// Stop workloads in the group

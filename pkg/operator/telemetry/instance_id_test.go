@@ -33,8 +33,10 @@ const testNamespace = "toolhive-test"
 func enableUpdateChecks(t *testing.T) {
 	t.Helper()
 	t.Setenv(updates.EnvVarSkipUpdateCheck, "")
+	t.Setenv(updates.EnvVarNodeName, "")
 	for _, name := range []string{
 		"GITHUB_ACTIONS", "CI", "GITLAB_CI", "CIRCLECI", "TRAVIS", "BUILDKITE", "DRONE", "CONTINUOUS_INTEGRATION",
+		"TF_BUILD", "JENKINS_URL", "CODEBUILD_BUILD_ID", "BITBUCKET_BUILD_NUMBER", "TEAMCITY_VERSION",
 	} {
 		t.Setenv(name, "")
 	}

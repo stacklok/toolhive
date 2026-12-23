@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
@@ -82,22 +82,22 @@ func TestDeviceAuthorizationHandler_ClientAuthentication(t *testing.T) {
 	t.Parallel()
 
 	const correctSecret = "s3cret-value"
-	hashed, err := bcrypt.GenerateFromPassword([]byte(correctSecret), bcrypt.DefaultCost)
+	secret, err := oauth2.NewBCryptClientSecretPlain(correctSecret, bcrypt.DefaultCost)
 	require.NoError(t, err)
 
 	stor := storage.NewMemoryStorage()
 	ctx := context.Background()
 
-	confidentialClient := &fosite.DefaultClient{
-		ID:         "confidential-device-client",
-		Secret:     hashed,
-		GrantTypes: []string{oauthproto.GrantTypeDeviceCode},
-		Scopes:     []string{"openid"},
-		Public:     false,
+	confidentialClient := &oauth2.DefaultClient{
+		ID:           "confidential-device-client",
+		ClientSecret: secret,
+		GrantTypes:   []string{oauthproto.GrantTypeDeviceCode},
+		Scopes:       []string{"openid"},
+		Public:       false,
 	}
 	require.NoError(t, stor.RegisterClient(ctx, confidentialClient))
 
-	publicClient := &fosite.DefaultClient{
+	publicClient := &oauth2.DefaultClient{
 		ID:         "public-device-client",
 		GrantTypes: []string{oauthproto.GrantTypeDeviceCode},
 		Scopes:     []string{"openid"},
@@ -105,14 +105,8 @@ func TestDeviceAuthorizationHandler_ClientAuthentication(t *testing.T) {
 	}
 	require.NoError(t, stor.RegisterClient(ctx, publicClient))
 
-	fositeConfig := &fosite.Config{}
-	provider := fosite.NewOAuth2Provider(stor, fositeConfig)
-	// fosite.Config.GetSecretsHasher lazily initializes ClientSecretsHasher on
-	// first call, with no synchronization -- calling it once here, before any
-	// parallel subtest below can race on that lazy init, forces the
-	// initialization to happen single-threaded so every subsequent read (from
-	// any goroutine) sees an already-populated field.
-	fositeConfig.GetSecretsHasher(ctx)
+	fositeConfig := &oauth2.Config{}
+	provider := oauth2.New(stor, fositeConfig)
 
 	config := &server.AuthorizationServerConfig{
 		Config:            fositeConfig,
@@ -189,8 +183,8 @@ type cimdRateLimitedStorage struct {
 	*storage.MemoryStorage
 }
 
-func (cimdRateLimitedStorage) GetClient(context.Context, string) (fosite.Client, error) {
-	return nil, fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
+func (cimdRateLimitedStorage) GetClient(context.Context, string) (oauth2.Client, error) {
+	return nil, oauth2.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
 }
 
 func TestDeviceAuthorizationHandler_CIMDRateLimited(t *testing.T) {
@@ -199,9 +193,8 @@ func TestDeviceAuthorizationHandler_CIMDRateLimited(t *testing.T) {
 	mem := storage.NewMemoryStorage()
 	t.Cleanup(func() { _ = mem.Close() })
 	stor := cimdRateLimitedStorage{MemoryStorage: mem}
-	fositeConfig := &fosite.Config{}
-	provider := fosite.NewOAuth2Provider(stor, fositeConfig)
-	fositeConfig.GetSecretsHasher(context.Background())
+	fositeConfig := &oauth2.Config{}
+	provider := oauth2.New(stor, fositeConfig)
 	h, err := NewHandler(provider, &server.AuthorizationServerConfig{
 		Config:            fositeConfig,
 		ScopesSupported:   []string{"openid"},

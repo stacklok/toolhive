@@ -225,16 +225,29 @@ jobs:
           permission-contents: write
 
       # Gates the notarize.macos pipe in .goreleaser.yaml, and warns when the
-      # signing secrets are absent so unsigned releases are visible in the log.
+      # signing or notarization secrets are absent so unsigned or unnotarized
+      # releases are visible in the log.
       - name: Determine macOS signing configuration
         id: macos-signing
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_ISSUER_ID: ${{ secrets.APPLE_ISSUER_ID }}
         run: |
           set -euo pipefail
           if [[ -n "$APPLE_CERTIFICATE" ]]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
             echo "✅ Apple signing credentials present — darwin binaries will be Developer ID signed"
+            if [[ -z "$APPLE_CERTIFICATE_PASSWORD" ]]; then
+              echo "::warning title=macOS certificate password missing::APPLE_CERTIFICATE is configured but APPLE_CERTIFICATE_PASSWORD is empty, so signing fails unless the .p12 has no password."
+            fi
+            if [[ -n "$APPLE_API_KEY" && -n "$APPLE_KEY_ID" && -n "$APPLE_ISSUER_ID" ]]; then
+              echo "✅ App Store Connect API key present — darwin binaries will be notarized"
+            else
+              echo "::warning title=macOS binaries not notarized::APPLE_API_KEY, APPLE_KEY_ID and APPLE_ISSUER_ID are not all configured, so the darwin thv binaries are signed but not notarized and Gatekeeper rejects them when quarantined."
+            fi
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "::warning title=macOS binaries unsigned::APPLE_CERTIFICATE is not configured, so the darwin thv binaries ship ad-hoc signed with no Team ID. See issue #5862."
@@ -268,6 +281,11 @@ jobs:
           MACOS_SIGN_ENABLED: ${{ steps.macos-signing.outputs.enabled }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # App Store Connect API key for notarization, under the same secret
+          # names toolhive-studio uses. Any of them empty means sign-only.
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_ISSUER_ID: ${{ secrets.APPLE_ISSUER_ID }}
           COSIGN_SIGNING_CONFIG: ${{ runner.temp }}/signing-config.json
 
       - name: Generate subject

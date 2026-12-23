@@ -82,6 +82,12 @@ func WithActorResolver(resolver coreaudit.ActorResolver) Option {
 // NewAuditorWithTransport rejects a limiter without WithActorResolver, since
 // an Auditor in identity mode writes no refusals. The WorkflowAuditor, whose
 // events are never refusals, ignores it. A nil limiter is ignored.
+//
+// The AuthServerAuditor takes it too, needs no actor resolver (each call
+// names its actor), and writes its refusals and every anonymous event
+// through it. Its component defaults to "toolhive-authserver". Without a
+// limiter it builds its own on its logger and closes it on Close, so its
+// refusals are bounded either way.
 func WithRefusalLimiter(limiter *coreaudit.RefusalLimiter) Option {
 	return func(o *options) {
 		if limiter != nil {

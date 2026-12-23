@@ -40,26 +40,33 @@ linters:
           deny:
             - pkg: io/ioutil
               desc: this is deprecated
-        # go-jose v3 decodes JSON with no nesting limit (GHSA-vvm8-gf78-28g4),
-        # and fosite's token/jwt package parses tokens with it. Only the files
-        # below may import either, and none of them parses a JWT. A new
-        # importer must refuse fositejose.IsUnsafeJWS tokens before it parses
-        # one, then join this list.
-        restrict_go_jose_v3:
+            - pkg: github.com/go-jose/go-jose/v3
+              desc: go-jose v3 is unmaintained and has known vulnerabilities (GHSA-vvm8-gf78-28g4); use github.com/go-jose/go-jose/v4
+            - pkg: github.com/ory/fosite/token/jwt
+              desc: ory/fosite is archived and replaced by authelia.com/provider/oauth2
+        # Untrusted JWTs reaching the OAuth2 provider's token/jwt or jose
+        # packages must be screened with oauth2jose.IsUnsafeJWS first (to refuse
+        # JSON serializations, embedded jwk headers, oversized protected headers,
+        # and deeply nested JSON). Only the files below may import either
+        # package; a new importer must guard untrusted inputs with
+        # oauth2jose.IsUnsafeJWS before joining this list.
+        restrict_provider_jwt:
           list-mode: lax
           files:
             - $all
             - '!$test'
-            - '!**/pkg/authserver/internal/fositejose/fositejose.go'
-            - '!**/pkg/authserver/server/provider.go'
+            - '!**/pkg/authserver/internal/oauth2jose/oauth2jose.go'
             - '!**/pkg/authserver/server/access_token_signer.go'
+            - '!**/pkg/authserver/server/client_assertion_errors.go'
+            - '!**/pkg/authserver/server/private_key_jwt_client_auth.go'
+            - '!**/pkg/authserver/server/provider.go'
             - '!**/pkg/authserver/server/session/session.go'
             - '!**/test/e2e/oidc_mock.go'
           deny:
-            - pkg: github.com/go-jose/go-jose/v3
-              desc: go-jose v3 has no JSON nesting limit (GHSA-vvm8-gf78-28g4); use go-jose v4, or guard with fositejose.IsUnsafeJWS
-            - pkg: github.com/ory/fosite/token/jwt
-              desc: fosite's JWT parser uses go-jose v3 (GHSA-vvm8-gf78-28g4); guard with fositejose.IsUnsafeJWS before parsing
+            - pkg: authelia.com/provider/jose
+              desc: use github.com/go-jose/go-jose/v4, or bridge provider types through oauth2jose and guard untrusted JWTs with oauth2jose.IsUnsafeJWS
+            - pkg: authelia.com/provider/oauth2/token/jwt
+              desc: guard untrusted JWTs with oauth2jose.IsUnsafeJWS before passing them to the OAuth2 provider's token/jwt package
         # CEL type checking is not linear in expression length, and matcher
         # expressions come from namespaced resources, so they compile through
         # pkg/celmatcher, which bounds their shape first. The AWS STS role

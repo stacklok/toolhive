@@ -19,10 +19,11 @@ import (
 
 	mobyclient "github.com/moby/moby/client"
 
+	"github.com/stacklok/toolhive/pkg/container/internal/netproxy"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 )
 
-var hostGatewayNames = [...]string{dockerGatewayHostname, dockerAltGatewayHostname, podmanGatewayHostname}
+var hostGatewayNames = netproxy.HostGatewayNames
 
 // dockerHostGatewayMapping asks Docker to write its host-gateway address into
 // the DNS sidecar's hosts file. On Docker Desktop and similar VM runtimes that
@@ -79,42 +80,12 @@ func (c *Client) discoverHostAliases(ctx context.Context, dnsContainerID string)
 // Desktop, Colima, Podman machine) or behind a remote DOCKER_HOST, or ToolHive
 // itself runs in a container, those are not the runtime host's addresses.
 func (*Client) hostInterfaceAddrs() ([]netip.Addr, error) {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil, fmt.Errorf("list host interface addresses: %w", err)
-	}
-	return protectedInterfaceAddrs(addrs), nil
+	return netproxy.HostInterfaceAddrs()
 }
 
-// protectedInterfaceAddrs converts interface addresses to the form the proxy
-// policy uses. Loopback, unspecified and link-local addresses are left out
-// because the egress proxy refuses those ranges anyway (see
-// refusedDestinations); multicast addresses because they are never a TCP
-// destination.
+// protectedInterfaceAddrs delegates to netproxy.ProtectedInterfaceAddrs.
 func protectedInterfaceAddrs(addrs []net.Addr) []netip.Addr {
-	var result []netip.Addr
-	for _, a := range addrs {
-		var ip net.IP
-		switch v := a.(type) {
-		case *net.IPNet:
-			ip = v.IP
-		case *net.IPAddr:
-			ip = v.IP
-		default:
-			continue
-		}
-		addr, ok := netip.AddrFromSlice(ip)
-		if !ok {
-			continue
-		}
-		addr = addr.Unmap()
-		if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() ||
-			addr.IsMulticast() || addr.IsLinkLocalMulticast() {
-			continue
-		}
-		result = append(result, addr)
-	}
-	return result
+	return netproxy.ProtectedInterfaceAddrs(addrs)
 }
 
 // Bound the entire archive as well as the member, so extended headers, padding,

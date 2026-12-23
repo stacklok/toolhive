@@ -271,8 +271,6 @@ func (s *BulkClientRequest) Validate() error {
 
 func (s ClientClientApp) Validate() error {
 	switch s {
-	case "roo-code":
-		return nil
 	case "cline":
 		return nil
 	case "cursor":
@@ -322,6 +320,8 @@ func (s ClientClientApp) Validate() error {
 	case "qoder":
 		return nil
 	case "pi":
+		return nil
+	case "t3-code":
 		return nil
 	default:
 		return errors.Errorf("invalid value: %v", s)

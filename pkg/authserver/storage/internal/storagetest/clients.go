@@ -11,12 +11,12 @@ import (
 	"math/big"
 	"testing"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
+	"github.com/stacklok/toolhive/pkg/authserver/internal/oauth2jose"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -50,18 +50,18 @@ func StoredPrivateKeyJWTClientCases() []struct {
 }
 
 // StoredPrivateKeyJWTClient returns a private_key_jwt client with keys.
-func StoredPrivateKeyJWTClient(id string, keys []jose.JSONWebKey) *fosite.DefaultOpenIDConnectClient {
-	return &fosite.DefaultOpenIDConnectClient{
-		DefaultClient:                     &fosite.DefaultClient{ID: id},
-		TokenEndpointAuthMethod:           oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
-		TokenEndpointAuthSigningAlgorithm: "RS256",
-		JSONWebKeys:                       fositejose.ToFositeKeySet(&jose.JSONWebKeySet{Keys: keys}),
+func StoredPrivateKeyJWTClient(id string, keys []jose.JSONWebKey) *oauth2.DefaultJARClient {
+	return &oauth2.DefaultJARClient{
+		DefaultClient:               &oauth2.DefaultClient{ID: id},
+		TokenEndpointAuthMethod:     oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
+		TokenEndpointAuthSigningAlg: "RS256",
+		JSONWebKeys:                 oauth2jose.ToProviderKeySet(&jose.JSONWebKeySet{Keys: keys}),
 	}
 }
 
 // NewConfiguredPrivateKeyJWTClient builds a pre-provisioned private_key_jwt
 // client holding a fresh public key.
-func NewConfiguredPrivateKeyJWTClient(t *testing.T, id string) fosite.Client {
+func NewConfiguredPrivateKeyJWTClient(t *testing.T, id string) oauth2.Client {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -91,10 +91,10 @@ func RequireKeyRotationOverwrites(t *testing.T, s storage.Storage) {
 	got, err := s.GetClient(ctx, "broker")
 	require.NoError(t, err)
 	assert.False(t, registration.DCRIssued(got))
-	oidc, ok := got.(fosite.OpenIDConnectClient)
+	authClient, ok := got.(oauth2.AuthenticationMethodClient)
 	require.True(t, ok)
-	assert.Equal(t, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT, oidc.GetTokenEndpointAuthMethod())
-	assert.Equal(t, rotated.(fosite.OpenIDConnectClient).GetJSONWebKeys().Keys[0].Key, oidc.GetJSONWebKeys().Keys[0].Key)
+	assert.Equal(t, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT, authClient.GetTokenEndpointAuthMethod())
+	assert.Equal(t, rotated.(oauth2.AuthenticationMethodClient).GetJSONWebKeys().Keys[0].Key, authClient.GetJSONWebKeys().Keys[0].Key)
 }
 
 // RequireSecretClientShapes round-trips an unpinned and a client_secret_post
@@ -103,7 +103,7 @@ func RequireKeyRotationOverwrites(t *testing.T, s storage.Storage) {
 func RequireSecretClientShapes(t *testing.T, s storage.Storage) {
 	t.Helper()
 	ctx := t.Context()
-	build := func(id, method string) fosite.Client {
+	build := func(id, method string) oauth2.Client {
 		client, err := registration.NewStaticDelegateClient(registration.Config{
 			ID:                      id,
 			Secret:                  "a-delegate-secret-of-sufficient-length",
@@ -120,23 +120,23 @@ func RequireSecretClientShapes(t *testing.T, s storage.Storage) {
 
 	unpinned, err := s.GetClient(ctx, "unpinned")
 	require.NoError(t, err)
-	assert.NotImplements(t, (*fosite.OpenIDConnectClient)(nil), unpinned)
-	assert.NotEmpty(t, unpinned.GetHashedSecret())
+	assert.NotImplements(t, (*oauth2.AuthenticationMethodClient)(nil), unpinned)
+	assert.NotEmpty(t, registration.ClientSecretHash(unpinned.GetClientSecret()))
 	assert.False(t, registration.DCRIssued(unpinned))
 
 	pinned, err := s.GetClient(ctx, "pinned")
 	require.NoError(t, err)
-	assert.Implements(t, (*fosite.OpenIDConnectClient)(nil), pinned)
+	assert.Implements(t, (*oauth2.AuthenticationMethodClient)(nil), pinned)
 	assert.Equal(t, oauthproto.TokenEndpointAuthMethodClientSecretPost,
-		pinned.(fosite.OpenIDConnectClient).GetTokenEndpointAuthMethod())
-	assert.NotEmpty(t, pinned.GetHashedSecret())
+		pinned.(oauth2.AuthenticationMethodClient).GetTokenEndpointAuthMethod())
+	assert.NotEmpty(t, registration.ClientSecretHash(pinned.GetClientSecret()))
 	assert.False(t, registration.DCRIssued(pinned))
 
 	require.NoError(t, s.ReconcileConfiguredClient(ctx, build("unpinned", oauthproto.TokenEndpointAuthMethodClientSecretPost)))
 	switched, err := s.GetClient(ctx, "unpinned")
 	require.NoError(t, err)
-	assert.Implements(t, (*fosite.OpenIDConnectClient)(nil), switched)
+	assert.Implements(t, (*oauth2.AuthenticationMethodClient)(nil), switched)
 	assert.Equal(t, oauthproto.TokenEndpointAuthMethodClientSecretPost,
-		switched.(fosite.OpenIDConnectClient).GetTokenEndpointAuthMethod())
-	assert.NotEmpty(t, switched.GetHashedSecret())
+		switched.(oauth2.AuthenticationMethodClient).GetTokenEndpointAuthMethod())
+	assert.NotEmpty(t, registration.ClientSecretHash(switched.GetClientSecret()))
 }

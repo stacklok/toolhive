@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -25,7 +25,7 @@ func TestClientAdmissionStorage_BackendEdges(t *testing.T) {
 	boom := errors.New("boom")
 	tests := []struct {
 		name    string
-		client  fosite.Client
+		client  oauth2.Client
 		err     error
 		wantErr error
 	}{

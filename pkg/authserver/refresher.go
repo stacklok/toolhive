@@ -81,6 +81,9 @@ type upstreamTokenRefresher struct {
 	// userKeyed is set when storage is the user-keyed layer, which reads the
 	// canonical user from the context on every call.
 	userKeyed bool
+	// audit writes one event for each refresh that reaches the IdP. The
+	// zero value writes none.
+	audit upstreamAudit
 }
 
 // bumpClientGeneration makes every rejection remembered so far stop matching.
@@ -160,8 +163,8 @@ func (r *upstreamTokenRefresher) RefreshAndStore(
 // describing the remembered rejection is returned instead. The memory holds
 // ErrGrantRejected results for which rotatedElsewhere did not return a
 // successor (it also returns nil on a failed re-read, ErrNotFound, or an
-// expired successor), so transient and non-invalid_grant failures are always
-// retried. An entry is keyed on the row, the client registration generation
+// expired successor), so transient failures and other OAuth error codes are
+// always retried. An entry is keyed on the row, the client registration generation
 // read before the IdP call, and a digest of the row's refresh token, access
 // token and access token expiry. It runs inside the singleflight group for
 // rowID, so the check and the add do not race within a process. The row is
@@ -277,14 +280,21 @@ func (r *upstreamTokenRefresher) refreshAndStore(
 		return nil, fmt.Errorf("no upstream provider configured for %q", expired.ProviderID)
 	}
 
-	// Refresh tokens via the upstream provider
+	// Refresh tokens via the upstream provider. This runs once per real
+	// refresh: deduplicated callers wait on the singleflight leader, and a
+	// remembered rejection never gets here, so each call writes at most one
+	// event: a failure here, or, once the outcome of storing the new tokens is
+	// known, a success or a storage error below.
 	newTokens, err := provider.RefreshTokens(ctx, expired.RefreshToken, expired.UpstreamSubject)
 	if err != nil {
 		if errors.Is(err, upstream.ErrGrantRejected) {
 			if winner := r.rotatedElsewhere(ctx, sessionID, expired); winner != nil {
+				// Another replica's refresh won and wrote its own event; this
+				// rejection is the expected answer to the losing redemption.
 				return winner, nil
 			}
 		}
+		r.audit.refreshed(ctx, r.auditSessionID(sessionID), expired, err)
 		return nil, fmt.Errorf("upstream token refresh failed: %w", err)
 	}
 
@@ -358,7 +368,13 @@ func (r *upstreamTokenRefresher) refreshAndStore(
 
 	if err := r.compareAndSwapWithRetry(ctx, sessionID, expired.ProviderID, expectedRefreshToken, updated); err != nil {
 		if errors.Is(err, storage.ErrConcurrentRefresh) {
-			return r.resolveConcurrentRefreshConflict(ctx, sessionID, expired.ProviderID)
+			winner, conflictErr := r.resolveConcurrentRefreshConflict(ctx, sessionID, expired.ProviderID)
+			if conflictErr != nil {
+				r.audit.refreshStoreFailed(ctx, r.auditSessionID(sessionID), expired)
+				return nil, conflictErr
+			}
+			// Another replica's refresh won the race and wrote its own event.
+			return winner, nil
 		}
 
 		if !rotated {
@@ -370,11 +386,15 @@ func (r *upstreamTokenRefresher) refreshAndStore(
 			)
 			// Log session_id at DEBUG only; it is credential-adjacent.
 			slog.Debug("upstream token persist failure session", "session_id", sessionID)
+			r.audit.refreshed(ctx, r.auditSessionID(sessionID), expired, nil)
 			return updated, nil
 		}
 
-		return nil, r.cleanupAfterRotatedPersistFailure(ctx, sessionID, expired, err)
+		cleanupErr := r.cleanupAfterRotatedPersistFailure(ctx, sessionID, expired, err)
+		r.audit.refreshStoreFailed(ctx, r.auditSessionID(sessionID), expired)
+		return nil, cleanupErr
 	}
+	r.audit.refreshed(ctx, r.auditSessionID(sessionID), expired, nil)
 
 	slog.Debug("upstream tokens refreshed successfully",
 		"session_id", sessionID,
@@ -382,6 +402,17 @@ func (r *upstreamTokenRefresher) refreshAndStore(
 	)
 
 	return updated, nil
+}
+
+// auditSessionID returns the token session id an upstream refresh event names
+// for sessionID: sessionID itself, or "" with user-keyed storage, where rows
+// belong to the user rather than to a token session and sessionID is only the
+// storage key of the user's rows, which the event's actor already names.
+func (r *upstreamTokenRefresher) auditSessionID(sessionID string) string {
+	if r.userKeyed {
+		return ""
+	}
+	return sessionID
 }
 
 // cleanupAfterRotatedPersistFailure runs when the IdP rotated the refresh token
@@ -543,8 +574,8 @@ func (r *upstreamTokenRefresher) resolveConcurrentRefreshConflict(
 }
 
 // rotatedElsewhere is consulted when the upstream provider rejected this
-// call's refresh token with invalid_grant. A rotating provider answers that
-// way to the replica that loses a cross-process refresh race (singleflight
+// call's refresh token (upstream.ErrGrantRejected). A rotating provider answers
+// that way to the replica that loses a cross-process refresh race (singleflight
 // only deduplicates within this process), even though the winner has already
 // stored a valid row. If the stored row now holds a different refresh token
 // and an unexpired access token, that row is the result to use, so a lost race
@@ -571,7 +602,7 @@ func (r *upstreamTokenRefresher) rotatedElsewhere(
 		// still the rejected one, or it is gone. Anything else is a storage
 		// fault worth a diagnostic, though the caller's rejection still stands.
 		if !errors.Is(err, storage.ErrExpired) && !errors.Is(err, storage.ErrNotFound) {
-			slog.Debug("re-read after upstream invalid_grant failed; returning the rejection",
+			slog.Debug("re-read after upstream refresh rejection failed; returning the rejection",
 				"session_id", sessionID,
 				"provider_id", expired.ProviderID,
 				"error", err,

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -169,6 +170,13 @@ func NewMonitor(rt runtime.Runtime, containerName string) runtime.Monitor {
 	return runtime.NewMonitor(rt, containerName)
 }
 
+// NewMonitorWithBaseName creates a container monitor that targets containerName
+// directly and verifies expectedBaseName on runtimes supporting exact container
+// identity operations.
+func NewMonitorWithBaseName(rt runtime.Runtime, containerName, expectedBaseName string) runtime.Monitor {
+	return runtime.NewMonitorWithBaseName(rt, containerName, expectedBaseName)
+}
+
 // CheckRuntimeAvailable checks if any container runtime is available
 // and returns a user-friendly error message if none are found
 func CheckRuntimeAvailable() error {
@@ -184,12 +192,20 @@ func CheckRuntimeAvailable() error {
 		for _, r := range registered {
 			names = append(names, r.Name)
 		}
-		return fmt.Errorf("no container runtime available. ToolHive requires a Docker-compatible container runtime "+
-			"(Docker, Podman, or Colima) or Kubernetes to run MCP servers. Registered runtimes: [%s]",
-			strings.Join(names, ", "))
+		return formatNoRuntimeAvailableError(goruntime.GOOS, names)
 	}
 
 	return nil
+}
+
+func formatNoRuntimeAvailableError(goos string, registeredNames []string) error {
+	appleHint := ""
+	if goos == "darwin" {
+		appleHint = ", Apple container (run `container system start` on macOS Apple Silicon),"
+	}
+	return fmt.Errorf("no container runtime available. ToolHive requires a Docker-compatible container runtime "+
+		"(Docker, Podman, or Colima)%s or Kubernetes to run MCP servers. Registered runtimes: [%s]",
+		appleHint, strings.Join(registeredNames, ", "))
 }
 
 // autoDetectRuntime returns the first available runtime based on auto-detection.

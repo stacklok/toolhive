@@ -68,8 +68,8 @@ func NewFromStatusManager(statusManager statuses.StatusManager, opts ...Option) 
 
 // ListWorkloads lists container workloads and remote workloads from the state
 // store. Unless listAll is set, it only returns running workloads, and remote
-// workloads that are retrying authentication or unhealthy. labelFilters use
-// the key=value format.
+// workloads that are retrying authentication, unauthenticated, or unhealthy.
+// labelFilters use the key=value format.
 func (l *Lister) ListWorkloads(
 	ctx context.Context,
 	listAll bool,
@@ -125,12 +125,12 @@ func (l *Lister) listRemoteWorkloads(
 			continue
 		}
 
-		// AuthRetrying and Unhealthy remote workloads recover without user
-		// intervention, unlike local ones whose proxy stops when unhealthy.
-		if !listAll &&
-			workloadStatus.Status != rt.WorkloadStatusRunning &&
-			workloadStatus.Status != rt.WorkloadStatusAuthRetrying &&
-			workloadStatus.Status != rt.WorkloadStatusUnhealthy {
+		// Surface remote workloads whose proxy stays live and configured in
+		// MCP clients: AuthRetrying and Unhealthy recover without user
+		// intervention (unlike local workloads, whose proxy stops when
+		// unhealthy), and Unauthenticated keeps serving until the user stops
+		// or re-authenticates it.
+		if !listAll && !isDefaultVisibleRemoteStatus(workloadStatus.Status) {
 			continue
 		}
 
@@ -145,10 +145,11 @@ func (l *Lister) listRemoteWorkloads(
 func remoteWorkload(name string, runConfig RunConfig, status core.Workload) core.Workload {
 	proxyURL := ""
 	if runConfig.Port > 0 {
+		host := transporttypes.EffectiveProxyHost(runConfig.Host, transporttypes.LocalhostIPv4)
 		proxyURL = transporttypes.GenerateMCPServerURL(
 			runConfig.Transport.String(),
 			string(runConfig.ProxyMode),
-			transporttypes.LocalhostIPv4,
+			host,
 			runConfig.Port,
 			name,
 			runConfig.RemoteURL,
@@ -168,5 +169,28 @@ func remoteWorkload(name string, runConfig RunConfig, status core.Workload) core
 		CreatedAt:     status.CreatedAt,
 		Labels:        runConfig.ContainerLabels,
 		Remote:        true,
+	}
+}
+
+// isDefaultVisibleRemoteStatus reports whether a remote workload in the given
+// status is shown by default when listAll is false. These are the steady-state
+// statuses where the remote proxy remains live and registered in MCP clients.
+func isDefaultVisibleRemoteStatus(status rt.WorkloadStatus) bool {
+	switch status {
+	case rt.WorkloadStatusRunning,
+		rt.WorkloadStatusAuthRetrying,
+		rt.WorkloadStatusUnauthenticated,
+		rt.WorkloadStatusUnhealthy:
+		return true
+	case rt.WorkloadStatusStarting,
+		rt.WorkloadStatusStopping,
+		rt.WorkloadStatusStopped,
+		rt.WorkloadStatusRemoving,
+		rt.WorkloadStatusError,
+		rt.WorkloadStatusPolicyStopped,
+		rt.WorkloadStatusUnknown:
+		return false
+	default:
+		return false
 	}
 }

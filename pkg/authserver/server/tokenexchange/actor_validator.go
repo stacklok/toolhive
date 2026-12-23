@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 )
 
 //go:generate mockgen -destination=mocks/mock_actor_validator.go -package=mocks -source=actor_validator.go ActorTokenValidator
@@ -358,7 +358,7 @@ func mapActorOutcome(res ActorResult, err error, checkedAt time.Time) (ActorResu
 // actor_unauthorized code for policy refusals instead. Whether to follow it is
 // deferred while the draft is not adopted.
 func actorRefusal(reason ActorDeniedReason, cause string) error {
-	refusal := exactReason(fosite.ErrInvalidRequest.ErrorField, string(reason))
+	refusal := exactReason(oauth2.ErrInvalidRequest.ErrorField, string(reason))
 	if cause != "" {
 		refusal = refusal.WithWrap(errors.New(cause))
 	}
@@ -486,7 +486,7 @@ func isASCIILetterOrDigit(c byte) bool {
 // here: fosite appends the debug text to error_description.
 func actorValidationFailed(cause error) error {
 	return errorsx.WithStack(
-		fosite.ErrServerError.WithHint("The actor token could not be validated.").WithWrap(cause))
+		oauth2.ErrServerError.WithHint("The actor token could not be validated.").WithWrap(cause))
 }
 
 // actorOutcome is what the validator goroutine reports: its answer, or a

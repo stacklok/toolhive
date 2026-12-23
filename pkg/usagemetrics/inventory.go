@@ -20,8 +20,14 @@ const (
 	// existing proxy and user metrics are computed from.
 	defaultInventoryEndpoint = "https://updates.stacklok.com/api/v1/inventory"
 
-	// inventoryComponent is the User-Agent component of inventory reports.
+	// inventoryComponent is the User-Agent component of inventory reports from
+	// an API server that ToolHive Studio has not used.
 	inventoryComponent = "serve"
+	// inventoryComponentUI is the User-Agent component of inventory reports
+	// once ToolHive Studio has used the API server. It matches the component
+	// the update check reports for Studio requests, so dashboards can tell
+	// Studio users from CLI users.
+	inventoryComponentUI = "UI"
 
 	// inventoryFirstReportDelay gives a freshly started API server time to
 	// settle (and the update check time to create the anonymous ID) before the
@@ -69,6 +75,7 @@ type InventoryReporter struct {
 	instanceID string
 	snapshot   func(context.Context) (Inventory, error)
 	enabled    func() bool
+	fromStudio func() bool
 	client     *Client
 	firstDelay time.Duration
 	interval   time.Duration
@@ -77,9 +84,13 @@ type InventoryReporter struct {
 // NewInventoryReporter creates a reporter. snapshot returns the current
 // inventory and enabled reports whether usage metrics are allowed; both are
 // called before every report, so an opt-out takes effect without a restart.
+// fromStudio reports whether ToolHive Studio has used the API server; it is
+// also called before every report, and while it returns true reports carry the
+// UI component instead of serve.
 func NewInventoryReporter(
 	snapshot func(context.Context) (Inventory, error),
 	enabled func() bool,
+	fromStudio func() bool,
 ) (*InventoryReporter, error) {
 	if snapshot == nil {
 		return nil, errors.New("inventory snapshot function is required")
@@ -87,13 +98,15 @@ func NewInventoryReporter(
 	if enabled == nil {
 		return nil, errors.New("inventory enabled function is required")
 	}
-	client := NewClient(defaultInventoryEndpoint)
-	client.component = inventoryComponent
+	if fromStudio == nil {
+		return nil, errors.New("inventory fromStudio function is required")
+	}
 	return &InventoryReporter{
 		instanceID: uuid.NewString(),
 		snapshot:   snapshot,
 		enabled:    enabled,
-		client:     client,
+		fromStudio: fromStudio,
+		client:     NewClient(defaultInventoryEndpoint),
 		firstDelay: inventoryFirstReportDelay,
 		interval:   inventoryReportInterval,
 	}, nil
@@ -126,7 +139,13 @@ func (r *InventoryReporter) report(ctx context.Context) {
 		slog.Debug("failed to collect skill and plugin inventory", "error", err)
 		return
 	}
-	if err := r.client.SendInventory(ctx, r.instanceID, inv.record(time.Now().UTC())); err != nil {
+	component := func() string {
+		if r.fromStudio() {
+			return inventoryComponentUI
+		}
+		return inventoryComponent
+	}()
+	if err := r.client.send(ctx, r.instanceID, component, inv.record(time.Now().UTC())); err != nil {
 		slog.Debug("failed to send skill and plugin inventory", "error", err)
 	}
 }

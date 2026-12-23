@@ -72,9 +72,9 @@ ownership of injected versus internally created Redis clients.
 
 ## Storage Interface
 
-The storage layer implements multiple interfaces from the [fosite](https://github.com/ory/fosite) OAuth 2.0 framework, plus ToolHive-specific extensions:
+The storage layer implements multiple interfaces from the [Authelia OAuth2 Provider](https://github.com/authelia/oauth2-provider) (`authelia.com/provider/oauth2`) framework, plus ToolHive-specific extensions:
 
-**Fosite interfaces:**
+**Authelia OAuth2 interfaces:**
 - `oauth2.AuthorizeCodeStorage` — Authorization code grant
 - `oauth2.AccessTokenStorage` — Access token persistence
 - `oauth2.RefreshTokenStorage` — Refresh token with rotation
@@ -400,11 +400,11 @@ Clients must generate a fresh, unguessable `state` for each request and verify t
 
 The page leads with a plain-language summary and the classified destination of the redirect ("this computer" for loopback, the host plus its punycode form for other http(s) hosts, "an app that opens `<scheme>://` links" for custom schemes, or the full URI when it cannot be classified), followed by the client name, labelled as given by the app and not verified. A collapsed "Technical details" section holds the full redirect URI, client ID, scopes, resource and the first upstream provider's internal name. It does not redirect to the upstream identity provider until a browser-bound, same-origin POST to `/oauth/consent` approves the request. Denial returns `access_denied` to the validated client redirect. The pending consent handle and each upstream callback state are single-use, browser-bound records with a 10-minute absolute lifetime from the initial authorization (not extended by chaining). The device flow uses its separate verification and approval page.
 
-The "You will sign in with … next." line shows the upstream's optional `DisplayName` (`display_name` in `UpstreamRunConfig`; not yet settable from the `MCPExternalAuthConfig` CRD), falling back to its `Name` when the display name is unset, empty after sanitizing, or when the pending authorization's upstream is no longer configured. Technical details keep showing `Name` as the internal name. The label is resolved at render time from the handler's upstream list, so a handler rebuilt with a different upstream set shows the current value while pending authorizations in shared storage stay valid. `DisplayName` is display-only: it is never compared, persisted, or used as a key. Upstream token storage, remembered consent (`ProviderID`), pending authorizations (`UpstreamProviderName`) and callback routing all stay keyed by `Name`, so changing a display name leaves every stored record valid.
+The "You will sign in with … next." line shows the upstream's optional `DisplayName` (`display_name` in `UpstreamRunConfig`; `displayName` on each entry of `upstreamProviders` in the `MCPExternalAuthConfig` `embeddedAuthServer` and the `VirtualMCPServer` `authServerConfig`, where the CRD limits it to 80 characters, the same cap the page applies), falling back to its `Name` when the display name is unset, empty after sanitizing, or when the pending authorization's upstream is no longer configured. Technical details keep showing `Name` as the internal name. The label is resolved at render time from the handler's upstream list, so a handler rebuilt with a different upstream set shows the current value while pending authorizations in shared storage stay valid. `DisplayName` is display-only: it is never compared, persisted, or used as a key. Upstream token storage, remembered consent (`ProviderID`), pending authorizations (`UpstreamProviderName`) and callback routing all stay keyed by `Name`, so changing a display name leaves every stored record valid.
 
 At render, control and format runes (bidi overrides, zero-width characters, newlines) are dropped, surrounding whitespace is trimmed, the result is capped at `maxConsentTextRunes` with a trailing ellipsis, and the template HTML-escapes it. Sanitizing removes only those runes: other invisible characters, such as Hangul fillers, are kept and can render as a blank label. A malformed label is cleaned at render and never rejected by validation, so a cosmetic field cannot fail server start or an embedder's rebuild of its upstreams.
 
-**Embedder obligation.** Sanitizing does not judge meaning: printable misleading text such as "Acme Okta (verified)" is shown in full, and the page presents the label as trusted text on the anti-phishing gate. An embedder must therefore populate `DisplayName` only from operator-controlled values, never from tenant-, admin- or client-writable input, and not from metadata fetched from the upstream, such as its discovery document.
+**Embedder obligation.** Sanitizing does not judge meaning: printable misleading text such as "Acme Okta (verified)" is shown in full, and the page presents the label as trusted text on the anti-phishing gate. An embedder must therefore populate `DisplayName` only from operator-controlled values, never from tenant-, admin- or client-writable input, and not from metadata fetched from the upstream, such as its discovery document. In operator deployments the value comes from the custom resource, so anyone allowed to edit that resource controls the label, as they already control the upstream it names.
 
 The form action uses the configured browser-facing authorization base, including any path prefix. The POST accepts only that base's browser-serialized Origin (including normalized IP addresses, domain names and ports), not a missing, null, or foreign Origin. `Referrer-Policy: same-origin` preserves Origin on native same-origin form submissions without leaking the consent URL to other sites.
 
@@ -474,7 +474,7 @@ backend hashes a length-prefixed `(purpose, issuer, replay key)` tuple before
 using it in a Redis key, preventing ambiguous key encoding and keeping the
 assertion identifier out of Redis key names. A successful atomic `SET NX` marker
 expires at the assertion's `exp`; a duplicate unexpired marker returns
-`fosite.ErrJTIKnown`, and a Redis error is returned so the grant fails closed.
+`oauth2.ErrJTIKnown`, and a Redis error is returned so the grant fails closed.
 
 ### Connection Architecture
 
@@ -532,7 +532,7 @@ token that never expires does not outlive the user.
 | `{prefix}xgrant:{signature}` | HASH | `data`: immutable JSON of the record without `RevokedAt`. `rev_ms`: revocation time in Unix ms, absent while the grant is live | `ExpiresAt` (plus 1 ms, see below) |
 | `{prefix}assertion-jwt:{digest}` | STRING | Replay marker for the subject access token's `(issuer, jti)`, built with the `exchange-grant` purpose. The value is the grant signature. Written only for a top-level grant | `SourceExpiresAt` plus `ExchangeGrantMarkerMargin` (1 minute), plus 1 ms |
 
-Creating a grant is one Lua script. It runs every check before any write: a key of the wrong type is an error, then an existing record returns `ErrAlreadyExists`, then an existing marker returns `fosite.ErrJTIKnown`. Only then does it write the record, set its TTL, and write the marker. Concurrent creates for one `jti` therefore admit exactly one. The script touches only its declared keys, which share the `{ns:name}` hash tag of the store prefix, so it is safe on Redis Cluster.
+Creating a grant is one Lua script. It runs every check before any write: a key of the wrong type is an error, then an existing record returns `ErrAlreadyExists`, then an existing marker returns `oauth2.ErrJTIKnown`. Only then does it write the record, set its TTL, and write the marker. Concurrent creates for one `jti` therefore admit exactly one. The script touches only its declared keys, which share the `{ns:name}` hash tag of the store prefix, so it is safe on Redis Cluster.
 
 Revoking is a single `HSETNX` of `rev_ms` (inside a small script that first checks the record exists, since a bare `HSETNX` would create a HASH with no TTL). It is idempotent, keeps the first revocation time, and does not change either TTL. Get and revoke return `ErrNotFound` for a record past `ExpiresAt` even if Redis has not evicted it.
 
@@ -553,20 +553,20 @@ The implementation uses different strategies based on consistency requirements:
 
 Both backends keep a tombstone for every rotated refresh token, with the request ID, client ID and rotation time. `GetRefreshTokenSession` then answers a rotated signature in one of two ways:
 
-- Less than `storage.RecentRotationWindow` (5 seconds) after the rotation time stored in the tombstone, it returns not-found. The client gets `invalid_grant` ("malformed or not valid") and nothing is revoked. This is what a parallel refresh sees when it read the token just after the winner rotated it.
-- After the window, it returns a requester that holds only the request ID, together with `fosite.ErrInactiveToken`. fosite runs its reuse handling and calls `DeleteRefreshTokenSession`, then revokes the grant by request ID. The client gets `invalid_grant` ("already used") and must authorize again. Reuse handling does not check which client presents the rotated token, the same as fosite, which runs reuse handling before its client check, so any client presenting a rotated token after the window revokes the grant. In short, detected reuse revokes every refresh token of the grant and deletes its stored access-token rows, but access tokens (JWTs) already issued stay valid at resource servers until they expire.
+- Less than `storage.RecentRotationWindow` (5 seconds) after the rotation time stored in the tombstone, it returns not-found. The client gets `invalid_grant` and nothing is revoked. This is what a parallel refresh sees when it read the token just after the winner rotated it.
+- After the window, it returns a requester that holds only the request ID, together with `oauth2.ErrInactiveToken`. The OAuth2 provider runs its reuse handling (`RevokeRefreshTokenFamily`) and revokes the grant by request ID via `RevokeRefreshToken` and `RevokeAccessToken`. The client gets `invalid_grant` and must authorize again. Reuse handling does not check which client presents the rotated token, the same as the OAuth2 provider, which runs reuse handling before its client check, so any client presenting a rotated token after the window revokes the grant. In short, detected reuse revokes every refresh token of the grant and deletes its stored access-token rows, but access tokens (JWTs) already issued stay valid at resource servers until they expire.
 
 On Redis the window is measured from the rotation time in the tombstone. The rotation time in the tombstone comes from the clock of the replica that rotated the token. It is compared with the clock of the replica that later reads the tombstone. If the rotating replica's clock is behind the reader's by d, the window that reader sees shrinks by d. When d reaches the 5 second window, a parallel refresh that lands on the other replica right after the rotation is treated as reuse, and the grant is revoked. If the rotating replica's clock is ahead, detection is delayed by up to that amount. Replicas must therefore keep their clocks synchronised, for example with NTP. Normal NTP accuracy (milliseconds) is far inside the window. A tombstone with no valid `rotated_at_ms`, or no request ID, is an error, not reuse, so a damaged record never revokes a grant. The in-memory backend uses its own clock and the same comparison.
 
-`DeleteRefreshTokenSession` on a tombstone returns nil and keeps it. It also records the grant as revoked, by writing `revoked_grant:{request_id}` (`SET NX` in Redis, a map entry in memory). When that record is new, it logs one `refresh token reuse detected` warning with `client_id` and `request_id`; later deletes, also for other rotated tokens of the same grant, log at debug, so a client replaying tokens cannot control the warning volume. If the record cannot be written, for example because Redis is out of memory (which rejects `SET NX` even when the key exists), the delete still returns nil, so the revocation that follows is never blocked. It then runs `EXISTS` on the record, which works at `maxmemory`. If the record exists, the delete logs at debug. If not, or if the check fails, it logs `refresh token reuse detected; failed to record revoked grant`, through a process-level limiter of one warning a minute; the rest log at debug. Keeping the tombstone means every later replay revokes again.
+`RevokeRefreshToken` (and `DeleteRefreshTokenSession` on a tombstone) records the grant as revoked by writing `revoked_grant:{request_id}` (`SET NX` in Redis, a map entry in memory), while keeping any rotation tombstone intact. When that record is new, it logs one `refresh token reuse detected` warning with `client_id` and `request_id`; later replays, also for other rotated tokens of the same grant, log at debug, so a client replaying tokens cannot control the warning volume. If the record cannot be written, for example because Redis is out of memory (which rejects `SET NX` even when the key exists), revocation still proceeds. It then runs `EXISTS` on the record, which works at `maxmemory`. If the record exists, it logs at debug. If not, or if the check fails, it logs `refresh token reuse detected; failed to record revoked grant`, through a process-level limiter of one warning a minute; the rest log at debug. Keeping the tombstone means every later replay revokes again.
 
-Reading a live refresh token also checks the record: one extra `EXISTS` on Redis, a map lookup in memory. A token of a revoked grant is returned as inactive, so fosite deletes it and revokes the grant again, and the read logs the warning `refresh token of a revoked grant refused` with `request_id` and `client_id`. A failed check on Redis is a plain error, so no tokens are issued. These are the two warnings an operator may see: `refresh token reuse detected` and `refresh token of a revoked grant refused`.
+Reading a live refresh token also checks the record: one extra `EXISTS` on Redis, a map lookup in memory. A token of a revoked grant is returned as inactive, so the OAuth2 provider revokes the grant again, and the read logs the warning `refresh token of a revoked grant refused` with `request_id` and `client_id`. A failed check on Redis is a plain error, so no tokens are issued. These are the two warnings an operator may see: `refresh token reuse detected` and `refresh token of a revoked grant refused`.
 
-`GetRefreshTokenSession` on a live row also checks the record for the row's request ID. When the grant is marked revoked, it returns a requester with only the request ID and `fosite.ErrInactiveToken`, so fosite deletes the row and revokes the grant again. This closes the gap between a thief's rotation and the storing of its successor: if the revocation runs in that gap, it finds no live row, and the successor stored afterwards is refused on its first use. It also covers a live token that a failed delete left behind. The check costs one extra read per refresh in Redis. A failed read returns a plain error (HTTP 500, no tokens issued).
+`GetRefreshTokenSession` on a live row also checks the record for the row's request ID. When the grant is marked revoked, it returns a requester with only the request ID and `oauth2.ErrInactiveToken`, so the OAuth2 provider revokes the grant again. This closes the gap between a thief's rotation and the storing of its successor: if the revocation runs in that gap, it finds no live row, and the successor stored afterwards is refused on its first use. It also covers a live token that a failed delete left behind. The check costs one extra read per refresh in Redis. A failed read returns a plain error (HTTP 500, no tokens issued).
 
-`RotateRefreshToken` is single-winner. It moves the live row to the tombstone atomically (one mutex section in memory, one Lua script in Redis). If the row is already gone it returns `fosite.ErrSerializationFailure` and cleans up nothing, because the access tokens of that request ID may belong to the winner. fosite maps that to 400 `invalid_request` ("multiple concurrent requests... Please retry"). An error from the atomic step is returned, so the refresh fails with 500 and issues no tokens.
+`RotateRefreshToken` is single-winner. It moves the live row to the tombstone atomically (one mutex section in memory, one Lua script in Redis). If the row is already gone it returns `oauth2.ErrSerializationFailure` and cleans up nothing, because the access tokens of that request ID may belong to the winner. The OAuth2 provider maps that to 400 `invalid_request` ("multiple concurrent requests... Please retry"). An error from the atomic step is returned, so the refresh fails with 500 and issues no tokens.
 
-A race loser cannot succeed by retrying the same token. fosite tells it "Please retry" (`invalid_request`), but the winner has already committed, so the retry finds the tombstone. Inside the 5 seconds it gets `invalid_grant`. After the window it counts as reuse and revokes the grant, including the winner's new token. A client must use the winner's new token, or authorize again. Some clients keep their stored tokens when they get `invalid_request` (for example the MCP TypeScript SDK), so a client that runs several processes with separate copies of one refresh token can be signed out.
+A race loser cannot succeed by retrying the same token. The OAuth2 provider tells it "Please retry" (`invalid_request`), but the winner has already committed, so the retry finds the tombstone. Inside the 5 seconds it gets `invalid_grant`. After the window it counts as reuse and revokes the grant, including the winner's new token. A client must use the winner's new token, or authorize again. Some clients keep their stored tokens when they get `invalid_request` (for example the MCP TypeScript SDK), so a client that runs several processes with separate copies of one refresh token can be signed out.
 
 Known limits:
 
@@ -644,8 +644,12 @@ resurrect the deleted row.
 ### Upstream Refresh Rejections and the Refresh Grant
 
 An upstream refresh fails in one of three ways. In a definitive rejection, the
-IdP answers with the OAuth `invalid_grant` code on anything but a 5xx or 429,
-and ToolHive treats that upstream refresh token as dead. Some IdPs also use
+IdP answers with the OAuth `invalid_grant` code, or a provider's own code for
+the same verdict (Slack's `invalid_refresh_token` and GitHub's
+`bad_refresh_token`, both sent with HTTP 200), on anything but a 5xx or 429, and ToolHive treats that
+upstream refresh token as dead. Only codes whose sole meaning is a dead refresh
+token are counted; a provider's code for an outage (Slack's `internal_error`)
+or for a broken client registration stays a structured verdict below. Some IdPs also use
 the code for account or policy state that can clear without a new sign-in; see
 the [trade-offs](#remembered-rejections) below. In another structured
 verdict, the IdP answers with a different OAuth error code (for example
@@ -668,8 +672,8 @@ map.
 
 #### Remembered rejections
 
-Each auth server process remembers the refresh tokens its IdP rejected with a
-definitive `invalid_grant` for 5 minutes (at most 10,000 entries). While an
+Each auth server process remembers the refresh tokens its IdP definitively
+rejected for 5 minutes (at most 10,000 entries). While an
 entry exists, the refresher answers a refresh of that token without calling
 the IdP, except when the [refresh grant guard](#upstream-refresh-guard) is
 asking: it skips the memory and asks the IdP (see the guard section for a
@@ -726,8 +730,6 @@ Trade-offs:
   re-authentication` where it collects credentials) and one from the auth
   middleware (`upstream token refresh failed; returning 401`). The error text
   in the first two says the rejection was remembered.
-- GitHub answers a dead refresh token with HTTP 200 and `bad_refresh_token`,
-  which is not a definitive rejection, so nothing is remembered there.
 
 Every answer from the token endpoint, on refresh and on the authorization code
 exchange alike, also keeps its `*oauth2.RetrieveError` in the same chain,
@@ -748,15 +750,15 @@ again, and a client that only ever refreshes loops. A built-in upstream
 refresh guard breaks the loop by default (see below). Beyond it,
 `Config.RefreshGrantHandlers` lets an embedder add its own refresh-grant
 checks. The guard and the handlers run in order, only on the `refresh_token`
-grant, after fosite's built-in refresh handler has authenticated the client
+grant, after the OAuth2 provider's built-in refresh handler has authenticated the client
 and loaded the refresh session. They run before any tokens are issued or the
-refresh token is rotated. Returning `fosite.ErrInvalidGrant` answers HTTP 400
+refresh token is rotated. Returning `oauth2.ErrInvalidGrant` answers HTTP 400
 `invalid_grant`, which pushes the client into a full authorization that
-creates a new `tsid`. Another fosite error keeps its own status and code, and
+creates a new `tsid`. Another OAuth2 error keeps its own status and code, and
 a plain Go error answers HTTP 500. Only the request phase is delegated: the
 response phase and client-authentication skip are never called, so the seam
 can refuse a grant but not change what is issued. The guard and the
-handlers are registered as one fosite handler, because fosite drops a second
+handlers are registered as one OAuth2 handler, because the provider drops a second
 handler of the same concrete type.
 
 #### Upstream refresh guard
@@ -778,7 +780,7 @@ other docs link here.
 | A row's access token is expired and its provider is no longer configured, so nothing can refresh it | No |
 | A row's access token is expired and the row has no refresh token | Yes |
 | The row was deleted while the guard refreshed it, including by the refresher itself when the IdP rotated the refresh token and the new one could not be saved | No |
-| The IdP rejects the row's refresh with `invalid_grant` (`upstream.ErrGrantRejected`) | No (the session's upstream rows are deleted; session-keyed storage) |
+| The IdP rejects the row's refresh with `invalid_grant`, `invalid_refresh_token` or `bad_refresh_token` (`upstream.ErrGrantRejected`) | No (the session's upstream rows are deleted; session-keyed storage) |
 
 A revoking refusal also revokes the grant's access tokens, as an RFC 7009
 revocation of the refresh token would. It applies only when the stored rows
@@ -1020,18 +1022,18 @@ slot expires.
 
 **Behaviour change for public clients registered after this feature:** a
 public client registered before this change was stored as a bare
-`*fosite.DefaultClient` on the Redis backend, which does not carry a
-`token_endpoint_auth_method`, so fosite never enforced one at the token
+`*oauth2.DefaultClient` on the Redis backend, which does not carry a
+`token_endpoint_auth_method`, so method pinning was never enforced at the token
 endpoint. A public client registered after this change persists
 `token_endpoint_auth_method: "none"` and is rebuilt as a
-`*fosite.DefaultOpenIDConnectClient`, so fosite's method pinning now applies.
+`*oauth2.DefaultJARClient`, so method pinning now applies.
 The practical effect: a public client that presents a **non-empty**
 `client_secret` alongside its `client_id` at `/oauth/token` is now rejected
 with `invalid_client`, where it previously succeeded. An empty or absent
-secret is unaffected — fosite only compares secrets when one is actually
+secret is unaffected — secrets are only compared when one is actually
 presented. Clients registered before the upgrade keep the old, tolerant
 behavior (their stored row has no auth method and reads back as a bare
-`*fosite.DefaultClient`). This brings the Redis backend in line with the
+`*oauth2.DefaultClient`, preserved by ToolHive's compatibility wrapper). This brings the Redis backend in line with the
 in-memory backend, which has always enforced the pinned method.
 
 ### Configured clients across restarts
@@ -1076,7 +1078,7 @@ The Configured and Registered classes never overlap.
 
 The stamp is a `configured` field on the Redis row and a side map in the memory backend. Only `ReconcileConfiguredClient` sets it. It is not part of the client fingerprint, so it never causes a "different policy" conflict.
 
-**Legacy delegate shape.** Every delegate row written by any release since v0.43.0 has one shape: a bare `*fosite.DefaultClient` that is confidential, has grant types of exactly `urn:ietf:params:oauth:grant-type:token-exchange`, and has no token endpoint auth method. A row with that shape and no stamp is classed as Configured. This covers delegates removed before the upgrade, and rows an older binary rewrote without the stamp. Public clients, clients with other grant types, and DCR or CIMD rows do not match. The rule does not look at who wrote the row. An embedder row that is confidential, has grant types of exactly token-exchange and has no token endpoint auth method matches it too, and is hidden unless its ID is a configured delegate. On Redis this also covers such a client registered as an OIDC client with an empty auth method, because it reads back as a plain client. The memory backend serves that OIDC case.
+**Legacy delegate shape.** Every delegate row written by any release since v0.43.0 has one shape: a bare `*oauth2.DefaultClient` that is confidential, has grant types of exactly `urn:ietf:params:oauth:grant-type:token-exchange`, and has no token endpoint auth method. A row with that shape and no stamp is classed as Configured. This covers delegates removed before the upgrade, and rows an older binary rewrote without the stamp. Public clients, clients with other grant types, and DCR or CIMD rows do not match. The rule does not look at who wrote the row. An embedder row that is confidential, has grant types of exactly token-exchange and has no token endpoint auth method matches it too, and is hidden unless its ID is a configured delegate. On Redis this also covers such a client registered as an OIDC client with an empty auth method, because it reads back as a plain client. The memory backend serves that OIDC case.
 
 A row that is Configured but not declared, or a Placeholder, is reported as not found, the same error an unknown ID gets. The server logs one WARN per client ID for the life of the server instance. The wrapper sits directly on the caller's store, below the CIMD decorator and the SPIFFE overlay. Admission never deletes or rewrites a row.
 
@@ -1095,7 +1097,7 @@ A pending request for a removed client is refused too. Consent and the upstream 
 - A removed delegate is fully revoked only after every replica restarts on the new binary and config. A replica still on the old config, or on a binary without admission, keeps serving it.
 - A newly added delegate gets `invalid_client` on a replica that runs client admission but still has the old config, because that replica does not declare it. It works once that replica restarts. A replica on a binary without admission serves it.
 
-**What admission does not cover.** The Redis session lookup that rebuilds the client for a stored authorization-code, PKCE, refresh-token or access-token session (`unmarshalRequester`) reads the backend directly, so it is identity-only. That is safe because fosite compares the session's client ID with the client that authenticated through the admitted store. Do not treat a rehydrated client as an authentication result. Device requests store only a client ID string. Code that reads the backend directly also bypasses admission, as does a binary that lacks it.
+**What admission does not cover.** The Redis session lookup that rebuilds the client for a stored authorization-code, PKCE, refresh-token or access-token session (`unmarshalRequester`) reads the backend directly, so it is identity-only. That is safe because the OAuth2 provider compares the session's client ID with the client that authenticated through the admitted store. Do not treat a rehydrated client as an authentication result. Device requests store only a client ID string. Code that reads the backend directly also bypasses admission, as does a binary that lacks it.
 
 **Embedders.** Clients an embedder writes with `RegisterClient` are Unmarked and are always served, except a row that matches the legacy delegate shape above. No declaration is needed and nothing changes for the usual embedder clients (public clients, or clients with other grant types). A later change (#6937) will add `ProvisionedClients` to the config so embedders can declare them. A consent-exempt ID does not vouch for a client. A delegate client is consent-exempt only if it is a configured login client; see [Administrator consent preauthorization](#administrator-consent-preauthorization).
 
@@ -1292,8 +1294,8 @@ token. The admission route is described under "Admission route" in
 [Token Exchange and Delegation](17-token-exchange-delegation.md). A token is
 interactive only when the validator is bound to the embedded issuer, has an
 audience configured and verified the JWT with the embedded server's in-process
-keys, and the token has a `tsid` and neither a delegated-access marker nor
-proof of a session-less mint. Four effects:
+keys, and the token has a usable (non-empty string) `tsid`, no delegated-access marker, no `act` claim
+of any kind, and no `no_upstream_session` claim set to `true`. Four effects:
 
 - On that load path, `auth.CanonicalUserFromContext` no longer falls back to
   `Identity.PlatformUserID`.
@@ -1302,8 +1304,7 @@ proof of a session-less mint. Four effects:
   the empty user; the validator then loads nothing and does not fail the
   request. An empty but non-nil result is not the same: for a token with a
   `tsid` the validator answers 401, because the session then holds no upstream
-  access token. Any other error from the load fails the request with 503. With user-keyed storage, such a token loads nothing and
-  the request is not failed.
+  access token. Any other error from the load fails the request with 503.
 - A validator bound to the embedded issuer that has no audience, or no
   in-process key provider, gives every token the empty route. With user-keyed
   storage an interactive token then loads no upstream tokens, so embedders
@@ -1338,8 +1339,9 @@ user's clients share one row per provider. The guard changes to fit:
   add or lose without ending the login, so they no longer decide a refresh.
 - It refuses when that row is missing (or was deleted during the refresh), has
   a placeholder or empty access token, belongs to another user, is expired with
-  no refresh token, or its refresh was rejected with `invalid_grant` and the
-  rejection is confirmed by the recheck described under
+  no refresh token, or its refresh was rejected (`upstream.ErrGrantRejected`:
+  `invalid_grant` or a provider's equivalent code) and the rejection is
+  confirmed by the recheck described under
   [Upstream refresh guard](#upstream-refresh-guard). It also refuses when the
   session has no user, or when the identity provider is not configured on this
   server. This recheck compares against the refresh token the guard read before
@@ -1837,6 +1839,7 @@ When passing configuration across process boundaries (operator → proxy-runner)
 ## Security Considerations
 
 - **ACL or legacy authentication**: Redis ACL users (Redis 6+) provide fine-grained access control. When a username is omitted, go-redis sends legacy password-only `AUTH`, which is required for managed Redis tiers that do not expose an ACL subsystem (e.g. GCP Memorystore Basic/Standard HA, Azure Cache for Redis).
+- **Azure Entra ID authentication**: `auth_type: azureEntra` authenticates to Azure Managed Redis with a short-lived Entra token (workload identity) via `redisconn.Config.DynamicAuth`, leaving the password empty. It requires TLS and is rejected together with `acl_user_config`. `redisstore.ConvertRedisRunConfig` is exported so embedders building their own client get new auth types without copying it. See [Redis Storage](../redis-storage.md#azure-managed-redis-microsoft-entra-id).
 - **Key prefix isolation**: Each auth server is restricted to its own key prefix via Redis ACL rules (`~thv:auth:*`).
 - **Credential handling**: In Kubernetes, credentials are stored in Secrets and injected as environment variables. They are never written to disk or logged.
 - **TLS support**: TLS is supported for both master and Sentinel connections via `tls` and `sentinelTls` in the CRD. For managed services with private CAs (e.g. GCP Memorystore), provide the CA certificate via `caCertSecretRef`.
@@ -1882,8 +1885,7 @@ This implementation accepts **inline `jwks` only** for `private_key_jwt` DCR.
 public signing key with `use: "sig"`. `token_endpoint_auth_signing_alg` is
 mandatory and must match a key in the set. The accepted algorithms are `RS256`,
 `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, and `ES512`
-(EdDSA is excluded because the pinned fosite version cannot verify it — see
-`crypto.SupportedClientKeyAlgorithms`). RSA keys must have a 2048–8192-bit
+(EdDSA is currently excluded from `crypto.SupportedClientKeyAlgorithms`). RSA keys must have a 2048–8192-bit
 modulus and an odd public exponent between 3 and 65537, and a registration may
 carry at most 10 inline JWKS keys. The inline `jwks` member may be at most
 32 KiB, `x5c` chains included, and a key carrying private or symmetric key
@@ -1921,13 +1923,14 @@ certificate chain before any signature is checked; it fits the usual `alg`,
 `kid`, `typ` and thumbprint members, or an `x5c` chain of a leaf and an
 intermediate certificate. Keys are always resolved from the
 client's registered JWKS, so an embedded key was never used, and JWT claims
-are a JSON object, so conforming tokens pass. The check keeps untrusted JWTs
-away from the go-jose v3 parser inside the pinned fosite version, which has an
-unbounded embedded-key validation (GHSA-mgcc-cww5-fp2q) and an unbounded JSON
-nesting depth (GHSA-vvm8-gf78-28g4). It goes away once fosite moves to go-jose
-v4, except the header length limit, which stays: go-jose v4 also parses `x5c`
+are a JSON object, so conforming tokens pass. The check was originally introduced to keep untrusted JWTs
+away from the go-jose v3 parser (which had an
+unbounded embedded-key validation, GHSA-mgcc-cww5-fp2q, and an unbounded JSON
+nesting depth, GHSA-vvm8-gf78-28g4) and is retained as defense-in-depth on top
+of `authelia.com/provider/jose` (go-jose v4), along with the header length
+limit: go-jose v4 also parses `x5c`
 before any signature is checked, and the JWT-bearer, ID-JAG and token-exchange
-paths already apply the limit on v4. Each rejection of a `client_assertion` or
+paths apply the same limit. Each rejection of a `client_assertion` or
 request object is logged at warn level; the assertion and subject-token paths
 log the header limit at debug level. A `request_uri` is never fetched,
 because no client can register request URIs.
@@ -1963,10 +1966,16 @@ the server's current time, and it must not be before `iat`. Refusals use
 The server decides the replay marker deadline, 65 seconds after the assertion
 `exp` (the 60 second margin plus a 5 second grace), and hands it to the store, so
 an assertion cannot be replayed during the margin. This holds for any store
-that keeps the `jti` until the deadline it is given, provided the store's
-`ClientAssertionJWTValid` or `SetClientAssertionJWT` is atomic for a `jti`.
-ToolHive's backends reserve the `jti` in `ClientAssertionJWTValid`; fosite's
-`MemoryStore` checks and inserts in `SetClientAssertionJWT`. The grace does not
+that keeps the `(client_id, jti)` marker until the deadline it is given,
+provided the store's `ClientAssertionJWTValid` or `SetClientAssertionJWT` is
+atomic for a `(client_id, jti)` pair.
+ToolHive's backends reserve the client-scoped `(client_id, jti)` marker in
+`ClientAssertionJWTValid` (and on Redis also read/mirror the legacy unscoped
+`{prefix}jwt:{jti}` key during rolling upgrades; see [Redis Storage](../redis-storage.md));
+the OAuth2 provider's `MemoryStore` checks and inserts in `SetClientAssertionJWT`.
+Because markers are scoped by `(client_id, jti)` on current replicas, two
+distinct clients presenting the same `jti` are accepted once all replicas are
+upgraded, while same-client replay is always rejected. The grace does not
 cover clock differences between replicas that share Redis, and during an upgrade
 a replica on the older version keeps the marker only until `exp`; see
 [the limits](17-token-exchange-delegation.md#secretless-dcr-delegate-flow) in
@@ -2028,17 +2037,17 @@ Treat each entry as a targeted, temporary accommodation for one misbehaving clie
 
 ## CIMD Storage Decorator
 
-When `authServer.cimd.enabled: true` is set, the embedded authorization server wraps its storage backend in a `CIMDStorageDecorator` before passing it to fosite. This decorator enables MCP clients to present HTTPS URLs as `client_id` values without first calling `/oauth/register`.
+When `authServer.cimd.enabled: true` is set, the embedded authorization server wraps its storage backend in a `CIMDStorageDecorator` before passing it to the OAuth2 provider. This decorator enables MCP clients to present HTTPS URLs as `client_id` values without first calling `/oauth/register`.
 
 ### What it does
 
-`CIMDStorageDecorator` embeds the full `storage.Storage` interface and overrides `GetClient` and `RenewClientTTL`. When fosite calls `GetClient("https://vscode.dev/oauth/client-metadata.json")` during an authorization request:
+`CIMDStorageDecorator` embeds the full `storage.Storage` interface and overrides `GetClient` and `RenewClientTTL`. When the OAuth2 provider calls `GetClient("https://vscode.dev/oauth/client-metadata.json")` during an authorization request:
 
 1. The decorator detects the HTTPS URL using `oauthproto.IsClientIDMetadataDocumentURL`
 2. It fetches the Client ID Metadata Document from that URL via `pkg/oauthproto/cimd.FetchClientMetadataDocument` (with SSRF protection, 64 KiB response-header cap, 10 KB body cap, 5-second timeout). The fetcher refuses private and loopback addresses. The one exception is a plain-http `client_id` on a loopback host (`http://localhost`, `http://127.0.0.1`, `http://[::1]`), which is fetched only when the server's own issuer is itself a plain-http loopback URL, i.e. a local development or test server (`CIMDDecoratorConfig.AllowHTTPLoopback`, set by `decorateStorageForCIMD`). With an https issuer, or an http issuer on another host under `insecure_allow_http`, such a `client_id` is rejected before any connection is made and the request gets `invalid_client`, like any other unresolvable `client_id`. The `client_id` itself never turns the exception on
-3. It builds a `fosite.Client` from the document fields, caches it for `cimd.cache_fallback_ttl` (default 5 minutes), persists it as a DCR-issued row for token-endpoint session rehydration, and returns it to fosite
+3. It builds an `oauth2.Client` from the document fields, caches it for `cimd.cache_fallback_ttl` (default 5 minutes), persists it as a DCR-issued row for token-endpoint session rehydration, and returns it to the OAuth2 provider
 4. Concurrent fetches for the same URL are deduplicated via `singleflight`
-5. Fetches on a cache miss or expiry are rate-limited to 1 per second with a burst of 5, per process, on every route that resolves a `client_id` (authorize, token, device authorization). Failed fetches count against the limit. A refused lookup with no servable stale entry (see below) returns a `fosite.ErrNotFound` error that wraps `storage.ErrCIMDRateLimited`, which the handlers answer with HTTP 429 and `Retry-After: 1`. Some routes can still be answered from the persisted write-through row instead; see "Persisted-row fallbacks" below.
+5. Fetches on a cache miss or expiry are rate-limited to 1 per second with a burst of 5, per process, on every route that resolves a `client_id` (authorize, token, device authorization). Failed fetches count against the limit. A refused lookup with no servable stale entry (see below) returns an `oauth2.ErrNotFound` error that wraps `storage.ErrCIMDRateLimited`, which the handlers answer with HTTP 429 and `Retry-After: 1`. Some routes can still be answered from the persisted write-through row instead; see "Persisted-row fallbacks" below.
 
    When the limiter refuses a fetch, or the fetch is attempted and fails transiently (the host delivered no usable response: a connection, TLS, or resolver failure, a refusal by the fetcher's own private-address guard at dial time, a timeout, a 200 whose body was cut short, a 5xx, a 408, or a 429; `cimd.ErrDocumentUnavailable`), and the client has an expired cache entry less than `MaxStale` past its expiry, the decorator serves that entry instead of returning 429 or `invalid_client`. `MaxStale` is set to the configured access token lifespan (default 1 hour) and is not user-configurable: a refresh arrives about one access-token lifetime after the last use, so a smaller bound would never cover a refresh. While budget is available an expired entry is still re-fetched and re-validated. A stale answer neither renews the entry nor rewrites the persisted row, so every later lookup re-fetches again until the host answers, and the caller waits for the re-fetch to fail, up to the 5-second fetch timeout, before it receives the stale answer (there is no background revalidation). A definitive failure of the re-fetch (a 3xx or any other 4xx from the host, whatever happened to its body, an unexpected content type, a malformed body, a document that fails validation, or one this server's policy rejects) is returned to that caller and evicts the expired entry, so neither a later limiter refusal nor a later transient failure serves the pre-failure document from the cache: the next lookup needs a successful fetch. The persisted row is not evicted: on `/oauth/token` a later limiter refusal can still be answered from it for up to 30 days after the last successful fetch, and the other row fallbacks under "Persisted-row fallbacks" below read it only to finish an authorization already in progress, within the bounds given there. A transient failure with an entry already past `MaxStale` evicts that entry too. One `CIMD document fetch failed` warning is logged per failed fetch, with `fallback=expired_cache` and `age_past_expiry` when the entry answered, or `fallback=none`.
 
@@ -2072,7 +2081,7 @@ When `authServer.cimd.enabled: true` is set, the embedded authorization server w
    What a client sees:
    - A refused lookup always answers with status 429 and `Retry-After: 1`. The body differs by route. `/oauth/token` and `/oauth/device_authorization` also send `Cache-Control: no-store`, `Pragma: no-cache` and an `application/json` body `{"error":"temporarily_unavailable","error_description":"..."}`. This follows the RFC 6749 section 5.2 error format, although that section defines no rate-limit code, and `temporarily_unavailable` is defined by RFC 6749 only for the authorization endpoint (section 4.1.2.1), so at the token endpoint it is an extension code. `/oauth/authorize` answers with a `text/plain` body `rate limit exceeded, retry later`, because the client is unresolved there and its `redirect_uri` cannot be trusted. `/oauth/register` and the device flow's own limiters still answer plain text. None of the clients we checked honour `Retry-After`, and clients that discard their stored credentials on any failed refresh gain nothing from the JSON body.
    - It applies to `/oauth/token` and `/oauth/device_authorization` as well as `/oauth/authorize`. All three share one bucket per process. The bucket is not per IP address and not per route.
-   - A cache hit costs no token. Only a miss or an expiry does. A fetch that fails or is rejected is not cached and costs a token. `/oauth/authorize` can look the client up up to 3 times per request (the back-channel check, fosite, and the loopback rewrite for `http://localhost` redirect URIs), so a failing authorize request can cost 2 to 3 tokens.
+   - A cache hit costs no token. Only a miss or an expiry does. A fetch that fails or is rejected is not cached and costs a token. `/oauth/authorize` can look the client up up to 3 times per request (the back-channel check, the OAuth2 provider, and the loopback rewrite for `http://localhost` redirect URIs), so a failing authorize request can cost 2 to 3 tokens.
    - The earlier limiter on `/oauth/authorize` that spent a token on every URL-shaped `client_id`, including cache hits, is gone.
    - `GET /oauth/authorize` answers 400 with a plain-text body for any `multipart/*` `Content-Type`, for CIMD and non-CIMD clients alike, because authorize parameters must come from the query string. The server logs this at WARN with the media type and path.
 

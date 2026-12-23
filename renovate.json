@@ -3,7 +3,8 @@
   "extends": [
     "config:recommended",
     "helpers:pinGitHubActionDigests",
-    ":semanticCommitsDisabled"
+    ":semanticCommitsDisabled",
+    "github>stacklok/.github//renovate/automerge"
   ],
   "labels": ["dependencies"],
   "schedule": ["every weekend"],
@@ -55,9 +56,15 @@
       "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"]
     },
     {
-      "description": "Keep toolhive-actions out of the routine group: skills-publish runs with the release job's OIDC signing token, so each bump gets its own PR",
+      "description": "GitHub Actions stay with a person: several of them run in release jobs with the OIDC signing token or the release app key (cosign-installer, goreleaser-action, docker/build-push-action, create-github-app-token), and the release age alone does not catch a compromised tag",
+      "matchManagers": ["github-actions"],
+      "automerge": false
+    },
+    {
+      "description": "Keep toolhive-actions out of the routine group: skills-publish runs with the release job's OIDC signing token, so each bump gets its own PR and a person merges it",
       "groupName": "toolhive-actions",
       "minimumReleaseAge": "3 days",
+      "automerge": false,
       "matchManagers": ["github-actions"],
       "matchPackageNames": ["/^stackloklabs\\/toolhive-actions$/i"]
     },
@@ -79,7 +86,13 @@
       "matchFileNames": ["deploy/charts/operator/**"]
     },
     {
-      "description": "Only allow patch updates for kindest/node",
+      "description": "Look up kindest/node patches separately from minors. By default Renovate offers only the highest non-major version, so once a newer minor exists the rule below disables that update and the patches are never proposed",
+      "matchManagers": ["custom.regex"],
+      "matchPackageNames": ["kindest/node"],
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Only allow patch updates for kindest/node. Rotating in a new minor is manual: add the new version and drop the oldest in the workflow matrices",
       "matchManagers": ["custom.regex"],
       "matchPackageNames": ["kindest/node"],
       "matchUpdateTypes": ["minor", "major"],
@@ -90,6 +103,18 @@
       "matchManagers": ["custom.regex"],
       "matchPackageNames": ["kindest/node"],
       "matchUpdateTypes": ["patch"]
+    },
+    {
+      "description": "Our own modules skip the release age of the automerge preset, so fixes reach this repo right away",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/stacklok/**"],
+      "minimumReleaseAge": null
+    },
+    {
+      "description": "Container images stay out of automerge. Some registries give Renovate no release date, and the release age of the automerge preset would hold those updates back forever",
+      "matchDatasources": ["docker"],
+      "minimumReleaseAge": null,
+      "automerge": false
     }
   ],
   "customManagers": [
@@ -124,7 +149,7 @@
       "customType": "regex",
       "description": "Synchronize the pinned Envoy image",
       "managerFilePatterns": [
-        "pkg/container/docker/envoy.go",
+        "pkg/container/internal/netproxy/proxy.go",
         "pkg/container/docker/envoy_test.go",
         ".github/workflows/e2e-tests.yml"
       ],

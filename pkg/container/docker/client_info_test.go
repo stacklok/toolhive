@@ -185,3 +185,25 @@ func TestGetWorkloadInfo_PortParseAndCreatedFallback(t *testing.T) {
 	assert.Equal(t, 0, info.Ports[0].HostPort)
 	assert.Equal(t, "tcp", info.Ports[0].Protocol)
 }
+
+func TestHostGateway(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		runtimeType rt.Type
+		want        string
+	}{
+		{runtimeType: rt.TypeDocker, want: "host.docker.internal"},
+		{runtimeType: rt.TypeColima, want: "host.docker.internal"},
+		{runtimeType: rt.TypePodman, want: "host.containers.internal"},
+	}
+
+	for _, tc := range tests {
+		t.Run(string(tc.runtimeType), func(t *testing.T) {
+			t.Parallel()
+			got, err := (&Client{runtimeType: tc.runtimeType}).HostGateway(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

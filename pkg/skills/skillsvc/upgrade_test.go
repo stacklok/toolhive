@@ -4,6 +4,7 @@
 package skillsvc
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,12 +12,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive-core/httperr"
 	ociskills "github.com/stacklok/toolhive-core/oci/skills"
+	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
+	skillsmocks "github.com/stacklok/toolhive/pkg/skills/mocks"
 )
 
 // Upgrade must fail up front on an invalid project root or an unreadable
@@ -440,4 +444,109 @@ func TestUpgrade_PlainNameLocalBuildPicksUpRebuild(t *testing.T) {
 	assert.Equal(t, "my-skill", entry.Source)
 	assert.Empty(t, entry.ResolvedReference)
 	assert.Equal(t, v2.String(), entry.Digest)
+}
+
+// installForRetiredClient installs a lock-managed skill for a single client and
+// then makes ToolHive stop supporting that client. It returns the service, the
+// project root, the directory holding one subdirectory per client, the skill's
+// reference, and a function that publishes a newer version at that reference.
+func installForRetiredClient(t *testing.T) (
+	svc skills.SkillService, projectRoot, clientsDir, ref string, publishNewer func(),
+) {
+	t.Helper()
+	gr, fx := newGitResolverMock(t)
+	fx.register("my-skill", gitSkill("my-skill"))
+
+	// The installer refuses to extract through symlinks such as macOS's /var.
+	clientsDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	retired := false
+	pr := skillsmocks.NewMockPathResolver(gomock.NewController(t))
+	pr.EXPECT().ListSkillSupportingClients().AnyTimes().Return([]string{"claude-code", "cursor"})
+	pr.EXPECT().GetSkillPath(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().
+		DoAndReturn(func(clientType, skillName string, _ skills.Scope, _ string) (string, error) {
+			if retired && clientType == "retired-client" {
+				return "", fmt.Errorf("%w: %s", client.ErrUnsupportedClientType, clientType)
+			}
+			return filepath.Join(clientsDir, clientType, skillName), nil
+		})
+	svc, projectRoot = newLockTestService(t, gr, WithPathResolver(pr))
+
+	ref, _ = gitRef("my-skill")
+	_, err = svc.Install(t.Context(), skills.InstallOptions{
+		Name: ref, Scope: skills.ScopeProject, ProjectRoot: projectRoot, Clients: []string{"retired-client"},
+	})
+	require.NoError(t, err)
+	retired = true
+	return svc, projectRoot, clientsDir, ref, func() { fx.register("my-skill", gitSkillVersion("my-skill")) }
+}
+
+// A lock-managed skill whose only client ToolHive no longer supports must fail
+// to upgrade instead of spreading to every detected client, and must still
+// uninstall cleanly, including its lock entry.
+//
+//nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel
+func TestUpgrade_OnlyClientNoLongerSupported(t *testing.T) {
+	svc, projectRoot, clientsDir, _, publishNewer := installForRetiredClient(t)
+	publishNewer()
+
+	result, err := svc.(*service).Upgrade(t.Context(), skills.UpgradeOptions{ProjectRoot: projectRoot}) //nolint:forcetypeassert
+	require.NoError(t, err)
+	require.Len(t, result.Outcomes, 1)
+	assert.Equal(t, skills.UpgradeStatusFailed, result.Outcomes[0].Status)
+	assert.Contains(t, result.Outcomes[0].Error, `invalid client "retired-client"`)
+	assert.NoDirExists(t, filepath.Join(clientsDir, "claude-code"))
+	assert.NoDirExists(t, filepath.Join(clientsDir, "cursor"))
+
+	require.NoError(t, svc.Uninstall(t.Context(), skills.UninstallOptions{
+		Name: "my-skill", Scope: skills.ScopeProject, ProjectRoot: projectRoot,
+	}))
+	_, ok := readLockfile(t, projectRoot).Get("my-skill")
+	assert.False(t, ok, "uninstall must remove the lock entry")
+	_, err = svc.Info(t.Context(), skills.InfoOptions{Name: "my-skill", Scope: skills.ScopeProject, ProjectRoot: projectRoot})
+	require.Error(t, err, "uninstall must remove the DB record")
+}
+
+// Sync restores a skill for the clients detected on the host, so it must
+// replace a client ToolHive no longer supports instead of failing every time.
+//
+//nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel
+func TestSync_OnlyClientNoLongerSupported(t *testing.T) {
+	svc, projectRoot, _, _, _ := installForRetiredClient(t)
+
+	result, err := svc.(*service).Sync(t.Context(), skills.SyncOptions{ProjectRoot: projectRoot}) //nolint:forcetypeassert
+	require.NoError(t, err)
+	assert.Empty(t, result.Failed)
+	assert.Equal(t, []string{"my-skill"}, result.Installed)
+
+	info, err := svc.Info(t.Context(), skills.InfoOptions{Name: "my-skill", Scope: skills.ScopeProject, ProjectRoot: projectRoot})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"claude-code", "cursor"}, info.InstalledSkill.Clients)
+
+	result, err = svc.(*service).Sync(t.Context(), skills.SyncOptions{ProjectRoot: projectRoot}) //nolint:forcetypeassert
+	require.NoError(t, err)
+	assert.Equal(t, []string{"my-skill"}, result.AlreadyCurrent)
+}
+
+// Installing for another client, at the same or a newer version, must replace
+// a client ToolHive no longer supports.
+//
+//nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel
+func TestInstall_ReplacesClientNoLongerSupported(t *testing.T) {
+	for _, newer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("newer=%t", newer), func(t *testing.T) {
+			svc, projectRoot, clientsDir, ref, publishNewer := installForRetiredClient(t)
+			if newer {
+				publishNewer()
+			}
+
+			result, err := svc.Install(t.Context(), skills.InstallOptions{
+				Name: ref, Scope: skills.ScopeProject, ProjectRoot: projectRoot, Clients: []string{"cursor"},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"cursor"}, result.Skill.Clients)
+			assert.DirExists(t, filepath.Join(clientsDir, "cursor", "my-skill"))
+			assert.NoDirExists(t, filepath.Join(clientsDir, "claude-code"))
+		})
+	}
 }

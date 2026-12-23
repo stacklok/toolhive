@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -110,18 +110,18 @@ func TestRedisRememberedConsentStoreValidation(t *testing.T) {
 			store func() error
 			want  error
 		}{
-			{name: "empty session digest", store: func() error { return s.StoreConsentSession(ctx, "", &storage.ConsentSession{ExpiresAt: future}) }, want: fosite.ErrInvalidRequest},
-			{name: "nil session", store: func() error { return s.StoreConsentSession(ctx, "digest", nil) }, want: fosite.ErrInvalidRequest},
+			{name: "empty session digest", store: func() error { return s.StoreConsentSession(ctx, "", &storage.ConsentSession{ExpiresAt: future}) }, want: oauth2.ErrInvalidRequest},
+			{name: "nil session", store: func() error { return s.StoreConsentSession(ctx, "digest", nil) }, want: oauth2.ErrInvalidRequest},
 			{name: "expired session", store: func() error {
 				return s.StoreConsentSession(ctx, "digest", &storage.ConsentSession{ExpiresAt: time.Now().Add(-time.Second)})
 			}, want: storage.ErrExpired},
 			{name: "empty approval user ID", store: func() error {
 				return s.StoreClientApproval(ctx, "", "client", &storage.ClientApproval{ExpiresAt: future})
-			}, want: fosite.ErrInvalidRequest},
+			}, want: oauth2.ErrInvalidRequest},
 			{name: "empty approval client ID", store: func() error {
 				return s.StoreClientApproval(ctx, "user", "", &storage.ClientApproval{ExpiresAt: future})
-			}, want: fosite.ErrInvalidRequest},
-			{name: "nil approval", store: func() error { return s.StoreClientApproval(ctx, "user", "client", nil) }, want: fosite.ErrInvalidRequest},
+			}, want: oauth2.ErrInvalidRequest},
+			{name: "nil approval", store: func() error { return s.StoreClientApproval(ctx, "user", "client", nil) }, want: oauth2.ErrInvalidRequest},
 			{name: "expired approval", store: func() error {
 				return s.StoreClientApproval(ctx, "user", "client", &storage.ClientApproval{ExpiresAt: time.Now().Add(-time.Second)})
 			}, want: storage.ErrExpired},

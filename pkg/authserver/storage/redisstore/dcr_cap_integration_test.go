@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -53,7 +53,7 @@ func TestIntegration_DCRCap(t *testing.T) {
 			for i := range 3 {
 				require.NoError(t, s.RegisterClient(ctx, newDCRClient(t, fmt.Sprintf("dcr-%d", i), "none", "")))
 			}
-			require.NoError(t, s.ReconcileConfiguredClient(ctx, &fosite.DefaultClient{ID: "configured"}))
+			require.NoError(t, s.ReconcileConfiguredClient(ctx, &oauth2.DefaultClient{ID: "configured"}))
 
 			err := s.RegisterClient(ctx, newDCRClient(t, "dcr-rejected", "none", ""))
 			require.ErrorIs(t, err, storage.ErrClientCapacity)

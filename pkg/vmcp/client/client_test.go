@@ -149,6 +149,32 @@ func TestNewBackendTransport_IsolatesFromDefault(t *testing.T) {
 	assert.NotSame(t, t1, t2, "each call must return a distinct *http.Transport")
 }
 
+// TestNewBackendTransport_CapsResponseHeaders pins the response header limit on
+// the per-request client transport for each way it is built, matching
+// TestBackendBaseTransport on the session connector path.
+func TestNewBackendTransport_CapsResponseHeaders(t *testing.T) {
+	t.Parallel()
+
+	control := func(_, _ string, _ syscall.RawConn) error { return nil }
+	tests := []struct {
+		name         string
+		caBundleData []byte
+		dialControl  func(network, address string, c syscall.RawConn) error
+	}{
+		{name: "default"},
+		{name: "with CA bundle", caBundleData: generateTestCACert(t)},
+		{name: "with dial control", dialControl: control},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tr, err := newBackendTransport("", tt.caBundleData, tt.dialControl)
+			require.NoError(t, err)
+			assert.Equal(t, int64(vmcp.MaxBackendResponseHeaderBytes), tr.MaxResponseHeaderBytes)
+		})
+	}
+}
+
 // generateTestCACert creates a self-signed CA certificate in PEM format for testing.
 func generateTestCACert(t *testing.T) []byte {
 	t.Helper()

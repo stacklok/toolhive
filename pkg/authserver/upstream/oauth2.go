@@ -379,9 +379,11 @@ var ErrCABundleWithInjectedClient = errors.New("caFilePath cannot be combined wi
 
 // ErrGrantRejected is wrapped by a token request error when the upstream
 // authorization server rejected the grant with the OAuth 2.0 invalid_grant
-// error code (RFC 6749 Section 5.2). The classification is
+// error code (RFC 6749 Section 5.2), or with a provider's non-standard code
+// for the same verdict (Slack's invalid_refresh_token, GitHub's
+// bad_refresh_token). The classification is
 // oautherr.IsRejectedRefreshGrant, shared with the client-side token source:
-// invalid_grant on any response except a 5xx or 429, which are treated as
+// one of those codes on any response except a 5xx or 429, which are treated as
 // transient, and a response with no HTTP status is not counted. It applies to
 // both token requests a provider makes: on the authorization code exchange it
 // means the code or PKCE verifier was rejected, and on refresh it means the
@@ -1244,8 +1246,19 @@ func formatOAuth2Error(err error) error {
 	if errors.As(err, &retrieveErr) {
 		// RetrieveError contains the OAuth error response
 		if oautherr.IsRejectedRefreshGrant(retrieveErr) {
+			// A provider's own code for the same verdict (Slack's
+			// invalid_refresh_token, GitHub's bad_refresh_token) stays in the
+			// message so logs tell it from an RFC 6749 invalid_grant. The
+			// predicate matched it exactly, so it is one of a few fixed values.
+			providerCode := func() string {
+				if retrieveErr.ErrorCode == "invalid_grant" {
+					return ""
+				}
+				return " (" + retrieveErr.ErrorCode + ")"
+			}()
 			return newTokenRequestError(
-				fmt.Errorf("%s: %w - %s", prefix, ErrGrantRejected, retrieveErr.ErrorDescription), retrieveErr)
+				fmt.Errorf("%s: %w%s - %s", prefix, ErrGrantRejected, providerCode, retrieveErr.ErrorDescription),
+				retrieveErr)
 		}
 		if retrieveErr.ErrorCode != "" {
 			return newTokenRequestError(
@@ -1326,9 +1339,17 @@ func (e *tokenRequestError) Unwrap() []error { return []error{e.msg, e.cause} }
 // grants.go): corporate IdP chains can take more than 10s to send the first
 // byte. That holds for every call made with this client, because discovery,
 // JWKS, userinfo and the token endpoint are all served by the same IdP.
+//
+// The host is operator-configured, so the client honors HTTP(S)_PROXY and
+// NO_PROXY (see networking.HttpClientBuilder.WithProxyFromEnvironment).
+// newHTTPClientForServerSuppliedHost does not. The OIDC provider also uses this
+// one client for the token, userinfo and JWKS endpoints its discovery document
+// names, so on another host they reach the proxy too, and the proxy's egress
+// policy decides whether they may go.
 func newHTTPClientForHost(host string, allowPrivateIPs, insecureAllowHTTP bool, caFilePath string) (*http.Client, error) {
 	builder := networking.NewHostScopedClientBuilder(host, allowPrivateIPs, insecureAllowHTTP).
-		WithResponseHeaderTimeout(0)
+		WithResponseHeaderTimeout(0).
+		WithProxyFromEnvironment(true)
 	if caFilePath != "" {
 		builder.WithSystemRootsPlusCABundle(caFilePath)
 	}

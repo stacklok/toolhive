@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -2198,6 +2199,71 @@ func TestBuildAuthServerRunConfig_TrustedIssuerConversion(t *testing.T) {
 	allowedDelegateClients[0] = "mutated-client"
 	assert.Equal(t, []string{"external-agent"}, config.TrustedIssuers[0].AllowedActors)
 	assert.Equal(t, []string{"toolhive-delegate"}, config.TrustedIssuers[0].AllowedDelegateClients)
+}
+
+// TestBuildAuthServerRunConfig_UpstreamDisplayName checks that an upstream's
+// displayName reaches the runtime config for both provider types, and that an
+// unset displayName is omitted from the serialized config so existing
+// deployments keep the same config (and checksum) after an operator upgrade.
+func TestBuildAuthServerRunConfig_UpstreamDisplayName(t *testing.T) {
+	t.Parallel()
+
+	authConfig := &mcpv1beta1.EmbeddedAuthServerConfig{
+		Issuer: "https://auth.example.com",
+		UpstreamProviders: []mcpv1beta1.UpstreamProviderConfig{
+			{
+				Name:        "corp-idp",
+				DisplayName: "Corporate sign-in",
+				Type:        mcpv1beta1.UpstreamProviderTypeOIDC,
+				OIDCConfig: &mcpv1beta1.OIDCUpstreamConfig{
+					IssuerURL: "https://idp.example.com",
+					ClientID:  "client-id",
+				},
+			},
+			{
+				Name:        "github",
+				DisplayName: "GitHub",
+				Type:        mcpv1beta1.UpstreamProviderTypeOAuth2,
+				OAuth2Config: &mcpv1beta1.OAuth2UpstreamConfig{
+					AuthorizationEndpoint: "https://github.com/login/oauth/authorize",
+					TokenEndpoint:         "https://github.com/login/oauth/access_token",
+					ClientID:              "client-id",
+				},
+			},
+			{
+				Name: "no-label",
+				Type: mcpv1beta1.UpstreamProviderTypeOIDC,
+				OIDCConfig: &mcpv1beta1.OIDCUpstreamConfig{
+					IssuerURL: "https://other.example.com",
+					ClientID:  "client-id",
+				},
+			},
+		},
+	}
+
+	config, err := BuildAuthServerRunConfig(
+		"default", "test-server", authConfig,
+		[]string{"https://resource.example.com"}, []string{"openid"}, "https://resource.example.com",
+	)
+	require.NoError(t, err)
+	require.Len(t, config.Upstreams, 3)
+
+	assert.Equal(t, "corp-idp", config.Upstreams[0].Name)
+	assert.Equal(t, "Corporate sign-in", config.Upstreams[0].DisplayName)
+	assert.Equal(t, "github", config.Upstreams[1].Name)
+	assert.Equal(t, "GitHub", config.Upstreams[1].DisplayName)
+	assert.Equal(t, "no-label", config.Upstreams[2].Name)
+	assert.Empty(t, config.Upstreams[2].DisplayName)
+
+	// Same marshaller the VirtualMCPServer controller uses for authserver-config.yaml.
+	out, err := yaml.Marshal(config.Upstreams[2])
+	require.NoError(t, err)
+	var keys map[string]any
+	require.NoError(t, yaml.Unmarshal(out, &keys))
+	assert.NotContains(t, keys, "display_name")
+	out, err = yaml.Marshal(config.Upstreams[0])
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "display_name: Corporate sign-in")
 }
 
 func TestBuildOAuth2UpstreamRunConfig_TransportOptions(t *testing.T) {

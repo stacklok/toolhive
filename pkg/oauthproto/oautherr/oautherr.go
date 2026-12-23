@@ -85,20 +85,39 @@ func IsPermanentCredentialError(err error) bool {
 	return !IsTransientRetrieveError(retrieveErr)
 }
 
-// rejectedGrantCode is the RFC 6749 'error' code a token endpoint returns when
-// the grant it was handed is invalid, expired, revoked, or was issued to a
-// different client. On a refresh exchange it is the one code that indicts the
-// stored refresh token itself.
-const rejectedGrantCode = "invalid_grant"
+// isRejectedGrantCode reports whether code is an 'error' code that, on a
+// refresh exchange, indicts the stored refresh token itself:
+//
+//   - invalid_grant: the RFC 6749 code a token endpoint returns when the grant
+//     it was handed is invalid, expired, revoked, or was issued to a different
+//     client.
+//   - invalid_refresh_token: Slack's code for the same verdict. Slack answers a
+//     rejected refresh with HTTP 200 and {"ok":false,"error":"invalid_refresh_token"}
+//     instead of invalid_grant.
+//   - bad_refresh_token: GitHub's code for the same verdict ("the refresh
+//     token is invalid or expired"), also sent with HTTP 200.
+//
+// Only codes whose sole meaning is "this refresh token is dead" belong here.
+// Codes a provider also uses for outages (Slack's internal_error) or for a
+// broken client registration (invalid_client) must stay out: a match tells the
+// caller to drop the credential and send the user to log in again.
+func isRejectedGrantCode(code string) bool {
+	switch code {
+	case "invalid_grant", "invalid_refresh_token", "bad_refresh_token":
+		return true
+	}
+	return false
+}
 
 // IsRejectedRefreshGrant reports whether err is an *oauth2.RetrieveError in
 // which the OAuth server rejected the refresh token itself: an RFC 6749
-// 'invalid_grant' on a response IsTransientRetrieveError does not already
-// excuse.
+// 'invalid_grant', or a provider's non-standard code with the same meaning (see
+// isRejectedGrantCode), on a response IsTransientRetrieveError does not
+// already excuse.
 //
 // This is deliberately narrower than IsPermanentCredentialError, and the two
 // answer different questions. Both describe failures retrying cannot fix, but
-// only invalid_grant means a fresh interactive login is the remedy.
+// only a rejected grant means a fresh interactive login is the remedy.
 // invalid_client, unauthorized_client, and invalid_scope are just as permanent
 // and just as pointless to retry, yet they indict the client registration or
 // the requested scopes — running the login flow again against the same broken
@@ -107,7 +126,7 @@ const rejectedGrantCode = "invalid_grant"
 // this predicate; callers that only need "stop retrying" want the broader one.
 func IsRejectedRefreshGrant(err error) bool {
 	retrieveErr, ok := errors.AsType[*oauth2.RetrieveError](err)
-	if !ok || retrieveErr.ErrorCode != rejectedGrantCode {
+	if !ok || !isRejectedGrantCode(retrieveErr.ErrorCode) {
 		return false
 	}
 	return IsPermanentCredentialError(err)

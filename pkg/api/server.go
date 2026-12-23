@@ -30,6 +30,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -83,6 +85,9 @@ const (
 	randomTokenBytes   = 16
 	socketPermissions  = 0660    // Socket file permissions (owner/group read-write)
 	maxRequestBodySize = 1 << 20 // 1MB - Maximum request body size
+
+	// studioClientType is the X-Client-Type header value ToolHive Studio sends.
+	studioClientType = "toolhive-studio"
 )
 
 // ServerBuilder provides a fluent interface for building and configuring the API server
@@ -107,6 +112,10 @@ type ServerBuilder struct {
 	skillStoreCloser     io.Closer
 	pluginManager        plugins.PluginService
 	pluginStoreCloser    io.Closer
+
+	// studioClientSeen is set once a ToolHive Studio request reaches the
+	// handlers; the usage inventory report then counts this server as Studio's.
+	studioClientSeen atomic.Bool
 }
 
 // NewServerBuilder creates a new ServerBuilder with default configuration
@@ -195,7 +204,7 @@ func (b *ServerBuilder) WithUsageInventory(enabled bool) *ServerBuilder {
 
 // WithMiddleware appends HTTP middleware that runs after the default middleware
 // stack (request-ID, body-size limit, headers, update-check, Origin validation,
-// JSON content-type enforcement, auth) and before route handlers. Part of the
+// JSON content-type enforcement, auth) and before Studio client tracking and the
 // route handlers. Part of the ApplyServerExtensions extension point — used by
 // downstream consumers to inject custom authentication or request-scoping
 // middleware into the API server.
@@ -272,7 +281,7 @@ func (b *ServerBuilder) Build(ctx context.Context) (*chi.Mux, error) {
 	)
 
 	// Add update check middleware
-	r.Use(updateCheckMiddleware())
+	r.Use(updateCheckMiddleware(newUpdateCheckScheduler(runUpdateCheck, updates.ShouldSkipUpdateChecks, time.Now)))
 
 	// Reject cross-origin and DNS-rebinding browser requests before they reach
 	// auth or handlers. The management API creates workloads with caller-named
@@ -323,6 +332,12 @@ func (b *ServerBuilder) Build(ctx context.Context) (*chi.Mux, error) {
 	for _, mw := range b.middlewares {
 		r.Use(mw)
 	}
+
+	// Record whether ToolHive Studio uses this server, for the usage inventory.
+	// It runs after the browser guards, authentication and the custom
+	// middleware (which embedders use for their own authentication), so a
+	// request any of them rejects cannot set it.
+	r.Use(studioClientMiddleware(&b.studioClientSeen))
 
 	// Create default managers if not provided
 	if err := b.createDefaultManagers(ctx); err != nil {
@@ -590,40 +605,133 @@ func headersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// updateCheckMiddleware triggers update checks for API usage
-func updateCheckMiddleware() func(next http.Handler) http.Handler {
+// updateCheckMiddleware triggers update checks for API usage. The scheduler is
+// built once per router, so its throttle covers every request the server
+// handles.
+func updateCheckMiddleware(scheduler *updateCheckScheduler) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			go func() {
-				if updates.ShouldSkipUpdateChecks() {
-					return
-				}
-				component, version, uiReleaseBuild := getComponentAndVersionFromRequest(r)
-				versionClient := updates.NewVersionClientForComponent(component, version, uiReleaseBuild)
-
-				updateChecker, err := updates.NewUpdateChecker(versionClient)
-				if err != nil {
-					//nolint:gosec // G706: component is an internal string constant
-					slog.Warn("unable to create update client", "component", component, "error", err)
-					return
-				}
-
-				err = updateChecker.CheckLatestVersion()
-				if err != nil {
-					//nolint:gosec // G706: component is an internal string constant
-					slog.Warn("could not check for updates", "component", component, "error", err)
-				}
-			}()
+			scheduler.maybeCheck(r)
 			next.ServeHTTP(w, r)
 		})
 	}
 }
 
+// updateCheckScheduler starts at most one update check per component per
+// updates.CheckInterval, counted from when the last check finished, and never
+// starts one while another for the same component is still running. Counting
+// from the end keeps the interval in step with the update file, which records
+// its time after the check returns. The update file throttles checks too, but
+// it cannot when the file cannot be written, and a failed check writes
+// nothing, so without this every API request could send a check.
+type updateCheckScheduler struct {
+	mu sync.Mutex
+	// lastAttempt and inFlight are keyed by component, which
+	// getComponentAndVersionFromRequest limits to "API" and "UI".
+	lastAttempt map[string]time.Time
+	inFlight    map[string]bool
+	now         func() time.Time
+	skip        func() bool
+	check       func(component, version string, uiReleaseBuild bool)
+}
+
+// newUpdateCheckScheduler returns a scheduler that runs check in the
+// background when one is due, reads the time from now, and starts nothing
+// while skip reports true.
+func newUpdateCheckScheduler(
+	check func(component, version string, uiReleaseBuild bool),
+	skip func() bool,
+	now func() time.Time,
+) *updateCheckScheduler {
+	return &updateCheckScheduler{
+		lastAttempt: make(map[string]time.Time),
+		inFlight:    make(map[string]bool),
+		now:         now,
+		skip:        skip,
+		check:       check,
+	}
+}
+
+// maybeCheck starts an update check in the background for the request's
+// component, unless update checks are disabled, one is already running, or
+// one finished within the last updates.CheckInterval.
+func (s *updateCheckScheduler) maybeCheck(r *http.Request) {
+	if s.skip() {
+		return
+	}
+	component, version, uiReleaseBuild := getComponentAndVersionFromRequest(r)
+	if !s.claim(component) {
+		return
+	}
+	go func() {
+		defer s.finish(component)
+		s.check(component, version, uiReleaseBuild)
+	}()
+}
+
+// claim reports whether a check for component is due and, if so, marks it as
+// running, so concurrent requests start one check between them.
+func (s *updateCheckScheduler) claim(component string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inFlight[component] {
+		return false
+	}
+	if last, ok := s.lastAttempt[component]; ok && s.now().Sub(last) < updates.CheckInterval {
+		return false
+	}
+	s.inFlight[component] = true
+	return true
+}
+
+// finish marks the check for component as done and starts the interval from
+// now, whether the check succeeded or failed.
+func (s *updateCheckScheduler) finish(component string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.inFlight, component)
+	s.lastAttempt[component] = s.now()
+}
+
+// runUpdateCheck sends an update check for component, which the update file
+// may still throttle.
+func runUpdateCheck(component, version string, uiReleaseBuild bool) {
+	versionClient := updates.NewVersionClientForComponent(component, version, uiReleaseBuild)
+	updateChecker, err := updates.NewUpdateChecker(versionClient)
+	if err != nil {
+		//nolint:gosec // G706: component is an internal string constant
+		slog.Warn("unable to create update client", "component", component, "error", err)
+		return
+	}
+	if err := updateChecker.CheckLatestVersion(); err != nil {
+		//nolint:gosec // G706: component is an internal string constant
+		slog.Warn("could not check for updates", "component", component, "error", err)
+	}
+}
+
+// studioClientMiddleware sets seen once a request from ToolHive Studio arrives.
+// The flag only labels the anonymous usage inventory report: like the update
+// check, it trusts the X-Client-Type header, and a caller that sends it can do
+// no more than mislabel that report.
+func studioClientMiddleware(seen *atomic.Bool) func(next http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isStudioRequest(r) {
+				seen.Store(true)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// isStudioRequest reports whether the request comes from ToolHive Studio.
+func isStudioRequest(r *http.Request) bool {
+	return r.Header.Get("X-Client-Type") == studioClientType
+}
+
 // getComponentAndVersionFromRequest determines the component name, version, and ui release build from the request
 func getComponentAndVersionFromRequest(r *http.Request) (string, string, bool) {
-	clientType := r.Header.Get("X-Client-Type")
-
-	if clientType == "toolhive-studio" {
+	if isStudioRequest(r) {
 		version := r.Header.Get("X-Client-Version")
 		// Checks if the UI is calling from an official release
 		uiReleaseBuild := r.Header.Get("X-Client-Release-Build") == "true"
@@ -660,6 +768,7 @@ func NewServer(ctx context.Context, builder *ServerBuilder) (*Server, error) {
 		inventoryReporter, err = usagemetrics.NewInventoryReporter(
 			inventorySnapshot(builder.skillManager, builder.pluginManager),
 			usageMetricsEnabled,
+			builder.studioClientSeen.Load,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create usage inventory reporter: %w", err)

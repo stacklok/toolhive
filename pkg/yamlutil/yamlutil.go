@@ -24,7 +24,7 @@ import (
 // which is quadratic in the number of distinct keys, so read the values you
 // need from the node tree, or use Unmarshal, which caps keys per mapping.
 func Parse(data []byte) (*yaml.Node, error) {
-	return parse(data, 0)
+	return parse(data, 0, false)
 }
 
 // MaxMappingKeys is the largest number of keys Unmarshal accepts in a single
@@ -34,13 +34,21 @@ func Parse(data []byte) (*yaml.Node, error) {
 // 30 keys, and large public OpenAPI specs have around a thousand paths.
 const MaxMappingKeys = 4096
 
-// Unmarshal decodes YAML data into out like yaml.Unmarshal, with two extra
+// Unmarshal decodes YAML data into out like yaml.Unmarshal, with three extra
 // checks done in linear time before decoding: duplicate mapping keys are
 // rejected (the same rule yaml.Unmarshal applies), and so is any mapping with
-// more than MaxMappingKeys keys. Together they keep decoding time
-// proportional to the input size.
+// more than MaxMappingKeys keys or with a key that is a sequence or mapping.
+//
+// A sequence or mapping cannot be a Go map key, so such a document never
+// decodes, but the decoder only finds that out after building the key's value,
+// then formats that whole value, with every alias in it expanded, into its
+// error message. Rejecting these keys up front keeps the error short.
+//
+// Together the checks bound the cost of mapping keys, but not of aliases:
+// decoding writes out the anchored value for every alias, so a caller decoding
+// untrusted input should also bound the expanded size with CheckExpandedSize.
 func Unmarshal(data []byte, out any) error {
-	doc, err := parse(data, MaxMappingKeys)
+	doc, err := parse(data, MaxMappingKeys, true)
 	if err != nil || doc == nil {
 		return err
 	}
@@ -49,7 +57,7 @@ func Unmarshal(data []byte, out any) error {
 
 // parse parses data into a node tree and checks it with checkMappings.
 // It returns nil for an empty document.
-func parse(data []byte, maxKeys int) (*yaml.Node, error) {
+func parse(data []byte, maxKeys int, scalarKeys bool) (*yaml.Node, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, err
@@ -57,7 +65,7 @@ func parse(data []byte, maxKeys int) (*yaml.Node, error) {
 	if doc.Kind == 0 {
 		return nil, nil
 	}
-	if err := checkMappings(&doc, maxKeys); err != nil {
+	if err := checkMappings(&doc, maxKeys, scalarKeys); err != nil {
 		return nil, err
 	}
 	return &doc, nil
@@ -66,10 +74,11 @@ func parse(data []byte, maxKeys int) (*yaml.Node, error) {
 // checkMappings rejects any mapping in the tree that defines the same key
 // twice, matching the yaml package's own rule (same node kind and value), in
 // linear time. If maxKeys is positive, it also rejects any mapping with more
-// than maxKeys keys. Alias nodes are not followed: the node they point to is
+// than maxKeys keys, and if scalarKeys is set, any key that is not a scalar
+// or an alias to one. Alias nodes are not followed: the node they point to is
 // checked where it is defined, and following aliases would revisit shared
 // subtrees.
-func checkMappings(n *yaml.Node, maxKeys int) error {
+func checkMappings(n *yaml.Node, maxKeys int, scalarKeys bool) error {
 	if n.Kind == yaml.MappingNode {
 		if maxKeys > 0 && len(n.Content)/2 > maxKeys {
 			return fmt.Errorf("line %d: mapping has more than %d keys", n.Line, maxKeys)
@@ -81,6 +90,9 @@ func checkMappings(n *yaml.Node, maxKeys int) error {
 		seen := make(map[mapKey]int, len(n.Content)/2)
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			k := n.Content[i]
+			if scalarKeys && resolve(k).Kind != yaml.ScalarNode {
+				return fmt.Errorf("line %d: mapping key is not a scalar", k.Line)
+			}
 			mk := mapKey{kind: k.Kind, value: k.Value}
 			if line, ok := seen[mk]; ok {
 				return fmt.Errorf("line %d: mapping key %q already defined at line %d", k.Line, k.Value, line)
@@ -92,7 +104,7 @@ func checkMappings(n *yaml.Node, maxKeys int) error {
 		return nil
 	}
 	for _, c := range n.Content {
-		if err := checkMappings(c, maxKeys); err != nil {
+		if err := checkMappings(c, maxKeys, scalarKeys); err != nil {
 			return err
 		}
 	}

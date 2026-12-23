@@ -19,8 +19,8 @@
 //
 // The package links only the standard library and the stdlib-only
 // pkg/auth/obo/exchange contract. It deliberately does NOT depend on the
-// oauthproto helpers, which transitively pull in a large dependency graph
-// (fosite, ristretto, grpc-gateway) that the proxyrunner does not otherwise
-// need, and it stays free of client-go and controller-runtime (see the
-// dependency guard test in pkg/auth/obo).
+// oauthproto helpers, which transitively pull in a broader OAuth2/validation
+// dependency graph that the proxyrunner does not otherwise need, and it stays
+// free of client-go and controller-runtime (see the dependency guard test in
+// pkg/auth/obo).
 package entra

@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 	"github.com/google/uuid"
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
@@ -190,16 +190,16 @@ func allowAllIDJAGPolicy(context.Context, idJAGPolicyInput) error { return nil }
 // the error to send.
 func checkIDJAGRequest(form url.Values, policy ConfiguredClientPolicy) (idJAGRequestShape, error) {
 	if form.Get("subject_token") == "" {
-		return idJAGRequestShape{}, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return idJAGRequestShape{}, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'subject_token' parameter is required for token exchange."))
 	}
 	audiences := nonEmptyValues(form["audience"])
 	if len(audiences) == 0 {
-		return idJAGRequestShape{}, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return idJAGRequestShape{}, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'audience' parameter is required when requesting an ID-JAG."))
 	}
 	if len(audiences) > 1 {
-		return idJAGRequestShape{}, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return idJAGRequestShape{}, errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'audience' parameter must have exactly one value when requesting an ID-JAG."))
 	}
 	resources := nonEmptyValues(form["resource"])
@@ -228,20 +228,20 @@ func checkIDJAGRequest(form url.Values, policy ConfiguredClientPolicy) (idJAGReq
 // checkActorParameters, and the actor token is returned.
 func checkIDJAGExtraParameters(form url.Values, profile *ActorProfile) (string, error) {
 	if len(nonEmptyValues(form["scope"])) > 0 {
-		return "", errorsx.WithStack(fosite.ErrInvalidScope.WithHint(
+		return "", errorsx.WithStack(oauth2.ErrInvalidScope.WithHint(
 			"The 'scope' parameter is not supported when requesting an ID-JAG."))
 	}
 	if profile != nil {
 		return checkActorParameters(form, profile)
 	}
 	if len(nonEmptyValues(form["actor_token"])) > 0 {
-		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return "", errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'actor_token' parameter is not supported when requesting an ID-JAG."))
 	}
 	// actor_token has no non-empty value here, so any actor_token_type is alone
 	// (RFC 8693 section 2.1).
 	if len(nonEmptyValues(form["actor_token_type"])) > 0 {
-		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return "", errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'actor_token_type' parameter must not be given without 'actor_token'."))
 	}
 	return "", nil
@@ -252,16 +252,16 @@ func checkIDJAGExtraParameters(form url.Values, profile *ActorProfile) (string, 
 // parameter must appear once, and that value must contain a character other
 // than white space. The value is passed on unchanged. A repeated
 // parameter is refused even when only one of its values is non-empty, since
-// fosite reads only the first. actor_token_type must also equal the profile's
-// type exactly. Nothing from the request is echoed.
+// the provider reads only the first. actor_token_type must also equal the
+// profile's type exactly. Nothing from the request is echoed.
 func checkActorParameters(form url.Values, profile *ActorProfile) (string, error) {
 	tokens := form["actor_token"]
 	if len(tokens) != 1 || strings.TrimSpace(tokens[0]) == "" {
-		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return "", errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'actor_token' parameter is required, once, for this client."))
 	}
 	if types := form["actor_token_type"]; len(types) != 1 || types[0] != profile.ActorTokenType {
-		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return "", errorsx.WithStack(oauth2.ErrInvalidRequest.WithHint(
 			"The 'actor_token_type' parameter must name the token type configured for this client, once."))
 	}
 	return tokens[0], nil
@@ -286,7 +286,7 @@ func selectSubjectClaims(
 		value := bytes.TrimSpace(available[claim.wireKey])
 		if len(value) == 0 || bytes.Equal(value, []byte("null")) {
 			return nil, claim.missingReason, errorsx.WithStack(
-				exactReason(fosite.ErrInvalidRequest.ErrorField, claim.missingReason))
+				exactReason(oauth2.ErrInvalidRequest.ErrorField, claim.missingReason))
 		}
 		selected[claim.wireKey] = slices.Clone(json.RawMessage(value))
 	}
@@ -311,7 +311,7 @@ var _ idJAGSigner = (*server.Signer)(nil)
 // token endpoint logs; respondWithIDJAG does not log.
 func respondWithIDJAG(
 	ctx context.Context, signer idJAGSigner, policy idJAGPolicy,
-	m idJAGMint, responder fosite.AccessResponder, now time.Time,
+	m idJAGMint, responder oauth2.AccessResponder, now time.Time,
 ) (mintedIDJAG, string, error) {
 	if policy == nil {
 		return mintedIDJAG{}, refuseInternal, serverFailure(hintMintFailed, errors.New("ID-JAG policy not configured"))
@@ -330,7 +330,7 @@ func respondWithIDJAG(
 	switch {
 	case errors.Is(err, errIDJAGPolicyDenied):
 		return mintedIDJAG{}, reasonPolicyDenied, errorsx.WithStack(
-			exactReason(fosite.ErrInvalidRequest.ErrorField, reasonPolicyDenied).WithWrap(err))
+			exactReason(oauth2.ErrInvalidRequest.ErrorField, reasonPolicyDenied).WithWrap(err))
 	case err != nil:
 		return mintedIDJAG{}, refuseInternal, serverFailure(hintMintFailed, fmt.Errorf("ID-JAG policy failed: %w", err))
 	}
@@ -362,7 +362,7 @@ func checkIDJAGBoundsOpen(m idJAGMint, now time.Time) (string, error) {
 	}
 	if idJAGExpiry(now, m.Target.Lifetime, m.NotAfter) <= now.Unix() {
 		return reasonBoundElapsed, errorsx.WithStack(
-			exactReason(fosite.ErrInvalidGrant.ErrorField, reasonBoundElapsed))
+			exactReason(oauth2.ErrInvalidGrant.ErrorField, reasonBoundElapsed))
 	}
 	return "", nil
 }
@@ -439,7 +439,7 @@ func mintIDJAG(
 // no refresh_token and no scope. When the ID-JAG carries an
 // authorization_details claim, the response returns the same entries in its
 // authorization_details member (draft section 4.3.4).
-func setIDJAGResponse(r fosite.AccessResponder, t mintedIDJAG) {
+func setIDJAGResponse(r oauth2.AccessResponder, t mintedIDJAG) {
 	r.SetAccessToken(t.Token)
 	r.SetTokenType(oauthproto.TokenTypeNotApplicable)
 	r.SetExpiresIn(t.ExpiresAt.Sub(t.IssuedAt))

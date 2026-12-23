@@ -8,6 +8,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -53,14 +54,6 @@ func createMockClientConfigs() []clientAppConfig {
 			Description:          "Cursor editor (Mock)",
 			RelPath:              []string{"mock_cursor"},
 			SettingsFile:         "mcp.json",
-			MCPServersPathPrefix: "/mcpServers",
-			Extension:            JSON,
-		},
-		{
-			ClientType:           RooCode,
-			Description:          "VS Code Roo Code extension (Mock)",
-			RelPath:              []string{"mock_roo"},
-			SettingsFile:         "mcp_settings.json",
 			MCPServersPathPrefix: "/mcpServers",
 			Extension:            JSON,
 		},
@@ -207,6 +200,14 @@ func createMockClientConfigs() []clientAppConfig {
 			Description:          "Pi (Mock)",
 			RelPath:              []string{"mock_pi"},
 			SettingsFile:         "mcp.json",
+			MCPServersPathPrefix: "/mcpServers",
+			Extension:            JSON,
+		},
+		{
+			ClientType:           T3Code,
+			Description:          "T3 Code (Mock)",
+			RelPath:              []string{"mock_t3", "userdata"},
+			SettingsFile:         "settings.json",
 			MCPServersPathPrefix: "/mcpServers",
 			Extension:            JSON,
 		},
@@ -373,7 +374,6 @@ func TestSuccessfulClientConfigOperations(t *testing.T) {
 					string(VSCode),
 					string(VSCodeInsider),
 					string(Cursor),
-					string(RooCode),
 					string(ClaudeCode),
 					string(Cline),
 					string(Windsurf),
@@ -395,6 +395,7 @@ func TestSuccessfulClientConfigOperations(t *testing.T) {
 					string(Factory),
 					string(Qoder),
 					string(Pi),
+					string(T3Code),
 				},
 			},
 		}
@@ -457,9 +458,6 @@ func TestSuccessfulClientConfigOperations(t *testing.T) {
 			case Cursor:
 				assert.Contains(t, string(content), `"mcpServers":`,
 					"Cursor config should contain mcpServers key")
-			case RooCode:
-				assert.Contains(t, string(content), `"mcpServers":`,
-					"RooCode config should contain mcpServers key")
 			case ClaudeCode:
 				assert.Contains(t, string(content), `"mcpServers":`,
 					"ClaudeCode config should contain mcpServers key")
@@ -475,7 +473,7 @@ func TestSuccessfulClientConfigOperations(t *testing.T) {
 			case AmpCli:
 				assert.Contains(t, string(content), `"mcpServers":`,
 					"AmpCli config should contain mcpServers key")
-			case Qoder, Pi, LMStudio, Trae, Kiro, Antigravity, GeminiCli, KimiCli, Factory, CopilotCli:
+			case Qoder, Pi, T3Code, LMStudio, Trae, Kiro, Antigravity, GeminiCli, KimiCli, Factory, CopilotCli:
 				assert.Contains(t, string(content), `"mcpServers":`,
 					"Config should contain mcpServers key")
 			case VSCodeServer:
@@ -532,9 +530,9 @@ func TestSuccessfulClientConfigOperations(t *testing.T) {
 			case VSCode, VSCodeInsider:
 				assert.Contains(t, string(content), testURL,
 					"VSCode config should contain the server URL")
-			case Cursor, RooCode, ClaudeCode, Cline, Windsurf, WindsurfJetBrains, AmpCli,
+			case Cursor, ClaudeCode, Cline, Windsurf, WindsurfJetBrains, AmpCli,
 				LMStudio, Goose, Trae, Continue, OpenCode, Kiro, Antigravity, Zed, GeminiCli, VSCodeServer,
-				MistralVibe, Codex, Qoder, Pi, KimiCli, Factory, CopilotCli:
+				MistralVibe, Codex, Qoder, Pi, T3Code, KimiCli, Factory, CopilotCli:
 				assert.Contains(t, string(content), testURL,
 					"Config should contain the server URL")
 			}
@@ -1276,9 +1274,9 @@ func TestGetAllClients(t *testing.T) {
 
 	// Verify some known clients are in the list
 	expectedClients := []ClientApp{
-		RooCode, Cline, Cursor, VSCode, VSCodeInsider, ClaudeCode,
+		Cline, Cursor, VSCode, VSCodeInsider, ClaudeCode,
 		Windsurf, WindsurfJetBrains, AmpCli, LMStudio, Goose,
-		Continue, Zed, Codex, MistralVibe,
+		Continue, Zed, Codex, MistralVibe, T3Code,
 	}
 
 	clientMap := make(map[ClientApp]bool)
@@ -1348,6 +1346,11 @@ func TestIsValidClient(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "Valid client - t3-code",
+			client:   "t3-code",
+			expected: true,
+		},
+		{
 			name:     "Invalid client - unknown",
 			client:   "unknown",
 			expected: false,
@@ -1386,6 +1389,7 @@ func TestGetClientListFormatted(t *testing.T) {
 	assert.Contains(t, formatted, "claude-code:")
 	assert.Contains(t, formatted, "cursor:")
 	assert.Contains(t, formatted, "codex:")
+	assert.Contains(t, formatted, "t3-code:")
 
 	// Should be formatted with bullet points and newlines
 	assert.Contains(t, formatted, "  -")
@@ -1424,6 +1428,7 @@ func TestGetClientListCSV(t *testing.T) {
 	assert.Contains(t, csv, "claude-code")
 	assert.Contains(t, csv, "cursor")
 	assert.Contains(t, csv, "codex")
+	assert.Contains(t, csv, "t3-code")
 
 	// Should be comma-separated
 	assert.Contains(t, csv, ", ")
@@ -1439,4 +1444,308 @@ func TestGetClientListCSV(t *testing.T) {
 	// Count the number of clients (should be 26)
 	clients := strings.Split(csv, ", ")
 	assert.Len(t, clients, 26, "Expected 26 clients in CSV list")
+}
+
+func TestT3CodeConfigAndEnvOverride(t *testing.T) {
+	tests := []struct {
+		name                   string
+		envHome                func(home, custom string) string
+		wantDir                func(home, custom, wd string) string
+		assertDefaultUntouched bool
+	}{
+		{
+			name:    "default home path when T3CODE_HOME is unset",
+			envHome: func(_, _ string) string { return "" },
+			wantDir: func(home, _, _ string) string { return filepath.Join(home, ".t3", "userdata") },
+		},
+		{
+			name:                   "absolute T3CODE_HOME override resolves userdata subdirectory",
+			envHome:                func(_, custom string) string { return custom },
+			wantDir:                func(_, custom, _ string) string { return filepath.Join(custom, "userdata") },
+			assertDefaultUntouched: true,
+		},
+		{
+			name:                   "bare tilde T3CODE_HOME expands to home directory",
+			envHome:                func(_, _ string) string { return "~" },
+			wantDir:                func(home, _, _ string) string { return filepath.Join(home, "userdata") },
+			assertDefaultUntouched: true,
+		},
+		{
+			name:                   "tilde-slash T3CODE_HOME expands against home directory",
+			envHome:                func(_, _ string) string { return "~/.t3-alt" },
+			wantDir:                func(home, _, _ string) string { return filepath.Join(home, ".t3-alt", "userdata") },
+			assertDefaultUntouched: true,
+		},
+		{
+			name:                   "relative T3CODE_HOME resolves against working directory",
+			envHome:                func(_, _ string) string { return "rel-t3" },
+			wantDir:                func(_, _, wd string) string { return filepath.Join(wd, "rel-t3", "userdata") },
+			assertDefaultUntouched: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			custom := filepath.Join(t.TempDir(), "custom-t3")
+			wdDir := t.TempDir()
+			t.Chdir(wdDir)
+			// Resolve symlinks (e.g. /var -> /private/var on macOS) to match filepath.Abs.
+			resolvedWD, err := os.Getwd()
+			require.NoError(t, err)
+			t.Setenv("T3CODE_HOME", tt.envHome(home, custom))
+
+			cm := NewTestClientManagerWithHome(home)
+			wantDir := tt.wantDir(home, custom, resolvedWD)
+			wantSettings := filepath.Join(wantDir, "settings.json")
+
+			gotPath, err := cm.GetConfigPath(T3Code)
+			require.NoError(t, err)
+			assert.Equal(t, wantSettings, gotPath)
+
+			assert.False(t, cm.IsClientInstalled(T3Code), "should not report installed before userdata dir exists")
+			require.NoError(t, os.MkdirAll(wantDir, 0o700))
+			assert.True(t, cm.IsClientInstalled(T3Code), "should report installed once userdata dir exists")
+
+			cf, err := cm.CreateClientConfig(T3Code)
+			require.NoError(t, err)
+			assert.Equal(t, wantSettings, cf.Path)
+			require.FileExists(t, wantSettings)
+
+			if tt.assertDefaultUntouched {
+				require.NoFileExists(t, filepath.Join(home, ".t3", "userdata", "settings.json"))
+			}
+
+			found, err := cm.FindClientConfig(T3Code)
+			require.NoError(t, err)
+			assert.Equal(t, wantSettings, found.Path)
+		})
+	}
+}
+
+func TestT3CodeUpsertAndRemovePreservesSettings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("T3CODE_HOME", "")
+
+	settingsDir := filepath.Join(home, ".t3", "userdata")
+	settingsPath := filepath.Join(settingsDir, "settings.json")
+	require.NoError(t, os.MkdirAll(settingsDir, 0o700))
+
+	initial := `{
+  "favorites": ["proj-1"],
+  "projectSettingsOverrides": {
+    "proj-1": {
+      "mcpServers": {
+        "linear": { "enabled": false }
+      }
+    }
+  },
+  "mcpServers": {
+    "playwright": {
+      "enabled": true,
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": ["@playwright/mcp@latest"],
+        "env": []
+      }
+    },
+    "docs-shorthand": {
+      "url": "https://docs.example.com/mcp"
+    }
+  }
+}`
+	require.NoError(t, os.WriteFile(settingsPath, []byte(initial), 0o600))
+
+	cm := NewTestClientManagerWithHome(home)
+	cf, err := cm.FindClientConfig(T3Code)
+	require.NoError(t, err)
+
+	transports := []struct {
+		serverName    string
+		url           string
+		transportType string
+	}{
+		{
+			serverName:    "fetch-stdio",
+			url:           "http://127.0.0.1:8080/mcp",
+			transportType: types.TransportTypeStdio.String(),
+		},
+		{
+			serverName:    "github-http",
+			url:           "http://127.0.0.1:8081/mcp",
+			transportType: types.TransportTypeStreamableHTTP.String(),
+		},
+		{
+			serverName:    "legacy-sse",
+			url:           "http://127.0.0.1:8082/sse",
+			transportType: types.TransportTypeSSE.String(),
+		},
+	}
+
+	for _, tc := range transports {
+		require.NoError(t, cm.Upsert(*cf, tc.serverName, tc.url, tc.transportType))
+	}
+
+	raw, err := os.ReadFile(settingsPath)
+	require.NoError(t, err)
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(raw, &parsed))
+
+	assert.Equal(t, []any{"proj-1"}, parsed["favorites"])
+	assert.Contains(t, parsed, "projectSettingsOverrides")
+
+	servers, ok := parsed["mcpServers"].(map[string]any)
+	require.True(t, ok, "mcpServers should be a JSON object")
+	assert.Contains(t, servers, "playwright", "existing canonical stdio server must be preserved")
+	assert.Contains(t, servers, "docs-shorthand", "existing shorthand server must be preserved")
+
+	for _, tc := range transports {
+		entry, ok := servers[tc.serverName].(map[string]any)
+		require.True(t, ok, "server %s should exist in mcpServers", tc.serverName)
+		assert.Equal(t, tc.url, entry["url"])
+		assert.NotContains(t, entry, "type", "T3 Code shorthand entries must not include a type field")
+	}
+
+	// Removing one ToolHive server must leave all other entries intact.
+	require.NoError(t, cf.ConfigUpdater.Remove("github-http"))
+
+	raw, err = os.ReadFile(settingsPath)
+	require.NoError(t, err)
+	parsed = nil
+	require.NoError(t, json.Unmarshal(raw, &parsed))
+	servers, ok = parsed["mcpServers"].(map[string]any)
+	require.True(t, ok)
+	assert.NotContains(t, servers, "github-http")
+	assert.Contains(t, servers, "fetch-stdio")
+	assert.Contains(t, servers, "legacy-sse")
+	assert.Contains(t, servers, "playwright")
+	assert.Contains(t, servers, "docs-shorthand")
+	assert.Equal(t, []any{"proj-1"}, parsed["favorites"])
+}
+
+func TestT3CodeServerNameValidation(t *testing.T) {
+	tests := []struct {
+		name       string
+		serverName string
+		wantErr    bool
+	}{
+		{name: "single lowercase letter", serverName: "a", wantErr: false},
+		{name: "lowercase with digits hyphens underscores", serverName: "my_server-01", wantErr: false},
+		{name: "exact 48 character boundary", serverName: "a" + strings.Repeat("b", 47), wantErr: false},
+		{name: "empty name", serverName: "", wantErr: true},
+		{name: "49 characters exceeds limit", serverName: "a" + strings.Repeat("b", 48), wantErr: true},
+		{name: "reserved t3-code", serverName: "t3-code", wantErr: true},
+		{name: "reserved t3-code-direct", serverName: "t3-code-direct", wantErr: true},
+		{name: "uppercase initial", serverName: "GitHub", wantErr: true},
+		{name: "uppercase interior", serverName: "myServer", wantErr: true},
+		{name: "leading digit", serverName: "1password", wantErr: true},
+		{name: "leading hyphen", serverName: "-fetch", wantErr: true},
+		{name: "leading underscore", serverName: "_fetch", wantErr: true},
+		{name: "contains dot", serverName: "io.github.foo", wantErr: true},
+		{name: "non-ASCII letter", serverName: "café", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("T3CODE_HOME", "")
+
+			settingsDir := filepath.Join(home, ".t3", "userdata")
+			settingsPath := filepath.Join(settingsDir, "settings.json")
+			require.NoError(t, os.MkdirAll(settingsDir, 0o700))
+
+			initial := []byte(`{"favorites":["keep"]}`)
+			require.NoError(t, os.WriteFile(settingsPath, initial, 0o600))
+
+			cm := NewTestClientManagerWithHome(home)
+			cf, err := cm.FindClientConfig(T3Code)
+			require.NoError(t, err)
+
+			err = cm.Upsert(*cf, tt.serverName, "http://127.0.0.1:8080/mcp", types.TransportTypeStreamableHTTP.String())
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrIncompatibleServerName)
+				got, readErr := os.ReadFile(settingsPath)
+				require.NoError(t, readErr)
+				assert.Equal(t, initial, got, "settings.json must not be modified on invalid server name")
+				return
+			}
+
+			require.NoError(t, err)
+			got, readErr := os.ReadFile(settingsPath)
+			require.NoError(t, readErr)
+			var parsed map[string]any
+			require.NoError(t, json.Unmarshal(got, &parsed))
+			servers, ok := parsed["mcpServers"].(map[string]any)
+			require.True(t, ok)
+			assert.Contains(t, servers, tt.serverName)
+		})
+	}
+}
+
+func TestExpandConfigDirTilde(t *testing.T) {
+	t.Parallel()
+
+	home := filepath.Join(string(filepath.Separator), "home", "alice")
+
+	tests := []struct {
+		name string
+		dir  string
+		goos Platform
+		want string
+	}{
+		{
+			name: "bare tilde expands on unix",
+			dir:  "~",
+			goos: PlatformLinux,
+			want: home,
+		},
+		{
+			name: "tilde slash expands on unix",
+			dir:  "~/.t3-alt",
+			goos: PlatformDarwin,
+			want: filepath.Join(home, ".t3-alt"),
+		},
+		{
+			name: "tilde backslash expands on windows",
+			dir:  `~\.t3-win`,
+			goos: PlatformWindows,
+			want: filepath.Join(home, ".t3-win"),
+		},
+		{
+			name: "tilde backslash left untouched on linux",
+			dir:  `~\.t3-win`,
+			goos: PlatformLinux,
+			want: `~\.t3-win`,
+		},
+		{
+			name: "tilde backslash left untouched on darwin",
+			dir:  `~\.t3-win`,
+			goos: PlatformDarwin,
+			want: `~\.t3-win`,
+		},
+		{
+			name: "relative path without tilde left untouched",
+			dir:  "custom/t3",
+			goos: PlatformLinux,
+			want: "custom/t3",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, expandConfigDirTilde(tt.dir, home, tt.goos))
+		})
+	}
+}
+
+func TestValidateServerNameForClient(t *testing.T) {
+	t.Parallel()
+
+	assert.NoError(t, validateServerNameForClient(T3Code, "fetch"))
+	assert.ErrorIs(t, validateServerNameForClient(T3Code, "io.github.foo"), ErrIncompatibleServerName)
+	assert.NoError(t, validateServerNameForClient(Cursor, "io.github.foo"))
+	assert.NoError(t, validateServerNameForClient(ClientApp("unknown"), "io.github.foo"))
 }

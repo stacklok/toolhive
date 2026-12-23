@@ -8,7 +8,6 @@ package apple
 import (
 	"bufio"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +26,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/stacklok/toolhive-core/permissions"
 	"github.com/stacklok/toolhive/pkg/container/internal/netproxy"
@@ -109,55 +109,105 @@ func startTestHTTPListener(ctx context.Context, addr string) (int, func(), error
 	return tcpAddr.Port, func() { _ = listener.Close() }, nil
 }
 
-// buildDNSAResponse constructs a minimal RFC 1035 DNS A-record response for
-// query pointing at answerIPv4. It returns nil if query is malformed.
-func buildDNSAResponse(query []byte, answerIPv4 [4]byte) []byte {
-	const dnsHeaderLen = 12
-	if len(query) < dnsHeaderLen+5 {
-		return nil
+// startTestHTTPServer starts a proper net/http server on listenAddr that reads
+// requests before returning 200 "ok", avoiding premature TCP resets on proxies.
+func startTestHTTPServer(ctx context.Context, listenAddr string) (int, func(), error) {
+	var listenCfg net.ListenConfig
+	listener, err := listenCfg.Listen(ctx, "tcp", listenAddr)
+	if err != nil {
+		return 0, nil, err
 	}
-	// Walk QNAME labels to find the end of the first question (QNAME + QTYPE + QCLASS).
-	pos := dnsHeaderLen
-	for pos < len(query) {
-		labelLen := int(query[pos])
-		pos++
-		if labelLen == 0 {
-			break
-		}
-		pos += labelLen
-	}
-	questionEnd := pos + 4
-	if questionEnd > len(query) {
-		return nil
+	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = listener.Close()
+		return 0, nil, fmt.Errorf("unexpected listener address type %T", listener.Addr())
 	}
 
-	resp := make([]byte, 0, questionEnd+16)
-	resp = append(resp, query[:questionEnd]...)
-	// Flags: QR=1 (response), preserve RD bit, RA=1, RCODE=0 (NOERROR).
-	resp[2] = 0x80 | (query[2] & 0x01)
-	resp[3] = 0x80
-	binary.BigEndian.PutUint16(resp[4:6], 1)   // QDCOUNT = 1
-	binary.BigEndian.PutUint16(resp[6:8], 1)   // ANCOUNT = 1
-	binary.BigEndian.PutUint16(resp[8:10], 0)  // NSCOUNT = 0
-	binary.BigEndian.PutUint16(resp[10:12], 0) // ARCOUNT = 0
-	// Answer RR: name pointer to offset 12 (0xC00C), TYPE=A, CLASS=IN, TTL=60s, RDLENGTH=4.
-	resp = append(resp,
-		0xc0, 0x0c,
-		0x00, 0x01,
-		0x00, 0x01,
-		0x00, 0x00, 0x00, 0x3c,
-		0x00, 0x04,
-		answerIPv4[0], answerIPv4[1], answerIPv4[2], answerIPv4[3],
-	)
-	return resp
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "ok")
+		}),
+	}
+	go func() {
+		_ = srv.Serve(listener)
+	}()
+
+	return tcpAddr.Port, func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}, nil
+}
+
+// buildMatchingDNSAResponse parses query and, if it is a single IN/A question
+// matching expectedFQDN (with trailing dot), returns an RFC 1035 A-record
+// response pointing at answerIPv4. Non-matching or malformed datagrams return
+// matched=false.
+func buildMatchingDNSAResponse(query []byte, expectedFQDN string, answerIPv4 [4]byte) ([]byte, bool) {
+	var p dnsmessage.Parser
+	header, err := p.Start(query)
+	if err != nil || header.Response {
+		return nil, false
+	}
+	q, err := p.Question()
+	if err != nil {
+		return nil, false
+	}
+	// Reject queries with extra questions.
+	if _, extraErr := p.Question(); !errors.Is(extraErr, dnsmessage.ErrSectionDone) {
+		return nil, false
+	}
+	if !strings.EqualFold(q.Name.String(), expectedFQDN) ||
+		q.Type != dnsmessage.TypeA ||
+		q.Class != dnsmessage.ClassINET {
+		return nil, false
+	}
+
+	respHeader := dnsmessage.Header{
+		ID:                 header.ID,
+		Response:           true,
+		RecursionDesired:   header.RecursionDesired,
+		RecursionAvailable: true,
+		RCode:              dnsmessage.RCodeSuccess,
+	}
+	b := dnsmessage.NewBuilder(nil, respHeader)
+	if err := b.StartQuestions(); err != nil {
+		return nil, false
+	}
+	if err := b.Question(q); err != nil {
+		return nil, false
+	}
+	if err := b.StartAnswers(); err != nil {
+		return nil, false
+	}
+	if err := b.AResource(
+		dnsmessage.ResourceHeader{
+			Name:  q.Name,
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+			TTL:   60,
+		},
+		dnsmessage.AResource{A: answerIPv4},
+	); err != nil {
+		return nil, false
+	}
+	resp, err := b.Finish()
+	if err != nil {
+		return nil, false
+	}
+	return resp, true
 }
 
 // startDropFirstDNSResponder starts a UDP DNS server on listenAddr that drops
-// the first query (simulating cold Apple VM UDP packet loss) and answers
-// subsequent queries with an A record for answerIPv4.
+// the first matching IN/A query for expectedFQDN (simulating cold Apple VM UDP
+// packet loss) and answers subsequent matching queries with answerIPv4.
 func startDropFirstDNSResponder(
 	ctx context.Context,
 	listenAddr string,
+	expectedFQDN string,
 	answerIPv4 [4]byte,
 ) (int, *atomic.Int32, func(), error) {
 	var lc net.ListenConfig
@@ -179,13 +229,15 @@ func startDropFirstDNSResponder(
 			if readErr != nil {
 				return
 			}
-			if queryCount.Add(1) == 1 {
-				// Drop the first UDP DNS packet to exercise c-ares retry within Envoy's DFP timeout.
+			resp, matched := buildMatchingDNSAResponse(buf[:n], expectedFQDN, answerIPv4)
+			if !matched {
 				continue
 			}
-			if resp := buildDNSAResponse(buf[:n], answerIPv4); resp != nil {
-				_, _ = pc.WriteTo(resp, remoteAddr)
+			if queryCount.Add(1) == 1 {
+				// Drop the first matching UDP DNS packet to exercise c-ares retry within Envoy's DFP timeout.
+				continue
 			}
+			_, _ = pc.WriteTo(resp, remoteAddr)
 		}
 	}()
 
@@ -754,13 +806,14 @@ wait
 		Expect(err).NotTo(HaveOccurred())
 		Expect(gwAddr.Is4()).To(BeTrue())
 
-		targetPort, closeTarget, err := startTestHTTPListener(ctx, "0.0.0.0:0")
+		targetPort, closeTarget, err := startTestHTTPServer(ctx, net.JoinHostPort(defaultGW, "0"))
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(closeTarget)
 
 		dnsPort, queryCount, closeDNS, err := startDropFirstDNSResponder(
 			ctx,
 			net.JoinHostPort(defaultGW, "0"),
+			"cold-dns.test.",
 			gwAddr.As4(),
 		)
 		Expect(err).NotTo(HaveOccurred())
@@ -772,16 +825,25 @@ wait
 		clientName := boundedResourceName("", workloadName, "-probe")
 
 		DeferCleanup(func() {
-			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 45*time.Second)
-			defer cleanCancel()
 			if CurrentSpecReport().Failed() {
-				if out, logErr := (execCommandRunner{}).Run(cleanCtx, containerBinary, "logs", "--", proxyName); logErr == nil {
+				logCtx, logCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				if out, logErr := (execCommandRunner{}).Run(logCtx, containerBinary, "logs", "--", proxyName); logErr == nil {
 					_, _ = fmt.Fprintf(GinkgoWriter, "\n--- envoy dns retry logs (%s) ---\n%s\n", proxyName, string(out))
 				}
+				logCancel()
 			}
-			_, _ = (execCommandRunner{}).Run(cleanCtx, containerBinary, "delete", "--force", "--", clientName)
-			_ = client.removeManagedProxySidecar(cleanCtx, proxyName, workloadName, proxyRoleEgress)
-			_ = client.deleteInternalNetwork(cleanCtx, workloadName, internalNet)
+
+			probeCtx, probeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_, _ = (execCommandRunner{}).Run(probeCtx, containerBinary, "delete", "--force", "--", clientName)
+			probeCancel()
+
+			proxyCtx, proxyCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = client.removeManagedProxySidecar(proxyCtx, proxyName, workloadName, proxyRoleEgress)
+			proxyCancel()
+
+			netCtx, netCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = client.deleteInternalNetwork(netCtx, workloadName, internalNet)
+			netCancel()
 		})
 
 		Expect(client.createInternalNetwork(ctx, workloadName, internalNet, "", false, "", nil)).To(Succeed())

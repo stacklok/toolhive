@@ -38,8 +38,8 @@ const (
 	CaresDNSResolverName = "envoy.network.dns_resolver.cares"
 
 	// dfpDNSQueryTimeout bounds the overall DFP DNS lookup duration across
-	// c-ares retries. Must exceed caresQueryTimeoutSeconds so at least two
-	// retransmissions can complete before Envoy aborts with 503 DF.
+	// c-ares retries. Must exceed caresQueryTimeoutSeconds so c-ares can
+	// retransmit a dropped UDP query before Envoy aborts with 503 DF.
 	dfpDNSQueryTimeout = "10s"
 	// dfpDNSFailureRefreshBase and dfpDNSFailureRefreshMax configure
 	// exponential backoff for retrying failed DNS cache entries instead of
@@ -52,8 +52,10 @@ const (
 	// cold-start UDP DNS packet is dropped (for example on Apple container
 	// vmnet startup).
 	caresQueryTimeoutSeconds uint64 = 2
-	// caresQueryTries caps total c-ares resolution attempts per lookup
-	// (3 tries at 2s base timeout fit within dfpDNSQueryTimeout).
+	// caresQueryTries caps c-ares resolution attempts per nameserver (matching
+	// c-ares's library default of 3). Actual retransmission timing uses
+	// c-ares's adaptive jittered backoff and is bounded overall by
+	// dfpDNSQueryTimeout.
 	caresQueryTries uint32 = 3
 
 	// DFPCacheName is the shared DNS cache config name used by both the DFP

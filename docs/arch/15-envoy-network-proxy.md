@@ -167,7 +167,17 @@ IPv4 forms (`127.1`, `2130706433`), which the cache resolves like names. IPv6
 ranges are generated for configuration parity but remain dormant while DFP DNS
 is `V4_ONLY`; gateway IPv6 literals are enforced by authority RBAC. If every
 IPv4 answer is filtered, resolution fails; a previously approved cached address
-may remain, but a filtered address never becomes eligible for a new connection. The filter and
+may remain, but a filtered address never becomes eligible for a new connection. The cache also configures `dns_query_timeout` (`10s`), `dns_failure_refresh_rate`
+jittered exponential backoff (`2s` base, `30s` max), and the c-ares resolver
+extension (`envoy.network.dns_resolver.cares` with `query_timeout_seconds: 2`
+and `query_tries: 3`, leaving `resolvers` unset so `/etc/resolv.conf` is used).
+By default Envoy sets both `dns_query_timeout` and c-ares's
+`query_timeout_seconds` to `5s`, which aborts a lookup with `503 DF` before
+c-ares can retry a dropped cold-start UDP DNS packet (for example on Apple
+container vmnet startup) and caches the failure for Envoy's `60s`
+`dns_refresh_rate` default.
+
+The filter and
 cluster use the same named cache configuration, as required by Envoy.
 
 The ALLOW filter implements the permission profile's `Outbound` rules:
@@ -256,8 +266,9 @@ TOOLHIVE_NETWORK_PROXY=envoy thv run --isolate-network <server>
 
 An unknown value causes `NewClient` to fail at startup with a descriptive error.
 `TOOLHIVE_ENVOY_IMAGE` overrides must use Envoy v1.39 or newer and include DFP
-`resolved_address_filter`; older images reject the generated bootstrap and fail
-startup closed. The env var is intentionally not exposed as a CLI flag or CRD
+`resolved_address_filter` and the `envoy.network.dns_resolver.cares` extension
+(both standard in upstream Envoy v1.39+ builds); older or stripped images reject
+the generated bootstrap and fail startup closed. The env var is intentionally not exposed as a CLI flag or CRD
 field while the backend is experimental; chart surface and `RunConfig` wiring
 come later once the backend is stable.
 

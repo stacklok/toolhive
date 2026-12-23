@@ -267,11 +267,17 @@ func convertRelativePathToAbsolute(source string, mountDecl permissions.MountDec
 }
 
 func validateBindMounts(mounts []runtime.Mount) error {
-	var bindDirs map[string]string
+	type bindDir struct {
+		rawSource string
+		canonical string
+		info      os.FileInfo
+	}
 	type bindFile struct {
 		rawSource string
 		canonical string
 	}
+
+	var bindDirs []bindDir
 	var bindFiles []bindFile
 
 	for _, mnt := range mounts {
@@ -300,10 +306,11 @@ func validateBindMounts(mounts []runtime.Mount) error {
 		}
 		canonical := canonicalBindSource(mnt.Source)
 		if info.IsDir() {
-			if bindDirs == nil {
-				bindDirs = make(map[string]string)
-			}
-			bindDirs[canonical] = mnt.Source
+			bindDirs = append(bindDirs, bindDir{
+				rawSource: mnt.Source,
+				canonical: canonical,
+				info:      info,
+			})
 		} else {
 			bindFiles = append(bindFiles, bindFile{
 				rawSource: mnt.Source,
@@ -315,16 +322,21 @@ func validateBindMounts(mounts []runtime.Mount) error {
 	// On apple/container (tested through 1.7.1), bind-mounting a host file
 	// alongside its immediate parent host directory causes the parent directory
 	// mount to disappear or appear empty inside the container, regardless of
-	// mount order or container destination paths.
+	// mount order or container destination paths. Compare via both canonical
+	// path and os.SameFile so case-insensitive APFS aliases (e.g. Project vs
+	// project) are also detected.
 	for _, bf := range bindFiles {
 		parent := filepath.Dir(bf.canonical)
-		if dirSrc, conflict := bindDirs[parent]; conflict {
-			return fmt.Errorf(
-				"bind mount file %q cannot be mounted alongside its immediate parent directory %q "+
-					"on the Apple container runtime (apple/container drops or empties the directory mount); "+
-					"mount the directory alone or place the file in a different directory",
-				bf.rawSource, dirSrc,
-			)
+		parentInfo, parentErr := os.Stat(parent)
+		for _, bd := range bindDirs {
+			if bd.canonical == parent || (parentErr == nil && os.SameFile(bd.info, parentInfo)) {
+				return fmt.Errorf(
+					"bind mount file %q cannot be mounted alongside its immediate parent directory %q "+
+						"on the Apple container runtime (apple/container drops or empties the directory mount); "+
+						"mount the directory alone or place the file in a different directory",
+					bf.rawSource, bd.rawSource,
+				)
+			}
 		}
 	}
 	return nil

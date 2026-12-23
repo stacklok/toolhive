@@ -153,15 +153,25 @@ func finishImportAfterFailure(
 	if cleanupTarget == nil {
 		cleanupTarget = workloadManager
 	}
-	active, hadPrev := importtx.InspectAttempt(workloadName, attemptID)
-	shouldClean := active && workloadManager != nil && !shouldSkipForegroundCleanup(err, cleanupTarget)
-	_ = importtx.Rollback(workloadName, attemptID)
-	if shouldClean {
-		if hadPrev {
-			stopAndWaitForFailedImport(workloadManager, workloadName)
-		} else {
-			cleanupAndWait(workloadManager, workloadName)
-		}
+	outcome, rollbackErr := importtx.RollbackWithOutcome(workloadName, attemptID)
+	if rollbackErr != nil {
+		// Rollback retained the pending recovery journal; do not call
+		// StopWorkloads/DeleteWorkloads, which would clear that journal or act
+		// against unrestored state.
+		slog.Warn("failed to roll back import after startup failure; retaining recovery journal and skipping container cleanup",
+			"workload", workloadName, "error", rollbackErr)
+		return
+	}
+	if !outcome.Restored || outcome.IsRemote {
+		return
+	}
+	if workloadManager == nil || shouldSkipForegroundCleanup(err, cleanupTarget) {
+		return
+	}
+	if outcome.HadPrev {
+		stopAndWaitForFailedImport(workloadManager, workloadName)
+	} else {
+		cleanupAndWait(workloadManager, workloadName)
 	}
 }
 

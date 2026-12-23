@@ -4118,28 +4118,25 @@ func (s statusManagerWithCreateTime) GetWorkloadPIDWithCreateTime(_ context.Cont
 func TestDefaultManager_StopProcess_SkipsReusedPID(t *testing.T) {
 	t.Parallel()
 
-	parentPID := os.Getppid()
-	if parentPID <= 0 || parentPID == os.Getpid() {
-		t.Skip("no distinct parent PID available")
-	}
-	parentCT := process.CreateTime(parentPID)
-	if parentCT <= 0 {
+	childPID := startKillableProcess(t)
+	childCT := process.CreateTime(childPID)
+	if childCT <= 0 {
 		t.Skip("OS process create time unavailable")
 	}
 
 	ctrl := gomock.NewController(t)
 	mockStatus := statusMocks.NewMockStatusManager(ctrl)
-	mockStatus.EXPECT().ResetWorkloadPID(gomock.Any(), "reused-pid-app").Return(nil)
+	mockStatus.EXPECT().ResetWorkloadPIDIfMatch(gomock.Any(), "reused-pid-app", childPID).Return(nil)
 
 	mgr := &DefaultManager{
 		statuses: statusManagerWithCreateTime{
 			StatusManager: mockStatus,
-			pid:           parentPID,
-			createTime:    parentCT - 10_000,
+			pid:           childPID,
+			createTime:    childCT - 10_000,
 		},
 	}
 
 	stopped := mgr.stopProcess(context.Background(), "reused-pid-app")
 	assert.False(t, stopped, "must not signal an unrelated process that reused the recorded PID")
-	assert.True(t, process.IsAliveWithCreateTime(parentPID, parentCT), "parent process must still be alive")
+	assert.True(t, process.MatchesCreateTime(childPID, childCT), "disposable child process must still be alive")
 }

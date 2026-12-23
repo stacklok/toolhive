@@ -258,6 +258,26 @@ func TestGetPermissionConfigFromProfile(t *testing.T) {
 			})
 		}
 
+		t.Run("case-insensitive directory alias and direct child file", func(t *testing.T) {
+			t.Parallel()
+			upperProj := filepath.Join(filepath.Dir(projDir), "PROJ")
+			projInfo, err := os.Stat(projDir)
+			require.NoError(t, err)
+			upperInfo, err := os.Stat(upperProj)
+			if err != nil || !os.SameFile(projInfo, upperInfo) {
+				t.Skip("host filesystem is case-sensitive")
+			}
+			profile := &permissions.Profile{
+				Read: []permissions.MountDeclaration{
+					permissions.MountDeclaration(upperProj + ":/app"),
+					permissions.MountDeclaration(topFile + ":/etc/cfg.json"),
+				},
+			}
+			_, err = getPermissionConfigFromProfile(profile, "stdio", nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "immediate parent directory")
+		})
+
 		// Deeper files and nested subdirectories are unaffected by the apple/container bug.
 		allowed := []struct {
 			name    string

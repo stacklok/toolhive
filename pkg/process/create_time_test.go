@@ -18,11 +18,14 @@ func TestCreateTimeAndIsAliveWithCreateTime(t *testing.T) {
 	assert.Equal(t, int64(0), CreateTime(-1))
 	assert.False(t, IsAliveWithCreateTime(0, 0))
 	assert.False(t, IsAliveWithCreateTime(-1, 0))
+	assert.False(t, MatchesCreateTime(0, 0))
+	assert.False(t, MatchesCreateTime(-1, 0))
 	if math.MaxInt > math.MaxInt32 {
 		maxInt32 := math.MaxInt32
 		overMax := maxInt32 + 1
 		assert.Equal(t, int64(0), CreateTime(overMax))
 		assert.False(t, IsAliveWithCreateTime(overMax, 0))
+		assert.False(t, MatchesCreateTime(overMax, 0))
 	}
 
 	selfPID := os.Getpid()
@@ -36,4 +39,11 @@ func TestCreateTimeAndIsAliveWithCreateTime(t *testing.T) {
 	assert.True(t, IsAliveWithCreateTime(selfPID, ct+createTimeToleranceMs))
 	assert.False(t, IsAliveWithCreateTime(selfPID, ct-createTimeToleranceMs-1))
 	assert.False(t, IsAliveWithCreateTime(selfPID, ct+createTimeToleranceMs+1))
+
+	assert.True(t, MatchesCreateTime(selfPID, 0))
+	assert.True(t, MatchesCreateTime(selfPID, ct))
+	assert.True(t, MatchesCreateTime(selfPID, ct-createTimeToleranceMs))
+	assert.True(t, MatchesCreateTime(selfPID, ct+createTimeToleranceMs))
+	assert.False(t, MatchesCreateTime(selfPID, ct-createTimeToleranceMs-1))
+	assert.False(t, MatchesCreateTime(selfPID, ct+createTimeToleranceMs+1))
 }

@@ -604,6 +604,18 @@ func (f *fileStatusManager) SetWorkloadStatus(
 	return f.setWorkloadStatusInternal(ctx, workloadName, status, contextMsg, nil)
 }
 
+// SetWorkloadStatusWithPID atomically sets the status and supervisor PID (plus
+// OS process start timestamp) of a workload in a single locked status-file write.
+func (f *fileStatusManager) SetWorkloadStatusWithPID(
+	ctx context.Context,
+	workloadName string,
+	status rt.WorkloadStatus,
+	contextMsg string,
+	pid int,
+) error {
+	return f.setWorkloadStatusInternal(ctx, workloadName, status, contextMsg, &pid)
+}
+
 // DeleteWorkloadStatus removes the status of a workload by its name.
 func (f *fileStatusManager) DeleteWorkloadStatus(ctx context.Context, workloadName string) error {
 	return f.withFileLock(ctx, workloadName, func(statusFilePath string) error {
@@ -717,17 +729,25 @@ func (f *fileStatusManager) GetWorkloadPID(ctx context.Context, workloadName str
 // GetWorkloadPIDWithCreateTime retrieves the PID and recorded OS process start
 // timestamp (Unix milliseconds, or 0 if not recorded) from a workload's status file.
 func (f *fileStatusManager) GetWorkloadPIDWithCreateTime(ctx context.Context, workloadName string) (int, int64, error) {
+	snap, _, err := f.GetWorkloadStatusSnapshot(ctx, workloadName)
+	if err != nil {
+		return 0, 0, err
+	}
+	slog.Debug("workload PID retrieved",
+		"workload", workloadName, "pid", snap.ProcessID, "process_create_time", snap.ProcessCreateTime)
+	return snap.ProcessID, snap.ProcessCreateTime, nil
+}
+
+// GetWorkloadStatusSnapshot reads a workload's persisted status, supervisor
+// PID, and process start timestamp in a single locked read.
+func (f *fileStatusManager) GetWorkloadStatusSnapshot(ctx context.Context, workloadName string) (StatusSnapshot, bool, error) {
 	var (
-		pid        int
-		createTime int64
+		snap   StatusSnapshot
+		exists bool
 	)
 
 	err := f.withFileReadLock(ctx, workloadName, func(statusFilePath string) error {
-		// Check if file exists
 		if _, err := os.Stat(statusFilePath); os.IsNotExist(err) {
-			// File doesn't exist, return 0
-			pid = 0
-			createTime = 0
 			return nil
 		} else if err != nil {
 			return fmt.Errorf("failed to check status file for workload %s: %w", workloadName, err)
@@ -738,16 +758,18 @@ func (f *fileStatusManager) GetWorkloadPIDWithCreateTime(ctx context.Context, wo
 			return fmt.Errorf("failed to read status file for workload %s: %w", workloadName, err)
 		}
 
-		pid = statusFile.ProcessID
-		createTime = statusFile.ProcessCreateTime
+		exists = true
+		snap = StatusSnapshot{
+			Status:            statusFile.Status,
+			ProcessID:         statusFile.ProcessID,
+			ProcessCreateTime: statusFile.ProcessCreateTime,
+		}
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return StatusSnapshot{}, false, err
 	}
-
-	slog.Debug("workload PID retrieved", "workload", workloadName, "pid", pid, "process_create_time", createTime)
-	return pid, createTime, nil
+	return snap, exists, nil
 }
 
 // migratePIDFromFile migrates PID from legacy PID file to status file if needed.

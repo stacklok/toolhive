@@ -28,6 +28,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/workloads"
 	workloadMocks "github.com/stacklok/toolhive/pkg/workloads/mocks"
+	"github.com/stacklok/toolhive/pkg/workloads/statuses"
 )
 
 func TestDeriveRemoteName(t *testing.T) {
@@ -927,6 +928,166 @@ func TestFinishImportAfterFailure_CleansUpContainerOnNonAtomicRuntime(t *testing
 		_, loadErr := runner.LoadState(ctx, cfg.BaseName)
 		assert.Error(t, loadErr)
 	})
+
+	t.Run("superseded import skips container cleanup", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("HOME", tmpDir)
+		t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+		xdg.Reload()
+		t.Cleanup(xdg.Reload)
+
+		ctx := context.Background()
+		cfg := &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "superseded-app",
+			BaseName:      "superseded-app",
+			ContainerName: "superseded-app",
+			Image:         "ghcr.io/example/app:v1",
+			Transport:     types.TransportTypeStdio,
+		}
+		tx, err := beginImportTransaction(ctx, cfg, nil, nil, false)
+		require.NoError(t, err)
+
+		// Another writer overwrites the saved config after our import staged it.
+		otherCfg := &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "superseded-app",
+			BaseName:      "superseded-app",
+			ContainerName: "superseded-app",
+			Image:         "ghcr.io/example/other:v2",
+			Transport:     types.TransportTypeStdio,
+		}
+		require.NoError(t, otherCfg.SaveState(ctx))
+
+		ctrl := gomock.NewController(t)
+		mockMgr := workloadMocks.NewMockManager(ctrl)
+		// Neither StopWorkloads nor DeleteWorkloads may be called because another writer owns the config.
+		finishImportAfterFailure(ctx, mockMgr, nil, cfg.BaseName, tx.AttemptID, errors.New("address already in use"))
+
+		saved, loadErr := runner.LoadState(ctx, cfg.BaseName)
+		require.NoError(t, loadErr)
+		assert.Equal(t, "ghcr.io/example/other:v2", saved.Image)
+	})
+
+	t.Run("failed remote import rolls back config without deleting local containers", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("HOME", tmpDir)
+		t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+		xdg.Reload()
+		t.Cleanup(xdg.Reload)
+
+		ctx := context.Background()
+		remoteCfg := &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "foo-123",
+			BaseName:      "foo-123",
+			RemoteURL:     "https://mcp.example.com/mcp",
+			Transport:     types.TransportTypeStreamableHTTP,
+		}
+		tx, err := beginImportTransaction(ctx, remoteCfg, nil, nil, false)
+		require.NoError(t, err)
+
+		ctrl := gomock.NewController(t)
+		mockMgr := workloadMocks.NewMockManager(ctrl)
+		// Neither StopWorkloads nor DeleteWorkloads may be called for a remote import.
+		finishImportAfterFailure(ctx, mockMgr, nil, remoteCfg.BaseName, tx.AttemptID, errors.New("invalid session_ttl"))
+
+		_, loadErr := runner.LoadState(ctx, remoteCfg.BaseName)
+		assert.Error(t, loadErr)
+	})
+
+	t.Run("rollback restoration failure retains journal and skips cleanup", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod read-only does not block root")
+		}
+		tmpDir := t.TempDir()
+		t.Setenv("HOME", tmpDir)
+		t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+		t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+		xdg.Reload()
+		t.Cleanup(xdg.Reload)
+
+		ctx := context.Background()
+		prevCfg := &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "ro-restore-app",
+			BaseName:      "ro-restore-app",
+			ContainerName: "ro-restore-app",
+			Image:         "ghcr.io/example/app:v1",
+			Transport:     types.TransportTypeStdio,
+		}
+		require.NoError(t, prevCfg.SaveState(ctx))
+
+		newCfg := &runner.RunConfig{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "ro-restore-app",
+			BaseName:      "ro-restore-app",
+			ContainerName: "ro-restore-app",
+			Image:         "ghcr.io/example/app:v2",
+			Transport:     types.TransportTypeStdio,
+		}
+		tx, err := beginImportTransaction(ctx, newCfg, nil, nil, false)
+		require.NoError(t, err)
+
+		// Make the saved-runconfig directory read-only so RestoreState fails.
+		runConfigDir := filepath.Join(xdg.StateHome, "toolhive", "runconfigs")
+		require.DirExists(t, runConfigDir)
+		require.NoError(t, os.Chmod(runConfigDir, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(runConfigDir, 0o700) })
+
+		ctrl := gomock.NewController(t)
+		mockMgr := workloadMocks.NewMockManager(ctrl)
+		// Neither StopWorkloads nor DeleteWorkloads may be called when rollback fails.
+		finishImportAfterFailure(ctx, mockMgr, nil, newCfg.BaseName, tx.AttemptID, errors.New("address already in use"))
+
+		assert.True(t, importtx.HasPendingLocked(newCfg.BaseName), "pending recovery journal must be retained when rollback fails")
+	})
+}
+
+type mockManagerWithStatusSnapshot struct {
+	workloads.Manager
+	snap   statuses.StatusSnapshot
+	exists bool
+	err    error
+}
+
+func (m mockManagerWithStatusSnapshot) WorkloadStatusSnapshot(_ context.Context, _ string) (statuses.StatusSnapshot, bool, error) {
+	return m.snap, m.exists, m.err
+}
+
+func TestCheckImportedWorkloadNotActive_SnapshotPreventsStartupRace(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+
+	// Snapshot observes prior `stopped` state with a dead PID, and GetWorkload
+	// then observes `starting` from a concurrent startup that began right after.
+	// The dead PID from the earlier `stopped` snapshot must NOT excuse the new `starting` status.
+	baseMgr := workloadMocks.NewMockManager(ctrl)
+	baseMgr.EXPECT().GetWorkload(gomock.Any(), "raced-start-app").Return(core.Workload{
+		Name:   "raced-start-app",
+		Remote: false,
+		Status: runtime.WorkloadStatusStarting,
+	}, nil)
+
+	snapMgr := mockManagerWithStatusSnapshot{
+		Manager: baseMgr,
+		exists:  true,
+		snap: statuses.StatusSnapshot{
+			Status:    runtime.WorkloadStatusStopped,
+			ProcessID: 999999999,
+		},
+	}
+
+	err := checkImportedWorkloadNotActive(ctx, snapMgr, "raced-start-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "currently active")
 }
 
 func TestCheckImportedWorkloadNotActive_LocalStartingAndPIDReuse(t *testing.T) {

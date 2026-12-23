@@ -2594,3 +2594,32 @@ func TestFileStatusManager_LegacyEmptyContainerRuntimeTreatedAsDockerUnderApple(
 	assert.Equal(t, rt.WorkloadStatusRunning, list[0].Status, "legacy Docker workload must not be marked unhealthy under Apple runtime")
 	assert.Contains(t, list[0].StatusContext, "docker")
 }
+
+func TestFileStatusManager_SetWorkloadStatusWithPIDAndSnapshot(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, _, _ := newTestFileStatusManager(t, ctrl)
+	ctx := context.Background()
+
+	// Missing status file reports exists=false.
+	snap, exists, err := manager.GetWorkloadStatusSnapshot(ctx, "atomic-app")
+	require.NoError(t, err)
+	assert.False(t, exists)
+	assert.Zero(t, snap.ProcessID)
+
+	// Seed a crashed status with an old dead PID, then atomically transition
+	// to starting with the current process PID.
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "atomic-app", rt.WorkloadStatusError, "crashed"))
+	require.NoError(t, manager.SetWorkloadPID(ctx, "atomic-app", 999999999))
+
+	selfPID := os.Getpid()
+	require.NoError(t, manager.SetWorkloadStatusWithPID(ctx, "atomic-app", rt.WorkloadStatusStarting, "", selfPID))
+
+	snap, exists, err = manager.GetWorkloadStatusSnapshot(ctx, "atomic-app")
+	require.NoError(t, err)
+	assert.True(t, exists)
+	assert.Equal(t, rt.WorkloadStatusStarting, snap.Status)
+	assert.Equal(t, selfPID, snap.ProcessID)
+	assert.Greater(t, snap.ProcessCreateTime, int64(0))
+}

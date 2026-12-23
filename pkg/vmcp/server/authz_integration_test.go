@@ -461,16 +461,15 @@ func TestIntegration_RealBackend_CodeMode_Authz(t *testing.T) {
 }
 
 // TestIntegration_RealBackend_Optimizer_Authz pins that the optimizer composes with
-// Cedar: find_tool searches only the caller's admitted tools, and call_tool reaches
-// only those tools, through the core admission seam.
+// Cedar: no policy names find_tool or call_tool, find_tool searches only the
+// caller's admitted tools, and call_tool reaches only those tools, through the
+// core admission seam.
 func TestIntegration_RealBackend_Optimizer_Authz(t *testing.T) {
 	t.Parallel()
 
 	backendURL := startEchoPingBackend(t)
 	ts := buildCedarAuthzServerWithConfig(t, backendURL, nil, nil, nil,
 		func(cfg *server.Config) { cfg.OptimizerConfig = &optimizer.Config{} },
-		`permit(principal, action == Action::"call_tool", resource == Tool::"find_tool");`,
-		`permit(principal, action == Action::"call_tool", resource == Tool::"call_tool");`,
 		`permit(principal == Client::"alice", action == Action::"call_tool", resource == Tool::"echo");`,
 		`permit(principal == Client::"bob", action == Action::"call_tool", resource == Tool::"ping");`)
 

@@ -985,6 +985,15 @@ forbid(principal, action == Action::"call_tool", resource) when {
 } unless { resource.name == "github_sign_in" };
 ```
 
+##### The optimizer's find_tool and call_tool
+
+When the optimizer is enabled, vMCP lists only its two meta-tools, `find_tool`
+and `call_tool`. They are not backend tools, so they are allowed whenever the
+optimizer is enabled: no policy needs to permit them, and a hint-based `forbid`
+does not refuse them. Cedar still decides which tools each user reaches through
+them. `find_tool` searches only the tools the user can list, and a tool called
+through `call_tool` is authorized by its own name, as in a direct `tools/call`.
+
 ##### Allow a specific prompt
 
 ```plain

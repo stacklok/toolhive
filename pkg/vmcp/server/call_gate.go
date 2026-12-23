@@ -13,6 +13,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	"github.com/stacklok/toolhive/pkg/vmcp/session/optimizerdec"
 )
 
 // authzCallGate builds the pre-dispatch CallGate consulted once per POST on the
@@ -63,6 +64,12 @@ func (s *Server) authzCallGate() server.CallGate {
 		var message string
 		switch parsed.Method {
 		case "tools/call":
+			// Enabling the optimizer grants its meta-tools, as code mode's flag grants
+			// execute_tool_script; call_tool's target is checked by name in core.CallTool.
+			if s.optimizerFactory != nil &&
+				(parsed.ResourceID == optimizerdec.FindToolName || parsed.ResourceID == optimizerdec.CallToolName) {
+				return nil
+			}
 			err = s.core.CheckToolCall(ctx, identity, parsed.ResourceID, parsed.Arguments)
 			message = vmcp.DenyMessageToolCall
 		case "resources/read":

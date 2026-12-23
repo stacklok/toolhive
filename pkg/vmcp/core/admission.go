@@ -29,9 +29,10 @@ import (
 // (filter list output / refuse a call), never widen it ([VMCP] contract).
 //
 // The seam is optimizer-agnostic: it authorizes every capability uniformly by name
-// and has no special handling for the optimizer's meta-tools (find_tool/call_tool).
-// The Serve-layer optimizer indexes the identity's ListTools result and dispatches
-// call_tool through CallTool, so the seam authorizes the inner target by its real name.
+// and has no special handling for the optimizer's meta-tools (find_tool/call_tool);
+// the Serve layer admits those when the optimizer is enabled. The Serve-layer
+// optimizer indexes the identity's ListTools result and dispatches call_tool
+// through CallTool, so the seam authorizes the inner target by its real name.
 type Admission interface {
 	// FilterTools returns the subset of tools the identity may see. Mirrors
 	// pkg/authz authorizedToolIndexes: a per-tool AuthorizeWithJWTClaims(read) using

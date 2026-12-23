@@ -63,6 +63,7 @@ func TestAuthzCallGate(t *testing.T) {
 		// no ParsedMCPRequest in context (unparsable body / batch).
 		parsed       *mcpparser.ParsedMCPRequest
 		core         *gateFakeCore
+		optimizer    bool
 		wantDenial   bool
 		wantMessage  string
 		wantMethod   string // Check* method the gate must have invoked ("" = none)
@@ -110,6 +111,41 @@ func TestAuthzCallGate(t *testing.T) {
 			wantMethod: "tools/call",
 		},
 		{
+			name:      "optimizer on: find_tool admitted without consulting admission",
+			parsed:    &mcpparser.ParsedMCPRequest{Method: "tools/call", ResourceID: "find_tool"},
+			core:      &gateFakeCore{toolErr: deny},
+			optimizer: true,
+		},
+		{
+			name:      "optimizer on: call_tool admitted without consulting admission",
+			parsed:    &mcpparser.ParsedMCPRequest{Method: "tools/call", ResourceID: "call_tool"},
+			core:      &gateFakeCore{toolErr: deny},
+			optimizer: true,
+		},
+		{
+			name: "optimizer on: other tools are still checked",
+			parsed: &mcpparser.ParsedMCPRequest{
+				Method: "tools/call", ResourceID: "secret-tool",
+			},
+			core:         &gateFakeCore{toolErr: deny},
+			optimizer:    true,
+			wantDenial:   true,
+			wantMessage:  vmcp.DenyMessageToolCall,
+			wantMethod:   "tools/call",
+			wantResource: "secret-tool",
+		},
+		{
+			name: "optimizer off: find_tool is checked like any tool",
+			parsed: &mcpparser.ParsedMCPRequest{
+				Method: "tools/call", ResourceID: "find_tool",
+			},
+			core:         &gateFakeCore{toolErr: deny},
+			wantDenial:   true,
+			wantMessage:  vmcp.DenyMessageToolCall,
+			wantMethod:   "tools/call",
+			wantResource: "find_tool",
+		},
+		{
 			name: "resources/read denied returns 403 denial",
 			parsed: &mcpparser.ParsedMCPRequest{
 				Method: "resources/read", ResourceID: "file://secret",
@@ -149,6 +185,9 @@ func TestAuthzCallGate(t *testing.T) {
 			}
 
 			s := &Server{core: tt.core}
+			if tt.optimizer {
+				s.optimizerFactory = stubOptimizerFactory
+			}
 			gate := s.authzCallGate()
 
 			denial := gate(ctx, nil)

@@ -101,12 +101,6 @@ func testSkillClientIntegrations() []clientAppConfig {
 			SkillsProjectPath: []string{".kiro", "skills"},
 		},
 		{
-			ClientType:        RooCode,
-			SupportsSkills:    true,
-			SkillsGlobalPath:  []string{".roo", "skills"},
-			SkillsProjectPath: []string{".roo", "skills"},
-		},
-		{
 			ClientType:        Cline,
 			SupportsSkills:    true,
 			SkillsGlobalPath:  []string{".cline", "skills"},
@@ -176,7 +170,6 @@ func TestSupportsSkills(t *testing.T) {
 		{name: "GeminiCli supports skills", client: GeminiCli, expected: true},
 		{name: "AmpCli supports skills", client: AmpCli, expected: true},
 		{name: "Kiro supports skills", client: Kiro, expected: true},
-		{name: "RooCode supports skills", client: RooCode, expected: true},
 		{name: "Cline supports skills", client: Cline, expected: true},
 		{name: "Windsurf supports skills", client: Windsurf, expected: true},
 		{name: "MistralVibe supports skills", client: MistralVibe, expected: true},
@@ -200,8 +193,8 @@ func TestListSkillSupportingClients(t *testing.T) {
 	clients := cm.ListSkillSupportingClients()
 
 	// Should include AmpCli, Antigravity, ClaudeCode, Cline, Codex, Cursor, Factory, GeminiCli, Goose, Kiro, KimiCli,
-	// MistralVibe, OpenCode, Pi, RooCode, Trae, VSCode, VSCodeInsider, Windsurf, and our test-only no-paths-client
-	require.Len(t, clients, 20, "unexpected number of skill-supporting clients: %v", clients)
+	// MistralVibe, OpenCode, Pi, Trae, VSCode, VSCodeInsider, Windsurf, and our test-only no-paths-client
+	require.Len(t, clients, 19, "unexpected number of skill-supporting clients: %v", clients)
 
 	// Verify sorted order
 	for i := 1; i < len(clients); i++ {
@@ -447,21 +440,6 @@ func TestGetSkillPath(t *testing.T) {
 			scope:       skills.ScopeProject,
 			projectRoot: "/tmp/myproject",
 			wantPath:    filepath.Join("/tmp/myproject", ".kiro", "skills", "my-skill"),
-		},
-		{
-			name:      "ScopeUser RooCode",
-			client:    RooCode,
-			skillName: "my-skill",
-			scope:     skills.ScopeUser,
-			wantPath:  filepath.Join(testHomeDir, ".roo", "skills", "my-skill"),
-		},
-		{
-			name:        "ScopeProject RooCode with explicit root",
-			client:      RooCode,
-			skillName:   "my-skill",
-			scope:       skills.ScopeProject,
-			projectRoot: "/tmp/myproject",
-			wantPath:    filepath.Join("/tmp/myproject", ".roo", "skills", "my-skill"),
 		},
 		{
 			name:      "ScopeUser Cline",

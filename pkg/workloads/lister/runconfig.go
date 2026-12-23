@@ -17,6 +17,7 @@ import (
 // RunConfig holds the fields of a saved `runner.RunConfig` that listing reads.
 // The JSON names must match `runner.RunConfig`.
 type RunConfig struct {
+	Host            string              `json:"host,omitempty"`
 	RemoteURL       string              `json:"remote_url,omitempty"`
 	Transport       types.TransportType `json:"transport"`
 	ProxyMode       types.ProxyMode     `json:"proxy_mode,omitempty"`

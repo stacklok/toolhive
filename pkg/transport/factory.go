@@ -33,6 +33,17 @@ func WithContainerName(containerName string) Option {
 	}
 }
 
+// WithContainerBaseName returns an option that sets the canonical workload base
+// name on a transport so exact-ID runtime operations can verify ownership.
+func WithContainerBaseName(baseName string) Option {
+	return func(t types.Transport) error {
+		if setter, ok := t.(interface{ setContainerBaseName(string) }); ok {
+			setter.setContainerBaseName(baseName)
+		}
+		return nil
+	}
+}
+
 // WithTargetURI returns an option that sets the target URI on a transport
 func WithTargetURI(targetURI string) Option {
 	return func(t types.Transport) error {

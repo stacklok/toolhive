@@ -7,11 +7,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 
 	"github.com/stacklok/toolhive-core/httperr"
+	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/groups"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
@@ -128,6 +130,13 @@ func (s *service) removeClientFiles(
 	var errs []error
 	for _, clientType := range existing.Clients {
 		skillPath, pathErr := s.pathResolver.GetSkillPath(clientType, opts.Name, scope, opts.ProjectRoot)
+		if errors.Is(pathErr, client.ErrUnsupportedClientType) {
+			// The record can outlive ToolHive's support for the client. Its path is
+			// no longer known, so leave the files and let the uninstall finish.
+			slog.Warn("client is no longer supported, leaving its skill files in place",
+				"skill", opts.Name, "client", clientType)
+			continue
+		}
 		if pathErr != nil {
 			errs = append(errs, fmt.Errorf("resolving path for client %q: %w", clientType, pathErr))
 			continue

@@ -3609,7 +3609,6 @@ func (*CheckWorkloadsForUpgradesNotFoundApplicationJSON) checkWorkloadsForUpgrad
 type ClientClientApp string
 
 const (
-	ClientClientAppRooCode           ClientClientApp = "roo-code"
 	ClientClientAppCline             ClientClientApp = "cline"
 	ClientClientAppCursor            ClientClientApp = "cursor"
 	ClientClientAppVscodeInsider     ClientClientApp = "vscode-insider"
@@ -3641,7 +3640,6 @@ const (
 // AllValues returns all ClientClientApp values.
 func (ClientClientApp) AllValues() []ClientClientApp {
 	return []ClientClientApp{
-		ClientClientAppRooCode,
 		ClientClientAppCline,
 		ClientClientAppCursor,
 		ClientClientAppVscodeInsider,
@@ -3674,8 +3672,6 @@ func (ClientClientApp) AllValues() []ClientClientApp {
 // MarshalText implements encoding.TextMarshaler.
 func (s ClientClientApp) MarshalText() ([]byte, error) {
 	switch s {
-	case ClientClientAppRooCode:
-		return []byte(s), nil
 	case ClientClientAppCline:
 		return []byte(s), nil
 	case ClientClientAppCursor:
@@ -3736,9 +3732,6 @@ func (s ClientClientApp) MarshalText() ([]byte, error) {
 // UnmarshalText implements encoding.TextUnmarshaler.
 func (s *ClientClientApp) UnmarshalText(data []byte) error {
 	switch ClientClientApp(data) {
-	case ClientClientAppRooCode:
-		*s = ClientClientAppRooCode
-		return nil
 	case ClientClientAppCline:
 		*s = ClientClientAppCline
 		return nil
@@ -4939,6 +4932,22 @@ type DeleteDefaultSecretNotFoundApplicationJSON string
 
 func (*DeleteDefaultSecretNotFoundApplicationJSON) deleteDefaultSecretRes() {}
 
+type DeleteGroupConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s DeleteGroupConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*DeleteGroupConflict) deleteGroupRes() {}
+
 type DeleteGroupInternalServerErrorApplicationJSON string
 
 func (*DeleteGroupInternalServerErrorApplicationJSON) deleteGroupRes() {}
@@ -5117,6 +5126,22 @@ type DeleteWorkloadBadRequestApplicationJSON string
 
 func (*DeleteWorkloadBadRequestApplicationJSON) deleteWorkloadRes() {}
 
+type DeleteWorkloadConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s DeleteWorkloadConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*DeleteWorkloadConflict) deleteWorkloadRes() {}
+
 type DeleteWorkloadNotFoundApplicationJSON string
 
 func (*DeleteWorkloadNotFoundApplicationJSON) deleteWorkloadRes() {}
@@ -5128,6 +5153,22 @@ func (*DeleteWorkloadsAcceptedApplicationJSON) deleteWorkloadsRes() {}
 type DeleteWorkloadsBadRequestApplicationJSON string
 
 func (*DeleteWorkloadsBadRequestApplicationJSON) deleteWorkloadsRes() {}
+
+type DeleteWorkloadsConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s DeleteWorkloadsConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*DeleteWorkloadsConflict) deleteWorkloadsRes() {}
 
 type ExportWorkloadNotFoundApplicationJSON string
 
@@ -5609,6 +5650,22 @@ func (s GetWorkloadLogsBadRequest) Read(p []byte) (n int, err error) {
 }
 
 func (*GetWorkloadLogsBadRequest) getWorkloadLogsRes() {}
+
+type GetWorkloadLogsConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s GetWorkloadLogsConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*GetWorkloadLogsConflict) getWorkloadLogsRes() {}
 
 type GetWorkloadLogsNotFound struct {
 	Data io.Reader
@@ -13129,6 +13186,52 @@ func (o OptStorageACLUserRunConfig) Or(d StorageACLUserRunConfig) StorageACLUser
 	return d
 }
 
+// NewOptStorageAzureEntraRunConfig returns new OptStorageAzureEntraRunConfig with value set to v.
+func NewOptStorageAzureEntraRunConfig(v StorageAzureEntraRunConfig) OptStorageAzureEntraRunConfig {
+	return OptStorageAzureEntraRunConfig{
+		Value: v,
+		Set:   true,
+	}
+}
+
+// OptStorageAzureEntraRunConfig is optional StorageAzureEntraRunConfig.
+type OptStorageAzureEntraRunConfig struct {
+	Value StorageAzureEntraRunConfig
+	Set   bool
+}
+
+// IsSet returns true if OptStorageAzureEntraRunConfig was set.
+func (o OptStorageAzureEntraRunConfig) IsSet() bool { return o.Set }
+
+// Reset unsets value.
+func (o *OptStorageAzureEntraRunConfig) Reset() {
+	var v StorageAzureEntraRunConfig
+	o.Value = v
+	o.Set = false
+}
+
+// SetTo sets value to v.
+func (o *OptStorageAzureEntraRunConfig) SetTo(v StorageAzureEntraRunConfig) {
+	o.Set = true
+	o.Value = v
+}
+
+// Get returns value and boolean that denotes whether value was set.
+func (o OptStorageAzureEntraRunConfig) Get() (v StorageAzureEntraRunConfig, ok bool) {
+	if !o.Set {
+		return v, false
+	}
+	return o.Value, true
+}
+
+// Or returns value if set, or given parameter if does not.
+func (o OptStorageAzureEntraRunConfig) Or(d StorageAzureEntraRunConfig) StorageAzureEntraRunConfig {
+	if v, ok := o.Get(); ok {
+		return v
+	}
+	return d
+}
+
 // NewOptStorageRedisRunConfig returns new OptStorageRedisRunConfig with value set to v.
 func NewOptStorageRedisRunConfig(v StorageRedisRunConfig) OptStorageRedisRunConfig {
 	return OptStorageRedisRunConfig{
@@ -18764,6 +18867,22 @@ type RestartWorkloadBadRequestApplicationJSON string
 
 func (*RestartWorkloadBadRequestApplicationJSON) restartWorkloadRes() {}
 
+type RestartWorkloadConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s RestartWorkloadConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*RestartWorkloadConflict) restartWorkloadRes() {}
+
 type RestartWorkloadNotFoundApplicationJSON string
 
 func (*RestartWorkloadNotFoundApplicationJSON) restartWorkloadRes() {}
@@ -18775,6 +18894,22 @@ func (*RestartWorkloadsAcceptedApplicationJSON) restartWorkloadsRes() {}
 type RestartWorkloadsBadRequestApplicationJSON string
 
 func (*RestartWorkloadsBadRequestApplicationJSON) restartWorkloadsRes() {}
+
+type RestartWorkloadsConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s RestartWorkloadsConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*RestartWorkloadsConflict) restartWorkloadsRes() {}
 
 // Ref: #/components/schemas/RunnerHeaderForwardConfig
 type RunnerHeaderForwardConfig struct {
@@ -18897,6 +19032,11 @@ type RunnerRunConfig struct {
 	ContainerLabels OptRunnerRunConfigContainerLabels `json:"container_labels"`
 	// ContainerName is the name of the container.
 	ContainerName OptString `json:"container_name"`
+	// ContainerRuntime records the container runtime family that owns this
+	// workload (for example, "docker", "apple", or "kubernetes") so subsequent
+	// lifecycle commands do not misclassify or remove state under a different
+	// runtime when auto-detection order changes.
+	ContainerRuntime OptString `json:"container_runtime"`
 	// Debug indicates whether debug mode is enabled.
 	Debug OptBool `json:"debug"`
 	// EmbeddedAuthServerConfig contains configuration for the embedded OAuth2/OIDC authorization server.
@@ -19112,6 +19252,11 @@ func (s *RunnerRunConfig) GetContainerLabels() OptRunnerRunConfigContainerLabels
 // GetContainerName returns the value of ContainerName.
 func (s *RunnerRunConfig) GetContainerName() OptString {
 	return s.ContainerName
+}
+
+// GetContainerRuntime returns the value of ContainerRuntime.
+func (s *RunnerRunConfig) GetContainerRuntime() OptString {
+	return s.ContainerRuntime
 }
 
 // GetDebug returns the value of Debug.
@@ -19432,6 +19577,11 @@ func (s *RunnerRunConfig) SetContainerLabels(val OptRunnerRunConfigContainerLabe
 // SetContainerName sets the value of ContainerName.
 func (s *RunnerRunConfig) SetContainerName(val OptString) {
 	s.ContainerName = val
+}
+
+// SetContainerRuntime sets the value of ContainerRuntime.
+func (s *RunnerRunConfig) SetContainerRuntime(val OptString) {
+	s.ContainerRuntime = val
 }
 
 // SetDebug sets the value of Debug.
@@ -21464,6 +21614,22 @@ type StopWorkloadBadRequestApplicationJSON string
 
 func (*StopWorkloadBadRequestApplicationJSON) stopWorkloadRes() {}
 
+type StopWorkloadConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s StopWorkloadConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*StopWorkloadConflict) stopWorkloadRes() {}
+
 type StopWorkloadNotFoundApplicationJSON string
 
 func (*StopWorkloadNotFoundApplicationJSON) stopWorkloadRes() {}
@@ -21475,6 +21641,22 @@ func (*StopWorkloadsAcceptedApplicationJSON) stopWorkloadsRes() {}
 type StopWorkloadsBadRequestApplicationJSON string
 
 func (*StopWorkloadsBadRequestApplicationJSON) stopWorkloadsRes() {}
+
+type StopWorkloadsConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s StopWorkloadsConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*StopWorkloadsConflict) stopWorkloadsRes() {}
 
 // Ref: #/components/schemas/StorageACLUserRunConfig
 type StorageACLUserRunConfig struct {
@@ -21504,6 +21686,23 @@ func (s *StorageACLUserRunConfig) SetUsernameEnvVar(val OptString) {
 	s.UsernameEnvVar = val
 }
 
+// Ref: #/components/schemas/StorageAzureEntraRunConfig
+type StorageAzureEntraRunConfig struct {
+	// Username overrides the Redis username. When empty it defaults to the
+	// object ID (oid claim) of the identity the token was issued to.
+	Username OptString `json:"username"`
+}
+
+// GetUsername returns the value of Username.
+func (s *StorageAzureEntraRunConfig) GetUsername() OptString {
+	return s.Username
+}
+
+// SetUsername sets the value of Username.
+func (s *StorageAzureEntraRunConfig) SetUsername(val OptString) {
+	s.Username = val
+}
+
 // Ref: #/components/schemas/StorageRedisRunConfig
 type StorageRedisRunConfig struct {
 	// ACLUserConfig contains ACL user authentication configuration.
@@ -21515,14 +21714,21 @@ type StorageRedisRunConfig struct {
 	// Addr is the Redis server address (host:port). Required for standalone and cluster modes.
 	// Mutually exclusive with SentinelConfig.
 	Addr OptString `json:"addr"`
-	// AuthType selects the Redis authentication mode. "aclUser" is the only
-	// authenticated mode. Leave it empty, with a nil ACLUserConfig, for a
+	// AuthType selects the Redis authentication mode: "aclUser" (static
+	// credentials) or "azureEntra" (Azure Managed Redis with an Entra
+	// identity). Leave it empty, with a nil ACLUserConfig, for a
 	// no-auth connection to a Redis/Valkey instance that has no authentication
 	// configured. Setting AuthType to "aclUser" declares authenticated intent:
 	// the conversion rejects that pairing with a nil ACLUserConfig rather than
-	// downgrading to no-auth. Otherwise presence of ACLUserConfig is what
-	// enables authentication.
+	// downgrading to no-auth. Setting it to "azureEntra" authenticates with an
+	// Entra token and needs no ACLUserConfig. Any other value is rejected.
+	// With an empty AuthType, presence of ACLUserConfig is what enables
+	// authentication.
 	AuthType OptString `json:"auth_type"`
+	// AzureEntraConfig optionally tunes Azure Entra ID authentication. It is
+	// only valid when AuthType is "azureEntra"; a nil value uses the defaults.
+	// Azure Entra ID authentication requires TLS and excludes ACLUserConfig.
+	AzureEntraConfig OptStorageAzureEntraRunConfig `json:"azure_entra_config"`
 	// ClusterMode enables the Redis Cluster protocol. Requires Addr to be set.
 	ClusterMode OptBool `json:"cluster_mode"`
 	// DialTimeout is the timeout for establishing connections (e.g., "5s").
@@ -21555,6 +21761,11 @@ func (s *StorageRedisRunConfig) GetAddr() OptString {
 // GetAuthType returns the value of AuthType.
 func (s *StorageRedisRunConfig) GetAuthType() OptString {
 	return s.AuthType
+}
+
+// GetAzureEntraConfig returns the value of AzureEntraConfig.
+func (s *StorageRedisRunConfig) GetAzureEntraConfig() OptStorageAzureEntraRunConfig {
+	return s.AzureEntraConfig
 }
 
 // GetClusterMode returns the value of ClusterMode.
@@ -21610,6 +21821,11 @@ func (s *StorageRedisRunConfig) SetAddr(val OptString) {
 // SetAuthType sets the value of AuthType.
 func (s *StorageRedisRunConfig) SetAuthType(val OptString) {
 	s.AuthType = val
+}
+
+// SetAzureEntraConfig sets the value of AzureEntraConfig.
+func (s *StorageRedisRunConfig) SetAzureEntraConfig(val OptStorageAzureEntraRunConfig) {
+	s.AzureEntraConfig = val
 }
 
 // SetClusterMode sets the value of ClusterMode.
@@ -23587,6 +23803,22 @@ func (*UpdateSecretResponse) updateDefaultSecretRes() {}
 type UpdateWorkloadBadRequestApplicationJSON string
 
 func (*UpdateWorkloadBadRequestApplicationJSON) updateWorkloadRes() {}
+
+type UpdateWorkloadConflict struct {
+	Data io.Reader
+}
+
+// Read reads data from the Data reader.
+//
+// Kept to satisfy the io.Reader interface.
+func (s UpdateWorkloadConflict) Read(p []byte) (n int, err error) {
+	if s.Data == nil {
+		return 0, io.EOF
+	}
+	return s.Data.Read(p)
+}
+
+func (*UpdateWorkloadConflict) updateWorkloadRes() {}
 
 type UpdateWorkloadNotFoundApplicationJSON string
 

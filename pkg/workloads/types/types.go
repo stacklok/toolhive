@@ -21,6 +21,7 @@ import (
 
 // minimalRunConfig represents just the fields we need from a run configuration
 type minimalRunConfig struct {
+	Host      string `json:"host,omitempty" yaml:"host,omitempty"`
 	Group     string `json:"group,omitempty" yaml:"group,omitempty"`
 	ProxyMode string `json:"proxy_mode,omitempty" yaml:"proxy_mode,omitempty"`
 }
@@ -94,7 +95,8 @@ func WorkloadFromContainerInfo(container *runtime.ContainerInfo, runConfigStore 
 	// Generate URL for the MCP server
 	url := ""
 	if port > 0 {
-		url = types.GenerateMCPServerURL(tType.String(), runConfig.ProxyMode, types.LocalhostIPv4, port, name, "")
+		host := types.EffectiveProxyHost(runConfig.Host, types.LocalhostIPv4)
+		url = types.GenerateMCPServerURL(tType.String(), runConfig.ProxyMode, host, port, name, "")
 	}
 
 	// Filter out standard ToolHive labels to show only user-defined labels

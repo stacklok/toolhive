@@ -210,6 +210,29 @@ When the auth server configuration is serialized for passing across process boun
 
 In RunConfig format, credentials are referenced via environment variables rather than Kubernetes Secrets. The operator handles the translation from Secret references to environment variables when constructing the proxy-runner pod. When `usernameSecretRef` is omitted from the CRD, `usernameEnvVar` is omitted from the RunConfig and go-redis uses the legacy `AUTH <password>` form.
 
+#### Azure Managed Redis (Microsoft Entra ID)
+
+Azure Managed Redis has no static ACL users: per-identity permissions exist only for Entra identities, which authenticate with a short-lived token. Set `auth_type: azureEntra` in the run config so the auth server authenticates with workload identity instead of a password. The credential is resolved through the Azure SDK default credential chain and refreshed whenever a connection opens; connections are recycled every 45 minutes, below the token lifetime.
+
+> **Not available through the operator yet.** The `MCPExternalAuthConfig` CRD has no `azureEntra` option: it still requires `aclUserConfig` and always uses `aclUser`. Use this auth type only where you provide the run config directly.
+
+Requirements:
+
+- **TLS is required.** Configure the `tls` block; the auth type is rejected without it.
+- **Port 10000.** Azure Managed Redis listens for TLS connections on port 10000, for example `my-cache.<region>.redis.azure.net:10000`.
+- **Access policy assignment.** Assign a Redis access policy (for example Data Contributor) to the workload's Entra identity on the cache.
+- **No `aclUserConfig`.** The auth type is rejected together with `acl_user_config`.
+
+The optional `azure_entra_config.username` overrides the Redis username, which otherwise defaults to the identity's object ID (`oid` claim).
+
+```yaml
+auth_type: azureEntra
+addr: "my-cache.eastus.redis.azure.net:10000"
+tls: {}                  # presence enables TLS with the system root CAs
+azure_entra_config:      # optional
+  username: "<object-id>"
+```
+
 ## Deploying Redis with the Spotahome Redis Operator
 
 The [Spotahome Redis Operator](https://github.com/spotahome/redis-operator) provides a Kubernetes-native way to deploy and manage Redis Sentinel clusters. This section walks through deploying a Redis Sentinel cluster suitable for ToolHive's auth server storage.

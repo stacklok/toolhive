@@ -425,7 +425,6 @@ func TestTransparentProxyRefusesUnexpectedEventStream(t *testing.T) {
 	const (
 		sse        = "sse"
 		streamable = "streamable-http"
-		event      = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"secret\"}]}}\n\n"
 		pingBody   = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
 	)
 	eventStream := []string{"text/event-stream"}
@@ -462,66 +461,134 @@ func TestTransparentProxyRefusesUnexpectedEventStream(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-
-			// A refused stream is held open until the proxy closes it, which cancels
-			// the backend request. Any other response ends after its one event. The
-			// request body is read first: the server notices a closed connection only
-			// once it has.
-			released := make(chan struct{})
-			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.Copy(io.Discard, r.Body)
-				for _, ct := range tc.contentTypes {
-					w.Header().Add("Content-Type", ct)
-				}
-				w.WriteHeader(tc.status)
-				_, _ = io.WriteString(w, event)
-				w.(http.Flusher).Flush()
-				if tc.expectRefused {
-					select {
-					case <-r.Context().Done():
-						close(released)
-					case <-time.After(10 * time.Second):
-					}
-				}
-			}))
-			t.Cleanup(backend.Close)
-
-			p := NewTransparentProxy("127.0.0.1", 0, backend.URL, nil, nil, nil,
-				false, false, tc.transportType, nil, nil, "", false)
-			t.Cleanup(func() { _ = p.sessionManager.Stop() })
-			target, err := url.Parse(backend.URL)
-			require.NoError(t, err)
-			transport := &http.Transport{DisableKeepAlives: true}
-			t.Cleanup(transport.CloseIdleConnections)
-			handler := &httputil.ReverseProxy{
-				Rewrite:   func(pr *httputil.ProxyRequest) { pr.SetURL(target) },
-				Transport: newTracingTransport(transport, p),
-			}
-
-			var body io.Reader
+			body := ""
 			if tc.method == http.MethodPost {
-				body = strings.NewReader(pingBody)
+				body = pingBody
 			}
-			req := httptest.NewRequest(tc.method, "/sse", body)
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
-
-			if !tc.expectRefused {
-				assert.Equal(t, tc.status, rec.Code)
-				if tc.method != http.MethodHead {
-					assert.Contains(t, rec.Body.String(), "secret", "an allowed response must pass unchanged")
-				}
-				return
-			}
-			assert.Equal(t, http.StatusBadGateway, rec.Code)
-			assert.NotContains(t, rec.Header().Get("Content-Type"), "text/event-stream")
-			assert.NotContains(t, rec.Body.String(), "secret", "no part of a refused stream may reach the client")
-			assert.NotContains(t, rec.Body.String(), "data:")
-			select {
-			case <-released:
-			case <-time.After(5 * time.Second):
-				t.Fatal("the refused stream was not closed toward the backend")
-			}
+			checkEventStreamThroughProxy(t, tc.transportType, tc.method, body, tc.status, tc.contentTypes, tc.expectRefused)
 		})
+	}
+}
+
+// TestTransparentProxyRefusesEventStreamAnsweringPostWithoutID checks that a
+// 2xx event stream answering a POST whose body carries no request id (a
+// notification or a client response) is refused on every transport. The MCP
+// specification requires 202 Accepted with no body for such a POST, and the
+// authorization response filter acts on the method a response answers, so a
+// stream here would reach the client unfiltered.
+func TestTransparentProxyRefusesEventStreamAnsweringPostWithoutID(t *testing.T) {
+	t.Parallel()
+
+	const (
+		notification  = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+		clientResult  = `{"jsonrpc":"2.0","id":7,"result":{}}`
+		clientError   = `{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"no"}}`
+		requestWithID = `{"jsonrpc":"2.0","id":"a","method":"tools/list"}`
+	)
+	eventStream := []string{"text/event-stream"}
+
+	tests := []struct {
+		name          string
+		transportType string
+		body          string
+		status        int
+		contentTypes  []string
+		expectRefused bool
+	}{
+		{"streamable-http notification refused", "streamable-http", notification, http.StatusOK, eventStream, true},
+		{"streamable-http client result refused", "streamable-http", clientResult, http.StatusOK, eventStream, true},
+		{"streamable-http client error refused", "streamable-http", clientError, http.StatusOK, eventStream, true},
+		{"streamable-http notification with media type parameters refused", "streamable-http", notification,
+			http.StatusOK, []string{"Text/Event-Stream; charset=utf-8"}, true},
+		{"streamable-http notification with second Content-Type refused", "streamable-http", notification,
+			http.StatusOK, []string{"application/json", "text/event-stream"}, true},
+		{"unspecified transport notification refused", "", notification, http.StatusOK, eventStream, true},
+		{"sse notification refused", "sse", notification, http.StatusOK, eventStream, true},
+		{"streamable-http notification answered 202 passes", "streamable-http", notification,
+			http.StatusAccepted, nil, false},
+		{"streamable-http notification non-2xx stream passes", "streamable-http", notification,
+			http.StatusNotFound, eventStream, false},
+		{"streamable-http request with string id passes", "streamable-http", requestWithID,
+			http.StatusOK, eventStream, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			checkEventStreamThroughProxy(t, tc.transportType, http.MethodPost, tc.body,
+				tc.status, tc.contentTypes, tc.expectRefused)
+		})
+	}
+}
+
+// checkEventStreamThroughProxy sends one request through a transparent proxy to
+// a backend that answers with status, contentTypes and a single event naming a
+// "secret" tool. When expectRefused, it checks that the client got a 502 with
+// none of the stream and that the stream was closed toward the backend;
+// otherwise, that the response passed unchanged.
+func checkEventStreamThroughProxy(
+	t *testing.T, transportType, method, reqBody string, status int, contentTypes []string, expectRefused bool,
+) {
+	t.Helper()
+	const event = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"secret\"}]}}\n\n"
+
+	// A refused stream is held open until the proxy closes it, which cancels
+	// the backend request. Any other response ends after its one event. The
+	// request body is read first: the server notices a closed connection only
+	// once it has.
+	released := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		for _, ct := range contentTypes {
+			w.Header().Add("Content-Type", ct)
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, event)
+		w.(http.Flusher).Flush()
+		if expectRefused {
+			select {
+			case <-r.Context().Done():
+				close(released)
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}))
+	t.Cleanup(backend.Close)
+
+	p := NewTransparentProxy("127.0.0.1", 0, backend.URL, nil, nil, nil,
+		false, false, transportType, nil, nil, "", false)
+	t.Cleanup(func() { _ = p.sessionManager.Stop() })
+	target, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+	transport := &http.Transport{DisableKeepAlives: true}
+	t.Cleanup(transport.CloseIdleConnections)
+	handler := &httputil.ReverseProxy{
+		Rewrite:   func(pr *httputil.ProxyRequest) { pr.SetURL(target) },
+		Transport: newTracingTransport(transport, p),
+	}
+
+	var body io.Reader
+	if reqBody != "" {
+		body = strings.NewReader(reqBody)
+	}
+	req := httptest.NewRequest(method, "/sse", body)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if !expectRefused {
+		assert.Equal(t, status, rec.Code)
+		if method != http.MethodHead {
+			assert.Contains(t, rec.Body.String(), "secret", "an allowed response must pass unchanged")
+		}
+		return
+	}
+	assert.Equal(t, http.StatusBadGateway, rec.Code)
+	assert.NotContains(t, rec.Header().Get("Content-Type"), "text/event-stream")
+	assert.NotContains(t, rec.Body.String(), "secret", "no part of a refused stream may reach the client")
+	assert.NotContains(t, rec.Body.String(), "data:")
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refused stream was not closed toward the backend")
 	}
 }

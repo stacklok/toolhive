@@ -84,7 +84,7 @@ var _ = Describe("Client Management", Label("core", "client", "e2e"), func() {
 	Describe("client list-registered command", func() {
 		BeforeEach(func() {
 			// Pre-populate temporary config with multiple registered clients in non-alphabetical order
-			testClients := []string{"vscode", "cursor", "roo-code", "cline", "claude-code"}
+			testClients := []string{"vscode", "cursor", "cline", "claude-code"}
 			err := config.UpdateConfigAtPath(tempConfigPath, func(c *config.Config) error {
 				c.Clients.RegisteredClients = testClients
 				return nil
@@ -129,7 +129,7 @@ var _ = Describe("Client Management", Label("core", "client", "e2e"), func() {
 			}
 
 			// Verify all clients are present
-			expectedClients := []string{"vscode", "cursor", "roo-code", "cline", "claude-code"}
+			expectedClients := []string{"vscode", "cursor", "cline", "claude-code"}
 			Expect(foundClients).To(HaveLen(len(expectedClients)), "Should find all registered clients")
 			for _, expectedClient := range expectedClients {
 				Expect(foundClients).To(ContainElement(MatchRegexp(fmt.Sprintf(".*%s.*", expectedClient))), "Should contain client: %s", expectedClient)

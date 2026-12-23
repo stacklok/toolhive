@@ -91,8 +91,9 @@ func runFromRegistry(
 				err: fmt.Errorf("server creation blocked by policy: %w", err)}
 		}
 
-		// Persist the config before starting (both foreground and detached need this).
-		if err := runCfg.SaveState(ctx); err != nil {
+		// Persist the config before starting with import-lock and cross-runtime
+		// ownership coordination (both foreground and detached need this).
+		if err := workloads.SaveRunConfigCoordinated(ctx, manager, runCfg); err != nil {
 			return runFormResultMsg{name: workloadName, server: serverName,
 				err: fmt.Errorf("save run configuration: %w", err)}
 		}

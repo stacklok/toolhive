@@ -1691,7 +1691,6 @@ components:
             type: object
         ClientClientApp:
             enum:
-                - roo-code
                 - cline
                 - cursor
                 - vscode-insider
@@ -1720,7 +1719,6 @@ components:
                 - t3-code
             type: string
             x-enum-varnames:
-                - RooCode
                 - Cline
                 - Cursor
                 - VSCodeInsider
@@ -4177,6 +4175,13 @@ components:
                 container_name:
                     description: ContainerName is the name of the container
                     type: string
+                container_runtime:
+                    description: |-
+                        ContainerRuntime records the container runtime family that owns this
+                        workload (for example, "docker", "apple", or "kubernetes") so subsequent
+                        lifecycle commands do not misclassify or remove state under a different
+                        runtime when auto-detection order changes.
+                    type: string
                 debug:
                     description: Debug indicates whether debug mode is enabled
                     type: boolean
@@ -5014,6 +5019,14 @@ components:
                     description: UsernameEnvVar is the environment variable containing the Redis username.
                     type: string
             type: object
+        StorageAzureEntraRunConfig:
+            properties:
+                username:
+                    description: |-
+                        Username overrides the Redis username. When empty it defaults to the
+                        object ID (oid claim) of the identity the token was issued to.
+                    type: string
+            type: object
         StorageRedisRunConfig:
             properties:
                 acl_user_config:
@@ -5031,14 +5044,23 @@ components:
                     type: string
                 auth_type:
                     description: |-
-                        AuthType selects the Redis authentication mode. "aclUser" is the only
-                        authenticated mode. Leave it empty, with a nil ACLUserConfig, for a
+                        AuthType selects the Redis authentication mode: "aclUser" (static
+                        credentials) or "azureEntra" (Azure Managed Redis with an Entra
+                        identity). Leave it empty, with a nil ACLUserConfig, for a
                         no-auth connection to a Redis/Valkey instance that has no authentication
                         configured. Setting AuthType to "aclUser" declares authenticated intent:
                         the conversion rejects that pairing with a nil ACLUserConfig rather than
-                        downgrading to no-auth. Otherwise presence of ACLUserConfig is what
-                        enables authentication.
+                        downgrading to no-auth. Setting it to "azureEntra" authenticates with an
+                        Entra token and needs no ACLUserConfig. Any other value is rejected.
+                        With an empty AuthType, presence of ACLUserConfig is what enables
+                        authentication.
                     type: string
+                azure_entra_config:
+                    $ref: '#/components/schemas/StorageAzureEntraRunConfig'
+                    description: |-
+                        AzureEntraConfig optionally tunes Azure Entra ID authentication. It is
+                        only valid when AuthType is "azureEntra"; a nil value uses the defaults.
+                        Azure Entra ID authentication requires TLS and excludes ACLUserConfig.
                 cluster_mode:
                     description: ClusterMode enables the Redis Cluster protocol. Requires Addr to be set.
                     type: boolean
@@ -6599,6 +6621,12 @@ paths:
                             schema:
                                 type: string
                     description: Not Found
+                "409":
+                    content:
+                        text/plain:
+                            schema:
+                                type: string
+                    description: Conflict - workload ownership or runtime mismatch
                 "500":
                     content:
                         application/json:
@@ -8474,6 +8502,12 @@ paths:
                             schema:
                                 type: string
                     description: Not Found
+                "409":
+                    content:
+                        text/plain:
+                            schema:
+                                type: string
+                    description: Conflict - workload ownership or runtime mismatch
             summary: Delete a workload
             tags:
                 - workloads
@@ -8547,6 +8581,12 @@ paths:
                             schema:
                                 type: string
                     description: Not Found
+                "409":
+                    content:
+                        text/plain:
+                            schema:
+                                type: string
+                    description: Conflict - workload ownership or runtime mismatch
             summary: Update workload
             tags:
                 - workloads
@@ -8607,6 +8647,12 @@ paths:
                             schema:
                                 type: string
                     description: Not Found
+                "409":
+                    content:
+                        text/plain:
+                            schema:
+                                type: string
+                    description: Conflict - workload ownership or runtime mismatch
             summary: Get logs for a specific workload
             tags:
                 - logs
@@ -8673,6 +8719,12 @@ paths:
                             schema:
                                 type: string
                     description: Not Found
+                "409":
+                    content:
+                        text/plain:
+                            schema:
+                                type: string
+                    description: Conflict - workload ownership or runtime mismatch
             summary: Restart a workload
             tags:
                 - workloads
@@ -8733,6 +8785,12 @@ paths:
                             schema:
                                 type: string
                     description: Not Found
+                "409":
+                    content:
+                        text/plain:
+                            schema:
+                                type: string
+                    description: Conflict - workload ownership or runtime mismatch
             summary: Stop a workload
             tags:
                 - workloads
@@ -8859,6 +8917,12 @@ paths:
                             schema:
                                 type: string
                     description: Bad Request
+                "409":
+                    content:
+                        text/plain:
+                            schema:
+                                type: string
+                    description: Conflict - workload ownership or runtime mismatch
             summary: Delete workloads in bulk
             tags:
                 - workloads
@@ -8888,6 +8952,12 @@ paths:
                             schema:
                                 type: string
                     description: Bad Request
+                "409":
+                    content:
+                        text/plain:
+                            schema:
+                                type: string
+                    description: Conflict - workload ownership or runtime mismatch
             summary: Restart workloads in bulk
             tags:
                 - workloads
@@ -8917,6 +8987,12 @@ paths:
                             schema:
                                 type: string
                     description: Bad Request
+                "409":
+                    content:
+                        text/plain:
+                            schema:
+                                type: string
+                    description: Conflict - workload ownership or runtime mismatch
             summary: Stop workloads in bulk
             tags:
                 - workloads

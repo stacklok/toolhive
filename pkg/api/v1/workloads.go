@@ -239,6 +239,9 @@ func (s *WorkloadRoutes) getWorkload(w http.ResponseWriter, r *http.Request) err
 //	@Success		202		{string}	string	"Accepted"
 //	@Failure		400		{string}	string	"Bad Request"
 //	@Failure		404		{string}	string	"Not Found"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/{name}/stop [post]
 func (s *WorkloadRoutes) stopWorkload(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -269,6 +272,9 @@ func (s *WorkloadRoutes) stopWorkload(w http.ResponseWriter, r *http.Request) er
 //	@Success		202		{string}	string	"Accepted"
 //	@Failure		400		{string}	string	"Bad Request"
 //	@Failure		404		{string}	string	"Not Found"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/{name}/restart [post]
 func (s *WorkloadRoutes) restartWorkload(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -301,6 +307,9 @@ func (s *WorkloadRoutes) restartWorkload(w http.ResponseWriter, r *http.Request)
 //	@Success		202		{string}	string	"Accepted - deletion started"
 //	@Failure		400		{string}	string	"Bad Request"
 //	@Failure		404		{string}	string	"Not Found"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/{name} [delete]
 func (s *WorkloadRoutes) deleteWorkload(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -418,6 +427,9 @@ func (s *WorkloadRoutes) createWorkload(w http.ResponseWriter, r *http.Request) 
 //	@Success		200			{object}	createWorkloadResponse
 //	@Failure		400			{string}	string	"Bad Request"
 //	@Failure		404			{string}	string	"Not Found"
+//	@Produce		text/plain
+//	@Failure		409			{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/{name}/edit [post]
 func (s *WorkloadRoutes) updateWorkload(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -474,6 +486,9 @@ func (s *WorkloadRoutes) updateWorkload(w http.ResponseWriter, r *http.Request) 
 //	@Param			request	body		bulkOperationRequest	true	"Bulk stop request (names or group)"
 //	@Success		202		{string}	string	"Accepted"
 //	@Failure		400		{string}	string	"Bad Request"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/stop [post]
 func (s *WorkloadRoutes) stopWorkloadsBulk(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -515,6 +530,9 @@ func (s *WorkloadRoutes) stopWorkloadsBulk(w http.ResponseWriter, r *http.Reques
 //	@Param			request	body		bulkOperationRequest	true	"Bulk restart request (names or group)"
 //	@Success		202		{string}	string	"Accepted"
 //	@Failure		400		{string}	string	"Bad Request"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/restart [post]
 func (s *WorkloadRoutes) restartWorkloadsBulk(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -558,6 +576,9 @@ func (s *WorkloadRoutes) restartWorkloadsBulk(w http.ResponseWriter, r *http.Req
 //	@Param			request	body		bulkOperationRequest	true	"Bulk delete request (names or group)"
 //	@Success		202		{string}	string	"Accepted - deletion started"
 //	@Failure		400		{string}	string	"Bad Request"
+//	@Produce		text/plain
+//	@Failure		409		{string}	string	"Conflict - workload ownership or runtime mismatch"
+//	@Produce		json
 //	@Router			/api/v1beta/workloads/delete [post]
 func (s *WorkloadRoutes) deleteWorkloadsBulk(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -600,6 +621,7 @@ func (s *WorkloadRoutes) deleteWorkloadsBulk(w http.ResponseWriter, r *http.Requ
 // @Success      200   {string}  string  "Logs for the specified workload"
 // @Failure      400   {string}  string  "Invalid workload name"
 // @Failure      404   {string}  string  "Not Found"
+// @Failure      409   {string}  string  "Conflict - workload ownership or runtime mismatch"
 // @Router       /api/v1beta/workloads/{name}/logs [get]
 func (s *WorkloadRoutes) getLogsForWorkload(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()

@@ -6,12 +6,15 @@ package runner
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
+	runtimemocks "github.com/stacklok/toolhive/pkg/container/runtime/mocks"
 	"github.com/stacklok/toolhive/pkg/core"
 	statusesmocks "github.com/stacklok/toolhive/pkg/workloads/statuses/mocks"
 )
@@ -160,4 +163,141 @@ func TestTransitionWorkloadStatusResult(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+type exactLookupMockRuntime struct {
+	rt.Runtime
+	getByID func(containerID, expectedBaseName string) (rt.ContainerInfo, error)
+}
+
+var _ rt.ExactContainerRuntime = (*exactLookupMockRuntime)(nil)
+
+func (*exactLookupMockRuntime) StopContainerByID(_ context.Context, _, _ string) error { return nil }
+func (*exactLookupMockRuntime) RemoveContainerByID(_ context.Context, _, _ string) error {
+	return nil
+}
+func (*exactLookupMockRuntime) AttachToContainerByID(_ context.Context, _, _ string) (io.WriteCloser, io.ReadCloser, error) {
+	return nil, nil, rt.ErrWorkloadNotFound
+}
+func (*exactLookupMockRuntime) IsContainerRunningByID(_ context.Context, _, _ string) (bool, error) {
+	return false, rt.ErrWorkloadNotFound
+}
+func (m *exactLookupMockRuntime) GetContainerInfoByID(
+	_ context.Context, containerID, expectedBaseName string,
+) (rt.ContainerInfo, error) {
+	return m.getByID(containerID, expectedBaseName)
+}
+func (*exactLookupMockRuntime) GetContainerLogsByID(_ context.Context, _, _ string, _ bool, _ int) (string, error) {
+	return "", rt.ErrWorkloadNotFound
+}
+
+func TestRunner_DoesWorkloadExist_UsesExactContainerIdentity(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	statusManager := statusesmocks.NewMockStatusManager(ctrl)
+	mockRT := runtimemocks.NewMockRuntime(ctrl)
+
+	// Fixture: foo -> bar (still running), bar -> baz (externally removed).
+	// doesWorkloadExist("bar") must check exact ID "baz" with expectedBaseName "bar"
+	// and return false rather than matching foo's container "bar".
+	statusManager.EXPECT().GetWorkload(gomock.Any(), "bar").
+		Return(core.Workload{Name: "bar", Status: rt.WorkloadStatusRunning}, nil)
+
+	var inspectedID, inspectedBase string
+	exactRT := &exactLookupMockRuntime{
+		Runtime: mockRT,
+		getByID: func(containerID, expectedBaseName string) (rt.ContainerInfo, error) {
+			inspectedID = containerID
+			inspectedBase = expectedBaseName
+			if containerID == "bar" && expectedBaseName == "foo" {
+				return rt.ContainerInfo{Name: "bar"}, nil
+			}
+			return rt.ContainerInfo{}, rt.ErrWorkloadNotFound
+		},
+	}
+
+	r := &Runner{
+		Config: &RunConfig{
+			BaseName:      "bar",
+			ContainerName: "baz",
+			Deployer:      exactRT,
+		},
+		statusManager: statusManager,
+	}
+
+	exists, err := r.doesWorkloadExist(context.Background(), "bar")
+	require.NoError(t, err)
+	assert.False(t, exists, "externally removed container baz must not match foo's overlapping container bar")
+	assert.Equal(t, "baz", inspectedID)
+	assert.Equal(t, "bar", inspectedBase)
+}
+
+func TestRunner_DoesWorkloadExist_PropagatesTransientInspectError(t *testing.T) {
+	t.Parallel()
+
+	transientErr := errors.New("container inspect timed out")
+
+	t.Run("exact container runtime propagates transient inspect error", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		statusManager := statusesmocks.NewMockStatusManager(ctrl)
+		mockRT := runtimemocks.NewMockRuntime(ctrl)
+
+		statusManager.EXPECT().GetWorkload(gomock.Any(), "bar").
+			Return(core.Workload{Name: "bar", Status: rt.WorkloadStatusRunning}, nil)
+
+		exactRT := &exactLookupMockRuntime{
+			Runtime: mockRT,
+			getByID: func(_, _ string) (rt.ContainerInfo, error) {
+				return rt.ContainerInfo{}, transientErr
+			},
+		}
+
+		r := &Runner{
+			Config: &RunConfig{
+				BaseName:      "bar",
+				ContainerName: "baz",
+				Deployer:      exactRT,
+			},
+			statusManager: statusManager,
+		}
+
+		exists, err := r.doesWorkloadExist(context.Background(), "bar")
+		require.ErrorIs(t, err, transientErr)
+		assert.False(t, exists)
+	})
+
+	t.Run("non-exact runtime distinguishes not-found from transient inspect error", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		statusManager := statusesmocks.NewMockStatusManager(ctrl)
+		mockRT := runtimemocks.NewMockRuntime(ctrl)
+
+		statusManager.EXPECT().GetWorkload(gomock.Any(), "bar").
+			Return(core.Workload{Name: "bar", Status: rt.WorkloadStatusRunning}, nil).Times(2)
+		mockRT.EXPECT().GetWorkloadInfo(gomock.Any(), "bar").
+			Return(rt.ContainerInfo{}, transientErr)
+		mockRT.EXPECT().GetWorkloadInfo(gomock.Any(), "bar").
+			Return(rt.ContainerInfo{}, rt.NewContainerError(rt.ErrContainerNotFound, "baz", "workload not found"))
+
+		r := &Runner{
+			Config: &RunConfig{
+				BaseName:      "bar",
+				ContainerName: "baz",
+				Deployer:      mockRT,
+			},
+			statusManager: statusManager,
+		}
+
+		exists, err := r.doesWorkloadExist(context.Background(), "bar")
+		require.ErrorIs(t, err, transientErr)
+		assert.False(t, exists)
+
+		exists, err = r.doesWorkloadExist(context.Background(), "bar")
+		require.NoError(t, err)
+		assert.False(t, exists)
+	})
 }

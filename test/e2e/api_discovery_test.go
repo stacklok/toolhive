@@ -82,7 +82,6 @@ var _ = Describe("Discovery API", Label("api", "api-misc", "discovery", "e2e"), 
 
 				// Verify some well-known client types are included
 				expectedClients := []client.ClientApp{
-					client.RooCode,
 					client.Cline,
 					client.Cursor,
 					client.VSCode,

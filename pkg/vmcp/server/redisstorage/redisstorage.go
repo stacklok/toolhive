@@ -41,7 +41,7 @@ func (backend) DataStorage(
 	// an unset password is an intended no-auth connection, but the downgrade
 	// should still be visible in logs rather than silent. The store holds session
 	// data, so name it either way. Both records carry a "store" attribute matching
-	// the embedded auth server's no-auth WARN (convertRedisRunConfig), so a single
+	// the embedded auth server's no-auth WARN (ConvertRedisRunConfig), so a single
 	// log-based alert can match one key across both Redis consumers.
 	// sessionRedisConfig rejects a set-but-empty password, so an empty one here
 	// means the variable is unset.

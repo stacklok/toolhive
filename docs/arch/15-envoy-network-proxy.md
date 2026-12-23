@@ -167,8 +167,24 @@ IPv4 forms (`127.1`, `2130706433`), which the cache resolves like names. IPv6
 ranges are generated for configuration parity but remain dormant while DFP DNS
 is `V4_ONLY`; gateway IPv6 literals are enforced by authority RBAC. If every
 IPv4 answer is filtered, resolution fails; a previously approved cached address
-may remain, but a filtered address never becomes eligible for a new connection. The filter and
-cluster use the same named cache configuration, as required by Envoy.
+may remain, but a filtered address never becomes eligible for a new connection.
+
+The cache also configures `dns_query_timeout` (`10s`), `dns_failure_refresh_rate`
+jittered exponential backoff (`5s` base, `30s` max; Envoy floors the backoff at
+its `dns_min_refresh_rate` default of `5s`), and the c-ares resolver extension
+(`envoy.network.dns_resolver.cares` with `query_timeout_seconds: 2` and
+`query_tries: 5`, leaving `resolvers` unset so `/etc/resolv.conf` is used). The
+`2s` is only the initial per-try timeout: once c-ares has seen a few responses,
+it uses `max(250ms, 5 x average latency)`, so the higher try count keeps slow
+lookups from failing earlier than with Envoy's default of 4 tries.
+By default Envoy sets both `dns_query_timeout` and c-ares's
+`query_timeout_seconds` to `5s`, which aborts a lookup with `503 DF` before
+c-ares can retry a dropped cold-start UDP DNS packet (for example on Apple
+container vmnet startup) and caches the failure for Envoy's `60s`
+`dns_refresh_rate` default.
+
+The filter and cluster use the same named cache configuration, as required by
+Envoy.
 
 The ALLOW filter implements the permission profile's `Outbound` rules:
 - `InsecureAllowAll: true` → single wildcard policy (`any: true`)
@@ -256,8 +272,9 @@ TOOLHIVE_NETWORK_PROXY=envoy thv run --isolate-network <server>
 
 An unknown value causes `NewClient` to fail at startup with a descriptive error.
 `TOOLHIVE_ENVOY_IMAGE` overrides must use Envoy v1.39 or newer and include DFP
-`resolved_address_filter`; older images reject the generated bootstrap and fail
-startup closed. The env var is intentionally not exposed as a CLI flag or CRD
+`resolved_address_filter` and the `envoy.network.dns_resolver.cares` extension
+(both standard in upstream Envoy v1.39+ builds); older or stripped images reject
+the generated bootstrap and fail startup closed. The env var is intentionally not exposed as a CLI flag or CRD
 field while the backend is experimental; chart surface and `RunConfig` wiring
 come later once the backend is stable.
 
@@ -297,6 +314,12 @@ come later once the backend is stable.
   `HTTP_PROXY`) is contained by the internal network, not Envoy. True
   non-bypassable enforcement requires iptables TPROXY + an init container with
   `CAP_NET_ADMIN` — this is Phase 2 and requires its own architecture doc.
+- **DNS is outside the policy.** The workload resolves names through the
+  `<name>-dns` sidecar, which has a leg on `toolhive-external` and does not read
+  the permission profile. DNS queries, including any data tunnelled over them,
+  bypass Envoy's RBAC and access log. See
+  [DNS is not restricted by the permission profile](05-runconfig-and-permissions.md#dns-is-not-restricted-by-the-permission-profile)
+  and [#7537](https://github.com/stacklok/toolhive/issues/7537).
 - **IPv4-only DFP DNS.** The `dynamic_forward_proxy` cluster's DNS lookup is
   hardcoded to `V4_ONLY`. A host that resolves only to IPv6 addresses is
   unreachable through the Envoy egress path even if it is allowlisted.

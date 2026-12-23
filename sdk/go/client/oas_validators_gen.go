@@ -271,8 +271,6 @@ func (s *BulkClientRequest) Validate() error {
 
 func (s ClientClientApp) Validate() error {
 	switch s {
-	case "roo-code":
-		return nil
 	case "cline":
 		return nil
 	case "cursor":

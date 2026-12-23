@@ -2185,25 +2185,25 @@ func TestMapWorkloadStatusToVMCPHealth(t *testing.T) {
 	}
 }
 
-// TestGetRemoteWorkloadsFromState_SelfRecoveringVisibleWithoutAll verifies the
+// TestGetRemoteWorkloadsFromState_ActiveStatusesVisibleWithoutAll verifies the
 // visibility-by-default filter for the remote-workload path. Remote workloads
-// in AuthRetrying or Unhealthy are still self-recovering and must be surfaced
-// in default `thv list` (listAll=false), while Unauthenticated remote workloads
-// must remain hidden.
+// in AuthRetrying, Unhealthy, or Unauthenticated keep a live proxy and active
+// MCP client config, so they must be surfaced in default `thv list`
+// (listAll=false), while Stopped remote workloads must remain hidden.
 //
 //nolint:paralleltest // t.Setenv is incompatible with t.Parallel
-func TestGetRemoteWorkloadsFromState_SelfRecoveringVisibleWithoutAll(t *testing.T) {
+func TestGetRemoteWorkloadsFromState_ActiveStatusesVisibleWithoutAll(t *testing.T) {
 	// Isolate the run-config store to a temp dir so runner.LoadState picks
 	// up only the synthetic configs we write below. xdg.StateHome is cached
-	// at package init, so an explicit Reload is required after t.Setenv.
+	// at package init, so register xdg.Reload before t.Setenv so cleanup
+	// reloads after XDG_STATE_HOME is restored.
+	t.Cleanup(xdg.Reload)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	xdg.Reload()
-	t.Cleanup(xdg.Reload)
 
 	ctx := context.Background()
 
-	// Save three synthetic remote workload runconfigs, reported as
-	// AuthRetrying, Unhealthy, and Unauthenticated by the status manager.
+	// Save synthetic remote workload runconfigs across visible and hidden states.
 	retrying := &runner.RunConfig{
 		SchemaVersion: runner.CurrentSchemaVersion,
 		Name:          "remote-retrying",
@@ -2226,16 +2226,27 @@ func TestGetRemoteWorkloadsFromState_SelfRecoveringVisibleWithoutAll(t *testing.
 	}
 	require.NoError(t, unhealthy.SaveState(ctx))
 
-	dead := &runner.RunConfig{
+	unauthenticated := &runner.RunConfig{
 		SchemaVersion: runner.CurrentSchemaVersion,
-		Name:          "remote-dead",
-		BaseName:      "remote-dead",
+		Name:          "remote-unauthenticated",
+		BaseName:      "remote-unauthenticated",
 		RemoteURL:     "http://example.com/mcp",
 		Port:          12346,
 		Transport:     types.TransportTypeStreamableHTTP,
 		Group:         "default",
 	}
-	require.NoError(t, dead.SaveState(ctx))
+	require.NoError(t, unauthenticated.SaveState(ctx))
+
+	stopped := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "remote-stopped",
+		BaseName:      "remote-stopped",
+		RemoteURL:     "http://example.com/mcp",
+		Port:          12348,
+		Transport:     types.TransportTypeStreamableHTTP,
+		Group:         "default",
+	}
+	require.NoError(t, stopped.SaveState(ctx))
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -2254,9 +2265,15 @@ func TestGetRemoteWorkloadsFromState_SelfRecoveringVisibleWithoutAll(t *testing.
 		StatusContext: "Remote server failed health checks",
 		CreatedAt:     time.Now(),
 	}, nil)
-	mockStatusMgr.EXPECT().GetWorkload(gomock.Any(), "remote-dead").Return(core.Workload{
-		Name:      "remote-dead",
-		Status:    runtime.WorkloadStatusUnauthenticated,
+	mockStatusMgr.EXPECT().GetWorkload(gomock.Any(), "remote-unauthenticated").Return(core.Workload{
+		Name:          "remote-unauthenticated",
+		Status:        runtime.WorkloadStatusUnauthenticated,
+		StatusContext: "Refresh token expired",
+		CreatedAt:     time.Now(),
+	}, nil)
+	mockStatusMgr.EXPECT().GetWorkload(gomock.Any(), "remote-stopped").Return(core.Workload{
+		Name:      "remote-stopped",
+		Status:    runtime.WorkloadStatusStopped,
 		CreatedAt: time.Now(),
 	}, nil)
 
@@ -2265,7 +2282,7 @@ func TestGetRemoteWorkloadsFromState_SelfRecoveringVisibleWithoutAll(t *testing.
 	result, err := manager.ListWorkloads(ctx, false)
 	require.NoError(t, err)
 
-	var sawRetrying, sawUnhealthy, sawDead bool
+	var sawRetrying, sawUnhealthy, sawUnauthenticated, sawStopped bool
 	for _, w := range result {
 		switch w.Name {
 		case "remote-retrying":
@@ -2276,16 +2293,24 @@ func TestGetRemoteWorkloadsFromState_SelfRecoveringVisibleWithoutAll(t *testing.
 			sawUnhealthy = true
 			assert.Equal(t, "Remote server failed health checks", w.StatusContext,
 				"remote-unhealthy workload should carry its status context")
-		case "remote-dead":
-			sawDead = true
+		case "remote-unauthenticated":
+			sawUnauthenticated = true
+			assert.Equal(t, runtime.WorkloadStatusUnauthenticated, w.Status,
+				"remote-unauthenticated workload should carry Unauthenticated status")
+			assert.Equal(t, "Refresh token expired", w.StatusContext,
+				"remote-unauthenticated workload should carry its status context")
+		case "remote-stopped":
+			sawStopped = true
 		}
 	}
 	assert.True(t, sawRetrying,
 		"remote workload in AuthRetrying should be visible in default thv list (listAll=false)")
 	assert.True(t, sawUnhealthy,
 		"remote workload in Unhealthy should be visible in default thv list (listAll=false)")
-	assert.False(t, sawDead,
-		"remote workload in Unauthenticated should remain hidden in default thv list (listAll=false)")
+	assert.True(t, sawUnauthenticated,
+		"remote workload in Unauthenticated should be visible in default thv list (listAll=false)")
+	assert.False(t, sawStopped,
+		"remote workload in Stopped should remain hidden in default thv list (listAll=false)")
 }
 
 // startKillableProcess starts a real, long-lived child process and returns its

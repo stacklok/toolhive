@@ -98,7 +98,8 @@ func saveRunConfigs(t *testing.T) {
 		remote("remote-stopped", "https://example.com", 1, ""),
 		remote("remote-unhealthy", "https://example.com", 2, ""),
 		remote("remote-retrying", "https://example.com", 3, ""),
-		remote("remote-no-status", "https://example.com", 4, ""),
+		remote("remote-unauthenticated", "https://example.com", 4, ""),
+		remote("remote-no-status", "https://example.com", 5, ""),
 		isolated("local-host", "host"),
 		isolated("local-none", "none"),
 	}
@@ -113,13 +114,14 @@ func newStatusManager(t *testing.T) *statusmocks.MockStatusManager {
 	t.Helper()
 	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	statusByName := map[string]rt.WorkloadStatus{
-		"remote-http":      rt.WorkloadStatusRunning,
-		"remote-sse":       rt.WorkloadStatusRunning,
-		"remote-stdio":     rt.WorkloadStatusRunning,
-		"remote-stdio-sse": rt.WorkloadStatusRunning,
-		"remote-stopped":   rt.WorkloadStatusStopped,
-		"remote-unhealthy": rt.WorkloadStatusUnhealthy,
-		"remote-retrying":  rt.WorkloadStatusAuthRetrying,
+		"remote-http":            rt.WorkloadStatusRunning,
+		"remote-sse":             rt.WorkloadStatusRunning,
+		"remote-stdio":           rt.WorkloadStatusRunning,
+		"remote-stdio-sse":       rt.WorkloadStatusRunning,
+		"remote-stopped":         rt.WorkloadStatusStopped,
+		"remote-unhealthy":       rt.WorkloadStatusUnhealthy,
+		"remote-retrying":        rt.WorkloadStatusAuthRetrying,
+		"remote-unauthenticated": rt.WorkloadStatusUnauthenticated,
 	}
 	sm := statusmocks.NewMockStatusManager(gomock.NewController(t))
 	sm.EXPECT().ListWorkloads(gomock.Any(), gomock.Any(), gomock.Any()).
@@ -160,9 +162,9 @@ func captureLogs(t *testing.T, fn func()) string {
 }
 
 func TestListWorkloadsMatchesRunnerLoadState(t *testing.T) {
+	t.Cleanup(xdg.Reload)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	xdg.Reload()
-	t.Cleanup(xdg.Reload)
 	saveRunConfigs(t)
 
 	ctx := context.Background()
@@ -180,12 +182,13 @@ func TestListWorkloadsMatchesRunnerLoadState(t *testing.T) {
 			name:    "listAll",
 			listAll: true,
 			wantNames: []string{"container", "remote-http", "remote-retrying", "remote-sse",
-				"remote-stdio-sse", "remote-stdio", "remote-stopped", "remote-unhealthy"},
+				"remote-stdio-sse", "remote-stdio", "remote-stopped", "remote-unauthenticated",
+				"remote-unhealthy"},
 		},
 		{
-			name: "running only",
+			name: "default visibility",
 			wantNames: []string{"container", "remote-http", "remote-retrying", "remote-sse",
-				"remote-stdio-sse", "remote-stdio", "remote-unhealthy"},
+				"remote-stdio-sse", "remote-stdio", "remote-unauthenticated", "remote-unhealthy"},
 		},
 		{
 			name:      "label filter",
@@ -226,4 +229,61 @@ func TestListWorkloadsMatchesRunnerLoadState(t *testing.T) {
 	assert.Equal(t, "http://127.0.0.1:8080/mcp/v1 streamable-http", urls["remote-http"])
 	assert.Equal(t, " sse", urls["remote-sse"])
 	assert.Equal(t, "http://127.0.0.1:9091/x#remote-stdio-sse sse", urls["remote-stdio-sse"])
+}
+
+//nolint:paralleltest // t.Setenv is incompatible with t.Parallel
+func TestListWorkloadsRemoteStatusVisibility(t *testing.T) {
+	t.Cleanup(xdg.Reload)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	xdg.Reload()
+
+	ctx := context.Background()
+	cases := []struct {
+		status         rt.WorkloadStatus
+		defaultVisible bool
+	}{
+		{status: rt.WorkloadStatusRunning, defaultVisible: true},
+		{status: rt.WorkloadStatusAuthRetrying, defaultVisible: true},
+		{status: rt.WorkloadStatusUnauthenticated, defaultVisible: true},
+		{status: rt.WorkloadStatusUnhealthy, defaultVisible: true},
+		{status: rt.WorkloadStatusStarting, defaultVisible: false},
+		{status: rt.WorkloadStatusStopping, defaultVisible: false},
+		{status: rt.WorkloadStatusStopped, defaultVisible: false},
+		{status: rt.WorkloadStatusRemoving, defaultVisible: false},
+		{status: rt.WorkloadStatusError, defaultVisible: false},
+		{status: rt.WorkloadStatusPolicyStopped, defaultVisible: false},
+		{status: rt.WorkloadStatusUnknown, defaultVisible: false},
+	}
+
+	rc := &runner.RunConfig{
+		BaseName:  "remote-target",
+		RemoteURL: "https://example.com/mcp",
+		Port:      8080,
+		Transport: tt.TransportTypeStreamableHTTP,
+	}
+	require.NoError(t, rc.SaveState(ctx))
+
+	for _, tc := range cases {
+		t.Run(string(tc.status), func(t *testing.T) {
+			for _, listAll := range []bool{false, true} {
+				sm := statusmocks.NewMockStatusManager(gomock.NewController(t))
+				sm.EXPECT().ListWorkloads(gomock.Any(), listAll, gomock.Any()).Return(nil, nil)
+				sm.EXPECT().GetWorkload(gomock.Any(), "remote-target").Return(core.Workload{
+					Name:   "remote-target",
+					Status: tc.status,
+				}, nil)
+
+				got, err := lister.NewFromStatusManager(sm).ListWorkloads(ctx, listAll)
+				require.NoError(t, err)
+
+				wantVisible := listAll || tc.defaultVisible
+				if wantVisible {
+					require.Len(t, got, 1, "listAll=%v status=%s", listAll, tc.status)
+					assert.Equal(t, tc.status, got[0].Status)
+				} else {
+					assert.Empty(t, got, "listAll=%v status=%s", listAll, tc.status)
+				}
+			}
+		})
+	}
 }

@@ -2182,3 +2182,46 @@ func TestWithSampleUnsampledParents(t *testing.T) {
 		})
 	}
 }
+
+// TestRunConfigBuilder_NetworkIsolationDefault verifies the shared builder
+// defaults network isolation on, so launch paths that omit
+// WithNetworkIsolation (e.g. the TUI run-from-registry flow) inherit the
+// secure default instead of silently running unisolated. See issue #7232.
+func TestRunConfigBuilder_NetworkIsolationDefault(t *testing.T) {
+	t.Parallel()
+
+	mockValidator := &mockEnvVarValidator{}
+	base := []RunConfigBuilderOption{WithImage("test-image"), WithName("test-name")}
+
+	t.Run("omitted option defaults to isolated", func(t *testing.T) {
+		t.Parallel()
+		config, err := NewRunConfigBuilder(t.Context(), nil, map[string]string{}, mockValidator, base...)
+		require.NoError(t, err)
+		assert.True(t, config.IsolateNetwork)
+	})
+
+	t.Run("explicit false opts out", func(t *testing.T) {
+		t.Parallel()
+		opts := append([]RunConfigBuilderOption{}, base...)
+		opts = append(opts, WithNetworkIsolation(false))
+		config, err := NewRunConfigBuilder(t.Context(), nil, map[string]string{}, mockValidator, opts...)
+		require.NoError(t, err)
+		assert.False(t, config.IsolateNetwork)
+	})
+
+	t.Run("omitted option with host mode degrades, not error", func(t *testing.T) {
+		t.Parallel()
+		opts := append([]RunConfigBuilderOption{}, base...)
+		opts = append(opts, WithNetworkMode("host"))
+		config, err := NewRunConfigBuilder(t.Context(), nil, map[string]string{}, mockValidator, opts...)
+		require.NoError(t, err)
+		assert.False(t, config.IsolateNetwork)
+	})
+
+	t.Run("operator builder default unchanged", func(t *testing.T) {
+		t.Parallel()
+		config, err := NewOperatorRunConfigBuilder(t.Context(), nil, map[string]string{}, mockValidator, base...)
+		require.NoError(t, err)
+		assert.False(t, config.IsolateNetwork)
+	})
+}

@@ -1157,6 +1157,14 @@ func NewRunConfigBuilder(
 			config: &RunConfig{
 				ContainerLabels: make(map[string]string),
 				EnvVars:         make(map[string]string),
+				// Network isolation is the secure default for local
+				// workloads. Default it here, in the shared builder, so
+				// every launch path (CLI, REST API, TUI) inherits it
+				// instead of each caller having to opt in (the TUI omitted
+				// it and ran unisolated; see issue #7232). Callers that
+				// explicitly opt out via WithNetworkIsolation(false)
+				// still override this, since options apply afterwards.
+				IsolateNetwork: true,
 			},
 			buildContext: BuildContextCLI,
 		}, imageMetadata, envVars, envVarValidator, runConfigOptions...)

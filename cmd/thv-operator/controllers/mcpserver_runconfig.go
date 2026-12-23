@@ -22,6 +22,7 @@ import (
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/oidc"
 	runconfig "github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
+	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/runner"
 	transporttypes "github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/workloads/types"
@@ -32,6 +33,22 @@ const defaultProxyHost = "0.0.0.0"
 
 // defaultAPITimeout is the default timeout for Kubernetes API calls made during reconciliation
 const defaultAPITimeout = 15 * time.Second
+
+// runnerToolOverrides translates MCPToolConfig for both kinds of proxy runner.
+func runnerToolOverrides(overrides map[string]mcpv1beta1.ToolOverride) map[string]runner.ToolOverride {
+	if len(overrides) == 0 {
+		return nil
+	}
+	result := make(map[string]runner.ToolOverride, len(overrides))
+	for name, override := range overrides {
+		result[name] = runner.ToolOverride{
+			Name:        override.Name,
+			Description: override.Description,
+			Annotations: (*mcp.ToolAnnotationsOverride)(override.Annotations),
+		}
+	}
+	return result
+}
 
 // ensureRunConfigConfigMap ensures the RunConfig ConfigMap exists and is up to date
 func (r *MCPServerReconciler) ensureRunConfigConfigMap(ctx context.Context, m *mcpv1beta1.MCPServer) error {
@@ -111,16 +128,7 @@ func (r *MCPServerReconciler) createRunConfigFromMCPServer(m *mcpv1beta1.MCPServ
 			// Use configuration from MCPToolConfig
 			toolsFilter = toolConfig.Spec.ToolsFilter
 
-			// Convert ToolOverride from CRD format to runner format
-			if len(toolConfig.Spec.ToolsOverride) > 0 {
-				toolsOverride = make(map[string]runner.ToolOverride)
-				for toolName, override := range toolConfig.Spec.ToolsOverride {
-					toolsOverride[toolName] = runner.ToolOverride{
-						Name:        override.Name,
-						Description: override.Description,
-					}
-				}
-			}
+			toolsOverride = runnerToolOverrides(toolConfig.Spec.ToolsOverride)
 		}
 	}
 

@@ -585,10 +585,12 @@ or the one-minute deadline expires), `parallel()` stops dispatching: callables t
 not started never run, callables already running stop at their next Starlark step, and
 the `parallel()` call fails with the context error instead of returning a result list.
 `execute_tool_script` therefore surfaces an error for a cancelled script and returns no
-partial results; a cancelled fan-out never reports success with placeholder entries for
-the callables that did not run. The parallel-task count (`script.parallel_tasks`,
+partial results. The parallel-task count (`script.parallel_tasks`,
 `toolhive_vmcp_script_parallel_tasks`) counts only callables that actually started, so a
-cancelled run does not overstate how much work began.
+cancelled run does not overstate how much work began. That count is recorded in-process,
+so it applies with `sandbox: false`; in the default sandboxed mode the parent terminates
+the child on cancellation and returns before copying the child's stats, so a cancelled
+script reports zero for every stat.
 
 Starting the child costs tens of milliseconds per script (about 40 ms for the `vmcp`
 binary in a container). The memory limit is enforced on Linux only, and not in race-detector

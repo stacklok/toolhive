@@ -251,14 +251,9 @@ func setRegistryURL(provider Provider, registryURL string, allowPrivateRegistryI
 		return fmt.Errorf("failed to create HTTP client: %w", err)
 	}
 
-	// Check for private IP addresses if not allowed
-	if !allowPrivateRegistryIp {
-		if err := checkRegistryPrivateIP(registryClient, registryURL); err != nil {
-			return err
-		}
-	}
-
-	// Validate that the URL returns valid ToolHive registry JSON
+	// Validate that the URL returns valid ToolHive registry JSON.
+	// When allowPrivateRegistryIp is false, registryClient also rejects
+	// private IP addresses and redirects to them.
 	if err := isValidRegistryJSON(registryClient, registryURL); err != nil {
 		return &RegistryError{
 			Type: RegistryTypeURL,
@@ -423,21 +418,6 @@ func getRegistryConfig(provider Provider) (url, localPath string, allowPrivateIP
 	}
 
 	return "", "", false, "default"
-}
-
-// checkRegistryPrivateIP probes registryURL and returns a RegistryError when
-// the request fails because it targets or redirects to a private IP address.
-func checkRegistryPrivateIP(client *http.Client, registryURL string) error {
-	resp, err := client.Get(registryURL)
-	drainAndCloseBody(resp)
-	if err != nil && strings.Contains(fmt.Sprint(err), networking.ErrPrivateIpAddress) {
-		return &RegistryError{
-			Type: RegistryTypeURL,
-			URL:  registryURL,
-			Err:  classifyNetworkError(err),
-		}
-	}
-	return nil
 }
 
 // checkRegistryAPIReachable sends a HEAD request to verify apiURL is accessible.

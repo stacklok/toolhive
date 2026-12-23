@@ -543,15 +543,17 @@ func (b *trackingReadCloser) Close() error {
 	return b.closeErr
 }
 
-func newProbeTestClient(t *testing.T, expectedMethod, bodyContent string, roundTripErr error) (*http.Client, *trackingReadCloser) {
+func newHeadProbeTestClient(t *testing.T, roundTripErr error) (*http.Client, *trackingReadCloser) {
 	t.Helper()
-	var body *trackingReadCloser
-	if roundTripErr == nil {
-		body = &trackingReadCloser{reader: strings.NewReader(bodyContent)}
-	}
+	body := func() *trackingReadCloser {
+		if roundTripErr == nil {
+			return &trackingReadCloser{reader: strings.NewReader("")}
+		}
+		return nil
+	}()
 	client := &http.Client{
 		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			assert.Equal(t, expectedMethod, req.Method)
+			assert.Equal(t, http.MethodHead, req.Method)
 			if roundTripErr != nil {
 				return nil, roundTripErr
 			}
@@ -563,60 +565,6 @@ func newProbeTestClient(t *testing.T, expectedMethod, bodyContent string, roundT
 		}),
 	}
 	return client, body
-}
-
-func TestCheckRegistryPrivateIP(t *testing.T) {
-	t.Parallel()
-
-	const targetURL = "https://registry.example.com/registry.json"
-
-	tests := []struct {
-		name         string
-		bodyContent  string
-		roundTripErr error
-		wantErr      bool
-	}{
-		{
-			name:        "success drains and closes response body",
-			bodyContent: `{"version":"1.0.0"}`,
-		},
-		{
-			name:         "private IP error returns RegistryError",
-			roundTripErr: errors.New(networking.ErrPrivateIpAddress),
-			wantErr:      true,
-		},
-		{
-			name:         "non-private transport error returns nil",
-			roundTripErr: errors.New("temporary failure"),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			client, body := newProbeTestClient(t, http.MethodGet, tt.bodyContent, tt.roundTripErr)
-			err := checkRegistryPrivateIP(client, targetURL)
-
-			if body != nil {
-				assert.True(t, body.drained, "response body should be drained")
-				assert.True(t, body.closed, "response body should be closed")
-				assert.False(t, body.readAfterClose, "response body should be drained before closing")
-			}
-
-			if !tt.wantErr {
-				assert.NoError(t, err)
-				return
-			}
-
-			var regErr *RegistryError
-			require.ErrorAs(t, err, &regErr)
-			assert.Equal(t, RegistryTypeURL, regErr.Type)
-			assert.Equal(t, targetURL, regErr.URL)
-			assert.True(t, regErr.IsUnreachable())
-			assert.Contains(t, err.Error(), networking.ErrPrivateIpAddress)
-		})
-	}
 }
 
 func TestCheckRegistryAPIReachable(t *testing.T) {
@@ -643,7 +591,7 @@ func TestCheckRegistryAPIReachable(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			client, body := newProbeTestClient(t, http.MethodHead, "", tt.roundTripErr)
+			client, body := newHeadProbeTestClient(t, tt.roundTripErr)
 			err := checkRegistryAPIReachable(client, targetURL)
 
 			if body != nil {
@@ -766,6 +714,7 @@ func TestSetRegistryRejectsPrivateIP(t *testing.T) {
 			assert.Equal(t, tt.wantType, regErr.Type)
 			assert.Equal(t, tt.url, regErr.URL)
 			assert.True(t, regErr.IsUnreachable())
+			assert.Contains(t, err.Error(), networking.ErrPrivateIpAddress)
 		})
 	}
 }

@@ -1963,9 +1963,137 @@ func TestEndpointsFromMetadata_RejectsInsecureDiscoveredEndpoints(t *testing.T) 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := endpointsFromMetadata(tc.metadata, nil, "https://idp.example.com", "")
+			_, err := endpointsFromMetadata(tc.metadata, nil, "https://idp.example.com", "", false)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErrSub)
+		})
+	}
+}
+
+// TestEndpointsFromMetadata_RegistrationEndpointMissing covers the three
+// issue #7500 cases at the endpointsFromMetadata seam: an OIDC discovery
+// document without registration_endpoint fails with
+// ErrRegistrationNotOffered, RFC 8414 metadata without one keeps the
+// synthesised {issuer}/register fallback, and a configured endpoint wins
+// over an OIDC document that names none.
+func TestEndpointsFromMetadata_RegistrationEndpointMissing(t *testing.T) {
+	t.Parallel()
+
+	metadata := &oauthproto.AuthorizationServerMetadata{
+		Issuer:                "https://idp.example.com",
+		AuthorizationEndpoint: "https://idp.example.com/authorize",
+		TokenEndpoint:         "https://idp.example.com/token",
+	}
+
+	t.Run("OIDC document without registration_endpoint is not offered", func(t *testing.T) {
+		t.Parallel()
+		_, err := endpointsFromMetadata(metadata, oauthproto.ErrRegistrationEndpointMissing,
+			"https://idp.example.com", "", true)
+		require.ErrorIs(t, err, ErrRegistrationNotOffered)
+	})
+
+	t.Run("RFC 8414 metadata without registration_endpoint synthesises", func(t *testing.T) {
+		t.Parallel()
+		endpoints, err := endpointsFromMetadata(metadata, oauthproto.ErrRegistrationEndpointMissing,
+			"https://idp.example.com", "", false)
+		require.NoError(t, err)
+		assert.Equal(t, "https://idp.example.com/register", endpoints.registrationEndpoint)
+	})
+
+	t.Run("configured endpoint wins over OIDC document without one", func(t *testing.T) {
+		t.Parallel()
+		endpoints, err := endpointsFromMetadata(metadata, oauthproto.ErrRegistrationEndpointMissing,
+			"https://idp.example.com", "https://idp.example.com/enroll", true)
+		require.NoError(t, err)
+		assert.Equal(t, "https://idp.example.com/enroll", endpoints.registrationEndpoint)
+	})
+}
+
+// TestResolveCredentials_OIDCDiscoveryRegistrationEndpoint runs the full
+// resolver against an upstream that serves its document only at the OIDC
+// discovery path. Without registration_endpoint the resolution must fail
+// with ErrRegistrationNotOffered and send no registration request; with
+// one, registration proceeds at the advertised endpoint.
+func TestResolveCredentials_OIDCDiscoveryRegistrationEndpoint(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name              string
+		advertiseEndpoint bool
+		wantErr           error
+		wantRegistrations int32
+	}{
+		{
+			name:              "document without registration_endpoint fails and registers nothing",
+			advertiseEndpoint: false,
+			wantErr:           ErrRegistrationNotOffered,
+			wantRegistrations: 0,
+		},
+		{
+			name:              "document with registration_endpoint registers",
+			advertiseEndpoint: true,
+			wantRegistrations: 1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var registrationHits int32
+			mux := http.NewServeMux()
+			var server *httptest.Server
+			mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+				md := oauthproto.AuthorizationServerMetadata{
+					Issuer:                server.URL,
+					AuthorizationEndpoint: server.URL + "/authorize",
+					TokenEndpoint:         server.URL + "/token",
+					JWKSURI:               server.URL + "/jwks",
+				}
+				if tc.advertiseEndpoint {
+					md.RegistrationEndpoint = server.URL + "/register"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(md)
+			})
+			mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&registrationHits, 1)
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				_ = r.Body.Close()
+				var regReq oauthproto.DynamicClientRegistrationRequest
+				if err := json.Unmarshal(body, &regReq); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(oauthproto.DynamicClientRegistrationResponse{
+					ClientID:                "oidc-client-id",
+					ClientSecret:            "oidc-client-secret",
+					TokenEndpointAuthMethod: regReq.TokenEndpointAuthMethod,
+				})
+			})
+			server = httptest.NewServer(mux)
+			t.Cleanup(server.Close)
+
+			cache := newMemoryDCRStore(t)
+			req := &Request{
+				Issuer:       server.URL,
+				Scopes:       []string{"openid"},
+				DiscoveryURL: server.URL + "/.well-known/openid-configuration",
+			}
+			res, err := ResolveCredentials(context.Background(), req, cache)
+			assert.Equal(t, tc.wantRegistrations, atomic.LoadInt32(&registrationHits),
+				"registration requests sent to the upstream")
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "oidc-client-id", res.ClientID)
 		})
 	}
 }

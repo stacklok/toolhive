@@ -1,8 +1,9 @@
 suite: namespace-scoped install
 # Exercises the rbac.scope=namespace coupling: the Deployment must learn the
-# watched namespaces via WATCH_NAMESPACE, and the binding template must emit one
-# RoleBinding per allowedNamespaces entry (and no ClusterRoleBinding). An empty
-# allowlist must produce zero bindings rather than silently binding nothing.
+# watched namespaces via WATCH_NAMESPACE, and the chart must emit one Role and
+# one RoleBinding per allowedNamespaces entry, with no ClusterRole or
+# ClusterRoleBinding so a namespace admin can install it. An empty allowlist
+# must produce zero objects rather than silently binding nothing.
 set:
   operator.rbac.scope: namespace
   operator.rbac.allowedNamespaces: [team-a, team-b]
@@ -11,6 +12,7 @@ set:
   operator.features.storageVersionMigrator: false
 templates:
   - deployment.yaml
+  - clusterrole/role.yaml
   - clusterrole/rolebinding.yaml
 tests:
   - it: sets WATCH_NAMESPACE to the comma-joined allowlist
@@ -31,6 +33,7 @@ tests:
     documentSelector: { path: metadata.namespace, value: team-a }
     asserts:
       - isKind: { of: RoleBinding }
+      - equal: { path: roleRef.kind, value: Role }
       - equal: { path: roleRef.name, value: toolhive-operator-manager-role }
 
   - it: scopes the team-b RoleBinding correctly
@@ -41,6 +44,54 @@ tests:
 
   - it: emits zero bindings when the allowlist is empty
     template: clusterrole/rolebinding.yaml
+    set:
+      operator.rbac.allowedNamespaces: []
+    asserts:
+      - hasDocuments: { count: 0 }
+
+  - it: emits one Role per namespace and no ClusterRole
+    template: clusterrole/role.yaml
+    asserts:
+      - hasDocuments: { count: 2 }
+      - isKind: { of: Role }
+
+  - it: scopes the Role to each allowed namespace
+    template: clusterrole/role.yaml
+    documentSelector: { path: metadata.namespace, value: team-a }
+    asserts:
+      - isKind: { of: Role }
+      - equal: { path: metadata.name, value: toolhive-operator-manager-role }
+
+  - it: keeps the CustomResourceDefinition rules out of the Role
+    template: clusterrole/role.yaml
+    documentSelector: { path: metadata.namespace, value: team-a }
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [apiextensions.k8s.io]
+            resources: [customresourcedefinitions]
+            verbs: [get, list, watch]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [apiextensions.k8s.io]
+            resources: [customresourcedefinitions/status]
+            verbs: [patch, update]
+
+  - it: keeps the namespaced rules in the Role
+    template: clusterrole/role.yaml
+    documentSelector: { path: metadata.namespace, value: team-a }
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [apps]
+            resources: [deployments, statefulsets]
+            verbs: [create, delete, get, list, patch, update, watch]
+
+  - it: emits no Role when the allowlist is empty
+    template: clusterrole/role.yaml
     set:
       operator.rbac.allowedNamespaces: []
     asserts:

@@ -86,6 +86,62 @@ func TestParseMCPResponse(t *testing.T) {
 			want: ParsedMCPResponse{HasError: true, ErrorMessage: "x"},
 		},
 		{
+			name: "tool result with isError true",
+			body: `{"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"404 Not Found"}],"isError":true}}`,
+			want: ParsedMCPResponse{IsToolError: true},
+		},
+		{
+			name: "tool result with isError before content",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"boom"}]}}`,
+			want: ParsedMCPResponse{IsToolError: true},
+		},
+		{
+			name: "tool result with isError false",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello"}],"isError":false}}`,
+		},
+		{
+			name: "tool result without isError",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello"}]}}`,
+		},
+		{
+			name: "isError as a string is not a tool error",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":"true"}}`,
+		},
+		{
+			name: "nested isError in structured content is not a tool error",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"isError":true},"content":[]}}`,
+		},
+		{
+			name: "isError inside result text is not a tool error",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"isError\":true}"}]}}`,
+		},
+		{
+			name: "first of duplicate isError keys wins",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"isError":false,"isError":true}}`,
+		},
+		{
+			name: "non-object result is not a tool error",
+			body: `{"jsonrpc":"2.0","id":1,"result":[{"isError":true}]}`,
+		},
+		{
+			name: "error member after a result without isError still counts",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"content":[]},"error":{"code":-32603,"message":"boom"}}`,
+			want: ParsedMCPResponse{HasError: true, ErrorCode: -32603, ErrorMessage: "boom"},
+		},
+		{
+			name: "truncated right after isError true",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":true`,
+			want: ParsedMCPResponse{IsToolError: true},
+		},
+		{
+			name: "truncated inside isError true",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":tru`,
+		},
+		{
+			name: "truncated inside result content before isError",
+			body: `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"` + strings.Repeat("a", 600),
+		},
+		{
 			name: "nested error key in result is not an error",
 			body: `{"jsonrpc":"2.0","id":1,"result":{"error":{"code":1,"message":"x"}}}`,
 		},

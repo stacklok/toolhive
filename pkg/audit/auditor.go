@@ -360,12 +360,13 @@ func (a *Auditor) logAuditEvent(
 
 	outcome, refused, denialReason := a.requestOutcome(r, rw.statusCode, outcomeOverride)
 
-	// When HTTP status indicates success, check for JSON-RPC errors
-	// hidden inside HTTP 200 responses.
+	// When HTTP status indicates success, check for application errors
+	// hidden inside HTTP 200 responses: a JSON-RPC error object, or a tool
+	// result reporting failure with result.isError.
 	var mcpResponse *mcp.ParsedMCPResponse
 	if outcome == OutcomeSuccess && a.config.ShouldDetectApplicationErrors() {
 		mcpResponse = a.detectApplicationError(rw)
-		if mcpResponse != nil && mcpResponse.HasError {
+		if mcpResponse != nil && (mcpResponse.HasError || mcpResponse.IsToolError) {
 			outcome = OutcomeApplicationError
 		}
 	}
@@ -401,9 +402,17 @@ func (a *Auditor) logAuditEvent(
 		event.Metadata.Extra[MetadataExtraKeyDenialReason] = denialReason
 	}
 
-	// Attach JSON-RPC error details so operators can see the error code
-	// and message without enabling full response data capture.
-	if outcome == OutcomeApplicationError {
+	// Attach application error details so operators can see the JSON-RPC
+	// error code and message, or that the tool result reported isError,
+	// without enabling full response data capture. A tool error has no
+	// JSON-RPC code or message, so it does not get those fields.
+	if outcome == OutcomeApplicationError && mcpResponse != nil && mcpResponse.IsToolError {
+		if event.Metadata.Extra == nil {
+			event.Metadata.Extra = make(map[string]any)
+		}
+		event.Metadata.Extra["tool_result_is_error"] = true
+	}
+	if outcome == OutcomeApplicationError && mcpResponse != nil && mcpResponse.HasError {
 		if event.Metadata.Extra == nil {
 			event.Metadata.Extra = make(map[string]any)
 		}
@@ -548,8 +557,9 @@ func (*Auditor) determineOutcome(statusCode int) string {
 }
 
 // detectApplicationError inspects the captured response body prefix for a
-// top-level JSON-RPC error. The prefix may end mid-body; ParseMCPResponse
-// still finds an error whose "error" member starts within it.
+// top-level JSON-RPC error or a tool result with result.isError. The prefix
+// may end mid-body; ParseMCPResponse still finds an error whose "error"
+// member starts within it, and an isError read in full within it.
 func (*Auditor) detectApplicationError(rw *responseWriter) *mcp.ParsedMCPResponse {
 	if rw.errorDetectionBody == nil {
 		return nil

@@ -1260,6 +1260,44 @@ func TestMiddlewareDetectsJSONRPCErrors(t *testing.T) {
 		assert.Contains(t, logOutput, "jsonrpc_error_code")
 	})
 
+	t.Run("overrides outcome to application_error for tool result with isError", func(t *testing.T) {
+		t.Parallel()
+		var logBuf bytes.Buffer
+		detectErrors := true
+		config := &Config{
+			DetectApplicationErrors: &detectErrors,
+		}
+		auditor, err := NewAuditorWithTransport(config, "streamable-http")
+		require.NoError(t, err)
+		auditor.auditLogger = NewAuditLogger(&logBuf)
+
+		toolErrorResponse := `{"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"404 Not Found"}],"isError":true}}`
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, err := w.Write([]byte(toolErrorResponse))
+			require.NoError(t, err)
+		})
+
+		middleware := auditor.Middleware(handler)
+		req := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":"1","method":"tools/call","params":{"name":"test"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+
+		middleware.ServeHTTP(rr, req)
+
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.Equal(t, toolErrorResponse, rr.Body.String())
+
+		events := decodeAuditEvents(t, &logBuf)
+		require.Len(t, events, 1)
+		assert.Equal(t, OutcomeApplicationError, events[0]["outcome"])
+		extra, ok := events[0]["metadata"].(map[string]any)["extra"].(map[string]any)
+		require.True(t, ok, "metadata.extra missing")
+		assert.Equal(t, true, extra["tool_result_is_error"])
+		assert.NotContains(t, extra, "jsonrpc_error_code")
+		assert.NotContains(t, extra, "jsonrpc_error_message")
+	})
+
 	t.Run("keeps outcome=success for valid JSON-RPC result", func(t *testing.T) {
 		t.Parallel()
 		var logBuf bytes.Buffer

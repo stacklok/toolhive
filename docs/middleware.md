@@ -845,14 +845,18 @@ mode writes the differences described in
 - `logged_at`: ISO 8601 timestamp when the event was logged
 - `outcome`: Result of the operation (`success`, `failure`, `denied`, `error`,
   `application_error`). `application_error` marks a 2xx response whose JSON-RPC
-  body has a top-level `error` object; it is controlled by
-  `detectApplicationErrors` (on by default) and adds `jsonrpc_error_code` and
-  `jsonrpc_error_message` (cut to 256 bytes) to `metadata.extra`. Detection
-  reads the first 512 bytes of the response, independent of
-  `includeResponseData` and `maxDataSize`: an error is found whenever the
+  body has a top-level `error` object, or whose tool result reports failure
+  with `result.isError: true`; it is controlled by
+  `detectApplicationErrors` (on by default). A JSON-RPC error adds
+  `jsonrpc_error_code` and `jsonrpc_error_message` (cut to 256 bytes) to
+  `metadata.extra`; a tool result error adds `tool_result_is_error: true`
+  instead. Detection reads the first 512 bytes of the response, independent
+  of `includeResponseData` and `maxDataSize`: an error is found whenever the
   `error` key and the opening `{` of its object fall within them, and the code
   and message are recorded when they too were read in full, otherwise they are
-  `0` and empty. Bodies on an SSE stream are not inspected. When a response is
+  `0` and empty. A tool error is found when `result.isError` is read in full
+  within those bytes, so a result whose content pushes `isError` past them
+  still records as `success`. Bodies on an SSE stream are not inspected. When a response is
   cut short by a handler panic (including `http.ErrAbortHandler` when a client
   disconnects mid-response), the audit middleware still records the event in a
   `defer` — with outcome `failure` for `http.ErrAbortHandler` and `error` for

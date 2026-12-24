@@ -459,3 +459,98 @@ func TestCleanupAllLocks_EmptyRegistry(t *testing.T) {
 	assert.Len(t, globalRegistry.locks, 0)
 	globalRegistry.mu.RUnlock()
 }
+
+//nolint:paralleltest // Modifies global state, cannot run in parallel
+func TestReleaseTrackedLock_DoesNotUnlinkReplacedInode(t *testing.T) {
+	tempDir := t.TempDir()
+
+	origRegistry := globalRegistry
+	defer func() { globalRegistry = origRegistry }()
+
+	globalRegistry = &lockRegistry{
+		locks: make(map[string]*flock.Flock),
+	}
+
+	lockPath := filepath.Join(tempDir, "contended.lock")
+
+	// Holder A acquires lock on inode 1.
+	lockA, lockedA, err := AcquireTrackedLock(t.Context(), lockPath, time.Millisecond)
+	require.NoError(t, err)
+	require.True(t, lockedA)
+
+	// Simulate an external removal followed by Holder B acquiring a fresh inode at the same path.
+	require.NoError(t, os.Remove(lockPath))
+	lockB, lockedB, err := AcquireTrackedLock(t.Context(), lockPath, time.Millisecond)
+	require.NoError(t, err)
+	require.True(t, lockedB)
+	defer ReleaseTrackedLock(lockPath, lockB)
+
+	// Holder A now finishes rollback and releases its old lock.
+	// It must NOT unlink Holder B's file or unregister Holder B from the registry.
+	ReleaseTrackedLock(lockPath, lockA)
+
+	_, statErr := os.Stat(lockPath)
+	assert.NoError(t, statErr, "Holder B's lock file must remain intact")
+	assert.True(t, lockMatchesPath(lockB, lockPath), "Holder B must still match lockPath")
+
+	globalRegistry.mu.RLock()
+	assert.Same(t, lockB, globalRegistry.locks[lockPath], "registry must still track Holder B")
+	globalRegistry.mu.RUnlock()
+
+	// A third contender must not be able to acquire lockPath while Holder B holds it.
+	contender := flock.New(lockPath)
+	acquired, tryErr := contender.TryLock()
+	require.NoError(t, tryErr)
+	assert.False(t, acquired, "Holder B's exclusive flock must remain held")
+}
+
+func TestLockRegistry_CleanupAll_DoesNotUnlinkReplacedInode(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	lockPath := filepath.Join(tempDir, "replaced.lock")
+
+	registry := &lockRegistry{
+		locks: make(map[string]*flock.Flock),
+	}
+
+	lockA := flock.New(lockPath)
+	require.NoError(t, lockA.Lock())
+	registry.RegisterLock(lockPath, lockA)
+
+	// Replace the path with a new inode held by lockB.
+	require.NoError(t, os.Remove(lockPath))
+	lockB := flock.New(lockPath)
+	require.NoError(t, lockB.Lock())
+	defer func() {
+		_ = lockB.Unlock()
+		_ = os.Remove(lockPath)
+	}()
+
+	registry.CleanupAll()
+
+	_, statErr := os.Stat(lockPath)
+	assert.NoError(t, statErr, "CleanupAll must not unlink a lock file replaced by a newer inode")
+	assert.True(t, lockMatchesPath(lockB, lockPath))
+}
+
+func TestReleaseTrackedLock_RefusesParentDirectoryPath(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	inner := filepath.Join(dir, "inner")
+	require.NoError(t, os.Mkdir(inner, 0o755))
+
+	// A literal ".." in a file name survives filepath.Clean, so the unlink is
+	// refused and the file is left for CleanupStaleLocks.
+	lockPath := filepath.Join(inner, "a..b.lock")
+	lock := NewTrackedLock(lockPath)
+	locked, err := lock.TryLock()
+	require.NoError(t, err)
+	require.True(t, locked)
+
+	ReleaseTrackedLock(lockPath, lock)
+
+	_, statErr := os.Stat(lockPath)
+	assert.NoError(t, statErr, "lock file with a parent-directory path element is not unlinked")
+}

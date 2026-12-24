@@ -300,8 +300,7 @@ type Config struct {
 	// optimizer indexes and routes to it like any other tool. A nil value (the default)
 	// leaves the core undecorated and execute_tool_script absent from tools/list.
 	//
-	// Unlike the optimizer (which is mutually exclusive with Authz, see the guard in New),
-	// code mode may be combined with Authz: a script's inner tool calls are re-authorized
+	// Code mode may be combined with Authz: a script's inner tool calls are re-authorized
 	// by real name through the core admission seam, so Cedar remains the gate on everything
 	// a script can do. See the codemode.decorator doc for the full rationale.
 	//
@@ -547,16 +546,6 @@ func New(
 		return nil, fmt.Errorf("%w: Config.AuthzMiddleware is set but has no effect on the "+
 			"New/Serve path; set Config.Authz to enforce authorization, or clear AuthzMiddleware",
 			vmcp.ErrInvalidConfig)
-	}
-
-	// The core admission seam has no representation for the optimizer's meta-tools
-	// (find_tool/call_tool), so combining Authz with the optimizer would let those calls
-	// bypass Cedar evaluation entirely. Fail fast per the admission seam contract (see the
-	// core.Admission doc); the optimizer keeps its own HTTP-path authz until a focused PR.
-	if cfg.Authz != nil && cfg.OptimizerConfig != nil {
-		return nil, fmt.Errorf("%w: Config.Authz and Config.OptimizerConfig are mutually "+
-			"exclusive; the optimizer meta-tools (find_tool, call_tool) are not represented "+
-			"in the core admission seam", vmcp.ErrInvalidConfig)
 	}
 
 	// Cedar resource entities are scoped to MCP::"<Name>" (see Config.Authz), so an empty

@@ -36,7 +36,6 @@ Valid clients:
   - opencode: OpenCode editor
   - pi: Pi coding agent
   - qoder: Qoder IDE
-  - roo-code: VS Code Roo Code extension (deprecated)
   - t3-code: T3 Code
   - trae: Trae IDE
   - vscode: Visual Studio Code

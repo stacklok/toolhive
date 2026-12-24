@@ -310,3 +310,269 @@ func (mr *MockMonitorMockRecorder) StopMonitoring() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StopMonitoring", reflect.TypeOf((*MockMonitor)(nil).StopMonitoring))
 }
+
+// MockHostGatewayResolver is a mock of HostGatewayResolver interface.
+type MockHostGatewayResolver struct {
+	ctrl     *gomock.Controller
+	recorder *MockHostGatewayResolverMockRecorder
+	isgomock struct{}
+}
+
+// MockHostGatewayResolverMockRecorder is the mock recorder for MockHostGatewayResolver.
+type MockHostGatewayResolverMockRecorder struct {
+	mock *MockHostGatewayResolver
+}
+
+// NewMockHostGatewayResolver creates a new mock instance.
+func NewMockHostGatewayResolver(ctrl *gomock.Controller) *MockHostGatewayResolver {
+	mock := &MockHostGatewayResolver{ctrl: ctrl}
+	mock.recorder = &MockHostGatewayResolverMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockHostGatewayResolver) EXPECT() *MockHostGatewayResolverMockRecorder {
+	return m.recorder
+}
+
+// HostGateway mocks base method.
+func (m *MockHostGatewayResolver) HostGateway(ctx context.Context) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HostGateway", ctx)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// HostGateway indicates an expected call of HostGateway.
+func (mr *MockHostGatewayResolverMockRecorder) HostGateway(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HostGateway", reflect.TypeOf((*MockHostGatewayResolver)(nil).HostGateway), ctx)
+}
+
+// MockOrphanCleaner is a mock of OrphanCleaner interface.
+type MockOrphanCleaner struct {
+	ctrl     *gomock.Controller
+	recorder *MockOrphanCleanerMockRecorder
+	isgomock struct{}
+}
+
+// MockOrphanCleanerMockRecorder is the mock recorder for MockOrphanCleaner.
+type MockOrphanCleanerMockRecorder struct {
+	mock *MockOrphanCleaner
+}
+
+// NewMockOrphanCleaner creates a new mock instance.
+func NewMockOrphanCleaner(ctrl *gomock.Controller) *MockOrphanCleaner {
+	mock := &MockOrphanCleaner{ctrl: ctrl}
+	mock.recorder = &MockOrphanCleanerMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockOrphanCleaner) EXPECT() *MockOrphanCleanerMockRecorder {
+	return m.recorder
+}
+
+// CleanupOrphanedResources mocks base method.
+func (m *MockOrphanCleaner) CleanupOrphanedResources(ctx context.Context, workloadName, containerName string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CleanupOrphanedResources", ctx, workloadName, containerName)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CleanupOrphanedResources indicates an expected call of CleanupOrphanedResources.
+func (mr *MockOrphanCleanerMockRecorder) CleanupOrphanedResources(ctx, workloadName, containerName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CleanupOrphanedResources", reflect.TypeOf((*MockOrphanCleaner)(nil).CleanupOrphanedResources), ctx, workloadName, containerName)
+}
+
+// MockAtomicDeployRollback is a mock of AtomicDeployRollback interface.
+type MockAtomicDeployRollback struct {
+	ctrl     *gomock.Controller
+	recorder *MockAtomicDeployRollbackMockRecorder
+	isgomock struct{}
+}
+
+// MockAtomicDeployRollbackMockRecorder is the mock recorder for MockAtomicDeployRollback.
+type MockAtomicDeployRollbackMockRecorder struct {
+	mock *MockAtomicDeployRollback
+}
+
+// NewMockAtomicDeployRollback creates a new mock instance.
+func NewMockAtomicDeployRollback(ctrl *gomock.Controller) *MockAtomicDeployRollback {
+	mock := &MockAtomicDeployRollback{ctrl: ctrl}
+	mock.recorder = &MockAtomicDeployRollbackMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockAtomicDeployRollback) EXPECT() *MockAtomicDeployRollbackMockRecorder {
+	return m.recorder
+}
+
+// HasAtomicDeployRollback mocks base method.
+func (m *MockAtomicDeployRollback) HasAtomicDeployRollback() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HasAtomicDeployRollback")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// HasAtomicDeployRollback indicates an expected call of HasAtomicDeployRollback.
+func (mr *MockAtomicDeployRollbackMockRecorder) HasAtomicDeployRollback() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasAtomicDeployRollback", reflect.TypeOf((*MockAtomicDeployRollback)(nil).HasAtomicDeployRollback))
+}
+
+// MockExactContainerRuntime is a mock of ExactContainerRuntime interface.
+type MockExactContainerRuntime struct {
+	ctrl     *gomock.Controller
+	recorder *MockExactContainerRuntimeMockRecorder
+	isgomock struct{}
+}
+
+// MockExactContainerRuntimeMockRecorder is the mock recorder for MockExactContainerRuntime.
+type MockExactContainerRuntimeMockRecorder struct {
+	mock *MockExactContainerRuntime
+}
+
+// NewMockExactContainerRuntime creates a new mock instance.
+func NewMockExactContainerRuntime(ctrl *gomock.Controller) *MockExactContainerRuntime {
+	mock := &MockExactContainerRuntime{ctrl: ctrl}
+	mock.recorder = &MockExactContainerRuntimeMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockExactContainerRuntime) EXPECT() *MockExactContainerRuntimeMockRecorder {
+	return m.recorder
+}
+
+// AttachToContainerByID mocks base method.
+func (m *MockExactContainerRuntime) AttachToContainerByID(ctx context.Context, containerID, expectedBaseName string) (io.WriteCloser, io.ReadCloser, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AttachToContainerByID", ctx, containerID, expectedBaseName)
+	ret0, _ := ret[0].(io.WriteCloser)
+	ret1, _ := ret[1].(io.ReadCloser)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// AttachToContainerByID indicates an expected call of AttachToContainerByID.
+func (mr *MockExactContainerRuntimeMockRecorder) AttachToContainerByID(ctx, containerID, expectedBaseName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AttachToContainerByID", reflect.TypeOf((*MockExactContainerRuntime)(nil).AttachToContainerByID), ctx, containerID, expectedBaseName)
+}
+
+// GetContainerInfoByID mocks base method.
+func (m *MockExactContainerRuntime) GetContainerInfoByID(ctx context.Context, containerID, expectedBaseName string) (runtime.ContainerInfo, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetContainerInfoByID", ctx, containerID, expectedBaseName)
+	ret0, _ := ret[0].(runtime.ContainerInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetContainerInfoByID indicates an expected call of GetContainerInfoByID.
+func (mr *MockExactContainerRuntimeMockRecorder) GetContainerInfoByID(ctx, containerID, expectedBaseName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetContainerInfoByID", reflect.TypeOf((*MockExactContainerRuntime)(nil).GetContainerInfoByID), ctx, containerID, expectedBaseName)
+}
+
+// GetContainerLogsByID mocks base method.
+func (m *MockExactContainerRuntime) GetContainerLogsByID(ctx context.Context, containerID, expectedBaseName string, follow bool, lines int) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetContainerLogsByID", ctx, containerID, expectedBaseName, follow, lines)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetContainerLogsByID indicates an expected call of GetContainerLogsByID.
+func (mr *MockExactContainerRuntimeMockRecorder) GetContainerLogsByID(ctx, containerID, expectedBaseName, follow, lines any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetContainerLogsByID", reflect.TypeOf((*MockExactContainerRuntime)(nil).GetContainerLogsByID), ctx, containerID, expectedBaseName, follow, lines)
+}
+
+// IsContainerRunningByID mocks base method.
+func (m *MockExactContainerRuntime) IsContainerRunningByID(ctx context.Context, containerID, expectedBaseName string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsContainerRunningByID", ctx, containerID, expectedBaseName)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// IsContainerRunningByID indicates an expected call of IsContainerRunningByID.
+func (mr *MockExactContainerRuntimeMockRecorder) IsContainerRunningByID(ctx, containerID, expectedBaseName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsContainerRunningByID", reflect.TypeOf((*MockExactContainerRuntime)(nil).IsContainerRunningByID), ctx, containerID, expectedBaseName)
+}
+
+// RemoveContainerByID mocks base method.
+func (m *MockExactContainerRuntime) RemoveContainerByID(ctx context.Context, containerID, expectedBaseName string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemoveContainerByID", ctx, containerID, expectedBaseName)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RemoveContainerByID indicates an expected call of RemoveContainerByID.
+func (mr *MockExactContainerRuntimeMockRecorder) RemoveContainerByID(ctx, containerID, expectedBaseName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveContainerByID", reflect.TypeOf((*MockExactContainerRuntime)(nil).RemoveContainerByID), ctx, containerID, expectedBaseName)
+}
+
+// StopContainerByID mocks base method.
+func (m *MockExactContainerRuntime) StopContainerByID(ctx context.Context, containerID, expectedBaseName string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StopContainerByID", ctx, containerID, expectedBaseName)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// StopContainerByID indicates an expected call of StopContainerByID.
+func (mr *MockExactContainerRuntimeMockRecorder) StopContainerByID(ctx, containerID, expectedBaseName any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StopContainerByID", reflect.TypeOf((*MockExactContainerRuntime)(nil).StopContainerByID), ctx, containerID, expectedBaseName)
+}
+
+// MockTyper is a mock of Typer interface.
+type MockTyper struct {
+	ctrl     *gomock.Controller
+	recorder *MockTyperMockRecorder
+	isgomock struct{}
+}
+
+// MockTyperMockRecorder is the mock recorder for MockTyper.
+type MockTyperMockRecorder struct {
+	mock *MockTyper
+}
+
+// NewMockTyper creates a new mock instance.
+func NewMockTyper(ctrl *gomock.Controller) *MockTyper {
+	mock := &MockTyper{ctrl: ctrl}
+	mock.recorder = &MockTyperMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockTyper) EXPECT() *MockTyperMockRecorder {
+	return m.recorder
+}
+
+// RuntimeType mocks base method.
+func (m *MockTyper) RuntimeType() runtime.Type {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RuntimeType")
+	ret0, _ := ret[0].(runtime.Type)
+	return ret0
+}
+
+// RuntimeType indicates an expected call of RuntimeType.
+func (mr *MockTyperMockRecorder) RuntimeType() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RuntimeType", reflect.TypeOf((*MockTyper)(nil).RuntimeType))
+}

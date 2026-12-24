@@ -58,14 +58,6 @@ func createMockClientConfigs() []clientAppConfig {
 			Extension:            JSON,
 		},
 		{
-			ClientType:           RooCode,
-			Description:          "VS Code Roo Code extension (Mock)",
-			RelPath:              []string{"mock_roo"},
-			SettingsFile:         "mcp_settings.json",
-			MCPServersPathPrefix: "/mcpServers",
-			Extension:            JSON,
-		},
-		{
 			ClientType:           ClaudeCode,
 			Description:          "Claude Code CLI (Mock)",
 			RelPath:              []string{"mock_claude"},
@@ -382,7 +374,6 @@ func TestSuccessfulClientConfigOperations(t *testing.T) {
 					string(VSCode),
 					string(VSCodeInsider),
 					string(Cursor),
-					string(RooCode),
 					string(ClaudeCode),
 					string(Cline),
 					string(Windsurf),
@@ -467,9 +458,6 @@ func TestSuccessfulClientConfigOperations(t *testing.T) {
 			case Cursor:
 				assert.Contains(t, string(content), `"mcpServers":`,
 					"Cursor config should contain mcpServers key")
-			case RooCode:
-				assert.Contains(t, string(content), `"mcpServers":`,
-					"RooCode config should contain mcpServers key")
 			case ClaudeCode:
 				assert.Contains(t, string(content), `"mcpServers":`,
 					"ClaudeCode config should contain mcpServers key")
@@ -542,7 +530,7 @@ func TestSuccessfulClientConfigOperations(t *testing.T) {
 			case VSCode, VSCodeInsider:
 				assert.Contains(t, string(content), testURL,
 					"VSCode config should contain the server URL")
-			case Cursor, RooCode, ClaudeCode, Cline, Windsurf, WindsurfJetBrains, AmpCli,
+			case Cursor, ClaudeCode, Cline, Windsurf, WindsurfJetBrains, AmpCli,
 				LMStudio, Goose, Trae, Continue, OpenCode, Kiro, Antigravity, Zed, GeminiCli, VSCodeServer,
 				MistralVibe, Codex, Qoder, Pi, T3Code, KimiCli, Factory, CopilotCli:
 				assert.Contains(t, string(content), testURL,
@@ -1274,8 +1262,8 @@ func TestGetAllClients(t *testing.T) {
 
 	clients := GetAllClients()
 
-	// Should return all 27 supported clients
-	assert.Len(t, clients, 27, "Expected 27 supported clients")
+	// Should return all 26 supported clients
+	assert.Len(t, clients, 26, "Expected 26 supported clients")
 
 	// Verify the list is sorted alphabetically
 	for i := 1; i < len(clients); i++ {
@@ -1286,7 +1274,7 @@ func TestGetAllClients(t *testing.T) {
 
 	// Verify some known clients are in the list
 	expectedClients := []ClientApp{
-		RooCode, Cline, Cursor, VSCode, VSCodeInsider, ClaudeCode,
+		Cline, Cursor, VSCode, VSCodeInsider, ClaudeCode,
 		Windsurf, WindsurfJetBrains, AmpCli, LMStudio, Goose,
 		Continue, Zed, Codex, MistralVibe, T3Code,
 	}
@@ -1453,9 +1441,9 @@ func TestGetClientListCSV(t *testing.T) {
 			clientNames[i-1], clientNames[i])
 	}
 
-	// Count the number of clients (should be 27)
+	// Count the number of clients (should be 26)
 	clients := strings.Split(csv, ", ")
-	assert.Len(t, clients, 27, "Expected 27 clients in CSV list")
+	assert.Len(t, clients, 26, "Expected 26 clients in CSV list")
 }
 
 func TestT3CodeConfigAndEnvOverride(t *testing.T) {

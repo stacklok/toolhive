@@ -42,11 +42,16 @@ func Concurrent[T any](ctx context.Context, n int, maxWorkers int, fn func(ctx c
 	errs := make([]error, n)
 
 	tasks := make(chan int, n)
+	// dispatched counts the tasks the dispatcher handed to the pool. It is
+	// written before tasks is closed and read after wg.Wait, so the channel
+	// close and the WaitGroup establish the happens-before edge.
+	dispatched := 0
 	go func() {
 		defer close(tasks)
 		for i := range n {
 			select {
 			case tasks <- i:
+				dispatched = i + 1
 			case <-ctx.Done():
 				return
 			}
@@ -59,11 +64,28 @@ func Concurrent[T any](ctx context.Context, n int, maxWorkers int, fn func(ctx c
 		go func() {
 			defer wg.Done()
 			for idx := range tasks {
+				// A task dispatched into the buffered channel before
+				// cancellation may only reach a worker after it, so check
+				// again here: a task that never started must report
+				// ctx.Err() rather than run (or silently succeed).
+				if err := ctx.Err(); err != nil {
+					errs[idx] = err
+					continue
+				}
 				results[idx], errs[idx] = runTask(ctx, idx, fn)
 			}
 		}()
 	}
 	wg.Wait()
+
+	// Tasks the dispatcher never sent (it stops at cancellation) have no
+	// worker to record an error for them; report ctx.Err() so a cancelled
+	// run cannot look like a successful one with zero-value results.
+	if err := ctx.Err(); err != nil {
+		for i := dispatched; i < n; i++ {
+			errs[i] = err
+		}
+	}
 
 	for i, err := range errs {
 		if err != nil {

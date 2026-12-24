@@ -61,6 +61,17 @@ type Config struct {
 	// +optional
 	SamplingRate string `json:"samplingRate,omitempty" yaml:"samplingRate,omitempty"`
 
+	// SampleUnsampledParents controls how a request is sampled when its incoming
+	// trace context (the traceparent header or the MCP params._meta field) marks
+	// its parent as not sampled. When false, such a request follows its parent
+	// and records no span at any SamplingRate. When true, it is sampled at
+	// SamplingRate, like a request without trace context. A parent marked as
+	// sampled is followed either way.
+	// Only used when TracingEnabled is true.
+	// +kubebuilder:default=false
+	// +optional
+	SampleUnsampledParents bool `json:"sampleUnsampledParents,omitempty" yaml:"sampleUnsampledParents,omitempty"`
+
 	// Headers contains authentication headers for the OTLP endpoint.
 	// +optional
 	Headers map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
@@ -152,12 +163,12 @@ func (c Config) String() string {
 	}
 
 	return fmt.Sprintf("Config{Endpoint: %q, ServiceName: %q, ServiceVersion: %q, TracingEnabled: %t, "+
-		"MetricsEnabled: %t, SamplingRate: %q, Headers: %v, Insecure: %t, "+
+		"MetricsEnabled: %t, SamplingRate: %q, SampleUnsampledParents: %t, Headers: %v, Insecure: %t, "+
 		"EnablePrometheusMetricsPath: %t, PrometheusPort: %d, MetricsOnTransportPort: %t, "+
 		"EnvironmentVariables: [%d redacted], CustomAttributes: %v, "+
 		"UseLegacyAttributes: %t, CACertPath: %q}",
 		c.Endpoint, c.ServiceName, c.ServiceVersion, c.TracingEnabled,
-		c.MetricsEnabled, c.SamplingRate, redactedHeaders, c.Insecure,
+		c.MetricsEnabled, c.SamplingRate, c.SampleUnsampledParents, redactedHeaders, c.Insecure,
 		c.EnablePrometheusMetricsPath, c.PrometheusPort, c.ServeMetricsOnTransportPort(),
 		len(c.EnvironmentVariables), c.CustomAttributes,
 		c.UseLegacyAttributes, c.CACertPath)
@@ -312,6 +323,10 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 		providers.WithEnablePrometheusMetricsPath(config.EnablePrometheusMetricsPath),
 		providers.WithCustomAttributes(mergeRegisteredResourceAttributes(config.CustomAttributes)),
 	}
+	if config.SampleUnsampledParents {
+		telemetryOptions = append(telemetryOptions,
+			providers.WithSampler(unsampledParentSampler(config.GetSamplingRateFloat())))
+	}
 
 	// Merge globally registered processors (self-registered by integrations such
 	// as a Sentry bridge) with any explicitly passed ones.
@@ -326,6 +341,56 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 	}
 
 	return setGlobalProvidersAndReturn(telemetryProviders, config)
+}
+
+// NewProviderFromOTel wraps tracer and meter providers the caller already built
+// and owns, so a host that runs its own telemetry stack (its own exporters,
+// Prometheus endpoint and process-wide providers) can hand ToolHive components
+// a Provider without a second set of exporters. A host holding a
+// toolhive-core CompositeProvider passes its TracerProvider() and
+// MeterProvider().
+//
+// Unlike NewProvider, it neither builds exporters nor installs the global
+// tracer, meter or propagator. The returned Provider carries no Prometheus
+// handler, so consumers that start a metrics listener from it (such as the
+// vMCP server's diagnostics listener) start none; the caller keeps serving its
+// own scrape endpoint. Shutdown is a no-op: the caller shuts the providers
+// down.
+//
+// The providers already carry the exporters and resource, so the Config
+// fields that build them (ServiceName, Endpoint, SamplingRate,
+// CustomAttributes, EnablePrometheusMetricsPath and the like) are ignored here.
+// Only the settings the request middleware reads, UseLegacyAttributes and
+// EnvironmentVariables, take effect.
+//
+// Because the process-wide OpenTelemetry state is left untouched, the caller
+// must install its own global TextMapPropagator (TraceContext and Baggage)
+// and, to record vMCP's backend metrics, its own global MeterProvider before
+// constructing vMCP components. The HTTP middleware and the vMCP backend
+// client read otel.GetTextMapPropagator(), and the backend telemetry reads
+// otel.GetMeterProvider(). Without them, inbound trace context is dropped,
+// backend spans start new traces, and those metrics are not recorded.
+//
+// tracerProvider and meterProvider must be non-nil; a nil one panics.
+func NewProviderFromOTel(
+	config Config, tracerProvider trace.TracerProvider, meterProvider metric.MeterProvider,
+) *Provider {
+	if tracerProvider == nil || meterProvider == nil {
+		panic("telemetry: NewProviderFromOTel requires non-nil tracer and meter providers")
+	}
+	return &Provider{
+		config:         config,
+		tracerProvider: tracerProvider,
+		meterProvider:  meterProvider,
+	}
+}
+
+// unsampledParentSampler follows a remote parent marked as sampled, as the
+// default sampler does, but samples a request under a remote parent marked as
+// not sampled at rate, as it samples a request without a parent.
+func unsampledParentSampler(rate float64) sdktrace.Sampler {
+	ratio := sdktrace.TraceIDRatioBased(rate)
+	return sdktrace.ParentBased(ratio, sdktrace.WithRemoteParentNotSampled(ratio))
 }
 
 // mergeRegisteredResourceAttributes overlays the caller's custom attributes on

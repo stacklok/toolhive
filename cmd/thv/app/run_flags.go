@@ -108,6 +108,8 @@ type RunFlags struct {
 	OtelEnvironmentVariables []string // renamed binding to otel-env-vars
 	OtelCustomAttributes     string   // Custom attributes in key=value format
 	OtelUseLegacyAttributes  bool     // Emit legacy attribute names alongside new ones
+	// OtelSampleUnsampledParents samples requests under an unsampled remote parent at the sampling rate
+	OtelSampleUnsampledParents bool
 
 	// Network isolation
 	IsolateNetwork     bool
@@ -280,7 +282,8 @@ func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
 
 	// OAuth discovery configuration
 	cmd.Flags().StringVar(&config.ResourceURL, "resource-url", "",
-		"Explicit resource URL for OAuth discovery endpoint (RFC 9728)")
+		"Explicit resource URL for OAuth discovery endpoint (RFC 9728); also enables sending the remote server URL as the "+
+			"OAuth resource indicator (RFC 8707)")
 
 	// OpenTelemetry flags updated per origin/main
 	cmd.Flags().StringVar(&config.OtelEndpoint, "otel-endpoint", "",
@@ -310,13 +313,20 @@ func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
 		"Custom resource attributes for OpenTelemetry in key=value format (e.g., server_type=prod,region=us-east-1,team=platform)")
 	cmd.Flags().BoolVar(&config.OtelUseLegacyAttributes, "otel-use-legacy-attributes", true,
 		"Emit legacy attribute names alongside new OTEL semantic convention names (default true)")
+	cmd.Flags().BoolVar(&config.OtelSampleUnsampledParents, "otel-sample-unsampled-parents", false,
+		"Sample requests whose incoming trace context is marked as not sampled at --otel-sampling-rate "+
+			"instead of recording no span for them")
 
 	cmd.Flags().BoolVar(&config.IsolateNetwork, "isolate-network", true,
 		"Isolate the container network from the host. Use --isolate-network=false to opt out. "+
-			"Not enforced with --network host or --network none (isolation requires bridge networking).")
+			"Not enforced with --network host or --network none (isolation requires bridge networking). "+
+			"On Apple container (macOS 26+), internal vmnet networks use hostOnly mode: direct internet egress "+
+			"and host loopback (127.0.0.1) listeners are blocked, but host services listening on any "+
+			"non-loopback address (0.0.0.0, a LAN or VPN IP) remain directly reachable without going through the proxy.")
 	cmd.Flags().BoolVar(&config.ReadOnlyRootfs, "read-only-rootfs", false,
-		"Mount the MCP server container's root filesystem as read-only (Docker/Podman only). "+
-			"/tmp, /var/tmp and /run get a 64 MiB noexec tmpfs unless a volume already targets them; "+
+		"Mount the MCP server container's root filesystem as read-only (Docker/Podman/Apple container). "+
+			"/tmp, /var/tmp and /run get a 64 MiB noexec tmpfs unless a volume already targets them "+
+			"(on Apple container 1.0-1.2, default tmpfs options apply); "+
 			"servers that write anywhere else outside their mounted volumes will fail.")
 	cmd.Flags().BoolVar(&config.AllowDockerGateway, "allow-docker-gateway", false,
 		"Allow outbound connections to Docker/Podman host addresses (all daemon bridge gateways, runtime host-alias IPs, "+
@@ -526,11 +536,17 @@ func setupTelemetryConfiguration(cmd *cobra.Command, runFlags *RunFlags, appConf
 		runFlags.OtelEnablePrometheusMetricsPath, runFlags.OtelUseLegacyAttributes,
 		runFlags.OtelTracingEnabled, runFlags.OtelMetricsEnabled)
 
-	return createTelemetryConfig(finalTelemetry.OtelEndpoint, finalTelemetry.OtelEnablePrometheusMetricsPath,
+	telemetryConfig := createTelemetryConfig(finalTelemetry.OtelEndpoint, finalTelemetry.OtelEnablePrometheusMetricsPath,
 		runFlags.OtelServiceName, finalTelemetry.OtelTracingEnabled, finalTelemetry.OtelMetricsEnabled,
 		finalTelemetry.OtelSamplingRate, runFlags.OtelHeaders, finalTelemetry.OtelInsecure,
 		finalTelemetry.OtelEnvironmentVariables, runFlags.OtelCustomAttributes,
 		finalTelemetry.OtelUseLegacyAttributes)
+	if telemetryConfig != nil {
+		// WithMiddlewareFromFlags serializes this config into the telemetry
+		// middleware parameters, which the proxy builds its provider from.
+		telemetryConfig.SampleUnsampledParents = runFlags.OtelSampleUnsampledParents
+	}
+	return telemetryConfig
 }
 
 // setupRuntimeAndValidation creates container runtime and selects environment variable validator.
@@ -980,6 +996,7 @@ func configureMiddlewareAndOptions(
 		),
 		// Applied after the telemetry config it records onto.
 		runner.WithMetricsOnTransportPort(runFlags.metricsOnTransportPort),
+		runner.WithSampleUnsampledParents(runFlags.OtelSampleUnsampledParents),
 		runner.WithToolsFilter(runFlags.ToolsFilter))
 
 	// Process environment files

@@ -424,6 +424,7 @@ func preserveUserConfigFields(dst, old *runner.RunConfig) {
 	dst.Publish = old.Publish
 
 	// Proxy session / runtime / scheduling knobs.
+	dst.ContainerRuntime = old.ContainerRuntime
 	dst.SessionTTL = old.SessionTTL
 	dst.ProxyReadTimeout = old.ProxyReadTimeout
 	dst.RuntimeConfig = old.RuntimeConfig

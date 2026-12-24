@@ -5,6 +5,7 @@
 package streamable
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -921,12 +922,7 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 			slog.Debug("request cancelled by the client; ending its stream without a response", "method", req.Method)
 			return
 		case <-ctx.Done():
-			abandon(cancelReasonFor(ctx.Err()))
-			if errors.Is(ctx.Err(), context.Canceled) {
-				// The client left: abort like a cut-off response, so audit sees a failure.
-				panic(http.ErrAbortHandler)
-			}
-			writeSSEErrorEvent(w, flusher, req.ID, ctx.Err())
+			endSSERequestOnContextDone(ctx, w, flusher, req.ID, abandon)
 			return
 		case <-p.shutdownCh:
 			// Matches the prior (pre-progress) behavior: proxy shutdown while a
@@ -937,6 +933,19 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 			return
 		}
 	}
+}
+
+// endSSERequestOnContextDone abandons the request upstream once ctx is done.
+// If the client left, it aborts like a cut-off response, so audit sees a
+// failure; on a timeout it writes the error event.
+func endSSERequestOnContextDone(
+	ctx context.Context, w http.ResponseWriter, flusher http.Flusher, id jsonrpc2.ID, abandon func(string),
+) {
+	abandon(cancelReasonFor(ctx.Err()))
+	if errors.Is(ctx.Err(), context.Canceled) {
+		panic(http.ErrAbortHandler)
+	}
+	writeSSEErrorEvent(w, flusher, id, ctx.Err())
 }
 
 // writeCancelledRequestEnd ends the response to a request the client cancelled
@@ -1082,21 +1091,12 @@ func writeSSEErrorEvent(w http.ResponseWriter, flusher http.Flusher, id jsonrpc2
 	}
 }
 
-func encodeRequestWithID(req *jsonrpc2.Request, newID string) (jsonrpc2.Message, error) {
-	data, err := jsonrpc2.EncodeMessage(req)
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, err
-	}
-	m["id"] = newID
-	data2, err := json.Marshal(m)
-	if err != nil {
-		return nil, err
-	}
-	return jsonrpc2.DecodeMessage(data2)
+func encodeRequestWithID(req *jsonrpc2.Request, newID string) jsonrpc2.Message {
+	// Rebuild the request with the new wire ID, keeping Params as the original
+	// raw bytes. The previous map[string]any round-trip sent every number
+	// through float64, which rounds integers above 2^53 and turns 1.0 into 1.
+	// Same approach as the SSE proxy (httpsse/http_proxy.go).
+	return &jsonrpc2.Request{ID: jsonrpc2.StringID(newID), Method: req.Method, Params: req.Params}
 }
 
 // progressDeliverBufferSize bounds how many not-yet-written progress
@@ -1126,8 +1126,13 @@ func rewriteMetaProgressToken(
 	if len(req.Params) == 0 {
 		return nil, false, req, nil
 	}
+	// Decode without going through float64 so numbers in the arguments (and a
+	// numeric progressToken) keep their exact value; json.Unmarshal would round
+	// integers above 2^53 and turn 1.0 into 1.
+	dec := json.NewDecoder(bytes.NewReader(req.Params))
+	dec.UseNumber()
 	var paramsMap map[string]any
-	if err := json.Unmarshal(req.Params, &paramsMap); err != nil {
+	if err := dec.Decode(&paramsMap); err != nil {
 		return nil, false, nil, err
 	}
 	meta, ok := paramsMap["_meta"].(map[string]any)
@@ -1234,11 +1239,7 @@ func (p *HTTPProxy) sendCorrelatedRequest(
 		cleanup = func() { undo(); cleanupWaiter() }
 	}
 
-	proxiedMsg, err := encodeRequestWithID(req, ck)
-	if err != nil {
-		cleanup()
-		return nil, nil, "", nil, fmt.Errorf("encode request: %w", err)
-	}
+	proxiedMsg := encodeRequestWithID(req, ck)
 	// Recorded before the send, so a fast response cannot arrive (and find
 	// nothing to remove) before the entry exists.
 	cancelled = p.cancels.add(sessID, req.ID, ck, time.Now())

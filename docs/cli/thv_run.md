@@ -136,7 +136,7 @@ thv run [flags] SERVER_OR_IMAGE_OR_PROTOCOL [-- ARGS...]
       --image-verification string                          Set image verification mode (warn, enabled, disabled) (default "warn")
       --instructions-file string                           Path to a text file whose content is added to the instructions the MCP server returns to clients
       --instructions-mode string                           How the --instructions-file text combines with the server's instructions: replace, append, or prepend (default append)
-      --isolate-network[=true|false]                       Isolate the container network from the host. Use --isolate-network=false to opt out. Not enforced with --network host or --network none (isolation requires bridge networking). (default true)
+      --isolate-network[=true|false]                       Isolate the container network from the host. Use --isolate-network=false to opt out. Not enforced with --network host or --network none (isolation requires bridge networking). On Apple container (macOS 26+), internal vmnet networks use hostOnly mode: direct internet egress and host loopback (127.0.0.1) listeners are blocked, but host services listening on any non-loopback address (0.0.0.0, a LAN or VPN IP) remain directly reachable without going through the proxy. (default true)
       --jwks-allow-private-ip[=true|false]                 Allow JWKS/OIDC endpoints on private IP addresses (use with caution) (default false)
       --jwks-auth-token-file string                        Path to file containing bearer token for authenticating JWKS/OIDC requests
   -l, --label stringArray                                  Set labels on the container (format: key=value)
@@ -159,6 +159,7 @@ thv run [flags] SERVER_OR_IMAGE_OR_PROTOCOL [-- ARGS...]
       --otel-insecure[=true|false]                         Connect to the OpenTelemetry endpoint using HTTP instead of HTTPS (default false)
       --otel-metrics-enabled[=true|false]                  Enable OTLP metrics export (when OTLP endpoint is configured) (default true)
       --otel-metrics-on-transport-port[=true|false]        Also serve Prometheus /metrics on the transport port, alongside the diagnostics port. Deprecated: this is a migration aid and the default will become false; see https://github.com/stacklok/toolhive/issues/6384 for the timeline. Move scrapers to the diagnostics port and set this to false to verify. (default true)
+      --otel-sample-unsampled-parents[=true|false]         Sample requests whose incoming trace context is marked as not sampled at --otel-sampling-rate instead of recording no span for them
       --otel-sampling-rate float                           OpenTelemetry trace sampling rate (0.0-1.0) (default 0.1)
       --otel-service-name string                           OpenTelemetry service name (defaults to thv-<workload-name>)
       --otel-tracing-enabled[=true|false]                  Enable distributed tracing (when OTLP endpoint is configured) (default true)
@@ -169,7 +170,7 @@ thv run [flags] SERVER_OR_IMAGE_OR_PROTOCOL [-- ARGS...]
       --proxy-port int                                     Port for the HTTP proxy to listen on (host port)
       --proxy-read-timeout duration                        Maximum time to read a full request on the proxy (e.g., 30s, 1m); zero uses the default (30s)
   -p, --publish stringArray                                Publish a container's port(s) to the host (format: hostPort:containerPort)
-      --read-only-rootfs[=true|false]                      Mount the MCP server container's root filesystem as read-only (Docker/Podman only). /tmp, /var/tmp and /run get a 64 MiB noexec tmpfs unless a volume already targets them; servers that write anywhere else outside their mounted volumes will fail.
+      --read-only-rootfs[=true|false]                      Mount the MCP server container's root filesystem as read-only (Docker/Podman/Apple container). /tmp, /var/tmp and /run get a 64 MiB noexec tmpfs unless a volume already targets them (on Apple container 1.0-1.2, default tmpfs options apply); servers that write anywhere else outside their mounted volumes will fail.
       --remote-auth[=true|false]                           Enable OAuth/OIDC authentication to remote MCP server (default false)
       --remote-auth-authorize-url string                   OAuth authorization endpoint URL (alternative to --remote-auth-issuer for non-OIDC OAuth)
       --remote-auth-bearer-token string                    Bearer token for remote server authentication (alternative to OAuth)
@@ -179,7 +180,7 @@ thv run [flags] SERVER_OR_IMAGE_OR_PROTOCOL [-- ARGS...]
       --remote-auth-client-secret string                   OAuth client secret for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url
       --remote-auth-client-secret-file string              Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url
       --remote-auth-issuer string                          OAuth/OIDC issuer URL for remote server authentication (e.g., https://accounts.google.com)
-      --remote-auth-resource string                        OAuth 2.0 resource indicator (RFC 8707)
+      --remote-auth-resource string                        OAuth 2.0 resource indicator (RFC 8707); not sent unless set explicitly (or derived from the remote URL via --resource-url)
       --remote-auth-scope-param-name string                Override the query parameter name for scopes in the authorization URL (e.g., 'user_scope' for Slack OAuth)
       --remote-auth-scopes strings                         OAuth scopes to request for remote server authentication (defaults: OIDC uses 'openid,profile,email')
       --remote-auth-skip-browser[=true|false]              Skip opening browser for remote server OAuth flow (default false)
@@ -187,7 +188,7 @@ thv run [flags] SERVER_OR_IMAGE_OR_PROTOCOL [-- ARGS...]
       --remote-auth-token-url string                       OAuth token endpoint URL (alternative to --remote-auth-issuer for non-OIDC OAuth)
       --remote-forward-headers stringArray                 Headers to inject into requests to remote MCP server (format: Name=Value, can be repeated)
       --remote-forward-headers-secret stringArray          Headers with secret values from ToolHive secrets manager (format: Name=secret-name, can be repeated)
-      --resource-url string                                Explicit resource URL for OAuth discovery endpoint (RFC 9728)
+      --resource-url string                                Explicit resource URL for OAuth discovery endpoint (RFC 9728); also enables sending the remote server URL as the OAuth resource indicator (RFC 8707)
       --runtime-add-package stringArray                    Add additional packages to install in the builder and runtime stages (can be repeated)
       --runtime-image string                               Override the default base image for protocol schemes (e.g., golang:1.24-alpine, node:20-alpine, python:3.11-slim)
       --secret stringArray                                 Specify a secret to be fetched from the secrets manager and set as an environment variable (format: NAME,target=TARGET)

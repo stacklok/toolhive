@@ -313,4 +313,30 @@ func TestMountPrometheusHandlerOnTransportPort(t *testing.T) {
 	}
 }
 
+func TestEffectiveProxyAccessHost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		host string
+		want string
+	}{
+		{name: "empty defaults to localhost", host: "", want: "localhost"},
+		{name: "IPv4 loopback uses localhost", host: "127.0.0.1", want: "localhost"},
+		{name: "localhost stays localhost", host: "LocalHost", want: "localhost"},
+		{name: "IPv6 loopback uses localhost", host: "::1", want: "localhost"},
+		{name: "IPv4 wildcard uses localhost", host: "0.0.0.0", want: "localhost"},
+		{name: "IPv6 wildcard uses localhost", host: "::", want: "localhost"},
+		{name: "vmnet gateway IP preserved", host: "192.168.64.1", want: "192.168.64.1"},
+		{name: "explicit IPv6 address bracketed", host: "fd00::1", want: "[fd00::1]"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, effectiveProxyAccessHost(&RunConfig{Host: tt.host}))
+		})
+	}
+}
+
 func boolPtr(b bool) *bool { return &b }

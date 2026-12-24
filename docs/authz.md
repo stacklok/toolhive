@@ -985,6 +985,15 @@ forbid(principal, action == Action::"call_tool", resource) when {
 } unless { resource.name == "github_sign_in" };
 ```
 
+##### The optimizer's find_tool and call_tool
+
+When the optimizer is enabled, vMCP lists only its two meta-tools, `find_tool`
+and `call_tool`. They are not backend tools, so they are allowed whenever the
+optimizer is enabled: no policy needs to permit them, and a hint-based `forbid`
+does not refuse them. Cedar still decides which tools each user reaches through
+them. `find_tool` searches only the tools the user can list, and a tool called
+through `call_tool` is authorized by its own name, as in a direct `tools/call`.
+
 ##### Allow a specific prompt
 
 ```plain
@@ -1122,7 +1131,7 @@ A filtered method's response that the filter cannot read as labeled is not forwa
 - A body, labeled `application/json` or not, that carries a result outside a clean JSON-RPC response, or names a `result` the decoder cannot read (such as one nested past `encoding/json`'s depth limit), gets HTTP 500 with a generic JSON-RPC internal error, served as `application/json`. The error carries the request id, or the body's own top-level id when the request has none.
 - An SSE event with a lone CR line break, whose data could carry a result when split at that CR, is replaced with one `data:` line carrying a JSON-RPC error with the request id. Clients disagree on whether a lone CR ends a line, so the filter cannot know which data the client will read.
 
-The SSE transport (`--transport sse`, or `stdio` with `--proxy-mode sse`) and the GET stream of streamable HTTP filter list answers on the event stream. The middleware wraps every `GET`, so this applies to each GET it sees. The proxy in front of `sse` and `streamable-http` workloads refuses any method other than `GET`, `POST`, `DELETE`, `OPTIONS` and `HEAD`, matched case-sensitively, and refuses `DELETE` for `sse` workloads. It also answers `502 Bad Gateway` in place of a 2xx `text/event-stream` response to a method that should not receive one: anything but `GET` for `sse` workloads, and `OPTIONS`, `DELETE` or `HEAD` for other transports. A backend that serves its stream whatever the method therefore cannot hand it out under another one. Each event is filtered as it arrives, with the filter chosen from the result's shape:
+The SSE transport (`--transport sse`, or `stdio` with `--proxy-mode sse`) and the GET stream of streamable HTTP filter list answers on the event stream. The middleware wraps every `GET`, so this applies to each GET it sees. The proxy in front of `sse` and `streamable-http` workloads refuses any method other than `GET`, `POST`, `DELETE`, `OPTIONS` and `HEAD`, matched case-sensitively, and refuses `DELETE` for `sse` workloads. It also answers `502 Bad Gateway` in place of a 2xx `text/event-stream` response to a method that should not receive one: anything but `GET` for `sse` workloads, and `OPTIONS`, `DELETE` or `HEAD` for other transports. For other transports it also refuses one that answers a `POST` whose body carries no request id (a notification or a client response): the MCP specification requires `202 Accepted` with no body there, and such a stream answers no method this filter could act on. A backend that serves its stream whatever the request therefore cannot hand it out under another one. Each event is filtered as it arrives, with the filter chosen from the result's shape:
 
 - A list answer (tools, prompts, resources, resource templates, skills, events) is filtered by policy.
 - A `find_tool` answer is filtered.

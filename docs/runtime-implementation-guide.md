@@ -31,7 +31,7 @@ Contents
   - SSE
   - Streamable HTTP
 - Permission profile: A JSON-level description of allowed file-system access, process privileges, and network policy for a workload. The CLI resolves profiles and passes an effective configuration to the runtime.
-- Isolation: When enabled, ToolHive enforces outbound network ACLs via an egress proxy, restricts DNS via a DNS service, and, for non-stdio transports, exposes ingress only through a controlled proxy.
+- Isolation: When enabled, ToolHive enforces outbound network ACLs via an egress proxy, serves DNS to the workload from a DNS sidecar, and, for non-stdio transports, exposes ingress only through a controlled proxy.
 
 ## 2. Runtime contract
 
@@ -138,13 +138,15 @@ When isolateNetwork=true, instantiate the following topology:
     - Admit only clients on the workload's internal network, so no other container can use the proxy to reach the workload's MCP container.
     - When the profile allows any host, and for hosts matched by a wildcard `allow_host` entry, refuse loopback, link-local and cloud metadata addresses, and the runtime's own container networks unless `DeployWorkloadOptions.AllowDockerGateway` is set (see `docs/arch/05-runconfig-and-permissions.md`). Check the address actually connected to, not only the requested name, so DNS rebinding cannot bypass it.
   - DNS
-    - Provide controlled name resolution, ensuring outbound destinations match permitted hosts.
+    - Requirement: provide controlled name resolution, ensuring outbound destinations match permitted hosts.
+    - Current behavior: the Docker and Podman runtimes (which share one client) serve DNS from a sidecar that does not apply the permission profile; see [#7537](https://github.com/stacklok/toolhive/issues/7537).
   - Ingress proxy (HTTP)
     - Only for SSE/Streamable HTTP.
     - Publishes a host port on the external network and reverse-proxies to the workload on the internal network.
     - Generate a random per-deployment ingress token, return it in `DeployWorkloadOptions.IngressToken`, require it in the `X-ToolHive-Ingress-Token` header of every request and strip it before the workload. Binding the host port to loopback does not stop other containers on the external network, or containers reaching it through the runtime's host aliases.
 - Traffic flow
-  - Workload → DNS/Egress proxy → External destinations (HTTP/HTTPS).
+  - Workload → Egress proxy → External destinations (HTTP/HTTPS).
+  - Workload → DNS → name resolution (on Docker and Podman this path is not restricted by the permission profile).
   - External client → Ingress proxy (host port) → Workload service (internal network).
 - Limitations
   - Isolation is defined for HTTP/HTTPS through the egress proxy and domain-based ACLs.
@@ -284,7 +286,7 @@ Defaults
 - Avoid host network, host PID/IPC, or other host-level sharing by default.
 
 Isolation
-- Enforce egress policy via HTTP/HTTPS proxy and DNS control.
+- Enforce egress policy via HTTP/HTTPS proxy and DNS control. The Docker and Podman runtimes do not yet apply the network profile to DNS; see [#7537](https://github.com/stacklok/toolhive/issues/7537).
 - Ensure the proxy images are pulled from trusted registries and are version-pinned where feasible.
 - Consider name-resolution bypass mitigations (e.g., prevent /etc/hosts injection by workloads if supported by the platform).
 
@@ -349,7 +351,7 @@ A runtime implementation is considered conformant when the following are satisfi
   - Non-isolated: host port exposed by binding; connectivity reachable.
   - Isolated: host port exposed via ingress proxy; internal service not directly routable.
 - Isolation
-  - Outbound HTTP/HTTPS routes only via egress proxy; DNS queries resolved via controlled DNS.
+  - Outbound HTTP/HTTPS routes only via egress proxy; DNS queries resolved via the DNS service (the Docker and Podman runtimes do not yet restrict it by profile, see #7537).
   - Proxy env vars present in the workload; NO_PROXY includes loopback addresses at minimum.
 - Permissions
   - Mounts, capabilities, privileged, security options mapped correctly per profile.

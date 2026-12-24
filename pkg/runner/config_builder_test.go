@@ -25,6 +25,7 @@ import (
 	appconfig "github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/networking"
+	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/webhook"
 )
@@ -2131,6 +2132,53 @@ func TestRunConfigBuilder_NetworkIsolationReconciliation(t *testing.T) {
 			require.NotNil(t, config)
 			assert.Equal(t, tt.expectIsolation, config.IsolateNetwork,
 				"IsolateNetwork should reflect reconciled value")
+		})
+	}
+}
+
+func TestWithLabels_RejectsReservedAuxiliaryLabel(t *testing.T) {
+	t.Parallel()
+
+	b := &runConfigBuilder{config: &RunConfig{}}
+	err := WithLabels([]string{"toolhive-auxiliary=true"})(b)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "toolhive-auxiliary")
+}
+
+func TestWithSampleUnsampledParents(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		telemetry *telemetry.Config
+		value     bool
+		want      *telemetry.Config
+	}{
+		{
+			name:      "records true on the telemetry config",
+			telemetry: &telemetry.Config{Endpoint: "collector:4318"},
+			value:     true,
+			want:      &telemetry.Config{Endpoint: "collector:4318", SampleUnsampledParents: true},
+		},
+		{
+			name:      "records false on the telemetry config",
+			telemetry: &telemetry.Config{Endpoint: "collector:4318", SampleUnsampledParents: true},
+			value:     false,
+			want:      &telemetry.Config{Endpoint: "collector:4318"},
+		},
+		{
+			name:  "leaves disabled telemetry disabled",
+			value: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			b := &runConfigBuilder{config: &RunConfig{TelemetryConfig: tt.telemetry}}
+			require.NoError(t, WithSampleUnsampledParents(tt.value)(b))
+			assert.Equal(t, tt.want, b.config.TelemetryConfig)
 		})
 	}
 }

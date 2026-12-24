@@ -59,7 +59,7 @@ func NewParallel(parent *starlark.Thread, callables []starlark.Callable) (*Paral
 			fn.Globals().Freeze()
 		}
 	}
-	e.stats.AddParallel(len(callables))
+	e.stats.AddParallelCall()
 
 	p := &Parallel{exec: e, parent: parent, callables: callables}
 	if e.stepLimit > 0 && len(callables) > 0 {
@@ -73,6 +73,10 @@ func NewParallel(parent *starlark.Thread, callables []starlark.Callable) (*Paral
 // Run calls the idx'th callable on a new child thread whose print output goes
 // to onPrint, and returns its result. It is safe to call from any goroutine.
 func (p *Parallel) Run(idx int, onPrint func(*starlark.Thread, string)) (starlark.Value, error) {
+	// Counted here, at the start, not in NewParallel: a callable a
+	// cancelled parallel() never dispatched never reaches Run, and
+	// ParallelTasks counts callables that actually started.
+	p.exec.stats.AddParallelTask()
 	name := fmt.Sprintf("%s/parallel-%d", p.parent.Name, idx)
 	child, stop := p.exec.newThread(name, onPrint, p.childSteps)
 	defer stop()

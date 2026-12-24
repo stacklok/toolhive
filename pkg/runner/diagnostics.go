@@ -12,6 +12,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/transport"
+	transporttypes "github.com/stacklok/toolhive/pkg/transport/types"
 )
 
 // diagnosticsStopTimeout bounds the graceful shutdown of the diagnostics
@@ -61,15 +62,22 @@ func (r *Runner) bindHost() string {
 // the configured Host, or transport.LocalhostIPv4 when it is empty, the same
 // default the builder's WithHost applies. Configs that skip the builder
 // (`thv run --from-config`, restored state) can carry an empty Host; without
-// this default the stdio transport would listen on every interface, and Docker
-// would publish an sse or streamable-http container's port on every interface,
-// reachable around the proxy. Runner.Run passes it to the transport, to the
-// container's port binding and to the Origin allowlist so all three agree.
+// this default the stdio transport would listen on every interface.
+// Runner.Run passes it to the transport and to the Origin allowlist so they agree.
 func effectiveBindHost(config *RunConfig) string {
 	if config.Host == "" {
 		return transport.LocalhostIPv4
 	}
 	return config.Host
+}
+
+// effectiveProxyAccessHost returns the host used to reach the local proxy for
+// readiness probes and client registration. Loopback and wildcard bind hosts
+// resolve to "localhost", while an explicit non-loopback interface address
+// (such as a vmnet gateway IP passed via --host) is preserved so probes and
+// clients reach the interface where the proxy is actually listening.
+func effectiveProxyAccessHost(config *RunConfig) string {
+	return transporttypes.EffectiveProxyHost(effectiveBindHost(config), "localhost")
 }
 
 // diagnosticsPort resolves the port the diagnostics listener should request.

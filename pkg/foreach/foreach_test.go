@@ -172,7 +172,52 @@ func TestConcurrent_RespectsContextCancellation(t *testing.T) {
 	// With 1 worker and cancellation after task 3, most tasks should not run
 	require.Less(t, completedCount, 100, "cancellation should prevent most tasks from running")
 
-	// Either we get an error from a cancelled task, or all dispatched tasks succeeded
-	// before the producer noticed the cancellation
-	_ = err
+	// The documented contract: cancelled contexts cause remaining tasks
+	// to return ctx.Err(), so the run must surface context.Canceled.
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestConcurrentPreCancelledContext(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var calls atomic.Int32
+	results, err := Concurrent(ctx, 100, 4, func(_ context.Context, _ int) (string, error) {
+		calls.Add(1)
+		return "ok", nil
+	})
+
+	require.ErrorIs(t, err, context.Canceled,
+		"pre-cancelled context must surface ctx.Err(), got results=%v calls=%d", results, calls.Load())
+	require.Equal(t, int32(0), calls.Load(),
+		"no task should run under a pre-cancelled context")
+}
+
+func TestConcurrentCancelMidRun(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// The task function ignores its context, like the Starlark parallel()
+	// builtin does; Concurrent itself must still honour cancellation.
+	var started atomic.Int32
+	results, err := Concurrent(ctx, 100, 1, func(_ context.Context, _ int) (string, error) {
+		if started.Add(1) == 3 {
+			cancel()
+		}
+		return "ok", nil
+	})
+
+	require.ErrorIs(t, err, context.Canceled,
+		"mid-run cancellation must surface ctx.Err(), got results=%v", results)
+	completed := 0
+	for _, r := range results {
+		if r == "ok" {
+			completed++
+		}
+	}
+	require.Less(t, completed, 100, "cancellation should prevent most tasks from running")
 }

@@ -532,6 +532,36 @@ func TestWaitForInitializeSuccess(t *testing.T) {
 	})
 }
 
+//nolint:paralleltest // Sibling tests call httptest.Server.Close(), closing idle connections on http.DefaultTransport.
+func TestWaitForInitializeSuccessReusesConnection(t *testing.T) {
+	var attempts atomic.Int32
+	var mu sync.Mutex
+	remoteAddrs := make(map[string]struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		remoteAddrs[r.RemoteAddr] = struct{}{}
+		mu.Unlock()
+
+		if attempts.Add(1) < 4 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("server starting"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	err := waitForInitializeSuccess(context.Background(), server.URL, "streamable-http", false, 5*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, int32(4), attempts.Load())
+	mu.Lock()
+	uniqueConns := len(remoteAddrs)
+	mu.Unlock()
+	assert.Equal(t, 1, uniqueConns, "expected HTTP connection reuse across retries")
+}
+
 func TestIsReadyStatus(t *testing.T) {
 	t.Parallel()
 

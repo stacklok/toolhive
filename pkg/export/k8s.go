@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -98,10 +100,11 @@ func runConfigToMCPServer(config *runner.RunConfig) (*v1beta1.MCPServer, error) 
 	// Convert environment variables
 	if len(config.EnvVars) > 0 {
 		mcpServer.Spec.Env = make([]v1beta1.EnvVar, 0, len(config.EnvVars))
-		for key, value := range config.EnvVars {
+		// Sort by name so the same config always exports the same manifest.
+		for _, key := range slices.Sorted(maps.Keys(config.EnvVars)) {
 			mcpServer.Spec.Env = append(mcpServer.Spec.Env, v1beta1.EnvVar{
 				Name:  key,
-				Value: value,
+				Value: config.EnvVars[key],
 			})
 		}
 	}

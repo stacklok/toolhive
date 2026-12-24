@@ -5,6 +5,7 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/secrets"
+	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/webhook"
 )
 
@@ -1094,6 +1096,57 @@ func TestSetupOIDCConfiguration_MiddlewareFlagWiring(t *testing.T) {
 	assert.Equal(t, "/path/to/token", got.AuthTokenFile)
 	assert.True(t, got.AllowPrivateIP)
 	assert.True(t, got.InsecureAllowHTTP)
+}
+
+// TestSetupTelemetryConfiguration_MiddlewareFlagWiring verifies that
+// --otel-sample-unsampled-parents reaches the telemetry middleware parameters,
+// which the proxy builds its provider from, and the top-level TelemetryConfig.
+func TestSetupTelemetryConfiguration_MiddlewareFlagWiring(t *testing.T) {
+	t.Parallel()
+
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sample-unsampled-parents=%t", enabled), func(t *testing.T) {
+			t.Parallel()
+
+			runFlags := &RunFlags{}
+			cmd := &cobra.Command{}
+			AddRunFlags(cmd, runFlags)
+
+			flags := map[string]string{
+				"permission-profile": "none",
+				"transport":          "stdio",
+				"otel-endpoint":      "localhost:4318",
+			}
+			if enabled {
+				flags["otel-sample-unsampled-parents"] = "true"
+			}
+			for flag, value := range flags {
+				require.NoError(t, cmd.Flags().Set(flag, value))
+			}
+
+			telemetryConfig := setupTelemetryConfiguration(cmd, runFlags, &config.Config{})
+			require.NotNil(t, telemetryConfig)
+
+			cfg, err := buildRunnerConfig(
+				t.Context(), runFlags, nil, false, "127.0.0.1", nil, "test:latest", "test:latest", nil,
+				map[string]string{}, &runner.DetachedEnvVarValidator{}, nil, telemetryConfig, &config.Config{},
+			)
+			require.NoError(t, err)
+
+			var params telemetry.FactoryMiddlewareParams
+			for _, mw := range cfg.MiddlewareConfigs {
+				if mw.Type == telemetry.MiddlewareType {
+					require.NoError(t, json.Unmarshal(mw.Parameters, &params))
+					break
+				}
+			}
+			require.NotNil(t, params.Config, "telemetry middleware must be present")
+			require.NotNil(t, cfg.TelemetryConfig)
+
+			assert.Equal(t, enabled, params.Config.SampleUnsampledParents)
+			assert.Equal(t, enabled, cfg.TelemetryConfig.SampleUnsampledParents)
+		})
+	}
 }
 
 func TestLoadInstructionsConfig(t *testing.T) {

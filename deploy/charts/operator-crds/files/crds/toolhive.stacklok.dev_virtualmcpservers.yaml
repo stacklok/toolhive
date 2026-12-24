@@ -2004,6 +2004,19 @@ spec:
                         rule fails admission instead of silently demanding the OAuth2 shape. When
                         adding a new type, extend both this rule and validateUpstreamProvider.
                       properties:
+                        displayName:
+                          description: |-
+                            DisplayName is an optional human-readable label for this upstream, shown to
+                            end users on the consent page ("You will sign in with ... next.") in place
+                            of Name. The page presents it as trusted text, so anyone allowed to edit
+                            this resource controls what users are told about where they sign in.
+                            It is display-only: never compared, used for routing, or persisted by the
+                            auth server, so it can change without invalidating sessions or remembered
+                            consent. The page strips control and format characters and trims
+                            whitespace at render time; when the result is empty, it shows Name.
+                            The maximum length matches the cap the consent page applies.
+                          maxLength: 80
+                          type: string
                         name:
                           description: |-
                             Name uniquely identifies this upstream provider.
@@ -3318,7 +3331,7 @@ spec:
                                 but remain available in the routing table for composite tools to use.
                                 This enables selective exposure of backend tools while allowing composite
                                 workflows to orchestrate all backend capabilities.
-                                Only used if ToolConfigRef is not specified.
+                                When ToolConfigRef is set and Filter is empty, the referenced toolsFilter is used.
                               items:
                                 type: string
                               type: array
@@ -3374,12 +3387,14 @@ spec:
                                 Overrides is an inline map of tool overrides for renaming and description changes.
                                 Overrides are applied to tools before conflict resolution and affect both
                                 advertising and routing (the overridden name is used everywhere).
-                                Only used if ToolConfigRef is not specified.
+                                When ToolConfigRef is set, the referenced toolsOverride fills tools
+                                without an inline override.
                               type: object
                             toolConfigRef:
                               description: |-
                                 ToolConfigRef references an MCPToolConfig resource for tool filtering and renaming.
-                                If specified, Filter and Overrides are ignored.
+                                The referenced values fill the gaps: toolsFilter is used when Filter is empty,
+                                and toolsOverride applies only to tools without an inline override.
                                 Only used when running in Kubernetes with the operator.
                               properties:
                                 name:
@@ -5637,6 +5652,17 @@ spec:
                           Prometheus exporter default). If that port is taken the listener falls back to an
                           available one and logs the resolved address. Do not route this port publicly.
                         type: integer
+                      sampleUnsampledParents:
+                        default: false
+                        description: |-
+                          SampleUnsampledParents controls how a request is sampled when its incoming
+                          trace context (the traceparent header or the MCP params._meta field) marks
+                          its parent as not sampled. When false, such a request follows its parent
+                          and records no span at any SamplingRate. When true, it is sampled at
+                          SamplingRate, like a request without trace context. A parent marked as
+                          sampled is followed either way.
+                          Only used when TracingEnabled is true.
+                        type: boolean
                       samplingRate:
                         default: "0.05"
                         description: |-
@@ -8729,6 +8755,19 @@ spec:
                         rule fails admission instead of silently demanding the OAuth2 shape. When
                         adding a new type, extend both this rule and validateUpstreamProvider.
                       properties:
+                        displayName:
+                          description: |-
+                            DisplayName is an optional human-readable label for this upstream, shown to
+                            end users on the consent page ("You will sign in with ... next.") in place
+                            of Name. The page presents it as trusted text, so anyone allowed to edit
+                            this resource controls what users are told about where they sign in.
+                            It is display-only: never compared, used for routing, or persisted by the
+                            auth server, so it can change without invalidating sessions or remembered
+                            consent. The page strips control and format characters and trims
+                            whitespace at render time; when the result is empty, it shows Name.
+                            The maximum length matches the cap the consent page applies.
+                          maxLength: 80
+                          type: string
                         name:
                           description: |-
                             Name uniquely identifies this upstream provider.
@@ -10043,7 +10082,7 @@ spec:
                                 but remain available in the routing table for composite tools to use.
                                 This enables selective exposure of backend tools while allowing composite
                                 workflows to orchestrate all backend capabilities.
-                                Only used if ToolConfigRef is not specified.
+                                When ToolConfigRef is set and Filter is empty, the referenced toolsFilter is used.
                               items:
                                 type: string
                               type: array
@@ -10099,12 +10138,14 @@ spec:
                                 Overrides is an inline map of tool overrides for renaming and description changes.
                                 Overrides are applied to tools before conflict resolution and affect both
                                 advertising and routing (the overridden name is used everywhere).
-                                Only used if ToolConfigRef is not specified.
+                                When ToolConfigRef is set, the referenced toolsOverride fills tools
+                                without an inline override.
                               type: object
                             toolConfigRef:
                               description: |-
                                 ToolConfigRef references an MCPToolConfig resource for tool filtering and renaming.
-                                If specified, Filter and Overrides are ignored.
+                                The referenced values fill the gaps: toolsFilter is used when Filter is empty,
+                                and toolsOverride applies only to tools without an inline override.
                                 Only used when running in Kubernetes with the operator.
                               properties:
                                 name:
@@ -12362,6 +12403,17 @@ spec:
                           Prometheus exporter default). If that port is taken the listener falls back to an
                           available one and logs the resolved address. Do not route this port publicly.
                         type: integer
+                      sampleUnsampledParents:
+                        default: false
+                        description: |-
+                          SampleUnsampledParents controls how a request is sampled when its incoming
+                          trace context (the traceparent header or the MCP params._meta field) marks
+                          its parent as not sampled. When false, such a request follows its parent
+                          and records no span at any SamplingRate. When true, it is sampled at
+                          SamplingRate, like a request without trace context. A parent marked as
+                          sampled is followed either way.
+                          Only used when TracingEnabled is true.
+                        type: boolean
                       samplingRate:
                         default: "0.05"
                         description: |-

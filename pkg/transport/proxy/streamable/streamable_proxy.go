@@ -860,14 +860,10 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 	req *jsonrpc2.Request,
 	setSessionHeader bool,
 ) {
-	if streamIDTooLong(req) {
-		writeHTTPError(w, http.StatusBadRequest, "Request id too long for a subscription stream")
-		return
-	}
 	ctx, cancel := p.requestContext(ctx, req.Method)
 	defer cancel()
 
-	flusher, ok := startRequestSSEStream(w, sessID, setSessionHeader)
+	flusher, ok := startRequestSSEStream(w, sessID, req, setSessionHeader)
 	if !ok {
 		return
 	}
@@ -1009,7 +1005,15 @@ func (p *HTTPProxy) requestKeepAlive(method string) (<-chan time.Time, func()) {
 	return ticker.C, ticker.Stop
 }
 
-func startRequestSSEStream(w http.ResponseWriter, sessID string, setSessionHeader bool) (http.Flusher, bool) {
+// startRequestSSEStream starts the SSE response to req. It reports false if it has
+// answered with an HTTP error instead, such as for a stream id over the limit.
+func startRequestSSEStream(
+	w http.ResponseWriter, sessID string, req *jsonrpc2.Request, setSessionHeader bool,
+) (http.Flusher, bool) {
+	if streamIDTooLong(req) {
+		writeHTTPError(w, http.StatusBadRequest, "Request id too long for a subscription stream")
+		return nil, false
+	}
 	if !setSessionHeader {
 		return startSSEStream(w, nil)
 	}

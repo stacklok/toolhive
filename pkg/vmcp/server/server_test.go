@@ -899,9 +899,6 @@ func TestNew_AuthzMiddlewareWithoutAuthz_ReturnsError(t *testing.T) {
 	assert.Contains(t, err.Error(), "AuthzMiddleware")
 }
 
-// TestNew_AuthzWithOptimizer_ReturnsError guards the documented mutual exclusion: the core
-// admission seam has no representation for the optimizer's meta-tools, so combining Authz
-// with the optimizer would silently bypass Cedar. server.New must reject the combination.
 func TestNew_ScopeAuthorizationWithIndirectTools_ReturnsError(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

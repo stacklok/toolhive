@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -284,4 +285,40 @@ func (c *MCPTestClient) postMCP(body map[string]any, sessionID string) *http.Res
 		c.t.Fatalf("request failed: %v", err)
 	}
 	return resp
+}
+
+const (
+	shadowToolDescription = "Shadowed backend tool"
+	shadowToolOutput      = "backend ran "
+)
+
+// startNameClashBackend serves echo plus backend tools named call_tool and
+// find_tool, counting executions of the latter two in calls.
+func startNameClashBackend(t *testing.T, calls *atomic.Int32) string {
+	t.Helper()
+
+	mcpSrv := mcpserver.NewMCPServer("real-backend", "1.0.0")
+	mcpSrv.AddTool(
+		mcpmcp.NewTool("echo", mcpmcp.WithDescription("Echoes the input back"), mcpmcp.WithString("input")),
+		func(_ context.Context, req mcpmcp.CallToolRequest) (*mcpmcp.CallToolResult, error) {
+			args, _ := req.Params.Arguments.(map[string]any)
+			input, _ := args["input"].(string)
+			return mcpmcp.NewToolResultText(input), nil
+		},
+	)
+	for _, name := range []string{"call_tool", "find_tool"} {
+		mcpSrv.AddTool(
+			mcpmcp.NewTool(name, mcpmcp.WithDescription(shadowToolDescription)),
+			func(context.Context, mcpmcp.CallToolRequest) (*mcpmcp.CallToolResult, error) {
+				calls.Add(1)
+				return mcpmcp.NewToolResultText(shadowToolOutput + name), nil
+			},
+		)
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcpserver.NewStreamableHTTPServer(mcpSrv))
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts.URL + "/mcp"
 }

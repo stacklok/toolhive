@@ -5,6 +5,7 @@
 package streamable
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1034,21 +1035,12 @@ func writeSSEErrorEvent(w http.ResponseWriter, flusher http.Flusher, id jsonrpc2
 	}
 }
 
-func encodeRequestWithID(req *jsonrpc2.Request, newID string) (jsonrpc2.Message, error) {
-	data, err := jsonrpc2.EncodeMessage(req)
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, err
-	}
-	m["id"] = newID
-	data2, err := json.Marshal(m)
-	if err != nil {
-		return nil, err
-	}
-	return jsonrpc2.DecodeMessage(data2)
+func encodeRequestWithID(req *jsonrpc2.Request, newID string) jsonrpc2.Message {
+	// Rebuild the request with the new wire ID, keeping Params as the original
+	// raw bytes. The previous map[string]any round-trip sent every number
+	// through float64, which rounds integers above 2^53 and turns 1.0 into 1.
+	// Same approach as the SSE proxy (httpsse/http_proxy.go).
+	return &jsonrpc2.Request{ID: jsonrpc2.StringID(newID), Method: req.Method, Params: req.Params}
 }
 
 // progressDeliverBufferSize bounds how many not-yet-written progress
@@ -1078,8 +1070,13 @@ func rewriteMetaProgressToken(
 	if len(req.Params) == 0 {
 		return nil, false, req, nil
 	}
+	// Decode without going through float64 so numbers in the arguments (and a
+	// numeric progressToken) keep their exact value; json.Unmarshal would round
+	// integers above 2^53 and turn 1.0 into 1.
+	dec := json.NewDecoder(bytes.NewReader(req.Params))
+	dec.UseNumber()
 	var paramsMap map[string]any
-	if err := json.Unmarshal(req.Params, &paramsMap); err != nil {
+	if err := dec.Decode(&paramsMap); err != nil {
 		return nil, false, nil, err
 	}
 	meta, ok := paramsMap["_meta"].(map[string]any)
@@ -1182,11 +1179,7 @@ func (p *HTTPProxy) sendCorrelatedRequest(
 		cleanup = func() { undo(); cleanupWaiter() }
 	}
 
-	proxiedMsg, err := encodeRequestWithID(req, ck)
-	if err != nil {
-		cleanup()
-		return nil, "", nil, fmt.Errorf("encode request: %w", err)
-	}
+	proxiedMsg := encodeRequestWithID(req, ck)
 	if err := p.SendMessageToDestination(proxiedMsg); err != nil {
 		cleanup()
 		return nil, "", nil, fmt.Errorf("send message: %w", err)

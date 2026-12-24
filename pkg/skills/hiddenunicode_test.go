@@ -22,7 +22,7 @@ func TestCheckHiddenUnicode_Clean(t *testing.T) {
 		"Persian with ZWNJ":        "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645\n",
 		"leading byte order mark":  "\ufeff# Skill\n",
 		"invalid UTF-8":            "a\xff\xfe\xe2\x80b\n",
-		"neighbours of the ranges": "\u200a\u2010\u2029\u202f\u205f\u2065\u206a\ufefe\U000DFFFF\U000E0080\n",
+		"neighbours of the ranges": "\u061b\u061d\u200a\u2010\u2029\u202f\u205f\u2065\u206a\ufefe\U000DFFFF\U000E0080\n",
 	}
 	for name, content := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -40,6 +40,7 @@ func TestCheckHiddenUnicode_EveryCodePoint(t *testing.T) {
 		from, to rune
 	}{
 		{"Unicode tag characters", 0xE0000, 0xE007F},
+		{"bidirectional control characters", 0x061C, 0x061C},
 		{"bidirectional control characters", 0x200E, 0x200F},
 		{"bidirectional control characters", 0x202A, 0x202E},
 		{"bidirectional control characters", 0x2066, 0x2069},

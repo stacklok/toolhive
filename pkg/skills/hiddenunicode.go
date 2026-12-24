@@ -5,6 +5,7 @@ package skills
 
 import (
 	"fmt"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -18,10 +19,8 @@ var hiddenUnicodeClasses = []struct {
 	contains func(r rune) bool
 }{
 	{"Unicode tag characters", func(r rune) bool { return r >= 0xE0000 && r <= 0xE007F }},
-	{"bidirectional control characters", func(r rune) bool {
-		// Marks, embeddings and overrides, isolates. See CVE-2021-42574.
-		return r == 0x200E || r == 0x200F || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069)
-	}},
+	// Marks, embeddings and overrides, isolates. See CVE-2021-42574.
+	{"bidirectional control characters", func(r rune) bool { return unicode.Is(unicode.Bidi_Control, r) }},
 	{"zero-width characters", func(r rune) bool { return r == 0x200B || r == 0x2060 || r == 0xFEFF }},
 	{"invisible math operators", func(r rune) bool { return r >= 0x2061 && r <= 0x2064 }},
 }

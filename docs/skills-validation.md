@@ -92,7 +92,7 @@ a person reviewing `SKILL.md`. **`hidden-unicode`** reports:
 | Class | Code points |
 |---|---|
 | Unicode tag characters | U+E0000–U+E007F |
-| Bidirectional control characters | U+200E, U+200F, U+202A–U+202E, U+2066–U+2069 |
+| Bidirectional control characters | U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069 |
 | Zero-width characters | U+200B, U+2060, U+FEFF |
 | Invisible math operators | U+2061–U+2064 |
 

@@ -170,6 +170,25 @@ func TestParsePortSpec(t *testing.T) {
 			expectedContainer: 0,
 			wantError:         true,
 		},
+		{
+			name:              "highest ports",
+			portSpec:          "65535:65535",
+			expectedHostPort:  "65535",
+			expectedContainer: 65535,
+		},
+		{
+			name:              "host port chosen by the runtime",
+			portSpec:          "0:8001",
+			expectedHostPort:  "0",
+			expectedContainer: 8001,
+		},
+		{name: "host port above range", portSpec: "70000:80", wantError: true},
+		{name: "negative host port", portSpec: "-1:80", wantError: true},
+		{name: "container port zero", portSpec: "8080:0", wantError: true},
+		{name: "container port above range", portSpec: "8080:70000", wantError: true},
+		{name: "negative container port", portSpec: "8080:-80", wantError: true},
+		{name: "container only above range", portSpec: "99999", wantError: true},
+		{name: "container only zero", portSpec: "0", wantError: true},
 	}
 
 	for _, tt := range tests {

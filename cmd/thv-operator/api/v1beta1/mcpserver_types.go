@@ -1019,6 +1019,15 @@ type OpenTelemetryTracingConfig struct {
 	// +kubebuilder:validation:Pattern=`^(0(\.\d+)?|1(\.0+)?)$`
 	// +optional
 	SamplingRate string `json:"samplingRate,omitempty"`
+
+	// SampleUnsampledParents controls how a request is sampled when its incoming
+	// trace context marks its parent as not sampled. When false, such a request
+	// follows its parent and records no span at any SamplingRate. When true, it
+	// is sampled at SamplingRate, like a request without trace context. A parent
+	// marked as sampled is followed either way.
+	// +kubebuilder:default=false
+	// +optional
+	SampleUnsampledParents bool `json:"sampleUnsampledParents,omitempty"`
 }
 
 // OpenTelemetryMetricsConfig defines OpenTelemetry metrics configuration

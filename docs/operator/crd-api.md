@@ -1176,6 +1176,7 @@ _Appears in:_
 | `tracingEnabled` _boolean_ | TracingEnabled controls whether distributed tracing is enabled.<br />When false, no tracer provider is created even if an endpoint is configured. | false | Optional: \{\} <br /> |
 | `metricsEnabled` _boolean_ | MetricsEnabled controls whether OTLP metrics are enabled.<br />When false, OTLP metrics are not sent even if an endpoint is configured.<br />This is independent of EnablePrometheusMetricsPath. | false | Optional: \{\} <br /> |
 | `samplingRate` _string_ | SamplingRate is the trace sampling rate (0.0-1.0) as a string.<br />Only used when TracingEnabled is true.<br />Example: "0.05" for 5% sampling. | 0.05 | Optional: \{\} <br /> |
+| `sampleUnsampledParents` _boolean_ | SampleUnsampledParents controls how a request is sampled when its incoming<br />trace context (the traceparent header or the MCP params._meta field) marks<br />its parent as not sampled. When false, such a request follows its parent<br />and records no span at any SamplingRate. When true, it is sampled at<br />SamplingRate, like a request without trace context. A parent marked as<br />sampled is followed either way.<br />Only used when TracingEnabled is true. | false | Optional: \{\} <br /> |
 | `headers` _object (keys:string, values:string)_ | Headers contains authentication headers for the OTLP endpoint. |  | Optional: \{\} <br /> |
 | `insecure` _boolean_ | Insecure indicates whether to use HTTP instead of HTTPS for the OTLP endpoint. | false | Optional: \{\} <br /> |
 | `enablePrometheusMetricsPath` _boolean_ | EnablePrometheusMetricsPath controls whether to expose Prometheus-style /metrics endpoint.<br />The metrics are served at /metrics on a dedicated diagnostics port rather than on the<br />main transport port, so the endpoint can be restricted by port and is not routed<br />alongside application traffic. The endpoint is unauthenticated either way.<br />See PrometheusPort and pkg/diagnostics.<br />This is separate from OTLP metrics which are sent to the Endpoint. | false | Optional: \{\} <br /> |
@@ -4104,6 +4105,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `enabled` _boolean_ | Enabled controls whether OTLP tracing is sent | false | Optional: \{\} <br /> |
 | `samplingRate` _string_ | SamplingRate is the trace sampling rate (0.0-1.0) | 0.05 | Pattern: `^(0(\.\d+)?\|1(\.0+)?)$` <br />Optional: \{\} <br /> |
+| `sampleUnsampledParents` _boolean_ | SampleUnsampledParents controls how a request is sampled when its incoming<br />trace context marks its parent as not sampled. When false, such a request<br />follows its parent and records no span at any SamplingRate. When true, it<br />is sampled at SamplingRate, like a request without trace context. A parent<br />marked as sampled is followed either way. | false | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.OutboundNetworkPermissions

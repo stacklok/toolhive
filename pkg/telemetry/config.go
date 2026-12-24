@@ -61,6 +61,17 @@ type Config struct {
 	// +optional
 	SamplingRate string `json:"samplingRate,omitempty" yaml:"samplingRate,omitempty"`
 
+	// SampleUnsampledParents controls how a request is sampled when its incoming
+	// trace context (the traceparent header or the MCP params._meta field) marks
+	// its parent as not sampled. When false, such a request follows its parent
+	// and records no span at any SamplingRate. When true, it is sampled at
+	// SamplingRate, like a request without trace context. A parent marked as
+	// sampled is followed either way.
+	// Only used when TracingEnabled is true.
+	// +kubebuilder:default=false
+	// +optional
+	SampleUnsampledParents bool `json:"sampleUnsampledParents,omitempty" yaml:"sampleUnsampledParents,omitempty"`
+
 	// Headers contains authentication headers for the OTLP endpoint.
 	// +optional
 	Headers map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
@@ -152,12 +163,12 @@ func (c Config) String() string {
 	}
 
 	return fmt.Sprintf("Config{Endpoint: %q, ServiceName: %q, ServiceVersion: %q, TracingEnabled: %t, "+
-		"MetricsEnabled: %t, SamplingRate: %q, Headers: %v, Insecure: %t, "+
+		"MetricsEnabled: %t, SamplingRate: %q, SampleUnsampledParents: %t, Headers: %v, Insecure: %t, "+
 		"EnablePrometheusMetricsPath: %t, PrometheusPort: %d, MetricsOnTransportPort: %t, "+
 		"EnvironmentVariables: [%d redacted], CustomAttributes: %v, "+
 		"UseLegacyAttributes: %t, CACertPath: %q}",
 		c.Endpoint, c.ServiceName, c.ServiceVersion, c.TracingEnabled,
-		c.MetricsEnabled, c.SamplingRate, redactedHeaders, c.Insecure,
+		c.MetricsEnabled, c.SamplingRate, c.SampleUnsampledParents, redactedHeaders, c.Insecure,
 		c.EnablePrometheusMetricsPath, c.PrometheusPort, c.ServeMetricsOnTransportPort(),
 		len(c.EnvironmentVariables), c.CustomAttributes,
 		c.UseLegacyAttributes, c.CACertPath)
@@ -312,6 +323,10 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 		providers.WithEnablePrometheusMetricsPath(config.EnablePrometheusMetricsPath),
 		providers.WithCustomAttributes(mergeRegisteredResourceAttributes(config.CustomAttributes)),
 	}
+	if config.SampleUnsampledParents {
+		telemetryOptions = append(telemetryOptions,
+			providers.WithSampler(unsampledParentSampler(config.GetSamplingRateFloat())))
+	}
 
 	// Merge globally registered processors (self-registered by integrations such
 	// as a Sentry bridge) with any explicitly passed ones.
@@ -368,6 +383,14 @@ func NewProviderFromOTel(
 		tracerProvider: tracerProvider,
 		meterProvider:  meterProvider,
 	}
+}
+
+// unsampledParentSampler follows a remote parent marked as sampled, as the
+// default sampler does, but samples a request under a remote parent marked as
+// not sampled at rate, as it samples a request without a parent.
+func unsampledParentSampler(rate float64) sdktrace.Sampler {
+	ratio := sdktrace.TraceIDRatioBased(rate)
+	return sdktrace.ParentBased(ratio, sdktrace.WithRemoteParentNotSampled(ratio))
 }
 
 // mergeRegisteredResourceAttributes overlays the caller's custom attributes on

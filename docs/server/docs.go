@@ -5944,6 +5944,10 @@ const docTemplate = `{
                         "description": "PrometheusPort is the port the Prometheus /metrics endpoint is served on when\nEnablePrometheusMetricsPath is true. It is deliberately not the main transport port,\nso that access can be restricted with a NetworkPolicy: NetworkPolicy matches on port,\nnot on HTTP path, so a shared port makes \"allow MCP traffic, deny metrics scraping\"\nimpossible to express. The endpoint itself is unauthenticated, so restricting who can\nreach this port is how it is protected.\n\nZero selects the default diagnostics port (9464, the OpenTelemetry specification's\nPrometheus exporter default). If that port is taken the listener falls back to an\navailable one and logs the resolved address. Do not route this port publicly.\n+optional",
                         "type": "integer"
                     },
+                    "sampleUnsampledParents": {
+                        "description": "SampleUnsampledParents controls how a request is sampled when its incoming\ntrace context (the traceparent header or the MCP params._meta field) marks\nits parent as not sampled. When false, such a request follows its parent\nand records no span at any SamplingRate. When true, it is sampled at\nSamplingRate, like a request without trace context. A parent marked as\nsampled is followed either way.\nOnly used when TracingEnabled is true.\n+kubebuilder:default=false\n+optional",
+                        "type": "boolean"
+                    },
                     "samplingRate": {
                         "description": "SamplingRate is the trace sampling rate (0.0-1.0) as a string.\nOnly used when TracingEnabled is true.\nExample: \"0.05\" for 5% sampling.\n+kubebuilder:default=\"0.05\"\n+optional",
                         "type": "string"

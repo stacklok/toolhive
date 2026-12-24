@@ -39393,6 +39393,12 @@ func (s *TelemetryConfig) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.SampleUnsampledParents.Set {
+			e.FieldStart("sampleUnsampledParents")
+			s.SampleUnsampledParents.Encode(e)
+		}
+	}
+	{
 		if s.SamplingRate.Set {
 			e.FieldStart("samplingRate")
 			s.SamplingRate.Encode(e)
@@ -39424,7 +39430,7 @@ func (s *TelemetryConfig) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfTelemetryConfig = [15]string{
+var jsonFieldsNameOfTelemetryConfig = [16]string{
 	0:  "caCertPath",
 	1:  "customAttributes",
 	2:  "enablePrometheusMetricsPath",
@@ -39435,11 +39441,12 @@ var jsonFieldsNameOfTelemetryConfig = [15]string{
 	7:  "metricsEnabled",
 	8:  "metricsOnTransportPort",
 	9:  "prometheusPort",
-	10: "samplingRate",
-	11: "serviceName",
-	12: "serviceVersion",
-	13: "tracingEnabled",
-	14: "useLegacyAttributes",
+	10: "sampleUnsampledParents",
+	11: "samplingRate",
+	12: "serviceName",
+	13: "serviceVersion",
+	14: "tracingEnabled",
+	15: "useLegacyAttributes",
 }
 
 // Decode decodes TelemetryConfig from json.
@@ -39558,6 +39565,16 @@ func (s *TelemetryConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"prometheusPort\"")
+			}
+		case "sampleUnsampledParents":
+			if err := func() error {
+				s.SampleUnsampledParents.Reset()
+				if err := s.SampleUnsampledParents.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"sampleUnsampledParents\"")
 			}
 		case "samplingRate":
 			if err := func() error {

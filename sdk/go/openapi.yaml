@@ -5296,6 +5296,18 @@ components:
                         available one and logs the resolved address. Do not route this port publicly.
                         +optional
                     type: integer
+                sampleUnsampledParents:
+                    description: |-
+                        SampleUnsampledParents controls how a request is sampled when its incoming
+                        trace context (the traceparent header or the MCP params._meta field) marks
+                        its parent as not sampled. When false, such a request follows its parent
+                        and records no span at any SamplingRate. When true, it is sampled at
+                        SamplingRate, like a request without trace context. A parent marked as
+                        sampled is followed either way.
+                        Only used when TracingEnabled is true.
+                        +kubebuilder:default=false
+                        +optional
+                    type: boolean
                 samplingRate:
                     description: |-
                         SamplingRate is the trace sampling rate (0.0-1.0) as a string.

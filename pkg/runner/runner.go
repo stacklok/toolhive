@@ -1422,19 +1422,25 @@ func waitForInitializeSuccess(
 
 			resp, err := httpClient.Do(req) // #nosec G704 -- endpoint is the local MCP server readiness URL
 			if err == nil {
-				//nolint:errcheck // Ignoring close error on response body in error path
-				defer resp.Body.Close()
-
-				if isReadyStatus(resp.StatusCode, authExpected) {
+				statusCode := resp.StatusCode
+				if isReadyStatus(statusCode, authExpected) {
+					//nolint:errcheck // Ignoring close error on response body
+					_ = resp.Body.Close()
 					elapsed := time.Since(startTime)
 					slog.Debug("MCP server is ready", //nolint:gosec // G706: status code and attempt are integers
-						"elapsed", elapsed, "attempt", attempt, "status_code", resp.StatusCode)
+						"elapsed", elapsed, "attempt", attempt, "status_code", statusCode)
 					return nil
 				}
 
+				// Drain and close the response body before the next retry so the
+				// underlying connection can be reused instead of leaking until return.
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				//nolint:errcheck // Ignoring close error on response body in retry path
+				_ = resp.Body.Close()
+
 				slog.Debug("Server returned status", //nolint:gosec // G706: status code and attempt are integers
-					"status_code", resp.StatusCode, "attempt", attempt)
-				lastObserved = fmt.Sprintf("HTTP %d", resp.StatusCode)
+					"status_code", statusCode, "attempt", attempt)
+				lastObserved = fmt.Sprintf("HTTP %d", statusCode)
 			} else {
 				slog.Debug("Failed to reach endpoint", "attempt", attempt, "error", err)
 				lastObserved = fmt.Sprintf("unreachable: %v", err)

@@ -5,13 +5,20 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stacklok/toolhive/pkg/networking"
 )
 
 const testAPIEndpoint = "/v0.1/servers"
@@ -501,6 +508,213 @@ func TestProbeRegistryURL(t *testing.T) { //nolint:tparallel,paralleltest // Can
 			result := probeRegistryURL(server.URL, tt.allowPrivateIPs)
 
 			assert.Equal(t, tt.expectedType, result, "probeRegistryURL result should match expected type")
+		})
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type trackingReadCloser struct {
+	reader         io.Reader
+	drained        bool
+	closed         bool
+	readAfterClose bool
+	closeErr       error
+}
+
+func (b *trackingReadCloser) Read(p []byte) (int, error) {
+	if b.closed {
+		b.readAfterClose = true
+		return 0, http.ErrBodyReadAfterClose
+	}
+	n, err := b.reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.drained = true
+	}
+	return n, err
+}
+
+func (b *trackingReadCloser) Close() error {
+	b.closed = true
+	return b.closeErr
+}
+
+func newHeadProbeTestClient(t *testing.T, roundTripErr error) (*http.Client, *trackingReadCloser) {
+	t.Helper()
+	body := func() *trackingReadCloser {
+		if roundTripErr == nil {
+			return &trackingReadCloser{reader: strings.NewReader("")}
+		}
+		return nil
+	}()
+	client := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			assert.Equal(t, http.MethodHead, req.Method)
+			if roundTripErr != nil {
+				return nil, roundTripErr
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       body,
+				Request:    req,
+			}, nil
+		}),
+	}
+	return client, body
+}
+
+func TestCheckRegistryAPIReachable(t *testing.T) {
+	t.Parallel()
+
+	const targetURL = "https://registry.example.com/api"
+
+	tests := []struct {
+		name         string
+		roundTripErr error
+		wantErr      bool
+	}{
+		{
+			name: "success drains and closes response body",
+		},
+		{
+			name:         "transport error returns RegistryError",
+			roundTripErr: errors.New("connection refused"),
+			wantErr:      true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, body := newHeadProbeTestClient(t, tt.roundTripErr)
+			err := checkRegistryAPIReachable(client, targetURL)
+
+			if body != nil {
+				assert.True(t, body.drained, "response body should be drained")
+				assert.True(t, body.closed, "response body should be closed")
+				assert.False(t, body.readAfterClose, "response body should be drained before closing")
+			}
+
+			if !tt.wantErr {
+				assert.NoError(t, err)
+				return
+			}
+
+			var regErr *RegistryError
+			require.ErrorAs(t, err, &regErr)
+			assert.Equal(t, RegistryTypeAPI, regErr.Type)
+			assert.Equal(t, targetURL, regErr.URL)
+			assert.True(t, regErr.IsUnreachable())
+		})
+	}
+}
+
+func TestDrainAndCloseBody(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		makeResp    func() (*http.Response, *trackingReadCloser)
+		wantDrained bool
+	}{
+		{
+			name: "nil response",
+			makeResp: func() (*http.Response, *trackingReadCloser) {
+				return nil, nil
+			},
+		},
+		{
+			name: "nil response body",
+			makeResp: func() (*http.Response, *trackingReadCloser) {
+				return &http.Response{}, nil
+			},
+		},
+		{
+			name: "close error still drains and calls close",
+			makeResp: func() (*http.Response, *trackingReadCloser) {
+				body := &trackingReadCloser{
+					reader:   strings.NewReader("payload"),
+					closeErr: errors.New("close failed"),
+				}
+				return &http.Response{Body: body}, body
+			},
+			wantDrained: true,
+		},
+		{
+			name: "read error still calls close",
+			makeResp: func() (*http.Response, *trackingReadCloser) {
+				body := &trackingReadCloser{
+					reader: iotest.ErrReader(errors.New("read failed")),
+				}
+				return &http.Response{Body: body}, body
+			},
+			wantDrained: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			resp, body := tt.makeResp()
+			drainAndCloseBody(resp)
+
+			if body != nil {
+				assert.Equal(t, tt.wantDrained, body.drained)
+				assert.True(t, body.closed)
+				assert.False(t, body.readAfterClose)
+			}
+		})
+	}
+}
+
+func TestSetRegistryRejectsPrivateIP(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		call     func(Provider, string) error
+		url      string
+		wantType string
+	}{
+		{
+			name: "setRegistryURL rejects private IP",
+			call: func(p Provider, u string) error {
+				return setRegistryURL(p, u, false)
+			},
+			url:      "https://127.0.0.1/registry.json",
+			wantType: RegistryTypeURL,
+		},
+		{
+			name: "setRegistryAPI rejects private IP",
+			call: func(p Provider, u string) error {
+				return setRegistryAPI(p, u, false)
+			},
+			url:      "https://127.0.0.1/api",
+			wantType: RegistryTypeAPI,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			provider := NewPathProvider(filepath.Join(t.TempDir(), "config.yaml"))
+			_, err := provider.LoadOrCreateConfig()
+			require.NoError(t, err)
+
+			err = tt.call(provider, tt.url)
+			var regErr *RegistryError
+			require.ErrorAs(t, err, &regErr)
+			assert.Equal(t, tt.wantType, regErr.Type)
+			assert.Equal(t, tt.url, regErr.URL)
+			assert.True(t, regErr.IsUnreachable())
+			assert.Contains(t, err.Error(), networking.ErrPrivateIpAddress)
 		})
 	}
 }

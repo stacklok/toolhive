@@ -80,3 +80,34 @@ func TestNewParallelFreezesModuleGlobals(t *testing.T) {
 		})
 	}
 }
+
+func TestParallelTasksCountsOnlyStartedCallables(t *testing.T) {
+	t.Parallel()
+
+	e := &execution{ctx: context.Background(), shared: starlark.StringDict{}, stats: &Stats{}}
+	parent, stop := e.newThread("test", nil, 0)
+	t.Cleanup(func() { stop() })
+
+	globals, err := starlark.ExecFileOptions(FileOptions(), parent, "module.star",
+		"def ok():\n    return 1\ndef boom():\n    fail(\"boom\")\n", nil)
+	require.NoError(t, err)
+	ok, isCallable := globals["ok"].(starlark.Callable)
+	require.True(t, isCallable)
+	boom, isCallable := globals["boom"].(starlark.Callable)
+	require.True(t, isCallable)
+
+	// Four callables are prepared but only two start, as when cancellation
+	// stops a parallel() from dispatching the rest. The call counts once;
+	// the tasks count only the starts, including the one that fails.
+	p, err := NewParallel(parent, []starlark.Callable{ok, boom, ok, ok})
+	require.NoError(t, err)
+
+	_, err = p.Run(0, nil)
+	require.NoError(t, err)
+	_, err = p.Run(1, nil)
+	require.ErrorContains(t, err, "boom")
+	p.Finish()
+
+	require.Equal(t, 1, e.stats.ParallelCalls())
+	require.Equal(t, 2, e.stats.ParallelTasks())
+}

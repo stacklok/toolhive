@@ -23,11 +23,19 @@ func (s *Stats) AddSteps(n uint64) {
 	}
 }
 
-// AddParallel records one parallel() call that started tasks callables.
-func (s *Stats) AddParallel(tasks int) {
+// AddParallelCall records one parallel() call.
+func (s *Stats) AddParallelCall() {
 	if s != nil {
 		s.parallelCalls.Add(1)
-		s.parallelTasks.Add(int64(tasks))
+	}
+}
+
+// AddParallelTask records one parallel() callable that started. Callables
+// a cancelled parallel() never dispatched do not start, so they are not
+// counted: ParallelTasks is the number of callables that actually ran.
+func (s *Stats) AddParallelTask() {
+	if s != nil {
+		s.parallelTasks.Add(1)
 	}
 }
 

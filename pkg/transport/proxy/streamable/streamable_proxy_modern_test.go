@@ -395,6 +395,6 @@ func TestModernSubscriptionsListenNotificationsReachOnlyTheirStream(t *testing.T
 		proxy.subStreams.mu.Lock()
 		defer proxy.subStreams.mu.Unlock()
 		return syncMapLen(&proxy.waiters) == 0 && syncMapLen(&proxy.idRestore) == 0 &&
-			len(proxy.subStreams.streams) == 0
+			len(proxy.subStreams.streams) == 0 && proxy.cancels.size() == 0
 	}, 2*time.Second, 10*time.Millisecond, "a closed stream must leave no routing state")
 }

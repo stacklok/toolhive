@@ -6,6 +6,7 @@ package streamable
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -110,6 +111,7 @@ func TestHandleSingleRequestSSE_ListenKeepAlive(t *testing.T) {
 		_, routed := p.subStreams.lookup(sent.ID.Raw().(string))
 		assert.False(t, routed, "the route is removed")
 		assert.Zero(t, syncMapLen(&p.waiters))
+		assert.Zero(t, p.cancels.size(), "the cancellation index entry is removed")
 	})
 
 	t.Run("only a listen stream gets keep-alive comments", func(t *testing.T) {
@@ -172,4 +174,38 @@ func TestForwardResponseToClients_DroppedNotificationEndsListenStream(t *testing
 	assert.Equal(t, errSubscriptionStreamOverflow.Error(), errObj["message"])
 	require.Len(t, p.messageCh, 1, "exactly one cancel")
 	assert.Equal(t, cancelledNotification{RequestID: ck, Reason: cancelReasonDropped}, requireCancelled(t, <-p.messageCh))
+}
+
+// TestCancelledNotification_EndsListenStream covers a client that cancels its
+// subscriptions/listen on a session. The backend gets exactly one
+// notifications/cancelled, under the stream's composite key, and none from the
+// proxy itself. The stream ends after what it already carried, without a
+// response, and leaves no route, waiter or cancellation entry behind.
+func TestCancelledNotification_EndsListenStream(t *testing.T) {
+	t.Parallel()
+	b := startCancelBackend(t, methodSubscriptionsListen)
+	sess := establishSession(t, b.port)
+
+	resp, reader := postSSE(b.ctx, t, b.port, sess,
+		`{"jsonrpc":"2.0","id":3,"method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true}}}`)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	_, ck := b.nextHeld(t)
+
+	const acknowledged = "notifications/subscriptions/acknowledged"
+	require.NoError(t, b.proxy.ForwardResponseToClients(b.ctx, taggedNotification(t, acknowledged, ck)))
+	ack := readSSEData(t, reader)
+	assert.Contains(t, ack, acknowledged)
+	assert.Contains(t, ack, `"`+subscriptionIDMetaKey+`":3`)
+
+	b.cancel(t, sess, 3)
+	assert.Equal(t, ck, b.nextCancelled(t)["requestId"])
+	rest, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rest), "data:", "a cancelled stream gets no response event")
+	b.noMoreNotifications(t)
+
+	require.Eventually(t, func() bool {
+		_, routed := b.proxy.subStreams.lookup(ck)
+		return !routed && syncMapLen(&b.proxy.waiters) == 0 && b.proxy.cancels.size() == 0
+	}, cancelWait, 10*time.Millisecond, "a cancelled stream must leave no routing state")
 }

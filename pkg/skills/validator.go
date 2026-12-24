@@ -286,7 +286,7 @@ func collectWarnings(result *ParseResult, content []byte) []Finding {
 			fmt.Sprintf("SKILL.md has %d lines (recommended max: %d)", lineCount, RecommendedMaxSkillMDLines))
 	}
 
-	return findings
+	return append(findings, checkHiddenUnicode(content)...)
 }
 
 // ValidateSkillName checks that a skill name conforms to the Agent Skills specification.

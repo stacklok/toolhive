@@ -77,10 +77,34 @@ share rule IDs; `file` tells them apart.
 | `bundled-skill-unreadable` | error | A skill listed in the plugin manifest cannot be read. | the bundled skill directory |
 | `allowed-tools-comma` | warning | `allowed-tools` is comma-delimited instead of space-delimited. | `SKILL.md` |
 | `skill-md-too-long` | warning | `SKILL.md` has more than 500 lines. | `SKILL.md` |
+| `hidden-unicode` | warning | `SKILL.md` contains characters that are invisible or that reorder the displayed text (see below). | `SKILL.md` |
 | `ref-unresolved` | warning | A relative link, image, or link reference definition points at a file that does not exist. | the markdown file |
 | `ref-escapes-root` | warning | A reference leaves the skill directory (the plugin directory for a bundled skill). | the markdown file |
 | `script-direct-exec` | warning | A file shipped in the skill is run directly instead of through an interpreter. Standalone skills only. | the markdown file |
 | `ref-findings-truncated` | warning | Reference checking stopped at a limit, or was skipped because the skill or plugin directory could not be opened (see below). | `SKILL.md` |
+
+## Hidden Unicode characters
+
+Some characters are not drawn, or change the order in which text is displayed,
+but are still part of the text an agent reads. They can hide instructions from
+a person reviewing `SKILL.md`. **`hidden-unicode`** reports:
+
+| Class | Code points |
+|---|---|
+| Unicode tag characters | U+E0000–U+E007F |
+| Bidirectional control characters | U+200E, U+200F, U+202A–U+202E, U+2066–U+2069 |
+| Zero-width characters | U+200B, U+2060, U+FEFF |
+| Invisible math operators | U+2061–U+2064 |
+
+The whole file is checked, frontmatter included. There is at most one warning
+per class. It gives the number of characters found and the code point, line and
+byte offset of the first one.
+
+These characters also have legitimate uses, such as direction marks in Arabic
+and Hebrew text or the tag characters in the flag of Scotland emoji, so a
+warning is a prompt to look at the file, not a sign that the skill is malicious.
+U+200C and U+200D are not reported, because emoji and several scripts need them,
+and neither is a byte order mark at the start of the file.
 
 ## Reference checks
 

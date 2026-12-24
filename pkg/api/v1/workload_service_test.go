@@ -693,6 +693,75 @@ func TestUpdateWorkloadFromRequest_KeepsAuthzAuditTokenExchangeAndWebhooks(t *te
 	}
 }
 
+// TestUpdateWorkloadFromRequest_KeepsTokenExchangeOfCLIWorkload verifies that
+// an edit keeps token exchange for a workload created with `thv run`, which
+// stores it only in the saved middleware list and leaves
+// RunConfig.TokenExchangeConfig empty.
+//
+//nolint:paralleltest // SaveState/LoadState use process-wide XDG state settings; keep sequential.
+func TestUpdateWorkloadFromRequest_KeepsTokenExchangeOfCLIWorkload(t *testing.T) {
+	t.Cleanup(xdg.Reload)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	xdg.Reload()
+
+	const (
+		workloadName = "cli-workload"
+		testImage    = "test-image"
+	)
+	exchange := &tokenexchange.Config{
+		TokenURL: "https://issuer.example.com/token", ClientID: "client", ClientSecret: "secret", Audience: "aud",
+	}
+	// The run config `thv run --token-exchange-*` saves: the middleware list
+	// built by WithMiddlewareFromFlags, and no TokenExchangeConfig field.
+	cliConfig, err := runner.NewRunConfigBuilder(context.Background(), nil, nil, nil,
+		runner.WithName(workloadName),
+		runner.WithImage(testImage),
+		runner.WithMiddlewareFromFlags(
+			nil, exchange, nil, nil, nil, "", false, "", workloadName, types.TransportTypeSSE.String(), true,
+		),
+	)
+	require.NoError(t, err)
+	require.Nil(t, cliConfig.TokenExchangeConfig, "the CLI must not set the field for this test to mean anything")
+	persisted := runner.NewRunConfig()
+	persisted.Name = workloadName
+	persisted.BaseName = workloadName
+	persisted.ContainerName = workloadName
+	persisted.Image = testImage
+	persisted.MiddlewareConfigs = cliConfig.MiddlewareConfigs
+	require.NoError(t, persisted.SaveState(context.Background()))
+
+	request := runConfigToCreateRequest(persisted)
+	require.NotNil(t, request)
+
+	ctrl := gomock.NewController(t)
+	mockGroupManager := groupsmocks.NewMockManager(ctrl)
+	mockGroupManager.EXPECT().Exists(gomock.Any(), "default").Return(true, nil)
+	mockWorkloadManager := workloadsmocks.NewMockManager(ctrl)
+	mockWorkloadManager.EXPECT().UpdateWorkload(gomock.Any(), workloadName, gomock.Any()).Return(nil, nil)
+	service := &WorkloadService{
+		workloadManager: mockWorkloadManager,
+		groupManager:    mockGroupManager,
+		imageRetriever: func(
+			_ context.Context, _ string, _ string, _ string, _ string, _ *templates.RuntimeConfig,
+		) (string, regtypes.ServerMetadata, error) {
+			return testImage, &regtypes.ImageMetadata{Image: testImage}, nil
+		},
+		imagePuller:       func(_ context.Context, _ string) error { return nil },
+		configProvider:    config.NewDefaultProvider(),
+		imageVerification: retriever.VerifyImageWarn,
+	}
+
+	runConfig, err := service.UpdateWorkloadFromRequest(context.Background(), workloadName, request, 0)
+	require.NoError(t, err)
+
+	assert.Equal(t, exchange, runConfig.TokenExchangeConfig)
+	var got []string
+	for _, mw := range runConfig.MiddlewareConfigs {
+		got = append(got, mw.Type)
+	}
+	assert.Contains(t, got, tokenexchange.MiddlewareType)
+}
+
 // TestBuildFullRunConfig_KeptSettingsOnEdit covers the partial edit cases: no
 // persisted state, an authz path in the request replacing the persisted one,
 // and the carried-over token exchange parameters reaching the middleware.

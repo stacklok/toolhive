@@ -5,6 +5,7 @@ package v1
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -843,8 +844,30 @@ func settingsKeptOnEdit(req *createRequest, persisted *runner.RunConfig) keptSet
 	}
 	kept.enableAudit = persisted.AuditConfig != nil
 	kept.auditConfigPath = persisted.AuditConfigPath
-	kept.tokenExchange = persisted.TokenExchangeConfig
+	kept.tokenExchange = persistedTokenExchange(persisted)
 	kept.validatingWebhooks = slices.Clone(persisted.ValidatingWebhooks)
 	kept.mutatingWebhooks = slices.Clone(persisted.MutatingWebhooks)
 	return kept
+}
+
+// persistedTokenExchange returns the token exchange config of a persisted
+// workload. A workload created with `thv run` keeps it only in its saved
+// middleware list, not in RunConfig.TokenExchangeConfig, so that list is read
+// when the field is empty.
+func persistedTokenExchange(persisted *runner.RunConfig) *tokenexchange.Config {
+	if persisted.TokenExchangeConfig != nil {
+		return persisted.TokenExchangeConfig
+	}
+	for _, mw := range persisted.MiddlewareConfigs {
+		if mw.Type != tokenexchange.MiddlewareType {
+			continue
+		}
+		var params tokenexchange.MiddlewareParams
+		if err := json.Unmarshal(mw.Parameters, &params); err != nil {
+			slog.Warn("ignoring unreadable token exchange middleware config", "error", err)
+			return nil
+		}
+		return params.TokenExchangeConfig
+	}
+	return nil
 }

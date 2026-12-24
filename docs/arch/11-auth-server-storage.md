@@ -2127,3 +2127,18 @@ Its clients come entirely from the configured SPIFFE trust-domain and client-ass
 At startup, the decorator durably claims each configured static client ID in the storage backend (memory or Redis) via `ReconcileConfiguredClient` (`preflightDurableCollisions`), using an inert placeholder rather than the real client. A placeholder is created when the ID is unclaimed and replaced when one from a prior run already holds it; a changed association logs the replacement WARN and takes effect on rollout (see [Configured clients across restarts](#configured-clients-across-restarts)). Startup is refused only when the ID is DCR-issued or holds a non-placeholder client. This closes a cross-replica race that a read-only `GetClient` check alone cannot: with Redis and multiple replicas, an older or still-rolling replica without this SPIFFE config could otherwise DCR-register the same client ID after a newer replica's read-only check passed. The reverse collision can't happen: the decorator's `GetClient` always checks its static map first, so a durable client can never shadow a static one.
 
 **Implementation:** `pkg/authserver/storage/spiffe_decorator.go`
+
+## Pre-resolved OIDC discovery metadata
+
+Go embedders can pass validated authorization-server metadata through
+`upstream.OIDCConfig.DiscoveryMetadata`. The provider uses that snapshot without
+performing another discovery request, so its selected authorization, token and
+JWKS endpoints stay consistent. The provider still checks issuer identity,
+required OIDC fields and endpoint URLs. The caller remains responsible for
+network trust when fetching the snapshot.
+
+Advertised signing algorithms retain the existing asymmetric allowlist; symmetric
+and unsigned ID tokens remain unsupported. Origin-only issuer URLs may differ by
+a trailing slash, while ID tokens are checked against the advertised issuer.
+Leaving `DiscoveryMetadata` unset preserves ordinary OIDC discovery. This field
+is an in-process Go option and is not serialized into runtime configuration.

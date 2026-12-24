@@ -38,6 +38,10 @@ const (
 type OIDCConfig struct {
 	CommonOAuthConfig
 
+	// DiscoveryMetadata supplies already validated upstream metadata without another discovery request.
+	// Its issuer and endpoints are checked again; callers own network trust policy for its fetch.
+	DiscoveryMetadata *oauthproto.AuthorizationServerMetadata `json:"-" yaml:"-"`
+
 	// Issuer is the URL of the upstream OIDC provider (e.g., https://accounts.google.com).
 	// The provider will fetch endpoints from {Issuer}/.well-known/openid-configuration.
 	Issuer string
@@ -236,16 +240,9 @@ func NewOIDCProvider(
 
 	// Use go-oidc for discovery - inject custom HTTP client via context
 	ctx = oidc.ClientContext(ctx, p.httpClient)
-	oidcProvider, err := oidc.NewProvider(ctx, config.Issuer)
+	oidcProvider, endpoints, err := discoverProvider(ctx, config)
 	if err != nil {
-		return nil, fmt.Errorf("failed to discover OIDC endpoints: %w", err)
-	}
-
-	// Extract endpoints from provider claims for security validation.
-	// go-oidc validates issuer but doesn't check endpoint origins.
-	endpoints := &oauthproto.OIDCDiscoveryDocument{}
-	if err := oidcProvider.Claims(endpoints); err != nil {
-		return nil, fmt.Errorf("failed to extract provider claims: %w", err)
+		return nil, err
 	}
 
 	// Security validation - go-oidc doesn't check endpoint origins
@@ -683,14 +680,44 @@ func (p *OIDCProviderImpl) RefreshTokens(ctx context.Context, refreshToken, expe
 	return tokens, nil
 }
 
-// validateDiscoveryDocument validates the OIDC discovery document.
-//
-// It first delegates to OIDCDiscoveryDocument.Validate() for spec-compliant field
-// validation (issuer, endpoints, jwks_uri, response_types_supported), then adds
-// security validation for endpoint origins.
-//
-// Note: Issuer match validation (exact match per OIDC spec) is performed by go-oidc's
-// NewProvider() before this function is called.
+// discoverProvider retains the legacy discovery path unless metadata was resolved
+// at startup. ProviderConfig does not filter algorithms like NewProvider does,
+// so apply the same asymmetric allowlist before constructing its verifier.
+func discoverProvider(ctx context.Context, config *OIDCConfig) (*oidc.Provider, *oauthproto.OIDCDiscoveryDocument, error) {
+	endpoints := &oauthproto.OIDCDiscoveryDocument{}
+	if config.DiscoveryMetadata == nil {
+		provider, err := oidc.NewProvider(ctx, config.Issuer)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to discover OIDC endpoints: %w", err)
+		}
+		if err := provider.Claims(endpoints); err != nil {
+			return nil, nil, fmt.Errorf("failed to extract provider claims: %w", err)
+		}
+		return provider, endpoints, nil
+	}
+	md := config.DiscoveryMetadata
+	if !oauthproto.IssuersEqual(config.Issuer, md.Issuer) {
+		return nil, nil, fmt.Errorf("discovery metadata issuer mismatch")
+	}
+	endpoints.AuthorizationServerMetadata = *md
+	endpoints.IDTokenSigningAlgValuesSupported = slices.Clone(md.IDTokenSigningAlgsSupported)
+	var algorithms []string
+	for _, alg := range md.IDTokenSigningAlgsSupported {
+		switch alg {
+		case oidc.RS256, oidc.RS384, oidc.RS512, oidc.ES256, oidc.ES384, oidc.ES512,
+			oidc.PS256, oidc.PS384, oidc.PS512, oidc.EdDSA:
+			algorithms = append(algorithms, alg)
+		}
+	}
+	provider := (&oidc.ProviderConfig{
+		IssuerURL: md.Issuer, AuthURL: md.AuthorizationEndpoint, TokenURL: md.TokenEndpoint,
+		JWKSURL: md.JWKSURI, UserInfoURL: md.UserinfoEndpoint, Algorithms: algorithms,
+	}).NewProvider(ctx)
+	return provider, endpoints, nil
+}
+
+// validateDiscoveryDocument checks required OIDC fields and endpoint origins.
+// The discovery or supplied-metadata path checks issuer identity beforehand.
 func validateDiscoveryDocument(doc *oauthproto.OIDCDiscoveryDocument, expectedIssuer string, insecureAllowHTTP bool) error {
 	// Validate required OIDC fields per spec
 	if err := doc.Validate(true); err != nil {

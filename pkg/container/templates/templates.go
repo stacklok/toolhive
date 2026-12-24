@@ -73,10 +73,18 @@ func stripVersionSuffix(pkg string) string {
 	return re.ReplaceAllString(pkg, "")
 }
 
+// pypiSpecifier matches the extras and version specifiers that can follow a
+// PyPI project name, as in "package[extra]==1.0".
+var pypiSpecifier = regexp.MustCompile(`(\[|[=~]=).*$`)
+
 // GetDockerfileTemplate returns the Dockerfile template for the specified transport type.
 func GetDockerfileTemplate(transportType TransportType, data TemplateData) (string, error) {
 	// Populate MCPPackageClean with version-stripped package name
 	data.MCPPackageClean = stripVersionSuffix(data.MCPPackage)
+	// uv installs the executable under the project name alone.
+	if transportType == TransportTypeUVX && !data.IsLocalPath {
+		data.MCPPackageClean = pypiSpecifier.ReplaceAllString(data.MCPPackageClean, "")
+	}
 
 	// Populate RuntimeConfig with defaults if not provided
 	if data.RuntimeConfig == nil {

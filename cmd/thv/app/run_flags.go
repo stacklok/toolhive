@@ -651,6 +651,11 @@ func resolveTransportType(runFlags *RunFlags, serverMetadata regtypes.ServerMeta
 			return t
 		}
 	}
+	if remoteMetadata, ok := serverMetadata.(*regtypes.RemoteServerMetadata); ok && remoteMetadata != nil {
+		if t := remoteMetadata.GetTransport(); t != "" {
+			return t
+		}
+	}
 	if strings.HasPrefix(serverOrImage, runner.UVXScheme) && !hasHTTPOnlyFlags(runFlags) {
 		slog.Warn("no --transport given for a uvx:// package, using stdio; "+
 			"pass --transport streamable-http or --transport sse if the server speaks HTTP",

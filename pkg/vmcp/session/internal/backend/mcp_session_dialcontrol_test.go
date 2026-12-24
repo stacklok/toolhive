@@ -166,13 +166,13 @@ func TestHTTPConnector_DialControlResolvesPerWorkload(t *testing.T) {
 func TestBackendBaseTransport(t *testing.T) {
 	t.Parallel()
 
-	shared := backendBaseTransport(&vmcp.BackendTarget{}, nil)
-	assert.Same(t, shared, backendBaseTransport(&vmcp.BackendTarget{}, nil),
+	shared := backendBaseTransport(nil)
+	assert.Same(t, shared, backendBaseTransport(nil),
 		"sessions without a dial control must share one transport")
 	assert.NotSame(t, http.DefaultTransport, shared,
 		"the shared transport must not modify http.DefaultTransport")
 
-	hooked := backendBaseTransport(&vmcp.BackendTarget{}, denyAllDial)
+	hooked := backendBaseTransport(denyAllDial)
 	assert.NotSame(t, shared, hooked,
 		"a non-nil dial control must yield a distinct transport carrying the hook")
 

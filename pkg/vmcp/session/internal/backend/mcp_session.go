@@ -273,19 +273,11 @@ type httpRoundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f httpRoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-// backendBaseTransport returns the innermost RoundTripper for backend
-// connections. With a nil dialControl it returns sharedBackendTransport, a
-// single clone of http.DefaultTransport shared by every session without a
-// hook. With a non-nil hook it delegates to
-// networking.CloneDefaultTransportWithDialControl — the single backend
-// transport construction point shared with pkg/vmcp/client — which clones
-// DefaultTransport and installs a net.Dialer whose Control hook fires on the
-// resolved peer IP before the TCP handshake. Either way, response headers are
-// capped at vmcp.MaxBackendResponseHeaderBytes. When the target carries a
-// custom CA (CABundlePath / CABundleData) the transport is always a fresh
+// backendTransportFor returns the base transport for a target. When the target
+// carries a custom CA (CABundlePath / CABundleData) the transport is a fresh
 // clone that trusts the system roots plus that CA, matching pkg/vmcp/client; an
-// unusable bundle logs a warning and falls back to system roots.
-func backendBaseTransport(
+// unusable bundle logs a warning and falls back to backendBaseTransport.
+func backendTransportFor(
 	target *vmcp.BackendTarget,
 	dialControl func(network, address string, c syscall.RawConn) error,
 ) *http.Transport {
@@ -300,6 +292,19 @@ func backendBaseTransport(
 		slog.Warn("Ignoring unusable backend CA bundle for session connection",
 			"backendID", target.WorkloadID, "error", err)
 	}
+	return backendBaseTransport(dialControl)
+}
+
+// backendBaseTransport returns the innermost RoundTripper for backend
+// connections. With a nil dialControl it returns sharedBackendTransport, a
+// single clone of http.DefaultTransport shared by every session without a
+// hook. With a non-nil hook it delegates to
+// networking.CloneDefaultTransportWithDialControl — the single backend
+// transport construction point shared with pkg/vmcp/client — which clones
+// DefaultTransport and installs a net.Dialer whose Control hook fires on the
+// resolved peer IP before the TCP handshake. Either way, response headers are
+// capped at vmcp.MaxBackendResponseHeaderBytes.
+func backendBaseTransport(dialControl func(network, address string, c syscall.RawConn) error) *http.Transport {
 	if dialControl == nil {
 		return sharedBackendTransport()
 	}
@@ -686,7 +691,7 @@ func createMCPClient(
 	// rejected at resolve time by resolveHeaderForward, so user-supplied
 	// HeaderForward cannot inject them in the first place.
 	// The per-transport sections below may add a size-limiting wrapper on top.
-	var base http.RoundTripper = backendBaseTransport(target, dialControl)
+	var base http.RoundTripper = backendTransportFor(target, dialControl)
 	base = &authRoundTripper{
 		base:         base,
 		authStrategy: strategy,

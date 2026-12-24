@@ -20,10 +20,16 @@ type ParsedMCPResponse struct {
 	ErrorCode int
 	// ErrorMessage is the raw error message from the JSON-RPC response.
 	ErrorMessage string
+	// IsToolError is true when the top-level "result" object has an
+	// "isError" member whose value is the boolean true: a failed tool
+	// execution reported inside a successful JSON-RPC response, as the MCP
+	// spec asks servers to report it.
+	IsToolError bool
 }
 
 // ParseMCPResponse inspects a response body for a top-level JSON-RPC "error"
-// member. The body may be a prefix of a larger response, such as the fixed-size
+// member and for a tool result reporting failure with "result.isError": true.
+// The body may be a prefix of a larger response, such as the fixed-size
 // buffer the audit middleware keeps: the top-level object is read token by
 // token and the walk stops at the "error" member, so a cut later in the body
 // does not hide the error.
@@ -36,9 +42,15 @@ type ParsedMCPResponse struct {
 // An "error" whose value is null or not an object is not a JSON-RPC error, so
 // a non-JSON-RPC body such as {"error":false} does not count as one.
 //
+// IsToolError is set only when the "isError" member of the top-level "result"
+// object is read in full as the boolean true. The result object is walked
+// token by token, so an "isError" nested inside the result (for example in
+// structured content) or appearing inside a text value does not count, and
+// an "isError" that falls beyond the end of a truncated prefix is not seen.
+//
 // The function is intentionally lenient: if the body is not a JSON object or
-// no "error" object starts within it, it returns HasError=false rather than an
-// error.
+// neither an "error" object nor a result "isError" starts within it, it
+// returns HasError=false and IsToolError=false rather than an error.
 func ParseMCPResponse(body []byte) *ParsedMCPResponse {
 	// Reject anything that is not an object before building a decoder; the
 	// audit middleware calls this for every successful response.
@@ -55,8 +67,16 @@ func ParseMCPResponse(body []byte) *ParsedMCPResponse {
 		if err != nil {
 			return &ParsedMCPResponse{}
 		}
-		if key == "error" {
+		switch key {
+		case "error":
 			return parseErrorMember(dec, len(body))
+		case "result":
+			if parseResultMember(dec) {
+				return &ParsedMCPResponse{IsToolError: true}
+			}
+			// A result without isError does not end the walk: a later
+			// top-level "error" member still counts.
+			continue
 		}
 		var skip json.RawMessage
 		if err := dec.Decode(&skip); err != nil {
@@ -101,4 +121,81 @@ func parseErrorMember(dec *json.Decoder, bodyLen int) *ParsedMCPResponse {
 		}
 	}
 	return parsed
+}
+
+// parseResultMember reads the value of a top-level "result" member and
+// reports whether it is an object whose "isError" member is the boolean
+// true. dec must be positioned just after the "result" key. The first
+// "isError" member wins; a value that is cut off or not a boolean is not a
+// tool error. On return the decoder is positioned after the result value,
+// or wherever a truncated body ran out.
+func parseResultMember(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if tok != json.Delim('{') {
+		// A non-object result cannot carry isError; skip the rest of it so
+		// the caller can keep walking the top-level object.
+		_ = skipValue(dec, tok)
+		return false
+	}
+	seenIsError := false
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if key == "isError" && !seenIsError {
+			seenIsError = true
+			var value json.RawMessage
+			if err := dec.Decode(&value); err != nil {
+				return false
+			}
+			var isError bool
+			if err := json.Unmarshal(value, &isError); err == nil && isError {
+				return true
+			}
+			continue
+		}
+		if err := skipNextValue(dec); err != nil {
+			return false
+		}
+	}
+	// Consume the closing brace so the caller can keep walking.
+	_, _ = dec.Token()
+	return false
+}
+
+// skipNextValue reads and discards one JSON value from dec.
+func skipNextValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	return skipValue(dec, tok)
+}
+
+// skipValue discards the rest of a JSON value whose first token has already
+// been read. It walks token by token rather than decoding a RawMessage so a
+// large nested value (such as a tool result's content array) is not copied.
+func skipValue(dec *json.Decoder, first json.Token) error {
+	delim, ok := first.(json.Delim)
+	if !ok || (delim != '{' && delim != '[') {
+		return nil
+	}
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case json.Delim('{'), json.Delim('['):
+			depth++
+		case json.Delim('}'), json.Delim(']'):
+			depth--
+		}
+	}
+	return nil
 }

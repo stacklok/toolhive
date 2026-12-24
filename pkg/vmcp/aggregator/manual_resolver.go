@@ -150,6 +150,7 @@ func (r *ManualConflictResolver) resolveToolWithOverride(backendID string, tool 
 		InputSchema:               tool.InputSchema,
 		OutputSchema:              tool.OutputSchema,
 		Annotations:               annotations,
+		Meta:                      tool.Meta,
 		BackendID:                 backendID,
 		ConflictResolutionApplied: vmcp.ConflictStrategyManual,
 	}

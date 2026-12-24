@@ -462,7 +462,7 @@ func TestSendCorrelatedRequest_BeforeSend(t *testing.T) {
 		var undos int
 		req := &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: methodEventsStream}
 
-		_, ck, cleanup, err := p.sendCorrelatedRequest("sess", req, func(ck string) func() {
+		_, _, ck, cleanup, err := p.sendCorrelatedRequest("sess", req, func(ck string) func() {
 			hookCK = ck
 			queuedAtHook = len(p.messageCh)
 			return func() { undos++ }
@@ -489,7 +489,7 @@ func TestSendCorrelatedRequest_BeforeSend(t *testing.T) {
 		var undos int
 		req := &jsonrpc2.Request{ID: jsonrpc2.Int64ID(7), Method: methodEventsStream}
 
-		_, _, _, err := p.sendCorrelatedRequest("sess", req, func(string) func() {
+		_, _, _, _, err := p.sendCorrelatedRequest("sess", req, func(string) func() {
 			return func() { undos++ }
 		})
 		require.Error(t, err)

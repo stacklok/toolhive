@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/adrg/xdg"
 	"github.com/stretchr/testify/assert"
@@ -21,7 +22,10 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive-core/permissions"
 	regtypes "github.com/stacklok/toolhive-core/registry/types"
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
+	"github.com/stacklok/toolhive/pkg/authz"
 	"github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/container/templates"
 	groupsmocks "github.com/stacklok/toolhive/pkg/groups/mocks"
@@ -32,6 +36,9 @@ import (
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
 	"github.com/stacklok/toolhive/pkg/transport/types"
+	"github.com/stacklok/toolhive/pkg/webhook"
+	"github.com/stacklok/toolhive/pkg/webhook/mutating"
+	"github.com/stacklok/toolhive/pkg/webhook/validating"
 	"github.com/stacklok/toolhive/pkg/workloads"
 	workloadsmocks "github.com/stacklok/toolhive/pkg/workloads/mocks"
 )
@@ -605,6 +612,236 @@ func TestBuildFullRunConfig_KeepsPersistedInstructions(t *testing.T) {
 			assert.Equal(t, tt.want != nil, hasMiddleware)
 		})
 	}
+}
+
+// TestUpdateWorkloadFromRequest_KeepsAuthzAuditTokenExchangeAndWebhooks verifies
+// that a GET-then-PUT round trip keeps the protections the API cannot set
+// itself: authorization, audit, token exchange and webhooks.
+//
+//nolint:paralleltest // SaveState/LoadState use process-wide XDG state settings; keep sequential.
+func TestUpdateWorkloadFromRequest_KeepsAuthzAuditTokenExchangeAndWebhooks(t *testing.T) {
+	t.Cleanup(xdg.Reload)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	xdg.Reload()
+
+	const (
+		workloadName = "test-workload"
+		testImage    = "test-image"
+	)
+	authzPath := filepath.Join(t.TempDir(), "authz.json")
+	require.NoError(t, os.WriteFile(authzPath, []byte(`{"version":"1.0","type":"cedarv1","cedar":`+
+		`{"policies":["permit(principal, action == Action::\"call_tool\", resource == Tool::\"weather\");"],`+
+		`"entities_json":"[]"}}`), 0600))
+
+	persisted := runner.NewRunConfig()
+	persisted.Name = workloadName
+	persisted.BaseName = workloadName
+	persisted.ContainerName = workloadName
+	persisted.Image = testImage
+	persisted.AuthzConfigPath = authzPath
+	persisted.AuditConfig = audit.DefaultConfig()
+	persisted.TokenExchangeConfig = &tokenexchange.Config{
+		TokenURL: "https://issuer.example.com/token", ClientID: "client", ClientSecret: "secret", Audience: "aud",
+	}
+	hooks := []webhook.Config{{Name: "hook", URL: "https://hook.example.com", Timeout: time.Second}}
+	persisted.ValidatingWebhooks = hooks
+	persisted.MutatingWebhooks = hooks
+	require.NoError(t, persisted.SaveState(context.Background()))
+
+	request := runConfigToCreateRequest(persisted)
+	require.NotNil(t, request)
+	assert.Equal(t, authzPath, request.AuthzConfig, "GET must return the authz config path")
+	request.EnvVars = map[string]string{"FOO": "bar"}
+
+	ctrl := gomock.NewController(t)
+	mockGroupManager := groupsmocks.NewMockManager(ctrl)
+	mockGroupManager.EXPECT().Exists(gomock.Any(), "default").Return(true, nil)
+	mockWorkloadManager := workloadsmocks.NewMockManager(ctrl)
+	mockWorkloadManager.EXPECT().UpdateWorkload(gomock.Any(), workloadName, gomock.Any()).Return(nil, nil)
+
+	service := &WorkloadService{
+		workloadManager: mockWorkloadManager,
+		groupManager:    mockGroupManager,
+		imageRetriever: func(
+			_ context.Context, _ string, _ string, _ string, _ string, _ *templates.RuntimeConfig,
+		) (string, regtypes.ServerMetadata, error) {
+			return testImage, &regtypes.ImageMetadata{Image: testImage}, nil
+		},
+		imagePuller:       func(_ context.Context, _ string) error { return nil },
+		configProvider:    config.NewDefaultProvider(),
+		imageVerification: retriever.VerifyImageWarn,
+	}
+
+	runConfig, err := service.UpdateWorkloadFromRequest(context.Background(), workloadName, request, 0)
+	require.NoError(t, err)
+
+	assert.Equal(t, authzPath, runConfig.AuthzConfigPath)
+	assert.Equal(t, persisted.AuditConfig, runConfig.AuditConfig)
+	assert.Equal(t, persisted.TokenExchangeConfig, runConfig.TokenExchangeConfig)
+	assert.Equal(t, hooks, runConfig.ValidatingWebhooks)
+	assert.Equal(t, hooks, runConfig.MutatingWebhooks)
+
+	var got []string
+	for _, mw := range runConfig.MiddlewareConfigs {
+		got = append(got, mw.Type)
+	}
+	for _, want := range []string{
+		authz.MiddlewareType, audit.MiddlewareType, tokenexchange.MiddlewareType,
+		validating.MiddlewareType, mutating.MiddlewareType,
+	} {
+		assert.Contains(t, got, want)
+	}
+}
+
+// TestUpdateWorkloadFromRequest_KeepsTokenExchangeOfCLIWorkload verifies that
+// an edit keeps token exchange for a workload created with `thv run`, which
+// stores it only in the saved middleware list and leaves
+// RunConfig.TokenExchangeConfig empty.
+//
+//nolint:paralleltest // SaveState/LoadState use process-wide XDG state settings; keep sequential.
+func TestUpdateWorkloadFromRequest_KeepsTokenExchangeOfCLIWorkload(t *testing.T) {
+	t.Cleanup(xdg.Reload)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	xdg.Reload()
+
+	const (
+		workloadName = "cli-workload"
+		testImage    = "test-image"
+	)
+	exchange := &tokenexchange.Config{
+		TokenURL: "https://issuer.example.com/token", ClientID: "client", ClientSecret: "secret", Audience: "aud",
+	}
+	// The run config `thv run --token-exchange-*` saves: the middleware list
+	// built by WithMiddlewareFromFlags, and no TokenExchangeConfig field.
+	cliConfig, err := runner.NewRunConfigBuilder(context.Background(), nil, nil, nil,
+		runner.WithName(workloadName),
+		runner.WithImage(testImage),
+		runner.WithMiddlewareFromFlags(
+			nil, exchange, nil, nil, nil, "", false, "", workloadName, types.TransportTypeSSE.String(), true,
+		),
+	)
+	require.NoError(t, err)
+	require.Nil(t, cliConfig.TokenExchangeConfig, "the CLI must not set the field for this test to mean anything")
+	persisted := runner.NewRunConfig()
+	persisted.Name = workloadName
+	persisted.BaseName = workloadName
+	persisted.ContainerName = workloadName
+	persisted.Image = testImage
+	persisted.MiddlewareConfigs = cliConfig.MiddlewareConfigs
+	require.NoError(t, persisted.SaveState(context.Background()))
+
+	request := runConfigToCreateRequest(persisted)
+	require.NotNil(t, request)
+
+	ctrl := gomock.NewController(t)
+	mockGroupManager := groupsmocks.NewMockManager(ctrl)
+	mockGroupManager.EXPECT().Exists(gomock.Any(), "default").Return(true, nil)
+	mockWorkloadManager := workloadsmocks.NewMockManager(ctrl)
+	mockWorkloadManager.EXPECT().UpdateWorkload(gomock.Any(), workloadName, gomock.Any()).Return(nil, nil)
+	service := &WorkloadService{
+		workloadManager: mockWorkloadManager,
+		groupManager:    mockGroupManager,
+		imageRetriever: func(
+			_ context.Context, _ string, _ string, _ string, _ string, _ *templates.RuntimeConfig,
+		) (string, regtypes.ServerMetadata, error) {
+			return testImage, &regtypes.ImageMetadata{Image: testImage}, nil
+		},
+		imagePuller:       func(_ context.Context, _ string) error { return nil },
+		configProvider:    config.NewDefaultProvider(),
+		imageVerification: retriever.VerifyImageWarn,
+	}
+
+	runConfig, err := service.UpdateWorkloadFromRequest(context.Background(), workloadName, request, 0)
+	require.NoError(t, err)
+
+	assert.Equal(t, exchange, runConfig.TokenExchangeConfig)
+	var got []string
+	for _, mw := range runConfig.MiddlewareConfigs {
+		got = append(got, mw.Type)
+	}
+	assert.Contains(t, got, tokenexchange.MiddlewareType)
+}
+
+// TestBuildFullRunConfig_KeptSettingsOnEdit covers the partial edit cases: no
+// persisted state, an authz path in the request replacing the persisted one,
+// and the carried-over token exchange parameters reaching the middleware.
+func TestBuildFullRunConfig_KeptSettingsOnEdit(t *testing.T) {
+	t.Parallel()
+
+	writeAuthz := func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "authz.json")
+		require.NoError(t, os.WriteFile(path, []byte(`{"version":"1.0","type":"cedarv1","cedar":`+
+			`{"policies":["permit(principal, action == Action::\"call_tool\", resource == Tool::\"weather\");"],`+
+			`"entities_json":"[]"}}`), 0600))
+		return path
+	}
+	middlewareTypes := func(runConfig *runner.RunConfig) []string {
+		var got []string
+		for _, mw := range runConfig.MiddlewareConfigs {
+			got = append(got, mw.Type)
+		}
+		return got
+	}
+	build := func(t *testing.T, req *createRequest, persisted *runner.RunConfig) *runner.RunConfig {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		mockGroupManager := groupsmocks.NewMockManager(ctrl)
+		mockGroupManager.EXPECT().Exists(gomock.Any(), "default").Return(true, nil)
+		service := &WorkloadService{groupManager: mockGroupManager, configProvider: config.NewDefaultProvider()}
+		runConfig, err := service.BuildFullRunConfig(context.Background(), req, 0, persisted)
+		require.NoError(t, err)
+		return runConfig
+	}
+	newRequest := func(authzPath string) *createRequest {
+		return &createRequest{
+			Name:          "testserver",
+			updateRequest: updateRequest{URL: "https://mcp.example.com/mcp", AuthzConfig: authzPath},
+		}
+	}
+
+	t.Run("no persisted state adds none of the kept middleware", func(t *testing.T) {
+		t.Parallel()
+		runConfig := build(t, newRequest(""), nil)
+		for _, mt := range []string{
+			authz.MiddlewareType, audit.MiddlewareType, tokenexchange.MiddlewareType,
+			validating.MiddlewareType, mutating.MiddlewareType,
+		} {
+			assert.NotContains(t, middlewareTypes(runConfig), mt)
+		}
+		assert.Empty(t, runConfig.AuthzConfigPath)
+		assert.Nil(t, runConfig.AuditConfig)
+	})
+
+	t.Run("request authz path replaces the persisted one", func(t *testing.T) {
+		t.Parallel()
+		oldPath, newPath := writeAuthz(t), writeAuthz(t)
+		persisted := &runner.RunConfig{AuthzConfigPath: oldPath, AuthzConfig: &authz.Config{Version: "old"}}
+		runConfig := build(t, newRequest(newPath), persisted)
+		assert.Equal(t, newPath, runConfig.AuthzConfigPath)
+		require.NotNil(t, runConfig.AuthzConfig)
+		assert.NotEqual(t, "old", runConfig.AuthzConfig.Version)
+		assert.Contains(t, middlewareTypes(runConfig), authz.MiddlewareType)
+	})
+
+	t.Run("persisted token exchange and default audit reach the middleware", func(t *testing.T) {
+		t.Parallel()
+		persisted := &runner.RunConfig{
+			AuditConfig: audit.DefaultConfig(),
+			TokenExchangeConfig: &tokenexchange.Config{
+				TokenURL: "https://issuer.example.com/token", ClientID: "client", Audience: "aud",
+			},
+		}
+		runConfig := build(t, newRequest(""), persisted)
+		assert.NotNil(t, runConfig.AuditConfig)
+		assert.Contains(t, middlewareTypes(runConfig), audit.MiddlewareType)
+		idx := slices.IndexFunc(runConfig.MiddlewareConfigs, func(mw types.MiddlewareConfig) bool {
+			return mw.Type == tokenexchange.MiddlewareType
+		})
+		require.GreaterOrEqual(t, idx, 0)
+		assert.Contains(t, string(runConfig.MiddlewareConfigs[idx].Parameters), "https://issuer.example.com/token")
+		assert.Contains(t, string(runConfig.MiddlewareConfigs[idx].Parameters), "aud")
+	})
 }
 
 // writeFactorySentinelConfig writes a YAML config file with DisableUsageMetrics: true

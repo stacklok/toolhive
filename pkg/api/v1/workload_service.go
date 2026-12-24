@@ -5,11 +5,13 @@ package v1
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +21,8 @@ import (
 	httpval "github.com/stacklok/toolhive-core/validation/http"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
+	"github.com/stacklok/toolhive/pkg/authz"
 	"github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/container/templates"
@@ -31,6 +35,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/transport"
 	"github.com/stacklok/toolhive/pkg/transport/types"
+	"github.com/stacklok/toolhive/pkg/webhook"
 	"github.com/stacklok/toolhive/pkg/workloads"
 	wterrors "github.com/stacklok/toolhive/pkg/workloads/types/errors"
 )
@@ -127,41 +132,20 @@ func (s *WorkloadService) UpdateWorkloadFromRequest(ctx context.Context, name st
 	// the policy gate below evaluates it - a policy can't be bypassed by
 	// echoing an unchanged config back.
 	//
-	// Only load state when an echo or a write-only OIDC secret is even
-	// possible, to keep the extra I/O off requests that don't need it.
-	// Missing state falls through with persisted left nil - the workload
-	// exists (the handler already checked), only its state file doesn't,
-	// so this can't be an echo and the protocol-scheme guard below is the
-	// correct 400, not a 404. Likewise, an absent stored OIDC config cannot
-	// supply a secret. Any other load error (corrupt file, cancelled context)
-	// is surfaced instead of silently disabling the echo check and producing
-	// a misleading 400.
-	// runtimeConfigFromRequest is called again in BuildFullRunConfig; it's
-	// pure (Clone-then-normalize), so the duplicate call just decides whether
-	// a state read is needed at all. Gating on it rather than the raw
-	// req.RuntimeConfig != nil means a request with an empty/whitespace-only
-	// runtime_config (which normalizes away to nothing) never reads state.
-	persisted, err := func() (*runner.RunConfig, error) {
-		runtimeConfig := runtimeConfigFromRequest(req)
-		needsRuntimeConfig := runtimeConfig != nil &&
-			(req.URL != "" || !runner.IsImageProtocolScheme(req.Image))
-		needsOIDCSecret := hasOIDCValidatorConfig(req.OIDC) && req.OIDC.ClientSecret == ""
-		if !needsRuntimeConfig && !needsOIDCSecret {
-			return nil, nil
-		}
-		p, err := runner.LoadState(ctx, name)
-		switch {
-		case err == nil:
-			return p, nil
-		case errors.Is(err, wterrors.ErrRunConfigNotFound):
-			// No persisted state to echo against or retrieve a secret from.
-			return nil, nil
-		default:
-			return nil, fmt.Errorf("failed to load persisted state for workload %q: %w", name, err)
-		}
-	}()
-	if err != nil {
-		return nil, err
+	// State is always loaded: besides the echo and OIDC secret cases above, an
+	// edit keeps the authorization, audit, token exchange and webhook settings
+	// the API cannot express. Missing state falls through with persisted nil -
+	// the workload exists (the handler already checked), only its state file
+	// doesn't, so this can't be an echo and the protocol-scheme guard is the
+	// correct 400, not a 404. Any other load error (corrupt file, cancelled
+	// context) is surfaced instead of silently dropping those protections.
+	persisted, err := runner.LoadState(ctx, name)
+	switch {
+	case err == nil:
+	case errors.Is(err, wterrors.ErrRunConfigNotFound):
+		persisted = nil
+	default:
+		return nil, fmt.Errorf("failed to load persisted state for workload %q: %w", name, err)
 	}
 
 	// Build the full run config
@@ -397,6 +381,8 @@ func (s *WorkloadService) BuildFullRunConfig(
 			retriever.ErrInvalidRunConfig, req.ProxyReadTimeout, parseErr)
 	}
 
+	kept := settingsKeptOnEdit(req, persisted)
+
 	options := []runner.RunConfigBuilderOption{
 		runner.WithRuntime(s.containerRuntime),
 		runner.WithCmdArgs(req.CmdArguments),
@@ -410,8 +396,12 @@ func (s *WorkloadService) BuildFullRunConfig(
 		runner.WithDebug(s.debugMode),
 		runner.WithVolumes(req.Volumes),
 		runner.WithSecrets(runSecrets),
-		runner.WithAuthzConfigPath(req.AuthzConfig),
-		runner.WithAuditConfigPath(""),
+		runner.WithAuthzConfigPath(kept.authzConfigPath),
+		runner.WithAuthzConfig(kept.authzConfig),
+		runner.WithAuditConfigPath(kept.auditConfigPath),
+		runner.WithTokenExchangeConfig(kept.tokenExchange),
+		runner.WithValidatingWebhooks(kept.validatingWebhooks),
+		runner.WithMutatingWebhooks(kept.mutatingWebhooks),
 		runner.WithPermissionProfile(req.PermissionProfile),
 		runner.WithNetworkIsolation(networkIsolationEnabled(req.NetworkIsolation)),
 		runner.WithTrustProxyHeaders(req.TrustProxyHeaders),
@@ -422,7 +412,7 @@ func (s *WorkloadService) BuildFullRunConfig(
 		runner.WithTransportAndPorts(req.Transport, req.ProxyPort, req.TargetPort),
 		runner.WithMaxRequestBodySize(req.MaxRequestBodySize),
 		runner.WithProxyReadTimeout(proxyReadTimeout),
-		runner.WithAuditEnabled(false, ""),
+		runner.WithAuditEnabled(kept.enableAudit, kept.auditConfigPath),
 		runner.WithTokenValidatorConfig(apiOIDCConfig),
 		runner.WithToolsFilter(req.ToolsFilter),
 		runner.WithToolsOverride(toolsOverride),
@@ -483,13 +473,13 @@ func (s *WorkloadService) BuildFullRunConfig(
 	options = append(options,
 		runner.WithMiddlewareFromFlags(
 			apiOIDCConfig,
-			nil, // tokenExchangeConfig - not supported via API yet
+			kept.tokenExchange,
 			req.ToolsFilter,
 			toolsOverride,
 			telemetryConfig,
-			req.AuthzConfig,
-			false,
-			"",
+			kept.authzConfigPath,
+			kept.enableAudit,
+			kept.auditConfigPath,
 			req.Name,
 			transportType,
 			cfg.DisableUsageMetrics,
@@ -825,4 +815,59 @@ func applyRemoteDefaults(req *createRequest, md *regtypes.RemoteServerMetadata) 
 	if len(req.Headers) == 0 && len(md.Headers) > 0 {
 		req.Headers = md.Headers
 	}
+}
+
+// keptSettings holds the settings the API cannot express and an edit therefore
+// carries over from the persisted RunConfig.
+type keptSettings struct {
+	authzConfigPath    string
+	authzConfig        *authz.Config
+	enableAudit        bool
+	auditConfigPath    string
+	tokenExchange      *tokenexchange.Config
+	validatingWebhooks []webhook.Config
+	mutatingWebhooks   []webhook.Config
+}
+
+// settingsKeptOnEdit returns the authorization, audit, token exchange and
+// webhook settings an edit keeps. A non-empty authz_config path in the request
+// replaces the persisted authorization config. The other settings have no API
+// field, so the persisted ones are always kept, as the upgrade applier does.
+func settingsKeptOnEdit(req *createRequest, persisted *runner.RunConfig) keptSettings {
+	kept := keptSettings{authzConfigPath: req.AuthzConfig}
+	if persisted == nil {
+		return kept
+	}
+	if kept.authzConfigPath == "" {
+		kept.authzConfigPath = persisted.AuthzConfigPath
+		kept.authzConfig = persisted.AuthzConfig
+	}
+	kept.enableAudit = persisted.AuditConfig != nil
+	kept.auditConfigPath = persisted.AuditConfigPath
+	kept.tokenExchange = persistedTokenExchange(persisted)
+	kept.validatingWebhooks = slices.Clone(persisted.ValidatingWebhooks)
+	kept.mutatingWebhooks = slices.Clone(persisted.MutatingWebhooks)
+	return kept
+}
+
+// persistedTokenExchange returns the token exchange config of a persisted
+// workload. A workload created with `thv run` keeps it only in its saved
+// middleware list, not in RunConfig.TokenExchangeConfig, so that list is read
+// when the field is empty.
+func persistedTokenExchange(persisted *runner.RunConfig) *tokenexchange.Config {
+	if persisted.TokenExchangeConfig != nil {
+		return persisted.TokenExchangeConfig
+	}
+	for _, mw := range persisted.MiddlewareConfigs {
+		if mw.Type != tokenexchange.MiddlewareType {
+			continue
+		}
+		var params tokenexchange.MiddlewareParams
+		if err := json.Unmarshal(mw.Parameters, &params); err != nil {
+			slog.Warn("ignoring unreadable token exchange middleware config", "error", err)
+			return nil
+		}
+		return params.TokenExchangeConfig
+	}
+	return nil
 }

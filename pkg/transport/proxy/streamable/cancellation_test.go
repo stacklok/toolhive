@@ -393,6 +393,19 @@ func TestCancelIndex(t *testing.T) {
 			},
 			takeSess: "c", takeAt: t0.Add(ttl), wantLeft: 1,
 		},
+		{
+			name:     "a subscription stream stays cancellable past the ttl",
+			setup:    func(c *cancelIndex) { c.addStream("a", one, "a|1", t0) },
+			takeSess: "a", takeAt: t0.Add(10 * ttl), want: []string{"a|1"},
+		},
+		{
+			name: "add does not sweep a subscription stream",
+			setup: func(c *cancelIndex) {
+				c.addStream("a", one, "a|1", t0)
+				c.add("b", one, "b|1", t0.Add(10*ttl))
+			},
+			takeSess: "c", takeAt: t0.Add(10 * ttl), wantLeft: 2,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

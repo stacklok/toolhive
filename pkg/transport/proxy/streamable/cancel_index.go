@@ -22,7 +22,9 @@ import (
 // it is added before the request is sent upstream, and removed when the backend
 // answers it (routeResponseToWaiter), when a cancellation for it is forwarded
 // (take), or after ttl, so a request the backend never answers does not keep
-// its entry forever. Expired entries are swept lazily from add.
+// its entry forever. Expired entries are swept lazily from add. A
+// subscription stream has no request timeout, so its entry has no ttl either
+// and is removed when the stream's handler returns (addStream).
 //
 // Entries are also recorded for sessionless requests (whose routing token no
 // cancellation can name, since handlePostMessage only accepts notifications on
@@ -66,6 +68,17 @@ func newCancelIndex(ttl time.Duration) *cancelIndex {
 // returned channel is closed if a cancellation for the request is forwarded
 // (see take).
 func (c *cancelIndex) add(sessID string, id jsonrpc2.ID, ck string, now time.Time) <-chan struct{} {
+	return c.addEntry(sessID, id, ck, now, now.Add(c.ttl))
+}
+
+// addStream is add for a subscription stream, which has no request timeout:
+// its entry does not expire, and the caller removes it when the stream ends.
+func (c *cancelIndex) addStream(sessID string, id jsonrpc2.ID, ck string, now time.Time) <-chan struct{} {
+	return c.addEntry(sessID, id, ck, now, time.Time{})
+}
+
+// addEntry records the entry; a zero expires means it never expires.
+func (c *cancelIndex) addEntry(sessID string, id jsonrpc2.ID, ck string, now, expires time.Time) <-chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !now.Before(c.nextSweep) {
@@ -73,7 +86,7 @@ func (c *cancelIndex) add(sessID string, id jsonrpc2.ID, ck string, now time.Tim
 		c.nextSweep = now.Add(c.ttl)
 	}
 	owner := cancelRequestKey{sessID: sessID, id: id}
-	e := &cancelEntry{ck: ck, owner: owner, expires: now.Add(c.ttl), cancelled: make(chan struct{})}
+	e := &cancelEntry{ck: ck, owner: owner, expires: expires, cancelled: make(chan struct{})}
 	c.byKey[ck] = e
 	if c.byRequest[owner] == nil {
 		c.byRequest[owner] = map[string]struct{}{}
@@ -102,7 +115,7 @@ func (c *cancelIndex) take(sessID string, id jsonrpc2.ID, now time.Time) []*canc
 	for ck := range c.byRequest[cancelRequestKey{sessID: sessID, id: id}] {
 		e := c.byKey[ck]
 		c.deleteLocked(e)
-		if now.Before(e.expires) {
+		if !e.expiredAt(now) {
 			taken = append(taken, e)
 		}
 	}
@@ -119,10 +132,15 @@ func (c *cancelIndex) size() int {
 // sweepLocked drops every entry that has expired at now. c.mu must be held.
 func (c *cancelIndex) sweepLocked(now time.Time) {
 	for _, e := range c.byKey {
-		if !now.Before(e.expires) {
+		if e.expiredAt(now) {
 			c.deleteLocked(e)
 		}
 	}
+}
+
+// expiredAt reports whether e has expired at now.
+func (e *cancelEntry) expiredAt(now time.Time) bool {
+	return !e.expires.IsZero() && !now.Before(e.expires)
 }
 
 // deleteLocked removes e from both maps. c.mu must be held.

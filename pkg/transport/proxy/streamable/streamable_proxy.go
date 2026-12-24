@@ -1242,7 +1242,13 @@ func (p *HTTPProxy) sendCorrelatedRequest(
 	proxiedMsg := encodeRequestWithID(req, ck)
 	// Recorded before the send, so a fast response cannot arrive (and find
 	// nothing to remove) before the entry exists.
-	cancelled = p.cancels.add(sessID, req.ID, ck, time.Now())
+	if opensSubscriptionStream(req.Method) {
+		cancelled = p.cancels.addStream(sessID, req.ID, ck, time.Now())
+		release := cleanup
+		cleanup = func() { p.cancels.remove(ck); release() }
+	} else {
+		cancelled = p.cancels.add(sessID, req.ID, ck, time.Now())
+	}
 	if err := p.SendMessageToDestination(proxiedMsg); err != nil {
 		p.cancels.remove(ck)
 		cleanup()

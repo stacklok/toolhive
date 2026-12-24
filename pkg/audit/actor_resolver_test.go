@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -308,6 +309,22 @@ func TestAuditor_EnricherCannotSetActorKeys(t *testing.T) {
 	}
 	assert.Equal(t, want, requireOneEvent(t, decodeLines(t, buf.String()))["subjects"],
 		"the enricher adds its own keys and cannot set or override an actor key")
+}
+
+func TestAuditor_BuilderAddsConfiguredClaimsWithoutReplacingActor(t *testing.T) {
+	t.Parallel()
+
+	cfg := &Config{AdditionalSubjectClaims: []string{"tenant_id", "issuer", "token_fingerprint"}}
+	auditor, buf := newBuilderAuditor(t, cfg, userResolver)
+	identity := builderTestIdentity()
+	identity.Claims["tenant_id"] = "acme"
+	identity.Claims["issuer"] = "ignored"
+	identity.Claims["token_fingerprint"] = "ignored"
+	serveBuilder(auditor, innerAuthAs(identity)(statusHandler(http.StatusOK)), newToolsCallRequest())
+
+	want := maps.Clone(wantUserSubjects)
+	want["tenant_id"] = "acme"
+	assert.Equal(t, want, requireOneEvent(t, decodeLines(t, buf.String()))["subjects"])
 }
 
 func TestAuditor_BuilderModeApplicationErrorIsFailure(t *testing.T) {

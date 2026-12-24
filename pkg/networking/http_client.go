@@ -549,3 +549,52 @@ func (b *HttpClientBuilder) Build() (*http.Client, error) {
 
 	return client, nil
 }
+
+// NewTransportWithCABundle returns a clone of http.DefaultTransport carrying the
+// given dial-control hook (see CloneDefaultTransportWithDialControl) that trusts
+// the system root CAs plus the CA certificate(s) in the bundle.
+//
+// caBundleData holds raw PEM bytes and takes precedence over caBundlePath, a
+// file to read. With both empty no TLS configuration is changed. It always
+// returns a fresh transport, never http.DefaultTransport itself.
+func NewTransportWithCABundle(
+	caBundlePath string,
+	caBundleData []byte,
+	control func(network, address string, c syscall.RawConn) error,
+) (*http.Transport, error) {
+	t := CloneDefaultTransportWithDialControl(control)
+
+	caPEM := caBundleData
+	if len(caPEM) == 0 && caBundlePath != "" {
+		var err error
+		caPEM, err = os.ReadFile(caBundlePath) //nolint:gosec // CA bundle path is validated by config validator (no path traversal)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read CA bundle from %s: %w", caBundlePath, err)
+		}
+	}
+	if len(caPEM) == 0 {
+		return t, nil
+	}
+
+	caCertPool, err := x509.SystemCertPool()
+	if err != nil {
+		// Fall back to empty pool if system certs can't be loaded
+		caCertPool = x509.NewCertPool()
+	}
+	if !caCertPool.AppendCertsFromPEM(caPEM) {
+		source := "inline data"
+		if len(caBundleData) == 0 {
+			source = caBundlePath
+		}
+		return nil, fmt.Errorf("failed to parse CA certificate from %s", source)
+	}
+
+	if t.TLSClientConfig == nil {
+		t.TLSClientConfig = &tls.Config{}
+	} else {
+		t.TLSClientConfig = t.TLSClientConfig.Clone()
+	}
+	t.TLSClientConfig.RootCAs = caCertPool
+	t.TLSClientConfig.MinVersion = tls.VersionTLS12
+	return t, nil
+}

@@ -520,6 +520,7 @@ func (p *HTTPProxy) serveStream(
 // streamKeepAliveInterval is how often handleGet writes a keep-alive and
 // checks its session: sseKeepAliveInterval, or half the session TTL when that
 // is shorter, so an open stream refreshes its session before it can expire.
+// requestKeepAlive uses the same interval, without a session check.
 func (p *HTTPProxy) streamKeepAliveInterval() time.Duration {
 	return min(sseKeepAliveInterval, p.sessionTTL/2)
 }
@@ -825,6 +826,7 @@ func (p *HTTPProxy) handleSingleRequest(
 // A subscription stream (see opensSubscriptionStream) gets its route before the
 // send, has no requestTimeout, and ends if its buffer fills (see offer). A
 // handler returning early sends one notifications/cancelled (abandonRequest).
+// A listen stream also gets keep-alive comments (see requestKeepAlive).
 func (p *HTTPProxy) handleSingleRequestSSE(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -861,8 +863,17 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 		stream.claimCancel(func() { p.abandonRequest(req.Method, ck, waitCh, reason) })
 	}
 
+	keepAlive, stopKeepAlive := p.requestKeepAlive(req.Method)
+	defer stopKeepAlive()
+
 	for {
 		select {
+		case <-keepAlive:
+			if err := writeSSEKeepAlive(w, flusher); err != nil {
+				slog.Debug("failed to write keep-alive", "error", err)
+				abandon(cancelReasonWriteFailed)
+				return
+			}
 		case progressMsg := <-deliverCh:
 			// deliverCh is nil when req carried no progressToken (see
 			// setupProgressRouting); a nil channel's case is never selected,
@@ -883,17 +894,12 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 			return
 		case <-stream.ended():
 			// Already cancelled upstream: write the queue, then why it ends (client resumes).
-			if drainPendingSSEProgress(w, flusher, stream.messages()) {
-				writeSSEErrorEvent(w, flusher, req.ID, errSubscriptionStreamOverflow)
-			}
+			// There is no response to pass on, and ended is closed, so none is written.
+			p.finishSSERequest(w, flusher, nil, ck, req.ID, deliverCh, stream)
 			return
 		case <-ctx.Done():
 			abandon(cancelReasonFor(ctx.Err()))
-			if errors.Is(ctx.Err(), context.Canceled) {
-				// The client left: abort like a cut-off response, so audit sees a failure.
-				panic(http.ErrAbortHandler)
-			}
-			writeSSEErrorEvent(w, flusher, req.ID, ctx.Err())
+			endInterruptedSSERequest(w, flusher, req.ID, ctx.Err())
 			return
 		case <-p.shutdownCh:
 			// Matches the prior (pre-progress) behavior: proxy shutdown while a
@@ -923,12 +929,33 @@ func (p *HTTPProxy) finishSSERequest(
 	}
 }
 
+// endInterruptedSSERequest ends the response to a request whose context ended with err.
+func endInterruptedSSERequest(w http.ResponseWriter, flusher http.Flusher, id jsonrpc2.ID, err error) {
+	if errors.Is(err, context.Canceled) {
+		// The client left: abort like a cut-off response, so audit sees a failure.
+		panic(http.ErrAbortHandler)
+	}
+	writeSSEErrorEvent(w, flusher, id, err)
+}
+
 // requestContext bounds ctx by requestTimeout, except for a subscription stream.
 func (p *HTTPProxy) requestContext(ctx context.Context, method string) (context.Context, context.CancelFunc) {
 	if opensSubscriptionStream(method) {
 		return context.WithCancel(ctx)
 	}
 	return context.WithTimeout(ctx, p.requestTimeout)
+}
+
+// requestKeepAlive returns the keep-alive ticks for the SSE response to method and a
+// func to stop them. Only a listen stream gets any: it may stay silent for hours, and
+// a failed write is how a client that vanished without closing is noticed. An
+// events/stream has the server's heartbeats, other requests have requestTimeout.
+func (p *HTTPProxy) requestKeepAlive(method string) (<-chan time.Time, func()) {
+	if method != methodSubscriptionsListen {
+		return nil, func() {}
+	}
+	ticker := time.NewTicker(p.streamKeepAliveInterval())
+	return ticker.C, ticker.Stop
 }
 
 func startRequestSSEStream(w http.ResponseWriter, sessID string, setSessionHeader bool) (http.Flusher, bool) {

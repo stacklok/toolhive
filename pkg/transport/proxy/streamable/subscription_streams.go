@@ -4,6 +4,7 @@
 package streamable
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -14,7 +15,7 @@ import (
 )
 
 // errSubscriptionStreamOverflow ends a stream that lost messages (slow client, dropped response).
-var errSubscriptionStreamOverflow = errors.New("stream ended: messages for it were dropped; reconnect with the last cursor")
+var errSubscriptionStreamOverflow = errors.New("stream ended: messages for it were dropped; reconnect with any last cursor")
 
 const (
 	// subscriptionIDMetaKey tags each stream notification with the request's id.
@@ -34,17 +35,19 @@ const (
 
 // opensSubscriptionStream reports whether method opens a stream (no requestTimeout).
 func opensSubscriptionStream(method string) bool {
-	return method == methodEventsStream
+	return method == methodEventsStream || method == methodSubscriptionsListen
 }
 
-// isSubscriptionStreamNotification reports whether method is routed to one stream
-// by its tag. list_changed is not: it describes the catalogue, not a stream.
+// isSubscriptionStreamNotification reports whether method belongs to an events/stream.
+// list_changed does not: it describes the catalogue, not a stream.
 func isSubscriptionStreamNotification(method string) bool {
 	return strings.HasPrefix(method, eventNotificationPrefix) && method != methodEventsListChanged
 }
 
 // subscriptionStream is the delivery route of one in-flight stream request.
 type subscriptionStream struct {
+	// method is the request's method, which decides what the stream takes (see takes).
+	method string
 	// deliver carries notifications to the handler; never closed.
 	deliver chan jsonrpc2.Message
 	// overflowed is closed once, when deliver was full.
@@ -67,10 +70,21 @@ func newSubscriptionStreamFor(req *jsonrpc2.Request) *subscriptionStream {
 		return nil
 	}
 	return &subscriptionStream{
+		method:     req.Method,
 		deliver:    make(chan jsonrpc2.Message, subscriptionStreamBufferSize),
 		overflowed: make(chan struct{}),
 		originalID: req.ID,
 	}
+}
+
+// takes reports whether s carries a notification with method that is tagged for it:
+// an events/stream only its events, a listen stream any but progress, which is
+// routed by its token (see routeProgress).
+func (s *subscriptionStream) takes(method string) bool {
+	if s.method == methodSubscriptionsListen {
+		return method != methodProgress
+	}
+	return isSubscriptionStreamNotification(method)
 }
 
 // messages returns the delivery channel, nil for a nil stream (never selected).
@@ -170,13 +184,16 @@ func (r *subscriptionStreamRegistry) offer(
 }
 
 // endStreamOfDroppedMessage ends, as on overflow, the stream a dropped message is
-// for: a final response it would never get, or an event its cursor would skip.
+// for: a final response it would never get, or a notification it would miss.
 func (p *HTTPProxy) endStreamOfDroppedMessage(msg jsonrpc2.Message) {
 	ck, cancel := "", func() {} // the backend has finished a response's request
 	if m, ok := msg.(*jsonrpc2.Response); ok {
 		ck, _ = m.ID.Raw().(string)
-	} else if m, ok := msg.(*jsonrpc2.Request); ok && isSubscriptionStreamNotification(m.Method) {
+	} else if m, ok := msg.(*jsonrpc2.Request); ok && !m.ID.IsValid() && hasSubscriptionTag(m.Params) {
 		_, _, ck, _ = decodeSubscriptionTag(m.Params)
+		if s, ok := p.subStreams.lookup(ck); !ok || !s.takes(m.Method) {
+			return
+		}
 		cancel = func() { p.sendCancelled(ck, cancelReasonDropped) }
 	}
 	if s, ok := p.subStreams.take(ck); ok {
@@ -197,14 +214,28 @@ func decodeSubscriptionTag(raw json.RawMessage) (params, meta map[string]json.Ra
 	return params, meta, ck, nil
 }
 
+// hasSubscriptionTag reports whether raw, notification params, names a stream in
+// its tag, even one that cannot exist: such a notification is for nobody else.
+func hasSubscriptionTag(raw json.RawMessage) bool {
+	// Skips decoding all other params. Not the full key: an encoder may escape its slash.
+	if !bytes.Contains(raw, []byte("subscriptionId")) {
+		return false
+	}
+	_, meta, _, _ := decodeSubscriptionTag(raw)
+	_, ok := meta[subscriptionIDMetaKey]
+	return ok
+}
+
 // routeSubscriptionNotification delivers m, its id restored, to the stream its tag
-// names, else drops it. On overflow it cancels: the handler may be stuck writing.
+// names if that stream takes it, else drops it. On overflow it cancels: the handler
+// may be stuck writing.
 func (p *HTTPProxy) routeSubscriptionNotification(m *jsonrpc2.Request) {
 	// Only the tag is rewritten; the rest stays raw JSON, so event data passes exact.
 	params, meta, ck, err := decodeSubscriptionTag(m.Params)
 	s, ok := p.subStreams.lookup(ck)
-	if err != nil || !ok {
-		slog.Debug("dropping subscription notification: undecodable, or for no in-flight stream", "method", m.Method)
+	if err != nil || !ok || !s.takes(m.Method) {
+		//nolint:gosec // G706: method is from parsed JSON-RPC request
+		slog.Debug("dropping subscription notification: undecodable, or no in-flight stream takes it", "method", m.Method)
 		return
 	}
 

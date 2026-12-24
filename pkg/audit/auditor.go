@@ -365,7 +365,7 @@ func (a *Auditor) logAuditEvent(
 	// result reporting failure with result.isError.
 	var mcpResponse *mcp.ParsedMCPResponse
 	if outcome == OutcomeSuccess && a.config.ShouldDetectApplicationErrors() {
-		mcpResponse = a.detectApplicationError(rw)
+		mcpResponse = a.detectApplicationError(r, rw)
 		if mcpResponse != nil && (mcpResponse.HasError || mcpResponse.IsToolError) {
 			outcome = OutcomeApplicationError
 		}
@@ -402,27 +402,7 @@ func (a *Auditor) logAuditEvent(
 		event.Metadata.Extra[MetadataExtraKeyDenialReason] = denialReason
 	}
 
-	// Attach application error details so operators can see the JSON-RPC
-	// error code and message, or that the tool result reported isError,
-	// without enabling full response data capture. A tool error has no
-	// JSON-RPC code or message, so it does not get those fields.
-	if outcome == OutcomeApplicationError && mcpResponse != nil && mcpResponse.IsToolError {
-		if event.Metadata.Extra == nil {
-			event.Metadata.Extra = make(map[string]any)
-		}
-		event.Metadata.Extra["tool_result_is_error"] = true
-	}
-	if outcome == OutcomeApplicationError && mcpResponse != nil && mcpResponse.HasError {
-		if event.Metadata.Extra == nil {
-			event.Metadata.Extra = make(map[string]any)
-		}
-		event.Metadata.Extra["jsonrpc_error_code"] = mcpResponse.ErrorCode
-		msg := mcpResponse.ErrorMessage
-		if len(msg) > maxAuditErrorMessageLength {
-			msg = msg[:maxAuditErrorMessageLength]
-		}
-		event.Metadata.Extra["jsonrpc_error_message"] = msg
-	}
+	attachApplicationErrorDetails(event, outcome, mcpResponse)
 
 	// Add request/response data if configured
 	a.addEventData(event, r, rw, requestData)
@@ -556,15 +536,54 @@ func (*Auditor) determineOutcome(statusCode int) string {
 	}
 }
 
+// attachApplicationErrorDetails records why an application_error outcome was
+// chosen, so operators can see the JSON-RPC error code and message, or that
+// the tool result reported isError, without enabling full response data
+// capture. A tool error has no JSON-RPC code or message, so it does not get
+// those fields.
+func attachApplicationErrorDetails(event *AuditEvent, outcome string, mcpResponse *mcp.ParsedMCPResponse) {
+	if outcome != OutcomeApplicationError || mcpResponse == nil {
+		return
+	}
+	if mcpResponse.IsToolError {
+		if event.Metadata.Extra == nil {
+			event.Metadata.Extra = make(map[string]any)
+		}
+		event.Metadata.Extra["tool_result_is_error"] = true
+	}
+	if mcpResponse.HasError {
+		if event.Metadata.Extra == nil {
+			event.Metadata.Extra = make(map[string]any)
+		}
+		event.Metadata.Extra["jsonrpc_error_code"] = mcpResponse.ErrorCode
+		msg := mcpResponse.ErrorMessage
+		if len(msg) > maxAuditErrorMessageLength {
+			msg = msg[:maxAuditErrorMessageLength]
+		}
+		event.Metadata.Extra["jsonrpc_error_message"] = msg
+	}
+}
+
 // detectApplicationError inspects the captured response body prefix for a
 // top-level JSON-RPC error or a tool result with result.isError. The prefix
 // may end mid-body; ParseMCPResponse still finds an error whose "error"
 // member starts within it, and an isError read in full within it.
-func (*Auditor) detectApplicationError(rw *responseWriter) *mcp.ParsedMCPResponse {
+//
+// result.isError only has its tool-failure meaning on a tools/call result:
+// another method (an extension call, say) may return a successful payload
+// that happens to carry isError: true, and that is not a failure. So when
+// the parsed request method is known and is not tools/call, the flag is
+// cleared. An unknown method keeps it, so chains that run the auditor
+// without the parser still detect tool errors as before.
+func (*Auditor) detectApplicationError(r *http.Request, rw *responseWriter) *mcp.ParsedMCPResponse {
 	if rw.errorDetectionBody == nil {
 		return nil
 	}
-	return mcp.ParseMCPResponse(rw.errorDetectionBody.Bytes())
+	parsed := mcp.ParseMCPResponse(rw.errorDetectionBody.Bytes())
+	if method := mcpMethodFor(r); method != "" && method != "tools/call" {
+		parsed.IsToolError = false
+	}
+	return parsed
 }
 
 // extractSource extracts source information from the HTTP request.

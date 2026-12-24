@@ -856,7 +856,9 @@ mode writes the differences described in
   and message are recorded when they too were read in full, otherwise they are
   `0` and empty. A tool error is found when `result.isError` is read in full
   within those bytes, so a result whose content pushes `isError` past them
-  still records as `success`. Bodies on an SSE stream are not inspected. When a response is
+  still records as `success`. The `isError` check applies to `tools/call`
+  results: when the request method is known to be another method, a
+  successful payload carrying `isError: true` still records as `success`. Bodies on an SSE stream are not inspected. When a response is
   cut short by a handler panic (including `http.ErrAbortHandler` when a client
   disconnects mid-response), the audit middleware still records the event in a
   `defer` — with outcome `failure` for `http.ErrAbortHandler` and `error` for

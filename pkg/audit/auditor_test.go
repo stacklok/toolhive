@@ -1298,6 +1298,42 @@ func TestMiddlewareDetectsJSONRPCErrors(t *testing.T) {
 		assert.NotContains(t, extra, "jsonrpc_error_message")
 	})
 
+	t.Run("keeps outcome=success when a non-tool method returns isError", func(t *testing.T) {
+		t.Parallel()
+		var logBuf bytes.Buffer
+		detectErrors := true
+		config := &Config{
+			DetectApplicationErrors: &detectErrors,
+		}
+		auditor, err := NewAuditorWithTransport(config, "streamable-http")
+		require.NoError(t, err)
+		auditor.auditLogger = NewAuditLogger(&logBuf)
+
+		// result.isError only means tool failure on a tools/call result; a
+		// successful extension payload carrying the same member is not one.
+		response := `{"jsonrpc":"2.0","id":"1","result":{"isError":true,"detail":"extension payload"}}`
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, err := w.Write([]byte(response))
+			require.NoError(t, err)
+		})
+
+		middleware := auditor.Middleware(handler)
+		req := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":"1","method":"acme/extension","params":{}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(context.WithValue(req.Context(), mcp.MCPRequestContextKey,
+			&mcp.ParsedMCPRequest{Method: "acme/extension"}))
+		rr := httptest.NewRecorder()
+
+		middleware.ServeHTTP(rr, req)
+
+		assert.Equal(t, http.StatusOK, rr.Code)
+		events := decodeAuditEvents(t, &logBuf)
+		require.Len(t, events, 1)
+		assert.Equal(t, OutcomeSuccess, events[0]["outcome"])
+		assert.NotContains(t, logBuf.String(), "tool_result_is_error")
+	})
+
 	t.Run("keeps outcome=success for valid JSON-RPC result", func(t *testing.T) {
 		t.Parallel()
 		var logBuf bytes.Buffer

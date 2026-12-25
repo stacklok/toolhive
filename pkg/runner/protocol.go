@@ -642,9 +642,9 @@ func buildImageFromTemplateWithName(
 		slog.Debug("Using validated image name", "image", finalImageName)
 	}
 
-	// Log the build process
+	// Log the build process. The Dockerfile stays out of the log because its ENV lines
+	// hold resolved environment values; `thv build --dry-run` prints it on request.
 	slog.Debug("Building Docker image for package", "transport_type", transportType, "package", packageName)
-	slog.Debug("Using Dockerfile", "dockerfile_content", dockerfileContent)
 
 	if err := imageManager.BuildImage(ctx, buildCtx.Dir, finalImageName); err != nil {
 		return "", fmt.Errorf("failed to build Docker image: %w", err)

@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -304,6 +305,17 @@ func createTarFromDir(srcDir string, writer io.Writer) error {
 	})
 }
 
+// envStepRegex matches the line that Docker (`Step 2/17 : ENV KEY="value"`) and Podman
+// (`[1/2] STEP 2/17: ENV KEY="value"`) print before an ENV instruction, up to its first key.
+var envStepRegex = regexp.MustCompile(`(?im)^((?:\[[^\]]*\] )*STEP \d+(?:/\d+)? ?: ENV\s+[^\s=]+).*`)
+
+// redactEnvStep removes the values of ENV instructions from build output. Build env values can
+// be credentials resolved from the secrets store. Everything after the first key is removed,
+// because a value can hold spaces, quotes and "=".
+func redactEnvStep(output string) string {
+	return envStepRegex.ReplaceAllString(output, "${1}=[REDACTED]")
+}
+
 // parseBuildOutput parses the Docker image build output and formats it in a more readable way
 func parseBuildOutput(reader io.Reader, writer io.Writer) error {
 	decoder := json.NewDecoder(reader)
@@ -327,7 +339,7 @@ func parseBuildOutput(reader io.Reader, writer io.Writer) error {
 
 		// Print the stream output
 		if buildOutput.Stream != "" {
-			if _, err := fmt.Fprint(writer, buildOutput.Stream); err != nil {
+			if _, err := fmt.Fprint(writer, redactEnvStep(buildOutput.Stream)); err != nil {
 				slog.Debug("failed to write build output", "error", err)
 			}
 		}

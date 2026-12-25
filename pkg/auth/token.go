@@ -1799,11 +1799,17 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 				// written, now that the in-place mutation is done.
 				logCtx := WithIdentity(r.Context(), identity)
 				var reauthErr *UpstreamReauthRequiredError
+				var unavailableErr *UpstreamRefreshUnavailableError
 				switch {
 				case errors.Is(loadErr, ErrUpstreamStorageUnavailable):
 					slog.WarnContext(logCtx, "upstream token storage unavailable",
 						"error", loadErr,
 					)
+					http.Error(w, "authentication service temporarily unavailable", http.StatusServiceUnavailable)
+					return
+				case errors.As(loadErr, &unavailableErr):
+					slog.WarnContext(logCtx, "upstream token refresh failed; returning 503",
+						"providers", unavailableErr.FailedProviders)
 					http.Error(w, "authentication service temporarily unavailable", http.StatusServiceUnavailable)
 					return
 				case errors.As(loadErr, &reauthErr):

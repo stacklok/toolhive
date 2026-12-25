@@ -161,6 +161,9 @@ func TestUpstreamRefreshRejection_ReachesServiceCallers(t *testing.T) {
 				"GetAllUpstreamCredentials: %v", failed["idp"])
 			assert.Equal(t, tt.wantPermanent, oautherr.IsPermanentCredentialError(failed["idp"]),
 				"GetAllUpstreamCredentials: %v", failed["idp"])
+			// Each answer in this table is an OAuth verdict or a transient failure.
+			assert.Equal(t, !tt.wantPermanent, upstreamtoken.IsTransientRefreshFailure(failed["idp"]),
+				"IsTransientRefreshFailure: %v", failed["idp"])
 			assertRetrieveErrorInChain(t, failed["idp"], tt.wantStatus)
 		})
 	}

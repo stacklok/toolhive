@@ -116,6 +116,10 @@ func (s *SSEResponseProcessor) ProcessResponse(resp *http.Response) error {
 	if _, err := sessionbinding.FromIdentity(identity); err != nil {
 		return err
 	}
+	var baseURL *url.URL
+	if resp.Request != nil {
+		baseURL = resp.Request.URL
+	}
 	pr, pw := io.Pipe()
 	originalBody := resp.Body
 	resp.Body = pr
@@ -133,7 +137,7 @@ func (s *SSEResponseProcessor) ProcessResponse(resp *http.Response) error {
 				slog.Debug("failed to close upstream SSE body", "error", err)
 			}
 		}()
-		s.processSSEStream(ctx, originalBody, pw, rewriteConfig)
+		s.processSSEStream(ctx, originalBody, pw, rewriteConfig, baseURL)
 	}()
 
 	return nil
@@ -225,6 +229,7 @@ func rewriteEndpointURL(originalURL string, config sseRewriteConfig) (string, er
 type sseLineProcessor struct {
 	proxy            *TransparentProxy
 	rewriteConfig    sseRewriteConfig
+	baseURL          *url.URL
 	currentEventType string
 	ctx              context.Context
 	err              error
@@ -271,7 +276,15 @@ func (s *sseLineProcessor) processDataLine(line string) string {
 
 // extractSessionID extracts and stores the session ID from a data line.
 func (s *sseLineProcessor) extractSessionID(endpoint string) error {
-	parsed, err := url.Parse(endpoint)
+	var (
+		parsed *url.URL
+		err    error
+	)
+	if s.baseURL != nil {
+		parsed, err = s.baseURL.Parse(endpoint)
+	} else {
+		parsed, err = url.Parse(endpoint)
+	}
 	if err != nil {
 		return sessionbinding.ErrNotFound
 	}
@@ -280,6 +293,13 @@ func (s *sseLineProcessor) extractSessionID(endpoint string) error {
 		return sessionbinding.ErrNotFound
 	}
 	sess := session.NewProxySession(normalizeSessionID(sid))
+	endpointPath := normalizeEndpointPath(parsed.Path)
+	sess.SetMetadata(sessionMetadataEndpointPath, endpointPath)
+	if s.baseURL != nil {
+		if streamPath := normalizeEndpointPath(s.baseURL.Path); streamPath != endpointPath {
+			sess.SetMetadata(sessionMetadataStreamPath, streamPath)
+		}
+	}
 	if err := sessionbinding.AddOwnedSession(s.ctx, s.proxy.sessionManager, sess); err != nil {
 		return err
 	}
@@ -307,7 +327,7 @@ func (s *sseLineProcessor) rewriteDataLine(line, dataContent string) string {
 
 // processSSEStream processes an SSE stream, extracting session IDs and rewriting URLs.
 func (s *SSEResponseProcessor) processSSEStream(
-	ctx context.Context, originalBody io.Reader, pw *io.PipeWriter, rewriteConfig sseRewriteConfig,
+	ctx context.Context, originalBody io.Reader, pw *io.PipeWriter, rewriteConfig sseRewriteConfig, baseURL *url.URL,
 ) {
 	scanner := bufio.NewScanner(originalBody)
 	// NOTE: The following line mitigates the issue of the response body being too large.
@@ -320,6 +340,7 @@ func (s *SSEResponseProcessor) processSSEStream(
 		ctx:           ctx,
 		proxy:         s.proxy,
 		rewriteConfig: rewriteConfig,
+		baseURL:       baseURL,
 	}
 
 	for scanner.Scan() {

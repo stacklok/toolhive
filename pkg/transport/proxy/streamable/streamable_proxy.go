@@ -541,6 +541,7 @@ func (p *HTTPProxy) serveStream(
 // streamKeepAliveInterval is how often handleGet writes a keep-alive and
 // checks its session: sseKeepAliveInterval, or half the session TTL when that
 // is shorter, so an open stream refreshes its session before it can expire.
+// requestKeepAlive uses the same interval, without a session check.
 func (p *HTTPProxy) streamKeepAliveInterval() time.Duration {
 	return min(sseKeepAliveInterval, p.sessionTTL/2)
 }
@@ -851,6 +852,7 @@ func (p *HTTPProxy) handleSingleRequest(
 // A subscription stream (see opensSubscriptionStream) gets its route before the
 // send, has no requestTimeout, and ends if its buffer fills (see offer). A
 // handler returning early sends one notifications/cancelled (abandonRequest).
+// A listen stream also gets keep-alive comments (see requestKeepAlive).
 func (p *HTTPProxy) handleSingleRequestSSE(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -858,14 +860,10 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 	req *jsonrpc2.Request,
 	setSessionHeader bool,
 ) {
-	if streamIDTooLong(req) {
-		writeHTTPError(w, http.StatusBadRequest, "Request id too long for a subscription stream")
-		return
-	}
 	ctx, cancel := p.requestContext(ctx, req.Method)
 	defer cancel()
 
-	flusher, ok := startRequestSSEStream(w, sessID, setSessionHeader)
+	flusher, ok := startRequestSSEStream(w, sessID, req, setSessionHeader)
 	if !ok {
 		return
 	}
@@ -887,8 +885,17 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 		stream.claimCancel(func() { p.abandonRequest(req.Method, ck, waitCh, reason) })
 	}
 
+	keepAlive, stopKeepAlive := p.requestKeepAlive(req.Method)
+	defer stopKeepAlive()
+
 	for {
 		select {
+		case <-keepAlive:
+			if err := writeSSEKeepAlive(w, flusher); err != nil {
+				slog.Debug("failed to write keep-alive", "error", err)
+				abandon(cancelReasonWriteFailed)
+				return
+			}
 		case progressMsg := <-deliverCh:
 			// deliverCh is nil when req carried no progressToken (see
 			// setupProgressRouting); a nil channel's case is never selected,
@@ -909,9 +916,8 @@ func (p *HTTPProxy) handleSingleRequestSSE(
 			return
 		case <-stream.ended():
 			// Already cancelled upstream: write the queue, then why it ends (client resumes).
-			if drainPendingSSEProgress(w, flusher, stream.messages()) {
-				writeSSEErrorEvent(w, flusher, req.ID, errSubscriptionStreamOverflow)
-			}
+			// There is no response to pass on, and ended is closed, so none is written.
+			p.finishSSERequest(w, flusher, nil, ck, req.ID, deliverCh, stream)
 			return
 		case <-cancelled:
 			// The stream has started, so it simply ends with no final
@@ -987,7 +993,27 @@ func (p *HTTPProxy) requestContext(ctx context.Context, method string) (context.
 	return context.WithTimeout(ctx, p.requestTimeout)
 }
 
-func startRequestSSEStream(w http.ResponseWriter, sessID string, setSessionHeader bool) (http.Flusher, bool) {
+// requestKeepAlive returns the keep-alive ticks for the SSE response to method and a
+// func to stop them. Only a listen stream gets any: it may stay silent for hours, and
+// a failed write is how a client that vanished without closing is noticed. An
+// events/stream has the server's heartbeats, other requests have requestTimeout.
+func (p *HTTPProxy) requestKeepAlive(method string) (<-chan time.Time, func()) {
+	if method != methodSubscriptionsListen {
+		return nil, func() {}
+	}
+	ticker := time.NewTicker(p.streamKeepAliveInterval())
+	return ticker.C, ticker.Stop
+}
+
+// startRequestSSEStream starts the SSE response to req. It reports false if it has
+// answered with an HTTP error instead, such as for a stream id over the limit.
+func startRequestSSEStream(
+	w http.ResponseWriter, sessID string, req *jsonrpc2.Request, setSessionHeader bool,
+) (http.Flusher, bool) {
+	if streamIDTooLong(req) {
+		writeHTTPError(w, http.StatusBadRequest, "Request id too long for a subscription stream")
+		return nil, false
+	}
 	if !setSessionHeader {
 		return startSSEStream(w, nil)
 	}

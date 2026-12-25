@@ -620,7 +620,7 @@ export TOOLHIVE_PROXY_REQUEST_TIMEOUT=5m
 thv run my-slow-server
 ```
 
-An `events/stream` request with an SSE response is exempt: it stays open until the client or the server ends it.
+An `events/stream` or `subscriptions/listen` request with an SSE response is exempt: it stays open until the client or the server ends it.
 When a request times out, the proxy sends the backend `notifications/cancelled` for it
 (see [Server->Client Routing (Streamable HTTP)](#server-client-routing-streamable-http)).
 
@@ -931,6 +931,7 @@ routes by concrete JSON-RPC type and method:
 
 | Method | Destination | Mechanism |
 |---|---|---|
+| any except `notifications/progress`, tagged with the `_meta["io.modelcontextprotocol/subscriptionId"]` of a `subscriptions/listen` request | that ONE request's POST SSE stream | `routeSubscriptionNotification` + `subscriptionStreamRegistry`; checked before the rows below, and dropped if no in-flight stream takes it |
 | `notifications/tools\|resources\|prompts/list_changed` | every connected session's standalone GET stream | `serverStreams.broadcast` -- GLOBAL, no session-specific payload |
 | `notifications/progress` | the ONE originating request's POST SSE stream | `routeProgress` + `sessionRouter`'s progress-token table |
 | `notifications/resources/updated` | only sessions subscribed to the notification's `uri` | `routeResourceUpdated` + `sessionRouter`'s subscription table |
@@ -987,11 +988,29 @@ large as the request body limit would be copied 256 times per stalled stream.
 routed. A plain JSON POST of `events/stream` gets no route and keeps
 `requestTimeout`, since it has no stream to push notifications on.
 
+**Listen streams.** A Modern `subscriptions/listen` request sent with
+`Accept: text/event-stream` uses the same registry, so routing, the id limit,
+back-pressure and cancellation below apply to it as well. It differs in two
+ways:
+
+- `subscriptionStream.takes` decides by the kind of stream. A listen stream
+  takes every notification tagged for it, such as
+  `notifications/subscriptions/acknowledged`, `*/list_changed` and
+  `resources/updated`, while an `events/stream` takes only
+  `notifications/events/*` other than `list_changed`. `notifications/progress`
+  keeps its token route in both cases. A tagged notification that its stream
+  does not take, or that names no in-flight stream, is dropped: it never falls
+  back to the sessions' standalone GET streams.
+- The server sends no heartbeats on it, so the proxy writes SSE keep-alive
+  comments (`requestKeepAlive`), at the interval of the standalone GET stream.
+  A keep-alive that cannot be written ends the stream and cancels it upstream.
+
 An `events/stream` request on the SSE path is exempt from the proxy request
 timeout (`requestContext`): it lives until the client closes it or the server
 ends it, and the server's heartbeat frames are its liveness signal. The proxy
 writes no SSE keep-alive comments on it, so the wire matches a direct
-connection to the server. Every other request keeps `requestTimeout`.
+connection to the server. A listen stream is exempt as well; every other request
+keeps `requestTimeout`.
 
 **Back-pressure.** Each subscription stream has a delivery buffer of 256
 notifications (`subscriptionStreamBufferSize`). The handler writes each one to
@@ -1028,10 +1047,10 @@ and a fixed reason (`abandonRequest`), on both the SSE path
 - the request timeout firing, a full subscription stream buffer (cancelled by
   the routing side, see above) and proxy shutdown cancel every request;
 - the client disconnecting, or a failed write to the client's SSE stream,
-  cancels only a subscription stream (`events/stream`). MCP Streamable HTTP
-  says a disconnect is not a cancellation, so a tool call keeps running as it
-  did before; a push stream has no other way to end, and the server would keep
-  it until it restarts.
+  cancels only a subscription stream (`events/stream`, `subscriptions/listen`).
+  MCP Streamable HTTP says a disconnect is not a cancellation, so a tool call
+  keeps running as it did before; a push stream has no other way to end, and the
+  server would keep it until it restarts.
 
 Internal round trips that use `doRequest`, such as forwarded
 `resources/subscribe` and the `logging/setLevel` reconcile, are cancelled the
@@ -1051,19 +1070,21 @@ message to the proxy over one channel shared by every session. If that channel
 is full, for example during a large replay burst, the message is dropped with
 an error log before it reaches a stream's buffer. This is the same channel, and
 the same drop, as for any other server message on stdio. When the dropped
-message belongs to an `events/stream`, the proxy ends that stream as on
+message belongs to a subscription stream, the proxy ends that stream as on
 overflow (`endStreamOfDroppedMessage`): the client gets the queued
 notifications and the same `-32000` error event, and reconnects with its last
-cursor, so the gap is replayed rather than skipped. That holds for:
+cursor, so the gap is replayed rather than skipped. A listen stream has no
+cursor: its client learns that it missed something and can read the lists again.
+That holds for:
 
-- a stream notification (`notifications/events/*` other than `list_changed`),
+- a notification the stream takes (`subscriptionStream.takes`),
   found by its `_meta` subscription tag: the stream is also cancelled upstream
   once, with the reason "proxy dropped a message for the stream";
 - the stream's final response, which has no `requestTimeout` to end the wait:
   no cancellation is sent, since the server already answered.
 
-Other dropped messages, such as `list_changed` or a notification for no
-in-flight stream, are lost as before.
+Other dropped messages, such as an untagged `list_changed` or a notification for
+no in-flight stream, are lost as before.
 
 **Limit: a stalled writer.** The proxy sets no write deadline on SSE responses
 (they end through request contexts, see `WriteTimeout`). A client that keeps
@@ -1193,7 +1214,9 @@ path for server->client messages.
 **Relationship to Modern `subscriptions/listen`**: the 2026-07-28 (Modern)
 revision (see `mcp.MCPVersionModern` and `pkg/mcp/revision.go`) replaces the
 standalone GET with `subscriptions/listen`, a POST method whose response stream
-stays open for server-pushed subscription events.
+stays open for server-pushed subscription events. The streamable proxy in front
+of a stdio server relays such a stream through `subscriptionStreamRegistry` (see
+**Listen streams** above): the server filters and tags, the proxy only routes.
 
 vMCP now **serves** that method on its client edge
 (`pkg/vmcp/server/modern_subscriptions.go`), and deliberately does **not** use

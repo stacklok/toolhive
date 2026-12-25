@@ -212,9 +212,13 @@ func DoTokenRequest(client *http.Client, req *http.Request) (*TokenResponse, err
 // DoTokenRequest) use this to pick up the shared transport and inherit
 // the same connection-reuse and timeout behavior as the helper path.
 //
+// The client does not follow redirects: Do returns the 3xx response itself.
+// Code that injects its own *http.Client is responsible for its own redirect
+// policy.
+//
 // The returned client is a process-wide singleton — callers MUST NOT mutate
-// its Timeout or Transport fields. Code wanting custom timeouts must
-// construct its own *http.Client and pass it to DoTokenRequest.
+// its fields. Code wanting custom timeouts must construct its own *http.Client
+// and pass it to DoTokenRequest.
 //
 // http.Client is documented as safe for concurrent use by multiple goroutines
 // (see https://pkg.go.dev/net/http#Client), so the returned value can be
@@ -254,6 +258,13 @@ func init() {
 	sharedHTTPClient = &http.Client{
 		Timeout:   defaultHTTPTimeout,
 		Transport: transport,
+		// Never follow redirects. A token request carries credentials in its
+		// body (subject_token, assertion), and net/http resends the body on a
+		// 307 or 308, to any host. Returning the 3xx itself makes
+		// ParseTokenResponse report it as an *oauth2.RetrieveError.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 }
 

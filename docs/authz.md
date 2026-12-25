@@ -2435,6 +2435,7 @@ Response body:
 ```
 
 The `allow` field should be `true` to permit the request, or `false` to deny it.
+A response larger than 1 MiB is refused, and the request is denied.
 
 ### Compatible PDP servers
 

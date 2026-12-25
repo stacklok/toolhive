@@ -10,6 +10,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewClient(t *testing.T) {
@@ -244,6 +247,68 @@ func TestHTTPClient_Authorize_InvalidJSON(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "failed to parse decision response") {
 		t.Errorf("Expected parse error, got: %v", err)
+	}
+}
+
+func TestHTTPClient_Authorize_ResponseSize(t *testing.T) {
+	t.Parallel()
+
+	// JSON allows trailing whitespace, so only the size differs between answers.
+	allowAnswer := func(size int) string {
+		const answer = `{"allow":true}`
+		return answer + strings.Repeat(" ", size-len(answer))
+	}
+
+	tests := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantAllow  bool
+		wantErr    string
+	}{
+		{
+			name:       "answer at the limit is accepted",
+			statusCode: nethttp.StatusOK,
+			body:       allowAnswer(maxResponseSize),
+			wantAllow:  true,
+		},
+		{
+			name:       "answer over the limit is denied",
+			statusCode: nethttp.StatusOK,
+			body:       allowAnswer(maxResponseSize + 1),
+			wantErr:    "PDP response exceeds",
+		},
+		{
+			name:       "error keeps the status and the start of a large body",
+			statusCode: nethttp.StatusBadGateway,
+			body:       "upstream down" + strings.Repeat("x", maxResponseSize),
+			wantErr:    "PDP server returned status 502: upstream down",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+				w.WriteHeader(tt.statusCode)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			t.Cleanup(server.Close)
+
+			client, err := NewClient(&ConnectionConfig{URL: server.URL})
+			require.NoError(t, err)
+
+			allow, err := client.Authorize(t.Context(), PORC{}, false)
+
+			assert.Equal(t, tt.wantAllow, allow)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Less(t, len(err.Error()), 1024, "the error must not carry the whole body")
+		})
 	}
 }
 

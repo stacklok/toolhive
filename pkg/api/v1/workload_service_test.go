@@ -29,6 +29,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/container/templates"
 	groupsmocks "github.com/stacklok/toolhive/pkg/groups/mocks"
+	"github.com/stacklok/toolhive/pkg/ignore"
+	"github.com/stacklok/toolhive/pkg/labels"
 	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/runner"
@@ -762,6 +764,88 @@ func TestUpdateWorkloadFromRequest_KeepsTokenExchangeOfCLIWorkload(t *testing.T)
 	assert.Contains(t, got, tokenexchange.MiddlewareType)
 }
 
+// TestUpdateWorkloadFromRequest_KeepsRunFlagsOfCLIWorkload verifies that
+// changing one environment variable keeps the `thv run` settings the API has no
+// field for.
+//
+//nolint:paralleltest // SaveState/LoadState use process-wide XDG state settings; keep sequential.
+func TestUpdateWorkloadFromRequest_KeepsRunFlagsOfCLIWorkload(t *testing.T) {
+	t.Cleanup(xdg.Reload)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	xdg.Reload()
+
+	const (
+		workloadName = "cli-workload"
+		testImage    = "test-image"
+	)
+	oidc := &auth.TokenValidatorConfig{
+		Issuer: "http://10.0.0.5:8080/realms/x", Audience: "aud", ClientID: "client",
+		CACertPath: "/etc/ca.pem", AuthTokenFile: "/run/jwks-token", AllowPrivateIP: true, InsecureAllowHTTP: true,
+		ResourceURL: "https://mcp.example.com/mcp", TokenHeader: "X-Proxy-Assertion",
+		RequiredSubject: "svc-a", RequiredSubjectPrefix: "svc-",
+	}
+	persisted, err := runner.NewRunConfigBuilder(context.Background(), nil, nil, &runner.DetachedEnvVarValidator{},
+		runner.WithName(workloadName),
+		runner.WithImage(testImage),
+		runner.WithGroup("default"),
+		runner.WithTransportAndPorts(types.TransportTypeStreamableHTTP.String(), 0, 8080),
+		runner.WithTargetHost("192.0.2.10"),
+		runner.WithPublish([]string{"9229:9229"}),
+		runner.WithAllowedOrigins([]string{"https://app.example.com"}),
+		runner.WithStateless(true),
+		runner.WithSessionTTL(48*time.Hour),
+		runner.WithStrictProtocolValidation(true),
+		runner.WithEndpointPrefix("/team-a"),
+		runner.WithLabels([]string{"team=a"}),
+		runner.WithIgnoreConfig(&ignore.Config{LoadGlobal: true}),
+		runner.WithTokenValidatorConfig(oidc),
+	)
+	require.NoError(t, err)
+	require.NoError(t, persisted.SaveState(context.Background()))
+
+	request := runConfigToCreateRequest(persisted)
+	require.NotNil(t, request)
+	request.EnvVars = map[string]string{"EDITED": "1"}
+
+	ctrl := gomock.NewController(t)
+	mockGroupManager := groupsmocks.NewMockManager(ctrl)
+	mockGroupManager.EXPECT().Exists(gomock.Any(), "default").Return(true, nil)
+	mockWorkloadManager := workloadsmocks.NewMockManager(ctrl)
+	mockWorkloadManager.EXPECT().UpdateWorkload(gomock.Any(), workloadName, gomock.Any()).Return(nil, nil)
+	service := &WorkloadService{
+		workloadManager: mockWorkloadManager,
+		groupManager:    mockGroupManager,
+		imageRetriever: func(
+			_ context.Context, _ string, _ string, _ string, _ string, _ *templates.RuntimeConfig,
+		) (string, regtypes.ServerMetadata, error) {
+			return testImage, &regtypes.ImageMetadata{Image: testImage}, nil
+		},
+		imagePuller:       func(_ context.Context, _ string) error { return nil },
+		configProvider:    config.NewDefaultProvider(),
+		imageVerification: retriever.VerifyImageWarn,
+	}
+
+	runConfig, err := service.UpdateWorkloadFromRequest(context.Background(), workloadName, request, 0)
+	require.NoError(t, err)
+
+	assert.Equal(t, "1", runConfig.EnvVars["EDITED"])
+	assert.Equal(t, persisted.Publish, runConfig.Publish, "publish")
+	assert.Equal(t, persisted.AllowedOrigins, runConfig.AllowedOrigins, "allowed origins")
+	assert.Equal(t, persisted.TargetHost, runConfig.TargetHost, "target host")
+	assert.True(t, runConfig.Stateless, "stateless")
+	assert.Equal(t, persisted.SessionTTL, runConfig.SessionTTL, "session TTL")
+	assert.True(t, runConfig.StrictProtocolValidation, "strict protocol validation")
+	assert.Equal(t, persisted.EndpointPrefix, runConfig.EndpointPrefix, "endpoint prefix")
+	assert.Equal(t, "a", runConfig.ContainerLabels["team"], "label")
+	assert.Equal(t, persisted.IgnoreConfig, runConfig.IgnoreConfig, "ignore config")
+	assert.Equal(t, oidc, runConfig.OIDCConfig, "OIDC config")
+	idx := slices.IndexFunc(runConfig.MiddlewareConfigs, func(mw types.MiddlewareConfig) bool {
+		return mw.Type == auth.MiddlewareType
+	})
+	require.GreaterOrEqual(t, idx, 0)
+	assert.Contains(t, string(runConfig.MiddlewareConfigs[idx].Parameters), oidc.CACertPath)
+}
+
 // TestBuildFullRunConfig_KeptSettingsOnEdit covers the partial edit cases: no
 // persisted state, an authz path in the request replacing the persisted one,
 // and the carried-over token exchange parameters reaching the middleware.
@@ -841,6 +925,52 @@ func TestBuildFullRunConfig_KeptSettingsOnEdit(t *testing.T) {
 		require.GreaterOrEqual(t, idx, 0)
 		assert.Contains(t, string(runConfig.MiddlewareConfigs[idx].Parameters), "https://issuer.example.com/token")
 		assert.Contains(t, string(runConfig.MiddlewareConfigs[idx].Parameters), "aud")
+	})
+
+	t.Run("persisted config without run settings keeps the defaults", func(t *testing.T) {
+		t.Parallel()
+		createReq, editReq := newRequest(""), newRequest("")
+		createReq.TargetPort, editReq.TargetPort = 8080, 8080
+		created := build(t, createReq, nil)
+		edited := build(t, editReq, &runner.RunConfig{})
+		// The proxy port is picked at random when none is requested.
+		edited.Port = created.Port
+		edited.ContainerLabels[labels.LabelPort] = created.ContainerLabels[labels.LabelPort]
+		assert.Equal(t, created, edited)
+	})
+
+	for _, transport := range []types.TransportType{types.TransportTypeStdio, types.TransportTypeSSE} {
+		t.Run("stateless is dropped when the edit moves to "+transport.String(), func(t *testing.T) {
+			t.Parallel()
+			req := newRequest("")
+			req.Transport = transport.String()
+			assert.False(t, build(t, req, &runner.RunConfig{Stateless: true}).Stateless)
+		})
+	}
+
+	t.Run("reserved labels are not carried over", func(t *testing.T) {
+		t.Parallel()
+		runConfig := build(t, newRequest(""), &runner.RunConfig{ContainerLabels: map[string]string{
+			"team": "a", labels.LabelAuxiliary: "true", labels.LabelName: "old-name",
+		}})
+		assert.Equal(t, "a", runConfig.ContainerLabels["team"])
+		assert.NotContains(t, runConfig.ContainerLabels, labels.LabelAuxiliary)
+		assert.Equal(t, "testserver", runConfig.ContainerLabels[labels.LabelName])
+	})
+
+	t.Run("a new OIDC provider does not inherit the old connection settings", func(t *testing.T) {
+		t.Parallel()
+		req := newRequest("")
+		req.OIDC = oidcOptions{Issuer: "https://new.example.com", Audience: "aud"}
+		runConfig := build(t, req, &runner.RunConfig{OIDCConfig: &auth.TokenValidatorConfig{
+			Issuer: "http://10.0.0.5:8080", Audience: "aud", CACertPath: "/etc/ca.pem", AuthTokenFile: "/run/jwks-token",
+			AllowPrivateIP: true, InsecureAllowHTTP: true, ResourceURL: "https://mcp.example.com/mcp",
+			TokenHeader: "X-Proxy-Assertion", RequiredSubject: "svc-a", RequiredSubjectPrefix: "svc-",
+		}})
+		assert.Equal(t, &auth.TokenValidatorConfig{
+			Issuer: "https://new.example.com", Audience: "aud", ResourceURL: "https://mcp.example.com/mcp",
+			RequiredSubject: "svc-a", RequiredSubjectPrefix: "svc-",
+		}, runConfig.OIDCConfig)
 	})
 }
 

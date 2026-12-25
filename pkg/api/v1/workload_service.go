@@ -27,6 +27,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/container/templates"
 	"github.com/stacklok/toolhive/pkg/groups"
+	"github.com/stacklok/toolhive/pkg/labels"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/registry"
 	"github.com/stacklok/toolhive/pkg/runner"
@@ -133,8 +134,8 @@ func (s *WorkloadService) UpdateWorkloadFromRequest(ctx context.Context, name st
 	// echoing an unchanged config back.
 	//
 	// State is always loaded: besides the echo and OIDC secret cases above, an
-	// edit keeps the authorization, audit, token exchange and webhook settings
-	// the API cannot express. Missing state falls through with persisted nil -
+	// edit keeps the authorization, audit, token exchange, webhook and other
+	// `thv run` settings the API cannot express. Missing state falls through with persisted nil -
 	// the workload exists (the handler already checked), only its state file
 	// doesn't, so this can't be an echo and the protocol-scheme guard is the
 	// correct 400, not a 404. Any other load error (corrupt file, cancelled
@@ -359,7 +360,7 @@ func (s *WorkloadService) BuildFullRunConfig(
 			req.OIDC.ClientID == persisted.OIDCConfig.ClientID {
 			clientSecret = persisted.OIDCConfig.ClientSecret
 		}
-		return &auth.TokenValidatorConfig{
+		oidcConfig := &auth.TokenValidatorConfig{
 			Issuer:           req.OIDC.Issuer,
 			Audience:         req.OIDC.Audience,
 			JWKSURL:          req.OIDC.JwksURL,
@@ -368,6 +369,10 @@ func (s *WorkloadService) BuildFullRunConfig(
 			ClientSecret:     clientSecret,
 			Scopes:           req.OIDC.Scopes,
 		}
+		if persisted != nil {
+			keepOIDCSettings(oidcConfig, persisted.OIDCConfig)
+		}
+		return oidcConfig
 	}()
 
 	proxyReadTimeout, parseErr := func() (time.Duration, error) {
@@ -467,6 +472,7 @@ func (s *WorkloadService) BuildFullRunConfig(
 	// middleware options, which read them.
 	if persisted != nil {
 		options = append(options, runner.WithInstructions(persisted.Instructions))
+		options = append(options, runOptionsKeptOnEdit(persisted, transportType)...)
 	}
 
 	// Configure middleware from flags
@@ -870,4 +876,71 @@ func persistedTokenExchange(persisted *runner.RunConfig) *tokenexchange.Config {
 		return params.TokenExchangeConfig
 	}
 	return nil
+}
+
+// runOptionsKeptOnEdit returns the options for the settings that only `thv run`
+// can set. The API has no field for them, so an edit keeps the persisted ones,
+// as the upgrade applier does. transportType is the transport after the edit.
+func runOptionsKeptOnEdit(persisted *runner.RunConfig, transportType string) []runner.RunConfigBuilderOption {
+	options := []runner.RunConfigBuilderOption{
+		runner.WithPublish(slices.Clone(persisted.Publish)),
+		runner.WithAllowedOrigins(slices.Clone(persisted.AllowedOrigins)),
+		runner.WithStrictProtocolValidation(persisted.StrictProtocolValidation),
+		runner.WithEndpointPrefix(persisted.EndpointPrefix),
+		runner.WithIgnoreConfig(persisted.IgnoreConfig),
+		// Stateless only fits streamable HTTP: the runner refuses to start a
+		// stateless stdio workload, and the proxy answers 405 to the GET that
+		// opens an SSE stream. An edit to either transport drops the flag.
+		runner.WithStateless(persisted.Stateless && transportType == types.TransportTypeStreamableHTTP.String()),
+		runner.WithLabels(customLabels(persisted.ContainerLabels)),
+	}
+	// The target host of a remote workload is derived from its URL, so it means
+	// nothing once the workload runs an image.
+	if persisted.RemoteURL == "" {
+		options = append(options, runner.WithTargetHost(persisted.TargetHost))
+	}
+	if persisted.SessionTTL != "" {
+		ttl, err := time.ParseDuration(persisted.SessionTTL)
+		if err != nil {
+			slog.Warn("ignoring unreadable session TTL", "session_ttl", persisted.SessionTTL, "error", err)
+		} else {
+			options = append(options, runner.WithSessionTTL(ttl))
+		}
+	}
+	return options
+}
+
+// customLabels returns the user-set labels as key=value strings. The builder
+// sets the standard ToolHive labels itself and rejects the auxiliary one.
+func customLabels(containerLabels map[string]string) []string {
+	custom := make([]string, 0, len(containerLabels))
+	for key, value := range containerLabels {
+		if !labels.IsStandardToolHiveLabel(key) && key != labels.LabelAuxiliary {
+			custom = append(custom, key+"="+value)
+		}
+	}
+	return custom
+}
+
+// keepOIDCSettings copies onto cfg the persisted validator settings the API
+// cannot express. The subject restriction is always kept, so an edit never
+// widens who is accepted. The CA bundle, the JWKS token file, the token header
+// and the private IP and HTTP allowances were given for one provider, so they
+// are kept only while the edit still points at it.
+func keepOIDCSettings(cfg, persisted *auth.TokenValidatorConfig) {
+	if persisted == nil {
+		return
+	}
+	cfg.ResourceURL = persisted.ResourceURL
+	cfg.RequiredSubject = persisted.RequiredSubject
+	cfg.RequiredSubjectPrefix = persisted.RequiredSubjectPrefix
+	if cfg.Issuer != persisted.Issuer || cfg.JWKSURL != persisted.JWKSURL ||
+		cfg.IntrospectionURL != persisted.IntrospectionURL {
+		return
+	}
+	cfg.CACertPath = persisted.CACertPath
+	cfg.AuthTokenFile = persisted.AuthTokenFile
+	cfg.TokenHeader = persisted.TokenHeader
+	cfg.AllowPrivateIP = persisted.AllowPrivateIP
+	cfg.InsecureAllowHTTP = persisted.InsecureAllowHTTP
 }

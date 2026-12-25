@@ -901,3 +901,48 @@ func TestLoadIgnoreFileRejectsMalformedPattern(t *testing.T) {
 		})
 	}
 }
+
+func TestGetMatchingPathsLiteralNameDoesNotShadowGlob(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		pattern string
+		dirs    []string
+		files   []string
+		want    []string
+	}{
+		{
+			name:    "file pattern",
+			pattern: "*.pem",
+			files:   []string{"*.pem", "a.pem", "b.pem", "c.txt"},
+			want:    []string{"*.pem", "a.pem", "b.pem"},
+		},
+		{
+			name:    "directory pattern",
+			pattern: "secrets-*/",
+			dirs:    []string{"secrets-*", "secrets-a", "secrets-b"},
+			files:   []string{"secrets-c"},
+			want:    []string{"secrets-*", "secrets-a", "secrets-b"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			for _, d := range tc.dirs {
+				require.NoError(t, os.Mkdir(filepath.Join(tmpDir, d), 0o755))
+			}
+			for _, f := range tc.files {
+				require.NoError(t, os.WriteFile(filepath.Join(tmpDir, f), []byte("x"), 0o644))
+			}
+			got, err := NewProcessor(&Config{LoadGlobal: false}).getMatchingPaths(tmpDir, tc.pattern)
+			require.NoError(t, err)
+			var want []string
+			for _, w := range tc.want {
+				want = append(want, filepath.Join(tmpDir, w))
+			}
+			require.ElementsMatch(t, want, got)
+		})
+	}
+}

@@ -94,33 +94,47 @@ func TestTokenSource_NonInteractive_NilSecrets_ReturnsActionableError(t *testing
 	assert.False(t, errors.Is(err, ErrTokenRequired))
 }
 
-// ── KeyProvider uses CachedRefreshTokenRef when set ───────────────────────────
+// ── KeyProvider is bound to the gateway URL and issuer ────────────────────────
 
-// When CachedRefreshTokenRef is set the token source must look up that exact key
-// in the secrets provider — not a newly derived key.
-func TestTokenSource_UsesCachedRefreshTokenRef(t *testing.T) {
+// The token source must look up only keys derived from the configured gateway URL
+// and issuer, whatever CachedRefreshTokenRef says.
+func TestTokenSource_ReadsOnlyKeysOfConfiguredGateway(t *testing.T) {
 	t.Parallel()
 
-	ctrl := gomock.NewController(t)
-	t.Cleanup(ctrl.Finish)
-	mockSecrets := secretsmocks.NewMockProvider(ctrl)
+	const legacyLen = len("LLM_OAUTH_") + 8
+	base := minimalConfig()
+	key := DeriveSecretKey(base.GatewayURL, base.OIDC.Issuer)
+	otherKey := DeriveSecretKey("https://other.example.com", base.OIDC.Issuer)
 
-	const persistedKey = "my-persisted-key"
+	tests := []struct {
+		name      string
+		ref       string
+		wantReads []string
+	}{
+		{"reference for another gateway", otherKey, []string{key + "_AT", key}},
+		{"reference for another gateway from an earlier release", otherKey[:legacyLen], []string{key + "_AT", key}},
+		// The extra reads are the attempt to move the entry to the new key.
+		{"reference from an earlier release", key[:legacyLen], []string{key + "_AT", key, key[:legacyLen], key}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	cfg := minimalConfig()
-	cfg.OIDC.CachedRefreshTokenRef = persistedKey
+			var reads []string
+			mock := secretsmocks.NewMockProvider(gomock.NewController(t))
+			mock.EXPECT().GetSecret(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, name string) (string, error) {
+					reads = append(reads, name)
+					return "", errors.New("not found")
+				}).AnyTimes()
 
-	// AT cache key (_AT suffix) and the base key must both use persistedKey.
-	mockSecrets.EXPECT().
-		GetSecret(gomock.Any(), persistedKey+"_AT").
-		Return("", errors.New("not found"))
-	mockSecrets.EXPECT().
-		GetSecret(gomock.Any(), persistedKey).
-		Return("", errors.New("not found"))
-
-	ts := NewTokenSource(cfg, mockSecrets, false, false, nil)
-	_, _ = ts.Token(context.Background())
-	// Expectations verify that persistedKey was used.
+			cfg := minimalConfig()
+			cfg.OIDC.CachedRefreshTokenRef = tt.ref
+			_, err := NewTokenSource(cfg, mock, false, false, nil).Token(context.Background())
+			require.ErrorIs(t, err, ErrTokenRequired)
+			assert.Equal(t, tt.wantReads, reads)
+		})
+	}
 }
 
 // When CachedRefreshTokenRef is empty the key is derived from GatewayURL+Issuer.

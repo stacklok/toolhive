@@ -51,22 +51,26 @@ func NewTokenSource(
 		},
 		SecretsProvider: secretsProvider,
 		Interactive:     interactive,
-		KeyProvider: func() string {
-			if cfg.CachedRefreshTokenRef != "" {
-				return cfg.CachedRefreshTokenRef
-			}
-			return DeriveSecretKey(registryURL, cfg.Issuer)
-		},
+		KeyProvider:     func() string { return DeriveSecretKey(registryURL, cfg.Issuer) },
+		CachedRef:       cfg.CachedRefreshTokenRef,
 		ConfigPersister: updateRegistryTokenRef,
 		FallbackErr:     ErrRegistryAuthRequired,
 	}), nil
 }
 
 // DeriveSecretKey computes the secret key for storing a registry's refresh token.
-// The key follows the formula: REGISTRY_OAUTH_<8 hex chars>
-// where the hex is derived from sha256(registryURL + "\x00" + issuer)[:4].
+// The key follows the formula: REGISTRY_OAUTH_<32 hex chars>
+// where the hex is derived from sha256(registryURL + "\x00" + issuer)[:16].
 func DeriveSecretKey(registryURL, issuer string) string {
 	return tokensource.DeriveSecretKey("REGISTRY_OAUTH_", registryURL, issuer)
+}
+
+// HasCachedToken reports whether cfg references a refresh token that was stored
+// for its current registry URL and issuer.
+func HasCachedToken(cfg *config.Config) bool {
+	oauthCfg := cfg.RegistryAuth.OAuth
+	return oauthCfg != nil && tokensource.RefMatchesKey(
+		oauthCfg.CachedRefreshTokenRef, DeriveSecretKey(registryURLFromConfig(cfg), oauthCfg.Issuer))
 }
 
 // updateRegistryTokenRef persists the refresh token key and expiry into the

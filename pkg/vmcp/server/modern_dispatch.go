@@ -275,6 +275,7 @@ func (s *Server) dispatchModernDiscover(
 		caps.HasTools, caps.HasResources, caps.HasResourceTemplates, caps.HasPrompts,
 		s.config.Name, s.config.Version,
 	)
+	result.Instructions = s.forwardedInstructions(ctx, identity, caps)
 	writeModernResult(w, parsed.ID, result)
 }
 

@@ -928,4 +928,8 @@ type CapabilityList struct {
 	// failing the backend. An empty list for a method named here means its
 	// items are unknown, not that the backend has none.
 	UnavailableLists []string
+
+	// Instructions is the instructions text of the backend's initialize result
+	// (Legacy) or server/discover result (Modern). Empty when it sends none.
+	Instructions string
 }

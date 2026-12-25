@@ -8,11 +8,14 @@ import (
 	"os"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/stacklok/toolhive-core/env/mocks"
 	thvjson "github.com/stacklok/toolhive/pkg/json"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
@@ -548,6 +551,37 @@ func TestConfigRoundtrip(t *testing.T) {
 	}
 	if gotAnn.DestructiveHint != nil || gotAnn.IdempotentHint != nil {
 		t.Errorf("unset annotations hints = (%v, %v), want nil", gotAnn.DestructiveHint, gotAnn.IdempotentHint)
+	}
+}
+
+// TestConfigRoundtrip_Instructions verifies that the instructions survive the
+// YAML that carries the configuration of a VirtualMCPServer to the CLI. That
+// includes a forward block without settings, since its presence alone turns
+// forwarding on.
+func TestConfigRoundtrip_Instructions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		cfg  instructions.Config
+	}{
+		{name: "value", cfg: instructions.Config{Value: "policy"}},
+		{name: "value and forward", cfg: instructions.Config{
+			Mode: instructions.ModePrepend, Value: "policy", Forward: &instructions.Forward{MaxLength: 100}}},
+		{name: "forward without settings", cfg: instructions.Config{Forward: &instructions.Forward{}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			yamlBytes, err := yaml.Marshal(&Config{Instructions: &tt.cfg})
+			require.NoError(t, err)
+
+			var parsed Config
+			decoder := yaml.NewDecoder(bytes.NewReader(yamlBytes))
+			decoder.KnownFields(true)
+			require.NoError(t, decoder.Decode(&parsed), "YAML: %s", yamlBytes)
+			assert.Equal(t, &tt.cfg, parsed.Instructions)
+		})
 	}
 }
 

@@ -260,7 +260,7 @@ func (in *Config) DeepCopyInto(out *Config) {
 	if in.Instructions != nil {
 		in, out := &in.Instructions, &out.Instructions
 		*out = new(instructions.Config)
-		**out = **in
+		(*in).DeepCopyInto(*out)
 	}
 }
 

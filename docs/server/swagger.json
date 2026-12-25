@@ -6018,6 +6018,10 @@
                         "description": "HeaderStrategy determines how to inject the token\nValid values: HeaderStrategyReplace (default), HeaderStrategyCustom",
                         "type": "string"
                     },
+                    "keep_original_authorization": {
+                        "description": "KeepOriginalAuthorization forwards the incoming Authorization header to the MCP server\nalongside the exchanged token when HeaderStrategy is \"custom\". By default the header is\nremoved, so the server receives only the exchanged token.",
+                        "type": "boolean"
+                    },
                     "scopes": {
                         "description": "Scopes is the list of scopes to request for the exchanged token",
                         "items": {

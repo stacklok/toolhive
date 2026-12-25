@@ -22594,6 +22594,10 @@ type TokenExchangeConfig struct {
 	// HeaderStrategy determines how to inject the token
 	// Valid values: HeaderStrategyReplace (default), HeaderStrategyCustom.
 	HeaderStrategy OptString `json:"header_strategy"`
+	// KeepOriginalAuthorization forwards the incoming Authorization header to the MCP server
+	// alongside the exchanged token when HeaderStrategy is "custom". By default the header is
+	// removed, so the server receives only the exchanged token.
+	KeepOriginalAuthorization OptBool `json:"keep_original_authorization"`
 	// Scopes is the list of scopes to request for the exchanged token.
 	Scopes []string `json:"scopes"`
 	// SubjectTokenType specifies the type of the subject token being exchanged.
@@ -22628,6 +22632,11 @@ func (s *TokenExchangeConfig) GetExternalTokenHeaderName() OptString {
 // GetHeaderStrategy returns the value of HeaderStrategy.
 func (s *TokenExchangeConfig) GetHeaderStrategy() OptString {
 	return s.HeaderStrategy
+}
+
+// GetKeepOriginalAuthorization returns the value of KeepOriginalAuthorization.
+func (s *TokenExchangeConfig) GetKeepOriginalAuthorization() OptBool {
+	return s.KeepOriginalAuthorization
 }
 
 // GetScopes returns the value of Scopes.
@@ -22668,6 +22677,11 @@ func (s *TokenExchangeConfig) SetExternalTokenHeaderName(val OptString) {
 // SetHeaderStrategy sets the value of HeaderStrategy.
 func (s *TokenExchangeConfig) SetHeaderStrategy(val OptString) {
 	s.HeaderStrategy = val
+}
+
+// SetKeepOriginalAuthorization sets the value of KeepOriginalAuthorization.
+func (s *TokenExchangeConfig) SetKeepOriginalAuthorization(val OptBool) {
+	s.KeepOriginalAuthorization = val
 }
 
 // SetScopes sets the value of Scopes.

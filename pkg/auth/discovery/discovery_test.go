@@ -76,6 +76,22 @@ func TestParseWWWAuthenticate(t *testing.T) {
 			},
 		},
 		{
+			name:   "lowercase bearer scheme",
+			header: `bearer realm="https://example.com"`,
+			expected: &AuthInfo{
+				Type:  "Bearer",
+				Realm: "https://example.com",
+			},
+		},
+		{
+			name:   "uppercase oauth scheme",
+			header: `OAUTH realm="https://example.com"`,
+			expected: &AuthInfo{
+				Type:  "OAuth",
+				Realm: "https://example.com",
+			},
+		},
+		{
 			name:   "multiple schemes with bearer first",
 			header: `Bearer realm="https://example.com", Basic realm="test"`,
 			expected: &AuthInfo{

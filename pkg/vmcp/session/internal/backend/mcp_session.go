@@ -273,6 +273,28 @@ type httpRoundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f httpRoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+// backendTransportFor returns the base transport for a target. When the target
+// carries a custom CA (CABundlePath / CABundleData) the transport is a fresh
+// clone that trusts the system roots plus that CA, matching pkg/vmcp/client; an
+// unusable bundle logs a warning and falls back to backendBaseTransport.
+func backendTransportFor(
+	target *vmcp.BackendTarget,
+	dialControl func(network, address string, c syscall.RawConn) error,
+) *http.Transport {
+	if target.CABundlePath != "" || len(target.CABundleData) > 0 {
+		t, err := networking.NewTransportWithCABundle(target.CABundlePath, target.CABundleData, dialControl)
+		if err == nil {
+			t.MaxResponseHeaderBytes = vmcp.MaxBackendResponseHeaderBytes
+			return t
+		}
+		// Match the connector's degrade-and-continue handling of a backend that
+		// cannot be reached: fall back to system roots rather than dropping the backend.
+		slog.Warn("Ignoring unusable backend CA bundle for session connection",
+			"backendID", target.WorkloadID, "error", err)
+	}
+	return backendBaseTransport(dialControl)
+}
+
 // backendBaseTransport returns the innermost RoundTripper for backend
 // connections. With a nil dialControl it returns sharedBackendTransport, a
 // single clone of http.DefaultTransport shared by every session without a
@@ -669,7 +691,7 @@ func createMCPClient(
 	// rejected at resolve time by resolveHeaderForward, so user-supplied
 	// HeaderForward cannot inject them in the first place.
 	// The per-transport sections below may add a size-limiting wrapper on top.
-	var base http.RoundTripper = backendBaseTransport(dialControl)
+	var base http.RoundTripper = backendTransportFor(target, dialControl)
 	base = &authRoundTripper{
 		base:         base,
 		authStrategy: strategy,

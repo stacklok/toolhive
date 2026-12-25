@@ -536,6 +536,52 @@ func TestDoTokenRequest_NilClientUsesDefault(t *testing.T) {
 	assert.Equal(t, "at-1", tokenResp.Token.AccessToken)
 }
 
+// TestDoTokenRequest_DefaultClientRefusesRedirects verifies that credentials in
+// a token request never reach a redirect target, and that the target's response
+// is never accepted as a token.
+func TestDoTokenRequest_DefaultClientRefusesRedirects(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		status int
+	}{
+		{name: "302 would become a GET", status: http.StatusFound},
+		{name: "307 would resend the body", status: http.StatusTemporaryRedirect},
+		{name: "308 would resend the body", status: http.StatusPermanentRedirect},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var targetCalls atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				targetCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"from-target","token_type":"Bearer"}`))
+			}))
+			t.Cleanup(target.Close)
+
+			tokenEndpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL, tc.status)
+			}))
+			t.Cleanup(tokenEndpoint.Close)
+
+			req, err := NewFormRequest(context.Background(), tokenEndpoint.URL,
+				url.Values{"subject_token": {"user-token"}}, "client", "secret")
+			require.NoError(t, err)
+
+			tokenResp, err := DoTokenRequest(nil, req)
+			assert.Nil(t, tokenResp)
+			var retrieveErr *oauth2.RetrieveError
+			require.ErrorAs(t, err, &retrieveErr)
+			assert.Equal(t, tc.status, retrieveErr.Response.StatusCode)
+			assert.Zero(t, targetCalls.Load(), "the redirect target must not be contacted")
+		})
+	}
+}
+
 func TestDoTokenRequest_TwoXXWithErrorRoutesToRetrieveError(t *testing.T) {
 	t.Parallel()
 

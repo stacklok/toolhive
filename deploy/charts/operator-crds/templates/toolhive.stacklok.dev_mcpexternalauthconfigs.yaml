@@ -1799,6 +1799,8 @@ spec:
                     type: object
                   externalTokenHeaderName:
                     type: string
+                  keepOriginalAuthorization:
+                    type: boolean
                   scopes:
                     items:
                       type: string
@@ -5393,9 +5395,16 @@ spec:
                   externalTokenHeaderName:
                     description: |-
                       ExternalTokenHeaderName is the name of the custom header to use for the exchanged token.
-                      If set, the exchanged token will be added to this custom header (e.g., "X-Upstream-Token").
+                      If set, the exchanged token will be added to this custom header (e.g., "X-Upstream-Token"),
+                      and the incoming Authorization header is removed unless keepOriginalAuthorization is true.
                       If empty or not set, the exchanged token will replace the Authorization header (default behavior).
                     type: string
+                  keepOriginalAuthorization:
+                    description: |-
+                      KeepOriginalAuthorization forwards the incoming Authorization header to the MCP server
+                      alongside the exchanged token. By default the header is removed, so the server receives
+                      only the exchanged token. It has no effect unless externalTokenHeaderName is set.
+                    type: boolean
                   scopes:
                     description: Scopes is a list of OAuth 2.0 scopes to request for
                       the exchanged token

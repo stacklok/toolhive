@@ -39998,6 +39998,12 @@ func (s *TokenExchangeConfig) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.KeepOriginalAuthorization.Set {
+			e.FieldStart("keep_original_authorization")
+			s.KeepOriginalAuthorization.Encode(e)
+		}
+	}
+	{
 		if s.Scopes != nil {
 			e.FieldStart("scopes")
 			e.ArrStart()
@@ -40021,15 +40027,16 @@ func (s *TokenExchangeConfig) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfTokenExchangeConfig = [8]string{
+var jsonFieldsNameOfTokenExchangeConfig = [9]string{
 	0: "audience",
 	1: "client_id",
 	2: "client_secret",
 	3: "external_token_header_name",
 	4: "header_strategy",
-	5: "scopes",
-	6: "subject_token_type",
-	7: "token_url",
+	5: "keep_original_authorization",
+	6: "scopes",
+	7: "subject_token_type",
+	8: "token_url",
 }
 
 // Decode decodes TokenExchangeConfig from json.
@@ -40089,6 +40096,16 @@ func (s *TokenExchangeConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"header_strategy\"")
+			}
+		case "keep_original_authorization":
+			if err := func() error {
+				s.KeepOriginalAuthorization.Reset()
+				if err := s.KeepOriginalAuthorization.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"keep_original_authorization\"")
 			}
 		case "scopes":
 			if err := func() error {

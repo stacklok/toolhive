@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stacklok/toolhive/pkg/auth/tokensource"
 	pkgsecrets "github.com/stacklok/toolhive/pkg/secrets"
 )
 
@@ -129,9 +130,10 @@ func requestedScopes(extra []string) []string {
 }
 
 // ConfigSet applies opts to the persisted LLM config. When that changes the
-// requested scopes it also drops the cached tokens (see
-// invalidateTokensOnScopeChange). The tokens are dropped only after the new
-// config is written, so a rejected value leaves both untouched.
+// gateway or the issuer it also clears the reference to the cached token (see
+// dropForeignTokenRef). When that changes the requested scopes it also drops the
+// cached tokens (see invalidateTokensOnScopeChange). The tokens are dropped only
+// after the new config is written, so a rejected value leaves both untouched.
 func ConfigSet(
 	ctx context.Context, errOut io.Writer, provider ConfigUpdater, opts SetOptions, getSecrets SecretsProviderFunc,
 ) error {
@@ -141,12 +143,28 @@ func ConfigSet(
 		if err := c.SetFields(opts); err != nil {
 			return err
 		}
+		c.dropForeignTokenRef()
 		after = *c
 		return nil
 	}); err != nil {
 		return err
 	}
 	return invalidateTokensOnScopeChange(ctx, errOut, provider, before, after, getSecrets)
+}
+
+// dropForeignTokenRef clears the cached token reference when it was stored for
+// another gateway or issuer than the configured one. The tokens stay in the
+// secrets store under the key of the gateway they were issued for. An entry that
+// is still under the shorter key of an earlier release is not found again after
+// this. An incomplete config keeps the reference, because "thv llm teardown
+// --keep-tokens" retains it for a later setup.
+func (c *Config) dropForeignTokenRef() {
+	key := DeriveSecretKey(c.GatewayURL, c.OIDC.Issuer)
+	if !c.IsConfigured() || tokensource.RefMatchesKey(c.OIDC.CachedRefreshTokenRef, key) {
+		return
+	}
+	c.OIDC.CachedRefreshTokenRef = ""
+	c.OIDC.CachedTokenExpiry = time.Time{}
 }
 
 // scopesChanged reports whether the two configs request different scope sets.

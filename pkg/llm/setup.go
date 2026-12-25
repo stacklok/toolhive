@@ -198,6 +198,7 @@ func Setup(
 		if err := c.SetFields(inlineOpts); err != nil {
 			return fmt.Errorf("persisting inline flags: %w", err)
 		}
+		c.dropForeignTokenRef()
 		c.ConfiguredTools = mergeToolConfigs(c.ConfiguredTools, configured)
 		return nil
 	}); err != nil {
@@ -379,8 +380,7 @@ func printTokenPurgeNotice(out io.Writer, purgeTokens, fullTeardown bool) {
 // Cached token state survives a reset only when token retention was explicitly
 // requested. The secret lives in the encrypted secrets store, and dropping the
 // only reference without deleting it would strand it once the user points at a
-// different gateway (the fallback key is derived from the gateway URL and
-// issuer).
+// different gateway (the key is derived from the gateway URL and issuer).
 func applyTeardownToConfig(c *Config, remaining []ToolConfig, purgeTokens bool) {
 	if len(remaining) > 0 {
 		c.ConfiguredTools = remaining

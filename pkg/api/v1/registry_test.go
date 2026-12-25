@@ -663,6 +663,59 @@ func TestRegistryAPI_PutEndpoint(t *testing.T) {
 	}
 }
 
+// A rejected auth request must leave the registry as it was. Saving the new
+// source anyway would combine it with the auth settings of the previous registry.
+func TestUpdateRegistry_RejectedAuthKeepsRegistry(t *testing.T) {
+	t.Parallel()
+
+	noDiscovery := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(noDiscovery.Close)
+
+	tests := []struct {
+		name string
+		auth UpdateRegistryAuthRequest
+	}{
+		{"missing client ID", UpdateRegistryAuthRequest{Issuer: "https://new-auth.example.com"}},
+		{"issuer discovery fails", UpdateRegistryAuthRequest{Issuer: noDiscovery.URL, ClientID: "new-client"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			const oldURL = "https://old-registry.example.com"
+			provider, cleanup := CreateTestConfigProvider(t, &config.Config{
+				RegistryApiUrl: oldURL,
+				RegistryAuth: config.RegistryAuth{
+					Type:  config.RegistryAuthTypeOAuth,
+					OAuth: &config.RegistryOAuthConfig{Issuer: "https://old-auth.example.com", ClientID: "old-client"},
+				},
+			})
+			defer cleanup()
+
+			registryFile := filepath.Join(t.TempDir(), "registry.json")
+			require.NoError(t, os.WriteFile(registryFile,
+				[]byte(`{"data": {"servers": [{"name": "io.example.test-server"}]}}`), 0600))
+			body, err := json.Marshal(UpdateRegistryRequest{LocalPath: &registryFile, Auth: &tt.auth})
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPut, "/default", strings.NewReader(string(body)))
+			rctx := chi.NewRouteContext()
+			rctx.URLParams.Add("name", "default")
+			req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+			w := httptest.NewRecorder()
+			NewRegistryRoutesWithProvider(provider).updateRegistry(w, req)
+
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			cfg, err := provider.LoadOrCreateConfig()
+			require.NoError(t, err)
+			assert.Equal(t, oldURL, cfg.RegistryApiUrl)
+			assert.Empty(t, cfg.LocalRegistryPath)
+			require.NotNil(t, cfg.RegistryAuth.OAuth)
+			assert.Equal(t, "https://old-auth.example.com", cfg.RegistryAuth.OAuth.Issuer)
+		})
+	}
+}
+
 // denyRegistryGate is a test helper that blocks all registry mutations.
 type denyRegistryGate struct {
 	registry.NoopPolicyGate

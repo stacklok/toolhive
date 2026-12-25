@@ -63,12 +63,8 @@ func NewTokenSource(
 		SecretsProvider: secretsProvider,
 		Interactive:     interactive,
 		SkipBrowser:     skipBrowser,
-		KeyProvider: func() string {
-			if cfg.OIDC.CachedRefreshTokenRef != "" {
-				return cfg.OIDC.CachedRefreshTokenRef
-			}
-			return DeriveSecretKey(cfg.GatewayURL, cfg.OIDC.Issuer)
-		},
+		KeyProvider:     func() string { return DeriveSecretKey(cfg.GatewayURL, cfg.OIDC.Issuer) },
+		CachedRef:       cfg.OIDC.CachedRefreshTokenRef,
 		ConfigPersister: tokenRefUpdater,
 		FallbackErr:     ErrTokenRequired,
 		// Widen the preemptive refresh window past Claude Code's apiKeyHelper TTL
@@ -95,8 +91,8 @@ func SanitizeTokenError(err error) string {
 }
 
 // DeriveSecretKey computes the secrets-provider key for an LLM gateway refresh
-// token. The formula is: LLM_OAUTH_<8 hex chars> where the hex is derived from
-// sha256(gatewayURL + "\x00" + issuer)[:4].
+// token. The formula is: LLM_OAUTH_<32 hex chars> where the hex is derived from
+// sha256(gatewayURL + "\x00" + issuer)[:16].
 func DeriveSecretKey(gatewayURL, issuer string) string {
 	return tokensource.DeriveSecretKey("LLM_OAUTH_", gatewayURL, issuer)
 }

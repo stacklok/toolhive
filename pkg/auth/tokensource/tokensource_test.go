@@ -77,6 +77,7 @@ func TestDeriveSecretKey(t *testing.T) {
 			t.Parallel()
 			got := tokensource.DeriveSecretKey(tc.prefix, tc.resourceURL, tc.issuer)
 			assert.True(t, strings.HasPrefix(got, tc.prefix), "key must start with prefix")
+			assert.Len(t, got, len(tc.prefix)+32, "key must carry 128 bits of the hash")
 			if tc.prefix == "P_" && tc.resourceURL == testGatewayURL && tc.issuer == testIssuer {
 				assert.Equal(t, key00, got, "same inputs must produce same key")
 			} else {
@@ -92,6 +93,33 @@ func TestDeriveSecretKey_NullByteIsolatesSegments(t *testing.T) {
 	k1 := tokensource.DeriveSecretKey("P_", "ab", "c")
 	k2 := tokensource.DeriveSecretKey("P_", "a", "bc")
 	assert.NotEqual(t, k1, k2, "null byte separator must prevent segment conflation")
+}
+
+func TestRefMatchesKey(t *testing.T) {
+	t.Parallel()
+
+	const legacyLen = len("P_") + 8
+	key := tokensource.DeriveSecretKey("P_", testGatewayURL, testIssuer)
+	otherKey := tokensource.DeriveSecretKey("P_", "https://other.example.com", testIssuer)
+
+	tests := []struct {
+		name string
+		ref  string
+		want bool
+	}{
+		{"same key", key, true},
+		{"same server, key of an earlier release", key[:legacyLen], true},
+		{"another server", otherKey, false},
+		{"another server, key of an earlier release", otherKey[:legacyLen], false},
+		{"other length", key[:legacyLen+1], false},
+		{"empty", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, tokensource.RefMatchesKey(tc.ref, key))
+		})
+	}
 }
 
 // ── EnsureOfflineAccess ───────────────────────────────────────────────────────
@@ -325,6 +353,75 @@ func TestToken_RefreshTokenCache_EmptyValue_TreatedAsMiss(t *testing.T) {
 	ts := tokensource.New(minimalOpts(mock))
 	_, err := ts.Token(context.Background())
 	require.ErrorIs(t, err, errTestFallback)
+}
+
+// A refresh token that an earlier release stored under the shorter key is moved
+// to the new key. The access token cached beside it is not used.
+func TestToken_LegacyKey_MovesRefreshTokenOnly(t *testing.T) {
+	t.Parallel()
+
+	srv := fakeOIDCServerSimple(t, "fresh-access-token", time.Now().Add(time.Hour), "")
+	key := tokensource.DeriveSecretKey(testKeyPrefix, testGatewayURL, srv.URL)
+	legacyKey := key[:len(testKeyPrefix)+8]
+	store := map[string]string{
+		legacyKey:         testRefreshToken,
+		legacyKey + "_AT": "legacy-at|" + time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}
+
+	ctrl := gomock.NewController(t)
+	t.Cleanup(ctrl.Finish)
+	mock := secretsmocks.NewMockProvider(ctrl)
+	mock.EXPECT().GetSecret(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, name string) (string, error) {
+			if val, ok := store[name]; ok {
+				return val, nil
+			}
+			return "", errors.New("not found")
+		}).AnyTimes()
+	mock.EXPECT().SetSecret(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, name, val string) error {
+			store[name] = val
+			return nil
+		}).AnyTimes()
+	mock.EXPECT().DeleteSecret(gomock.Any(), legacyKey).
+		DoAndReturn(func(_ context.Context, name string) error {
+			delete(store, name)
+			return nil
+		})
+
+	opts := optsWithFakeOIDC(srv, mock)
+	opts.KeyProvider = func() string { return key }
+	opts.CachedRef = legacyKey
+
+	tok, err := tokensource.New(opts).Token(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "fresh-access-token", tok)
+	assert.Equal(t, testRefreshToken, store[key])
+	assert.NotContains(t, store, legacyKey)
+}
+
+// When the move fails, the stored token is left alone and the caller sees the
+// cause. A new login would not help, because it writes to the same store.
+func TestToken_LegacyKey_MoveFails_ReturnsCause(t *testing.T) {
+	t.Parallel()
+
+	opts := minimalOpts(nil)
+	key := opts.KeyProvider()
+	legacyKey := key[:len(testKeyPrefix)+8]
+
+	ctrl := gomock.NewController(t)
+	t.Cleanup(ctrl.Finish)
+	mock := secretsmocks.NewMockProvider(ctrl)
+	mock.EXPECT().GetSecret(gomock.Any(), gomock.Not(legacyKey)).Return("", errors.New("not found")).AnyTimes()
+	mock.EXPECT().GetSecret(gomock.Any(), legacyKey).Return(testRefreshToken, nil)
+	mock.EXPECT().SetSecret(gomock.Any(), key, testRefreshToken).Return(errors.New("read-only store"))
+
+	opts.SecretsProvider = mock
+	opts.CachedRef = legacyKey
+
+	_, err := tokensource.New(opts).Token(context.Background())
+	require.ErrorContains(t, err, "read-only store")
+	assert.NotErrorIs(t, err, errTestFallback)
 }
 
 // ── KeyProvider is honoured ───────────────────────────────────────────────────

@@ -134,6 +134,11 @@ func (g *GoogleProvider) IntrospectToken(ctx context.Context, token string) (jwt
 	// Make the request
 	resp, err := g.client.Do(req) // #nosec G704 -- URL is the configured OIDC introspection endpoint
 	if err != nil {
+		// net/http quotes the request URL in its error, and that URL carries the
+		// access token. Callers send this text back in the 401 response.
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			urlErr.URL = g.url
+		}
 		return nil, fmt.Errorf("google tokeninfo request failed: %w", err)
 	}
 	defer func() {

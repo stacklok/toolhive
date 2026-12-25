@@ -22,6 +22,10 @@ const (
 
 	// decisionPath is the PDP decision endpoint path.
 	decisionPath = "/decision"
+
+	// maxResponseSize is the largest PDP response accepted, in bytes: 1 MiB, the same
+	// as webhook.MaxResponseSize. The expected answer is a single boolean.
+	maxResponseSize = 1 << 20
 )
 
 // DecisionResponse represents the response from the PDP decision endpoint.
@@ -142,15 +146,20 @@ func (c *Client) Authorize(ctx context.Context, porc PORC, probe bool) (bool, er
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// Read response body
-	respBody, err := io.ReadAll(resp.Body)
+	// Read one byte past the limit to tell an oversized response from one that fits.
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
 	if err != nil {
 		return false, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	// Check HTTP status
+	// Check HTTP status. Callers log this error on every denied request, so it
+	// quotes only the start of the body.
 	if resp.StatusCode != nethttp.StatusOK {
-		return false, fmt.Errorf("PDP server returned status %d: %s", resp.StatusCode, string(respBody))
+		return false, fmt.Errorf("PDP server returned status %d: %.256s", resp.StatusCode, respBody)
+	}
+
+	if len(respBody) > maxResponseSize {
+		return false, fmt.Errorf("PDP response exceeds %d bytes", maxResponseSize)
 	}
 
 	// Parse response

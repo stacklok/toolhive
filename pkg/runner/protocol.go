@@ -535,27 +535,56 @@ func setupTempBuildContext() (*buildContext, error) {
 	}, nil
 }
 
+// handleExistingLocalDockerfile inspects an existing Dockerfile inside a local build
+// context root. Symlinks and non-regular files are rejected. If the file carries
+// generatedDockerfileMarker (left behind by an interrupted build), it is removed so
+// the caller can regenerate it; otherwise usedExisting=true is returned.
+func handleExistingLocalDockerfile(root *os.Root, buildContextDir string) (bool, error) {
+	fi, err := root.Lstat(dockerfileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to inspect %s in build context: %w", dockerfileName, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing to use symlinked %s in build context", dockerfileName)
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("%s in build context is not a regular file", dockerfileName)
+	}
+
+	content, err := root.ReadFile(dockerfileName)
+	if err != nil {
+		return false, fmt.Errorf("failed to read existing %s in build context: %w", dockerfileName, err)
+	}
+	if strings.Contains(string(content), generatedDockerfileMarker) {
+		if err := root.Remove(dockerfileName); err != nil {
+			return false, fmt.Errorf("failed to remove stale generated %s: %w", dockerfileName, err)
+		}
+		slog.Debug(
+			"Removed stale generated Dockerfile from build context",
+			"path", filepath.Join(buildContextDir, dockerfileName),
+		)
+		return false, nil
+	}
+
+	slog.Debug(
+		"Dockerfile already exists, using existing Dockerfile",
+		"path", filepath.Join(buildContextDir, dockerfileName),
+	)
+	return true, nil
+}
+
 // writeDockerfile writes the Dockerfile content to the build context root.
 // For local paths, it checks if a regular Dockerfile already exists and avoids
-// overwriting it. Returns usedExisting=true when an existing Dockerfile is reused.
+// overwriting it unless it carries generatedDockerfileMarker from an interrupted
+// build. Returns usedExisting=true when an existing Dockerfile is reused.
 func writeDockerfile(root *os.Root, buildContextDir, dockerfileContent string, isLocalPath bool) (bool, error) {
 	if isLocalPath {
-		fi, err := root.Lstat(dockerfileName)
-		if err == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
-				return false, fmt.Errorf("refusing to use symlinked %s in build context", dockerfileName)
-			}
-			if !fi.Mode().IsRegular() {
-				return false, fmt.Errorf("%s in build context is not a regular file", dockerfileName)
-			}
-			slog.Debug(
-				"Dockerfile already exists, using existing Dockerfile",
-				"path", filepath.Join(buildContextDir, dockerfileName),
-			)
-			return true, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return false, fmt.Errorf("failed to inspect %s in build context: %w", dockerfileName, err)
+		usedExisting, err := handleExistingLocalDockerfile(root, buildContextDir)
+		if err != nil || usedExisting {
+			return usedExisting, err
 		}
 	}
 

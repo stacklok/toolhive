@@ -848,6 +848,53 @@ func TestBuildImageFromTemplateWritesAndCleansUpGeneratedFiles(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
+//nolint:paralleltest // mutates working directory via t.Chdir
+func TestBuildImageFromTemplateRegeneratesStaleGeneratedDockerfile(t *testing.T) {
+	checkoutDir := t.TempDir()
+	staleDockerfile := generatedDockerfileMarker + " - temporary file\n" +
+		"FROM golang:1.0\n" +
+		"ENV OLD_SECRET=\"stale\"\n" +
+		"COPY .netrc /root/.netrc\n"
+	require.NoError(t, os.WriteFile(filepath.Join(checkoutDir, dockerfileName), []byte(staleDockerfile), 0600))
+	t.Chdir(checkoutDir)
+
+	var netrcExistsDuringBuild bool
+	var dockerfileDuringBuild string
+	mgr := &recordingImageManager{
+		onBuild: func(contextDir, _ string) {
+			_, err := os.Lstat(filepath.Join(contextDir, ".netrc"))
+			netrcExistsDuringBuild = err == nil
+			content, readErr := os.ReadFile(filepath.Join(contextDir, dockerfileName))
+			require.NoError(t, readErr)
+			dockerfileDuringBuild = string(content)
+		},
+	}
+
+	_, err := buildImageFromTemplateWithName(
+		context.Background(),
+		mgr,
+		templates.TransportTypeGO,
+		".",
+		templates.TemplateData{
+			MCPPackage:     ".",
+			IsLocalPath:    true,
+			BuildEnv:       map[string]string{"GOPROXY": "https://fresh.example.com"},
+			BuildAuthFiles: map[string]string{"netrc": "machine example.com login user password fresh\n"},
+		},
+		"example.com/test/mcp:latest",
+	)
+	require.NoError(t, err)
+	assert.True(t, netrcExistsDuringBuild, "auth files should be written after regenerating stale Dockerfile")
+	assert.Contains(t, dockerfileDuringBuild, `ENV GOPROXY="https://fresh.example.com"`)
+	assert.NotContains(t, dockerfileDuringBuild, "OLD_SECRET")
+	assert.NotContains(t, dockerfileDuringBuild, "stale")
+
+	_, err = os.Lstat(filepath.Join(checkoutDir, dockerfileName))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Lstat(filepath.Join(checkoutDir, ".netrc"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestWriteBuildContextRejectsSymlinksAndExistingFiles(t *testing.T) {
 	t.Parallel()
 

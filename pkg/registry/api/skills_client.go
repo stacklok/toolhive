@@ -50,7 +50,7 @@ type SkillsClient interface {
 	GetSkillVersion(ctx context.Context, namespace, name, version string) (*thvregistry.Skill, error)
 	// ListSkills retrieves skills with optional filtering and pagination.
 	ListSkills(ctx context.Context, opts *SkillsListOptions) (*SkillsListResult, error)
-	// SearchSkills searches for skills matching the query (single page, no auto-pagination).
+	// SearchSkills searches for skills matching the query (auto-paginates).
 	SearchSkills(ctx context.Context, query string) (*SkillsListResult, error)
 	// ListSkillVersions lists all versions of a specific skill.
 	ListSkillVersions(ctx context.Context, namespace, name string) (*SkillsListResult, error)
@@ -157,26 +157,11 @@ func (c *mcpSkillsClient) ListSkills(ctx context.Context, opts *SkillsListOption
 }
 
 // SearchSkills searches for skills matching the query.
-// Returns a single page of results (no auto-pagination).
+// It auto-paginates through all available pages, concatenating results. Callers
+// filter the results for an exact name, so stopping at the first page would hide
+// a match, or the ambiguity between same-named skills across namespaces.
 func (c *mcpSkillsClient) SearchSkills(ctx context.Context, query string) (*SkillsListResult, error) {
-	basePath, err := url.JoinPath(c.baseURL, skillsBasePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build skills URL: %w", err)
-	}
-	params := url.Values{}
-	params.Add("search", query)
-
-	endpoint := basePath + "?" + params.Encode()
-
-	var listResp skillsListResponse
-	if err := c.doSkillsGet(ctx, endpoint, &listResp); err != nil {
-		return nil, err
-	}
-
-	return &SkillsListResult{
-		Skills:     listResp.Skills,
-		NextCursor: listResp.Metadata.NextCursor,
-	}, nil
+	return c.ListSkills(ctx, &SkillsListOptions{Search: query})
 }
 
 // ListSkillVersions lists all versions of a specific skill.

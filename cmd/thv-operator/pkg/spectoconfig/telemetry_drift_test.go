@@ -43,6 +43,7 @@ var telemetryFieldMappings = []testutil.FieldMapping{
 	{CRD: "openTelemetry.tracing.enabled", Runtime: "tracingEnabled"},
 	{CRD: "openTelemetry.tracing.samplingRate", Runtime: "samplingRate"},
 	{CRD: "openTelemetry.tracing.sampleUnsampledParents", Runtime: "sampleUnsampledParents"},
+	{CRD: "openTelemetry.tracing.omitToolCallContent", Runtime: "omitToolCallContent"},
 	{CRD: "openTelemetry.metrics.enabled", Runtime: "metricsEnabled"},
 	{CRD: "openTelemetry.useLegacyAttributes", Runtime: "useLegacyAttributes"},
 	{CRD: "prometheus.enabled", Runtime: "enablePrometheusMetricsPath"},

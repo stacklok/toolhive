@@ -22256,6 +22256,16 @@ type TelemetryConfig struct {
 	// the removal timeline.
 	// +optional.
 	MetricsOnTransportPort OptBool `json:"metricsOnTransportPort"`
+	// OmitToolCallContent leaves tool-call content off spans. When true, a tools/call
+	// span carries no gen_ai.tool.call.arguments (nor the legacy mcp.tool.arguments),
+	// the optimizer.FindTool span carries no tool_description, and a failed vMCP
+	// backend call, workflow, or optimizer call records a fixed text as its span
+	// status description instead of the error message, with no exception event.
+	// Tool names, methods, status codes, and metrics are unchanged.
+	// Only used when TracingEnabled is true.
+	// +kubebuilder:default=false
+	// +optional.
+	OmitToolCallContent OptBool `json:"omitToolCallContent"`
 	// PrometheusPort is the port the Prometheus /metrics endpoint is served on when
 	// EnablePrometheusMetricsPath is true. It is deliberately not the main transport port,
 	// so that access can be restricted with a NetworkPolicy: NetworkPolicy matches on port,
@@ -22350,6 +22360,11 @@ func (s *TelemetryConfig) GetMetricsOnTransportPort() OptBool {
 	return s.MetricsOnTransportPort
 }
 
+// GetOmitToolCallContent returns the value of OmitToolCallContent.
+func (s *TelemetryConfig) GetOmitToolCallContent() OptBool {
+	return s.OmitToolCallContent
+}
+
 // GetPrometheusPort returns the value of PrometheusPort.
 func (s *TelemetryConfig) GetPrometheusPort() OptInt {
 	return s.PrometheusPort
@@ -22428,6 +22443,11 @@ func (s *TelemetryConfig) SetMetricsEnabled(val OptBool) {
 // SetMetricsOnTransportPort sets the value of MetricsOnTransportPort.
 func (s *TelemetryConfig) SetMetricsOnTransportPort(val OptBool) {
 	s.MetricsOnTransportPort = val
+}
+
+// SetOmitToolCallContent sets the value of OmitToolCallContent.
+func (s *TelemetryConfig) SetOmitToolCallContent(val OptBool) {
+	s.OmitToolCallContent = val
 }
 
 // SetPrometheusPort sets the value of PrometheusPort.

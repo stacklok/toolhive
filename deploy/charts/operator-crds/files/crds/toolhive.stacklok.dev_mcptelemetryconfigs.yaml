@@ -193,6 +193,15 @@ spec:
                         default: false
                         description: Enabled controls whether OTLP tracing is sent
                         type: boolean
+                      omitToolCallContent:
+                        default: false
+                        description: |-
+                          OmitToolCallContent leaves tool-call content off spans: a tools/call span
+                          carries no tool-call arguments, optimizer.FindTool carries no tool_description,
+                          and a failed vMCP backend call, workflow, or optimizer call records a fixed
+                          text as its status description instead of the error message.
+                          Tool names, methods, status codes, and metrics are unchanged.
+                        type: boolean
                       sampleUnsampledParents:
                         default: false
                         description: |-
@@ -496,6 +505,15 @@ spec:
                       enabled:
                         default: false
                         description: Enabled controls whether OTLP tracing is sent
+                        type: boolean
+                      omitToolCallContent:
+                        default: false
+                        description: |-
+                          OmitToolCallContent leaves tool-call content off spans: a tools/call span
+                          carries no tool-call arguments, optimizer.FindTool carries no tool_description,
+                          and a failed vMCP backend call, workflow, or optimizer call records a fixed
+                          text as its status description instead of the error message.
+                          Tool names, methods, status codes, and metrics are unchanged.
                         type: boolean
                       sampleUnsampledParents:
                         default: false

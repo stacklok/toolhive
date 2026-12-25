@@ -145,6 +145,7 @@ func New(cfg *Config) (VMCP, error) {
 			cfg.TelemetryProvider.TracerProvider(),
 			cfg.BackendRegistry.List(context.Background()),
 			backendClient,
+			cfg.TelemetryProvider.OmitToolCallContent(),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to monitor backends: %w", err)

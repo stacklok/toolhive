@@ -22,6 +22,11 @@ import (
 // and pkg/vmcp/server/sessionmanager so they share the same Prometheus namespace.
 const instrumentationName = "github.com/stacklok/toolhive/pkg/vmcp"
 
+// failedWorkflowStatus is the span status description of a failed workflow
+// when tool-call content is omitted. The error message can quote a step's
+// arguments or the error output of the tool the step called.
+const failedWorkflowStatus = "workflow execution failed"
+
 // workflowInstruments holds pre-built OTEL instruments for workflow execution
 // telemetry. Created once in core.New when TelemetryProvider is set and reused
 // across all per-call composer factories.
@@ -30,10 +35,17 @@ type workflowInstruments struct {
 	executionsTotal   metric.Int64Counter
 	errorsTotal       metric.Int64Counter
 	executionDuration metric.Float64Histogram
+
+	// omitErrorText keeps error messages off the workflow span; see
+	// telemetry.Config.OmitToolCallContent.
+	omitErrorText bool
 }
 
 // newWorkflowInstruments creates the OTEL instruments for workflow execution
 // telemetry. Returns nil if provider is nil (telemetry disabled).
+// When the provider omits tool-call content, a failed workflow's span records a
+// fixed text as its status description instead of the error message, and no
+// exception event.
 // The metric names match those emitted by the session-factory composite-tool
 // decorator in pkg/vmcp/server/sessionmanager so all telemetry appears under
 // the same Prometheus metrics regardless of which path executed the workflow.
@@ -75,6 +87,7 @@ func newWorkflowInstruments(provider *telemetry.Provider) (*workflowInstruments,
 		executionsTotal:   executions,
 		errorsTotal:       errors,
 		executionDuration: duration,
+		omitErrorText:     provider.OmitToolCallContent(),
 	}, nil
 }
 
@@ -111,8 +124,12 @@ func (c *telemetryComposer) ExecuteWorkflow(
 
 	if err != nil {
 		c.instruments.errorsTotal.Add(ctx, 1, metricAttrs)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		if c.instruments.omitErrorText {
+			span.SetStatus(codes.Error, failedWorkflowStatus)
+		} else {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
 	}
 
 	return result, err

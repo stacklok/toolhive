@@ -271,14 +271,20 @@ Examples:
 `gen_ai.prompt.name`).
 
 **Error handling**: On error, the span records the error via `span.RecordError()`
-and sets status to `codes.Error`.
+and sets status to `codes.Error` with the error message as its description.
+With `omitToolCallContent` set, the description is the fixed text
+`backend call failed` and no `exception` event is recorded (see
+[Leaving tool-call content off spans](../observability.md#leaving-tool-call-content-off-spans)).
 
 ### Workflow Execution Spans
 
-Workflow executor spans use the name `telemetryWorkflowExecutor.ExecuteWorkflow`
-with the `workflow.name` attribute. These spans nest the individual backend
-operation spans, enabling attribution of workflow errors or latency to specific
-tool calls.
+Workflow executor spans use the name `core.ExecuteWorkflow` with the
+`workflow.name` attribute. These spans nest the individual backend operation
+spans, enabling attribution of workflow errors or latency to specific tool
+calls. A failed workflow sets the status to `codes.Error` with the error message
+as its description and records an `exception` event. With
+`omitToolCallContent` set, the description is the fixed text
+`workflow execution failed` and no event is recorded.
 
 ### Code Mode Spans
 

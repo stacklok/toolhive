@@ -718,6 +718,23 @@ func WithSampleUnsampledParents(v bool) RunConfigBuilderOption {
 	}
 }
 
+// WithOmitToolCallContent records whether spans leave tool-call content out;
+// see telemetry.Config.OmitToolCallContent.
+//
+// Must be applied after the telemetry configuration; it is a no-op when telemetry is
+// disabled, since there is no config to record it on. The proxy started by thv run
+// builds its provider from the telemetry middleware parameters, so the CLI also sets
+// the value on the config it passes to WithMiddlewareFromFlags.
+func WithOmitToolCallContent(v bool) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if b.config.TelemetryConfig == nil {
+			return nil
+		}
+		b.config.TelemetryConfig.OmitToolCallContent = v
+		return nil
+	}
+}
+
 // WithTelemetryConfig sets the telemetry configuration
 func WithTelemetryConfig(config *telemetry.Config) RunConfigBuilderOption {
 	return func(b *runConfigBuilder) error {

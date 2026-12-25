@@ -1028,6 +1028,15 @@ type OpenTelemetryTracingConfig struct {
 	// +kubebuilder:default=false
 	// +optional
 	SampleUnsampledParents bool `json:"sampleUnsampledParents,omitempty"`
+
+	// OmitToolCallContent leaves tool-call content off spans: a tools/call span
+	// carries no tool-call arguments, optimizer.FindTool carries no tool_description,
+	// and a failed vMCP backend call, workflow, or optimizer call records a fixed
+	// text as its status description instead of the error message.
+	// Tool names, methods, status codes, and metrics are unchanged.
+	// +kubebuilder:default=false
+	// +optional
+	OmitToolCallContent bool `json:"omitToolCallContent,omitempty"`
 }
 
 // OpenTelemetryMetricsConfig defines OpenTelemetry metrics configuration

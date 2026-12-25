@@ -224,7 +224,7 @@ func TestTelemetryBackendClient_CallToolRecordsToolErrors(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			client, err := MonitorBackends(context.Background(),
 				sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)), tracenoop.NewTracerProvider(),
-				nil, backend)
+				nil, backend, false)
 			require.NoError(t, err)
 
 			for range tc.calls {

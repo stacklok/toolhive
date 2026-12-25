@@ -44,6 +44,11 @@ func TestMiddleware_PublishesIdentityToAuditHolderAfterLoad(t *testing.T) {
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
+			name:       "transient provider refresh failure",
+			failed:     map[string]error{"github": context.DeadlineExceeded},
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
 			name:       "success",
 			creds:      map[string]upstreamtoken.UpstreamCredential{"github": {AccessToken: "gh"}},
 			wantStatus: http.StatusOK,

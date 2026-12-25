@@ -2728,6 +2728,36 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 		require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *marker)
 	})
 
+	// A timeout, a network error or a 5xx from the provider's token endpoint
+	// says nothing about the grant and the stored row is kept, so the answer is
+	// a retryable service failure, not a sign-in demand.
+	t.Run("returns 503 without a challenge when the provider refresh failed transiently", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
+		refreshErr := fmt.Errorf("%w: %w", upstreamtoken.ErrRefreshFailed, context.DeadlineExceeded)
+		reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "session-xyz").
+			Return(map[string]upstreamtoken.UpstreamCredential{"atlassian": {AccessToken: "atl-tok"}},
+				map[string]error{"github": refreshErr}, nil)
+		v := makeValidator(t, WithUpstreamTokenReader(reader))
+
+		nextCalled := false
+		handler := v.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+			nextCalled = true
+		}))
+
+		req, marker := withDenialMarker(httptest.NewRequest("GET", "/", nil))
+		req.Header.Set("Authorization", "Bearer "+signToken(claimsWithTsid))
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rr.Code)
+		require.False(t, nextCalled)
+		require.Empty(t, rr.Header().Get("WWW-Authenticate"))
+		require.NotContains(t, rr.Body.String(), upstreamReauthRequired)
+		require.False(t, marker.Denied, "a 503 is a service failure, not a refusal")
+	})
+
 	t.Run("returns 401 when one of multiple providers fails refresh", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)

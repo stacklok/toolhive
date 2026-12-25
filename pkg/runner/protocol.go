@@ -654,6 +654,10 @@ func buildImageFromTemplateWithName(
 	return finalImageName, nil
 }
 
+// invalidImageNameChars matches the characters of a package reference, such as
+// the separators, version pins and extras, that are replaced in an image name.
+var invalidImageNameChars = regexp.MustCompile(`[^A-Za-z0-9_-]`)
+
 // PackageNameToImageName replaces slashes with dashes to create a valid Docker image name. If there
 // is a version in the package name, the @ is replaced with a dash.
 // For local paths, we clean up the path to make it a valid image name.
@@ -665,12 +669,11 @@ func PackageNameToImageName(packageName string) string {
 	imageName = strings.TrimPrefix(imageName, "../")
 
 	// Replace problematic characters
-	imageName = strings.ReplaceAll(imageName, "/", "-")
-	imageName = strings.ReplaceAll(imageName, "@", "-")
-	imageName = strings.ReplaceAll(imageName, ".", "-")
+	imageName = invalidImageNameChars.ReplaceAllString(imageName, "-")
 
-	// Ensure the name doesn't start with a dash
+	// Ensure the name doesn't start or end with a dash
 	imageName = strings.TrimPrefix(imageName, "-")
+	imageName = strings.TrimRight(imageName, "-")
 
 	// If the name is empty after cleaning, use a default
 	if imageName == "" || imageName == "-" {

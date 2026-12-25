@@ -177,6 +177,7 @@ func TestGetDockerfileTemplate(t *testing.T) {
 				"FROM golang:",
 				"COPY . /build/",
 				"go build -o /app/mcp-server './cmd/server'",
+				"rm -f /build/Dockerfile /build/.netrc /build/.npmrc /build/.yarnrc /root/.netrc",
 				"COPY --from=builder --chown=appuser:appgroup /app/mcp-server /app/mcp-server",
 				"COPY --from=builder --chown=appuser:appgroup /build/ /app/",
 				"ENTRYPOINT [\"/app/mcp-server\"]",
@@ -189,6 +190,28 @@ func TestGetDockerfileTemplate(t *testing.T) {
 				"Add custom CA certificate",
 			},
 			wantErr: false,
+		},
+		{
+			name:          "GO transport with local path and BuildEnv removes generated Dockerfile",
+			transportType: TransportTypeGO,
+			data: TemplateData{
+				MCPPackage:  "./cmd/server",
+				IsLocalPath: true,
+				BuildEnv: map[string]string{
+					"GOPROXY": "https://user:secret@goproxy.example.com",
+				},
+			},
+			wantContains: []string{
+				`ENV GOPROXY="https://user:secret@goproxy.example.com"`,
+				"rm -f /build/Dockerfile /build/.netrc /build/.npmrc /build/.yarnrc /root/.netrc",
+			},
+			wantMatches: []string{
+				`(?s)rm -f /build/Dockerfile .*` +
+					`FROM index\.docker\.io/library/alpine:.*` +
+					`COPY --from=builder --chown=appuser:appgroup /build/ /app/`,
+			},
+			wantNotContains: nil,
+			wantErr:         false,
 		},
 		{
 			name:          "GO transport with local path - current directory",

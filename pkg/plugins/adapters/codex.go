@@ -229,7 +229,7 @@ type codexPluginPolicy struct {
 // upsertCodexMarketplace writes/maintains the marketplace.json, adding or
 // updating the plugin entry for the toolhive marketplace under a file lock.
 func upsertCodexMarketplace(marketplacePath, name string) error {
-	if err := os.MkdirAll(filepath.Dir(marketplacePath), 0o700); err != nil {
+	if err := mkdirNoSymlinks(filepath.Dir(marketplacePath), 0o700); err != nil {
 		return fmt.Errorf("creating marketplace dir: %w", err)
 	}
 
@@ -270,7 +270,10 @@ func upsertCodexMarketplace(marketplacePath, name string) error {
 // When no entries remain, the file is deleted. Idempotent: a missing file or
 // missing entry is not an error.
 func removeCodexMarketplace(marketplacePath, name string) error {
-	if _, err := os.Stat(marketplacePath); err != nil {
+	if err := checkNoSymlinks(filepath.Dir(marketplacePath)); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(marketplacePath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}

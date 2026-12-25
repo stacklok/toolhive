@@ -285,7 +285,7 @@ func claudeMarketplaceFilePath(marketplaceRoot string) string {
 // all installed plugins regardless of install/uninstall order.
 func upsertClaudeMarketplace(marketplaceRoot, pluginName string) error {
 	marketplaceFile := claudeMarketplaceFilePath(marketplaceRoot)
-	if err := os.MkdirAll(filepath.Dir(marketplaceFile), 0o700); err != nil {
+	if err := mkdirNoSymlinks(filepath.Dir(marketplaceFile), 0o700); err != nil {
 		return fmt.Errorf("creating marketplace dir: %w", err)
 	}
 	return fileutils.WithFileLock(marketplaceFile, func() error {
@@ -316,7 +316,10 @@ func upsertClaudeMarketplace(marketplaceRoot, pluginName string) error {
 // missing file or missing entry is not an error.
 func removeClaudeMarketplace(marketplaceRoot, pluginName string) error {
 	marketplaceFile := claudeMarketplaceFilePath(marketplaceRoot)
-	if _, err := os.Stat(marketplaceFile); err != nil {
+	if err := checkNoSymlinks(filepath.Dir(marketplaceFile)); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(marketplaceFile); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -407,7 +410,7 @@ func sortClaudeMarketplacePlugins(ps []claudeMarketplacePlugin) {
 // standardize→mutate→re-parse→format), matching the pattern used by
 // pkg/client/llm_gateway.go.
 func enablePluginInSettings(settingsPath, pluginName, marketplaceRoot string) error {
-	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
+	if err := mkdirNoSymlinks(filepath.Dir(settingsPath), 0o700); err != nil {
 		return fmt.Errorf("creating settings dir: %w", err)
 	}
 	return fileutils.WithFileLock(settingsPath, func() error {
@@ -448,7 +451,10 @@ func enablePluginInSettings(settingsPath, pluginName, marketplaceRoot string) er
 func disablePluginInSettings(settingsPath, pluginName string) error {
 	// Short-circuit when the settings file doesn't exist so we don't fail
 	// trying to acquire a lock on a non-existent path's parent directory.
-	if _, err := os.Stat(settingsPath); err != nil {
+	if err := checkNoSymlinks(filepath.Dir(settingsPath)); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(settingsPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}

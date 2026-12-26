@@ -69,10 +69,11 @@ git commit --amend --no-edit --signoff
 git push --force-with-lease
 ```
 
-If multiple commits on your branch are missing a sign-off:
+If multiple commits on your branch are missing a sign-off (replace `N` with the
+number of commits on your branch):
 
 ```sh
-git rebase --signoff origin/main
+git rebase --signoff HEAD~N
 git push --force-with-lease
 ```
 

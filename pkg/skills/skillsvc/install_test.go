@@ -1049,3 +1049,66 @@ func TestInstallAddsSkillToGroup(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallUserScopeReportsSkippedSiblingDependencies(t *testing.T) {
+	t.Parallel()
+
+	skillWithDeps := []byte("---\nname: sibling-parent\ndescription: Skill with sibling dependency.\nversion: 1.0.0\ntoolhive.requires: ghcr.io/stacklok/dockyard/skills/zoom-out:0.1.1\n---\n# body\n")
+	skillWithoutDeps := []byte("---\nname: plain-skill\ndescription: Skill without dependencies.\nversion: 1.0.0\n---\n# body\n")
+
+	tests := []struct {
+		name        string
+		skillName   string
+		skillMD     []byte
+		wantSkipped []string
+	}{
+		{
+			name:        "reports declared sibling dependency on user-scoped install",
+			skillName:   "sibling-parent",
+			skillMD:     skillWithDeps,
+			wantSkipped: []string{"ghcr.io/stacklok/dockyard/skills/zoom-out:0.1.1"},
+		},
+		{
+			name:        "omits skipped dependencies when none are declared",
+			skillName:   "plain-skill",
+			skillMD:     skillWithoutDeps,
+			wantSkipped: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			store := storemocks.NewMockSkillStore(ctrl)
+			pr := skillsmocks.NewMockPathResolver(ctrl)
+
+			targetDir := filepath.Join(tempDir(t), tt.skillName)
+			pr.EXPECT().ListSkillSupportingClients().Return([]string{"claude-code"})
+			pr.EXPECT().GetSkillPath("claude-code", tt.skillName, skills.ScopeUser, "").Return(targetDir, nil).AnyTimes()
+			store.EXPECT().Get(gomock.Any(), tt.skillName, skills.ScopeUser, "").Return(skills.InstalledSkill{}, storage.ErrNotFound)
+			store.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
+
+			inst := skillsmocks.NewMockInstaller(ctrl)
+			inst.EXPECT().Extract(gomock.Any(), targetDir, false).DoAndReturn(func(_ []byte, dir string, _ bool) (*skills.ExtractResult, error) {
+				if err := os.MkdirAll(dir, 0o750); err != nil {
+					return nil, err
+				}
+				if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), tt.skillMD, 0o600); err != nil {
+					return nil, err
+				}
+				return &skills.ExtractResult{SkillDir: dir, Files: 1}, nil
+			})
+
+			svc := New(store, WithPathResolver(pr), WithInstaller(inst))
+			result, err := svc.Install(t.Context(), skills.InstallOptions{
+				Name:      tt.skillName,
+				LayerData: makeLayerData(t),
+				Digest:    "sha256:abc",
+				Scope:     skills.ScopeUser,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantSkipped, result.SkippedDependencies)
+		})
+	}
+}

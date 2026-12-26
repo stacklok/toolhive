@@ -183,6 +183,10 @@ type InstallResult struct {
 	// Unsigned reports that the install was recorded as an explicit
 	// unsigned exception.
 	Unsigned bool `json:"unsigned,omitempty"`
+	// SkippedDependencies lists toolhive.requires references declared by the
+	// skill that were not installed (for example, sibling-mode dependencies
+	// on a user-scoped install, which has no lock file to track ownership).
+	SkippedDependencies []string `json:"skipped_dependencies,omitempty"`
 }
 
 // UninstallOptions configures the behavior of the Uninstall operation.

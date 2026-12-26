@@ -565,6 +565,10 @@ func (s *service) installAndRegister(
 		if err := s.embedForUser(ctx, opts, result.Skill); err != nil {
 			return nil, errors.Join(fmt.Errorf("embedding dependencies: %w", err), rollback(false))
 		}
+	} else if !lockScoped {
+		if skipped := skippedSiblingDependencies(s.pathResolver, result.Skill); len(skipped) > 0 {
+			result.SkippedDependencies = skipped
+		}
 	}
 
 	if lockScoped {

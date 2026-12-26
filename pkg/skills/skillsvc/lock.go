@@ -275,6 +275,22 @@ func (s *service) embedForUser(ctx context.Context, opts skills.InstallOptions, 
 	return err
 }
 
+// skippedSiblingDependencies returns the toolhive.requires references declared
+// in sk's SKILL.md when a user-scope install skips them in sibling mode.
+// Errors reading or parsing SKILL.md are ignored so the warning never fails an
+// otherwise successful install.
+func skippedSiblingDependencies(pr skills.PathResolver, sk skills.InstalledSkill) []string {
+	parsed, err := readSkillMD(pr, sk)
+	if err != nil || len(parsed.Requires) == 0 {
+		return nil
+	}
+	refs := make([]string, 0, len(parsed.Requires))
+	for _, dep := range parsed.Requires {
+		refs = append(refs, dep.Reference)
+	}
+	return refs
+}
+
 // materializeDependencies installs every toolhive.requires dependency
 // declared by sk's SKILL.md, recursively (a dependency may itself declare
 // further dependencies). deps tracks active and completed canonical skill

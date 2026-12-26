@@ -120,6 +120,7 @@ func processBackendTools(
 			InputSchema:  originalTool.InputSchema,
 			OutputSchema: originalTool.OutputSchema,
 			Annotations:  annotations,
+			Meta:         originalTool.Meta,
 			BackendID:    backendID, // Use the backendID parameter (source of truth)
 		})
 	}

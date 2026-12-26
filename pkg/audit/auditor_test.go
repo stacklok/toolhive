@@ -1440,6 +1440,122 @@ func TestMiddlewareDetectsJSONRPCErrorsBeyondBuffer(t *testing.T) {
 	}
 }
 
+// TestMiddlewareDetectsJSONRPCErrorsInEventStreams covers answers sent as an SSE
+// stream, as a streamable HTTP server may send any of them: the error is found
+// in its event's data, whatever the server sent before it. Every stream is
+// written in one write and byte by byte.
+func TestMiddlewareDetectsJSONRPCErrorsInEventStreams(t *testing.T) {
+	t.Parallel()
+
+	const (
+		errorData  = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"backend refused"}}`
+		errorEvent = "event: message\ndata: " + errorData + "\n\n"
+		progress   = "event: message\ndata: " +
+			`{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}` + "\n\n"
+	)
+	long := strings.Repeat("a", 2*errorDetectionBufferSize)
+
+	// wantMessage is empty when the message is cut off by the buffer.
+	tests := []struct {
+		name        string
+		stream      string
+		wantOutcome string
+		wantMessage string
+	}{
+		{name: "error", stream: errorEvent, wantOutcome: OutcomeApplicationError, wantMessage: "backend refused"},
+		{
+			name:        "error after a priming event, a comment and a notification",
+			stream:      "id: 1\ndata:\n\n: keep-alive\n\n" + progress + errorEvent,
+			wantOutcome: OutcomeApplicationError,
+			wantMessage: "backend refused",
+		},
+		{
+			name: "error after an event larger than the buffer",
+			stream: `data: {"jsonrpc":"2.0","method":"notifications/message","params":{"data":"` + long + "\"}}\n\n" +
+				errorEvent,
+			wantOutcome: OutcomeApplicationError,
+			wantMessage: "backend refused",
+		},
+		{
+			name:        "error larger than the buffer",
+			stream:      `data: {"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"` + long + "\"}}\n\n",
+			wantOutcome: OutcomeApplicationError,
+		},
+		{
+			name:        "error split over two data lines",
+			stream:      "data: " + errorData[:24] + "\ndata: " + errorData[24:] + "\n\n",
+			wantOutcome: OutcomeApplicationError,
+			wantMessage: "backend refused",
+		},
+		{
+			name:        "CRLF line endings",
+			stream:      strings.ReplaceAll(progress+errorEvent, "\n", "\r\n"),
+			wantOutcome: OutcomeApplicationError,
+			wantMessage: "backend refused",
+		},
+		{
+			name:        "standalone CR line endings",
+			stream:      strings.ReplaceAll(progress+errorEvent, "\n", "\r"),
+			wantOutcome: OutcomeApplicationError,
+			wantMessage: "backend refused",
+		},
+		{
+			name:        "error with no blank line after it",
+			stream:      progress + "data: " + errorData,
+			wantOutcome: OutcomeApplicationError,
+			wantMessage: "backend refused",
+		},
+		{
+			name:        "result after a notification",
+			stream:      progress + `data: {"jsonrpc":"2.0","id":1,"result":{}}` + "\n\n",
+			wantOutcome: OutcomeSuccess,
+		},
+		{
+			name:        "result with a nested error key",
+			stream:      `data: {"jsonrpc":"2.0","id":1,"result":{"error":{"code":-32000,"message":"x"}}}` + "\n\n",
+			wantOutcome: OutcomeSuccess,
+		},
+		{
+			name: "large result with an error object on a data line of its own",
+			stream: `data: {"jsonrpc":"2.0","id":1,"result":["` + long + "\",\ndata: " + errorData +
+				"\ndata: ]}\n\n",
+			wantOutcome: OutcomeSuccess,
+		},
+	}
+
+	for _, tt := range tests {
+		for name, writes := range map[string][]string{"one write": {tt.stream}, "byte by byte": strings.Split(tt.stream, "")} {
+			t.Run(tt.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				auditor, logBuf := newBufferAuditorWithConfig(t, &Config{})
+				handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, chunk := range writes {
+						_, err := io.WriteString(w, chunk)
+						require.NoError(t, err)
+					}
+				})
+
+				rr := httptest.NewRecorder()
+				auditor.Middleware(handler).ServeHTTP(rr, newToolsCallRequest())
+
+				assert.Equal(t, tt.stream, rr.Body.String())
+				events := decodeAuditEvents(t, logBuf)
+				require.Len(t, events, 1)
+				assert.Equal(t, tt.wantOutcome, events[0]["outcome"])
+				extra, ok := events[0]["metadata"].(map[string]any)["extra"].(map[string]any)
+				require.True(t, ok, "metadata.extra missing")
+				if tt.wantOutcome == OutcomeApplicationError {
+					assert.EqualValues(t, -32000, extra["jsonrpc_error_code"])
+					assert.Equal(t, tt.wantMessage, extra["jsonrpc_error_message"])
+				} else {
+					assert.NotContains(t, extra, "jsonrpc_error_code")
+				}
+			})
+		}
+	}
+}
+
 func TestMiddlewareTruncatesJSONRPCErrorMessageOnRuneBoundary(t *testing.T) {
 	t.Parallel()
 

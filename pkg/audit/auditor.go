@@ -145,7 +145,8 @@ func (a *Auditor) isSSETransport() bool {
 // response body for JSON-RPC error detection. JSON-RPC error responses have
 // the "error" field near the top of the object, and mcp.ParseMCPResponse
 // reads the prefix token by token, so the rest of the body may be cut off.
-// This buffer is allocated independently of IncludeResponseData.
+// This buffer is allocated independently of IncludeResponseData. In an event
+// stream it bounds what is kept of each event's data, not of the whole body.
 const errorDetectionBufferSize = 512
 
 // maxAuditErrorMessageLength caps the JSON-RPC error message length stored
@@ -167,8 +168,10 @@ type responseWriter struct {
 	bodyOversized bool
 	// errorDetectionBody is a small prefix buffer used exclusively for
 	// JSON-RPC error detection. It is allocated when DetectApplicationErrors
-	// is true, independent of IncludeResponseData.
+	// is true, independent of IncludeResponseData. For an event stream it holds
+	// a prefix of one event's data, chosen by errorEvents.
 	errorDetectionBody *bytes.Buffer
+	errorEvents        sseErrorReader
 	auditor            *Auditor
 	// recordStreamOpen runs on each write until it records the stream (then
 	// streamRecorded is set), and unsets itself for a response that is none.
@@ -193,12 +196,13 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 		}
 	}
 	// Capture a small prefix for JSON-RPC error detection
-	if rw.errorDetectionBody != nil && rw.errorDetectionBody.Len() < errorDetectionBufferSize {
-		remaining := errorDetectionBufferSize - rw.errorDetectionBody.Len()
-		if len(data) <= remaining {
-			rw.errorDetectionBody.Write(data)
+	if rw.errorDetectionBody != nil && !rw.streamRecorded {
+		if isEventStreamResponse(rw.Header()) {
+			rw.errorDetectionBody.Reset()
+			rw.errorDetectionBody.Write(rw.errorEvents.feed(data))
 		} else {
-			rw.errorDetectionBody.Write(data[:remaining])
+			remaining := errorDetectionBufferSize - rw.errorDetectionBody.Len()
+			rw.errorDetectionBody.Write(data[:min(len(data), remaining)])
 		}
 	}
 	if rw.recordStreamOpen != nil && !rw.streamRecorded {
@@ -612,9 +616,10 @@ func (*Auditor) determineOutcome(statusCode int) string {
 	}
 }
 
-// detectApplicationError inspects the captured response body prefix for a
-// top-level JSON-RPC error. The prefix may end mid-body; ParseMCPResponse
-// still finds an error whose "error" member starts within it.
+// detectApplicationError inspects the captured prefix of the response body, or
+// of an event's data in an event stream, for a top-level JSON-RPC error. The
+// prefix may end mid-body; ParseMCPResponse still finds an error whose "error"
+// member starts within it.
 func (*Auditor) detectApplicationError(rw *responseWriter) *mcp.ParsedMCPResponse {
 	if rw.errorDetectionBody == nil {
 		return nil
@@ -1216,6 +1221,55 @@ func appendSSEData(data, line []byte) []byte {
 		data = append(data, '\n')
 	}
 	return append(data, v...)
+}
+
+// sseErrorReader finds the JSON-RPC error in an SSE stream, read one write at a
+// time. The server may send notifications and requests of its own before its
+// response, so it reads event by event until one is an error. It keeps at most
+// errorDetectionBufferSize bytes of an event's data and drops the rest.
+type sseErrorReader struct {
+	line  []byte // the start of the unfinished line
+	cr    bool   // the last line ended with '\r', and a '\n' after it is not a line
+	data  []byte // the start of the unfinished event's data, lines joined by '\n'
+	found bool   // data is an error: nothing after it is read
+}
+
+// feed reads chunk and returns the data of the event that is an error or, while
+// there is none, the data read so far of the unfinished event, which is all
+// there is of the last one when the stream ends without a closing blank line.
+func (s *sseErrorReader) feed(chunk []byte) []byte {
+	for !s.found && len(chunk) > 0 {
+		if s.cr { // the rest of a "\r\n" line end
+			s.cr = false
+			chunk = bytes.TrimPrefix(chunk, []byte{'\n'})
+			continue
+		}
+		end := bytes.IndexAny(chunk, "\r\n")
+		line := chunk
+		if end >= 0 {
+			line = chunk[:end]
+		}
+		room := len(sseDataField) + 1 + errorDetectionBufferSize - len(s.line)
+		s.line = append(s.line, line[:min(len(line), room)]...)
+		if end < 0 {
+			break
+		}
+		s.cr = chunk[end] == '\r'
+		chunk = chunk[end+1:]
+		if len(s.line) > 0 {
+			s.data = s.withLine()
+			s.line = s.line[:0]
+		} else if s.found = mcp.ParseMCPResponse(s.data).HasError; !s.found {
+			s.data = nil // a blank line ended an event that is no error
+		}
+	}
+	return s.withLine()
+}
+
+// withLine returns the data read so far, the unfinished line's included.
+func (s *sseErrorReader) withLine() []byte {
+	data := appendSSEData(slices.Clone(s.data), s.line)
+	return data[:min(len(data), errorDetectionBufferSize)]
 }
 
 // redactDeliverySecret replaces params.delivery.secret, the key a webhook

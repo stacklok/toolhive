@@ -2145,6 +2145,44 @@ func TestWithLabels_RejectsReservedAuxiliaryLabel(t *testing.T) {
 	assert.Contains(t, err.Error(), "toolhive-auxiliary")
 }
 
+func TestWithOmitToolCallContent(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		telemetry *telemetry.Config
+		value     bool
+		want      *telemetry.Config
+	}{
+		{
+			name:      "records true on the telemetry config",
+			telemetry: &telemetry.Config{Endpoint: "collector:4318"},
+			value:     true,
+			want:      &telemetry.Config{Endpoint: "collector:4318", OmitToolCallContent: true},
+		},
+		{
+			name:      "records false on the telemetry config",
+			telemetry: &telemetry.Config{Endpoint: "collector:4318", OmitToolCallContent: true},
+			value:     false,
+			want:      &telemetry.Config{Endpoint: "collector:4318"},
+		},
+		{
+			name:  "leaves disabled telemetry disabled",
+			value: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			b := &runConfigBuilder{config: &RunConfig{TelemetryConfig: tt.telemetry}}
+			require.NoError(t, WithOmitToolCallContent(tt.value)(b))
+			assert.Equal(t, tt.want, b.config.TelemetryConfig)
+		})
+	}
+}
+
 func TestWithSampleUnsampledParents(t *testing.T) {
 	t.Parallel()
 

@@ -136,6 +136,17 @@ type Config struct {
 	// +optional
 	UseLegacyAttributes bool `json:"useLegacyAttributes" yaml:"useLegacyAttributes"`
 
+	// OmitToolCallContent leaves tool-call content off spans. When true, a tools/call
+	// span carries no gen_ai.tool.call.arguments (nor the legacy mcp.tool.arguments),
+	// the optimizer.FindTool span carries no tool_description, and a failed vMCP
+	// backend call, workflow, or optimizer call records a fixed text as its span
+	// status description instead of the error message, with no exception event.
+	// Tool names, methods, status codes, and metrics are unchanged.
+	// Only used when TracingEnabled is true.
+	// +kubebuilder:default=false
+	// +optional
+	OmitToolCallContent bool `json:"omitToolCallContent,omitempty" yaml:"omitToolCallContent,omitempty"`
+
 	// CACertPath is the file path to a CA certificate bundle for the OTLP endpoint.
 	// When set, the OTLP exporters use this CA to verify the collector's TLS certificate
 	// instead of relying solely on the system CA pool.
@@ -166,12 +177,12 @@ func (c Config) String() string {
 		"MetricsEnabled: %t, SamplingRate: %q, SampleUnsampledParents: %t, Headers: %v, Insecure: %t, "+
 		"EnablePrometheusMetricsPath: %t, PrometheusPort: %d, MetricsOnTransportPort: %t, "+
 		"EnvironmentVariables: [%d redacted], CustomAttributes: %v, "+
-		"UseLegacyAttributes: %t, CACertPath: %q}",
+		"UseLegacyAttributes: %t, OmitToolCallContent: %t, CACertPath: %q}",
 		c.Endpoint, c.ServiceName, c.ServiceVersion, c.TracingEnabled,
 		c.MetricsEnabled, c.SamplingRate, c.SampleUnsampledParents, redactedHeaders, c.Insecure,
 		c.EnablePrometheusMetricsPath, c.PrometheusPort, c.ServeMetricsOnTransportPort(),
 		len(c.EnvironmentVariables), c.CustomAttributes,
-		c.UseLegacyAttributes, c.CACertPath)
+		c.UseLegacyAttributes, c.OmitToolCallContent, c.CACertPath)
 }
 
 // DefaultMetricsOnTransportPort is the value used when Config.MetricsOnTransportPort
@@ -360,8 +371,9 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 // The providers already carry the exporters and resource, so the Config
 // fields that build them (ServiceName, Endpoint, SamplingRate,
 // CustomAttributes, EnablePrometheusMetricsPath and the like) are ignored here.
-// Only the settings the request middleware reads, UseLegacyAttributes and
-// EnvironmentVariables, take effect.
+// Only the settings the request middleware and the vMCP backend, workflow, and
+// optimizer telemetry read, UseLegacyAttributes, EnvironmentVariables, and
+// OmitToolCallContent, take effect.
 //
 // Because the process-wide OpenTelemetry state is left untouched, the caller
 // must install its own global TextMapPropagator (TraceContext and Baggage)
@@ -472,6 +484,12 @@ func (p *Provider) PrometheusPort() int {
 // current default; see Config.ServeMetricsOnTransportPort.
 func (p *Provider) ServeMetricsOnTransportPort() bool {
 	return p.config.ServeMetricsOnTransportPort()
+}
+
+// OmitToolCallContent reports whether spans leave tool-call content out; see
+// Config.OmitToolCallContent.
+func (p *Provider) OmitToolCallContent() bool {
+	return p.config.OmitToolCallContent
 }
 
 // validateOtelConfig validates the otel configuration

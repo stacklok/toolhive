@@ -1099,54 +1099,72 @@ func TestSetupOIDCConfiguration_MiddlewareFlagWiring(t *testing.T) {
 }
 
 // TestSetupTelemetryConfiguration_MiddlewareFlagWiring verifies that
-// --otel-sample-unsampled-parents reaches the telemetry middleware parameters,
-// which the proxy builds its provider from, and the top-level TelemetryConfig.
+// --otel-sample-unsampled-parents and --otel-omit-tool-call-content reach the
+// telemetry middleware parameters, which the proxy builds its provider from, and
+// the top-level TelemetryConfig.
 func TestSetupTelemetryConfiguration_MiddlewareFlagWiring(t *testing.T) {
 	t.Parallel()
 
-	for _, enabled := range []bool{true, false} {
-		t.Run(fmt.Sprintf("sample-unsampled-parents=%t", enabled), func(t *testing.T) {
-			t.Parallel()
-
-			runFlags := &RunFlags{}
-			cmd := &cobra.Command{}
-			AddRunFlags(cmd, runFlags)
-
-			flags := map[string]string{
-				"permission-profile": "none",
-				"transport":          "stdio",
-				"otel-endpoint":      "localhost:4318",
-			}
-			if enabled {
-				flags["otel-sample-unsampled-parents"] = "true"
-			}
-			for flag, value := range flags {
-				require.NoError(t, cmd.Flags().Set(flag, value))
-			}
-
-			telemetryConfig := setupTelemetryConfiguration(cmd, runFlags, &config.Config{})
-			require.NotNil(t, telemetryConfig)
-
-			cfg, err := buildRunnerConfig(
-				t.Context(), runFlags, nil, false, "127.0.0.1", nil, "test:latest", "test:latest", nil,
-				map[string]string{}, &runner.DetachedEnvVarValidator{}, nil, telemetryConfig, &config.Config{},
-			)
-			require.NoError(t, err)
-
-			var params telemetry.FactoryMiddlewareParams
-			for _, mw := range cfg.MiddlewareConfigs {
-				if mw.Type == telemetry.MiddlewareType {
-					require.NoError(t, json.Unmarshal(mw.Parameters, &params))
-					break
-				}
-			}
-			require.NotNil(t, params.Config, "telemetry middleware must be present")
-			require.NotNil(t, cfg.TelemetryConfig)
-
-			assert.Equal(t, enabled, params.Config.SampleUnsampledParents)
-			assert.Equal(t, enabled, cfg.TelemetryConfig.SampleUnsampledParents)
-		})
+	flagFields := []struct {
+		flag  string
+		field func(*telemetry.Config) bool
+	}{
+		{flag: "otel-sample-unsampled-parents", field: func(c *telemetry.Config) bool { return c.SampleUnsampledParents }},
+		{flag: "otel-omit-tool-call-content", field: func(c *telemetry.Config) bool { return c.OmitToolCallContent }},
 	}
+
+	for _, ff := range flagFields {
+		for _, enabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s=%t", ff.flag, enabled), func(t *testing.T) {
+				t.Parallel()
+				assertMiddlewareFlagWiring(t, ff.flag, enabled, ff.field)
+			})
+		}
+	}
+}
+
+// assertMiddlewareFlagWiring sets flag to enabled on thv run and asserts that
+// field reads enabled on both the middleware parameters and TelemetryConfig.
+func assertMiddlewareFlagWiring(t *testing.T, flag string, enabled bool, field func(*telemetry.Config) bool) {
+	t.Helper()
+
+	runFlags := &RunFlags{}
+	cmd := &cobra.Command{}
+	AddRunFlags(cmd, runFlags)
+
+	flags := map[string]string{
+		"permission-profile": "none",
+		"transport":          "stdio",
+		"otel-endpoint":      "localhost:4318",
+	}
+	if enabled {
+		flags[flag] = "true"
+	}
+	for name, value := range flags {
+		require.NoError(t, cmd.Flags().Set(name, value))
+	}
+
+	telemetryConfig := setupTelemetryConfiguration(cmd, runFlags, &config.Config{})
+	require.NotNil(t, telemetryConfig)
+
+	cfg, err := buildRunnerConfig(
+		t.Context(), runFlags, nil, false, "127.0.0.1", nil, "test:latest", "test:latest", nil,
+		map[string]string{}, &runner.DetachedEnvVarValidator{}, nil, telemetryConfig, &config.Config{},
+	)
+	require.NoError(t, err)
+
+	var params telemetry.FactoryMiddlewareParams
+	for _, mw := range cfg.MiddlewareConfigs {
+		if mw.Type == telemetry.MiddlewareType {
+			require.NoError(t, json.Unmarshal(mw.Parameters, &params))
+			break
+		}
+	}
+	require.NotNil(t, params.Config, "telemetry middleware must be present")
+	require.NotNil(t, cfg.TelemetryConfig)
+
+	assert.Equal(t, enabled, field(params.Config))
+	assert.Equal(t, enabled, field(cfg.TelemetryConfig))
 }
 
 func TestLoadInstructionsConfig(t *testing.T) {

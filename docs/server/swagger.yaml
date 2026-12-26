@@ -5905,6 +5905,18 @@ components:
 
             +optional
           type: boolean
+        omitToolCallContent:
+          description: |-
+            OmitToolCallContent leaves tool-call content off spans. When true, a tools/call
+            span carries no gen_ai.tool.call.arguments (nor the legacy mcp.tool.arguments),
+            the optimizer.FindTool span carries no tool_description, and a failed vMCP
+            backend call, workflow, or optimizer call records a fixed text as its span
+            status description instead of the error message, with no exception event.
+            Tool names, methods, status codes, and metrics are unchanged.
+            Only used when TracingEnabled is true.
+            +kubebuilder:default=false
+            +optional
+          type: boolean
         prometheusPort:
           description: |-
             PrometheusPort is the port the Prometheus /metrics endpoint is served on when

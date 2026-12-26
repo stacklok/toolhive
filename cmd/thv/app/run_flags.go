@@ -110,6 +110,8 @@ type RunFlags struct {
 	OtelUseLegacyAttributes  bool     // Emit legacy attribute names alongside new ones
 	// OtelSampleUnsampledParents samples requests under an unsampled remote parent at the sampling rate
 	OtelSampleUnsampledParents bool
+	// OtelOmitToolCallContent leaves tool-call arguments and backend error messages off spans
+	OtelOmitToolCallContent bool
 
 	// Network isolation
 	IsolateNetwork     bool
@@ -316,6 +318,8 @@ func AddRunFlags(cmd *cobra.Command, config *RunFlags) {
 	cmd.Flags().BoolVar(&config.OtelSampleUnsampledParents, "otel-sample-unsampled-parents", false,
 		"Sample requests whose incoming trace context is marked as not sampled at --otel-sampling-rate "+
 			"instead of recording no span for them")
+	cmd.Flags().BoolVar(&config.OtelOmitToolCallContent, "otel-omit-tool-call-content", false,
+		"Leave tool-call arguments and backend error messages off spans")
 
 	cmd.Flags().BoolVar(&config.IsolateNetwork, "isolate-network", true,
 		"Isolate the container network from the host. Use --isolate-network=false to opt out. "+
@@ -545,6 +549,7 @@ func setupTelemetryConfiguration(cmd *cobra.Command, runFlags *RunFlags, appConf
 		// WithMiddlewareFromFlags serializes this config into the telemetry
 		// middleware parameters, which the proxy builds its provider from.
 		telemetryConfig.SampleUnsampledParents = runFlags.OtelSampleUnsampledParents
+		telemetryConfig.OmitToolCallContent = runFlags.OtelOmitToolCallContent
 	}
 	return telemetryConfig
 }
@@ -997,6 +1002,7 @@ func configureMiddlewareAndOptions(
 		// Applied after the telemetry config it records onto.
 		runner.WithMetricsOnTransportPort(runFlags.metricsOnTransportPort),
 		runner.WithSampleUnsampledParents(runFlags.OtelSampleUnsampledParents),
+		runner.WithOmitToolCallContent(runFlags.OtelOmitToolCallContent),
 		runner.WithToolsFilter(runFlags.ToolsFilter))
 
 	// Process environment files

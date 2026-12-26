@@ -2891,6 +2891,9 @@ spec:
                         type: boolean
                       metricsOnTransportPort:
                         type: boolean
+                      omitToolCallContent:
+                        default: false
+                        type: boolean
                       prometheusPort:
                         type: integer
                       sampleUnsampledParents:
@@ -9144,6 +9147,17 @@ spec:
                           PrometheusPort works too, so a scraper can be moved and verified before the
                           old location goes away. See https://github.com/stacklok/toolhive/issues/6384 for
                           the removal timeline.
+                        type: boolean
+                      omitToolCallContent:
+                        default: false
+                        description: |-
+                          OmitToolCallContent leaves tool-call content off spans. When true, a tools/call
+                          span carries no gen_ai.tool.call.arguments (nor the legacy mcp.tool.arguments),
+                          the optimizer.FindTool span carries no tool_description, and a failed vMCP
+                          backend call, workflow, or optimizer call records a fixed text as its span
+                          status description instead of the error message, with no exception event.
+                          Tool names, methods, status codes, and metrics are unchanged.
+                          Only used when TracingEnabled is true.
                         type: boolean
                       prometheusPort:
                         description: |-

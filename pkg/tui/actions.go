@@ -200,6 +200,11 @@ func buildRunConfigFromRegistry(
 		runner.WithGroup("default"),
 		runner.WithRegistrySourceURLs(regAPIURL, regURL),
 		runner.WithRegistryServerName(regServerName),
+		// Network isolation is the secure default for local workloads;
+		// the TUI run-from-registry flow previously omitted it and ran
+		// unisolated (see issue #7232). Set it here at the call site so
+		// the exported builder default stays unchanged for other callers.
+		runner.WithNetworkIsolation(true),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("build run config: %w", err)

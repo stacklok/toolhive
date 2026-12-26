@@ -2182,3 +2182,56 @@ func TestWithSampleUnsampledParents(t *testing.T) {
 		})
 	}
 }
+
+// TestRunConfigBuilder_NetworkIsolation verifies network isolation is
+// opt-in via WithNetworkIsolation: the exported builder default stays
+// unchanged for external callers, and launch paths that want isolation
+// (e.g. the TUI run-from-registry flow, see issue #7232) set it
+// explicitly at the call site.
+func TestRunConfigBuilder_NetworkIsolation(t *testing.T) {
+	t.Parallel()
+
+	mockValidator := &mockEnvVarValidator{}
+	base := []RunConfigBuilderOption{WithImage("test-image"), WithName("test-name")}
+
+	t.Run("omitted option leaves builder default unchanged", func(t *testing.T) {
+		t.Parallel()
+		config, err := NewRunConfigBuilder(t.Context(), nil, map[string]string{}, mockValidator, base...)
+		require.NoError(t, err)
+		assert.False(t, config.IsolateNetwork)
+	})
+
+	t.Run("explicit true isolates", func(t *testing.T) {
+		t.Parallel()
+		opts := append([]RunConfigBuilderOption{}, base...)
+		opts = append(opts, WithNetworkIsolation(true))
+		config, err := NewRunConfigBuilder(t.Context(), nil, map[string]string{}, mockValidator, opts...)
+		require.NoError(t, err)
+		assert.True(t, config.IsolateNetwork)
+	})
+
+	t.Run("explicit false opts out", func(t *testing.T) {
+		t.Parallel()
+		opts := append([]RunConfigBuilderOption{}, base...)
+		opts = append(opts, WithNetworkIsolation(false))
+		config, err := NewRunConfigBuilder(t.Context(), nil, map[string]string{}, mockValidator, opts...)
+		require.NoError(t, err)
+		assert.False(t, config.IsolateNetwork)
+	})
+
+	t.Run("explicit true with host mode degrades, not error", func(t *testing.T) {
+		t.Parallel()
+		opts := append([]RunConfigBuilderOption{}, base...)
+		opts = append(opts, WithNetworkIsolation(true), WithNetworkMode("host"))
+		config, err := NewRunConfigBuilder(t.Context(), nil, map[string]string{}, mockValidator, opts...)
+		require.NoError(t, err)
+		assert.False(t, config.IsolateNetwork)
+	})
+
+	t.Run("operator builder default unchanged", func(t *testing.T) {
+		t.Parallel()
+		config, err := NewOperatorRunConfigBuilder(t.Context(), nil, map[string]string{}, mockValidator, base...)
+		require.NoError(t, err)
+		assert.False(t, config.IsolateNetwork)
+	})
+}

@@ -413,18 +413,26 @@ policies that deliberately differ by what the identity *is*:
   policy was written for the prompt it collided with. With the name advertised
   by nobody, every `permit` and `forbid` on it is vacuous and the rest of the
   group keeps serving.
-- **Resource URIs and template strings are locators, not names.** The client
-  passes them back verbatim (`resources/read`, `resources/subscribe`,
-  completion refs), backends emit them in notifications and embedded resource
-  contents, and template-matched reads forward the client's concrete URI
-  untranslated — so vMCP never rewrites them. A URI (or template string)
-  advertised by several backends is instead advertised **once**: the backend
-  earliest in sorted-backend-ID order wins, later duplicates are dropped with a
-  warning. Reads are unchanged — the routing table keys by URI, so only one
-  backend was ever served per URI; the fix makes that pick deterministic and
-  the advertised list agree with it. Only the winning backend's `name`,
-  `description` and `mimeType` are advertised for that URI, so a duplicate that
-  differed in those fields loses them along with its entry.
+- **Resource URIs and template strings are locators, not names.** Under the
+  `priority` and `manual` strategies vMCP does not rewrite them. A URI (or
+  template string) advertised by several backends is advertised **once**: the
+  backend earliest in sorted-backend-ID order wins, later duplicates are
+  dropped with a warning. Only the winning backend's `name`, `description`
+  and `mimeType` are advertised for that URI.
+
+  Under the `prefix` strategy, and when no strategy is configured, vMCP
+  namespaces every resource URI and template string as
+  `vmcp-ns:/<workload>/<backend URI>`. The wrapper keeps a canonical URI
+  canonical: prepending the default `{workload}_` prefix would put `_` in the
+  scheme, and `resources/read` admission rejects a URI that is not canonical.
+  `resources/read` and a resource completion unwrap that form and forward the
+  backend's own URI to the workload named in it. `resource_link` and embedded
+  resource URIs in tool and prompt results, and the URIs in a read result, are
+  rewritten the same way for the backend that produced them. Duplicate URIs
+  from different backends therefore stay listed and readable. This changes
+  the URIs clients see, including when only one backend is present, so a
+  policy written against a backend's own resource URI must use the namespaced
+  URI.
 
 After aggregation, every capability identity (`Tool.Name`, `Resource.URI`,
 `ResourceTemplate.URITemplate`, `Prompt.Name`) is unique in the aggregated view.

@@ -793,6 +793,12 @@ type RoutingTable struct {
 	// Prompts maps prompt names to their backend targets.
 	Prompts map[string]*BackendTarget
 
+	// NamespaceResourceURIs is true when resource and resource-template URIs
+	// are advertised in the backend-namespaced form used by the prefix
+	// conflict strategy. Reads and completions then translate the advertised
+	// URI back to the backend's own URI before forwarding.
+	NamespaceResourceURIs bool
+
 	// WorkloadIDs holds the ID of every known workload: the core fills it with
 	// every registry backend, including unhealthy ones and ones that
 	// contributed no capabilities, and every configured member the registry

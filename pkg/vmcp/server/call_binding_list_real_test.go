@@ -399,7 +399,7 @@ func TestCallBindingReal_ListCallTemplatesOnlyUnhealthy(t *testing.T) {
 	s.registry.setStatus("tmpl", vmcp.BackendHealthy)
 	status, body = s.list(t, token, "resources/templates/list")
 	require.Equal(t, http.StatusOK, status, "body: %s", body)
-	assert.Equal(t, []string{"file:///docs/{path}"}, chainListItems(t, "resources/templates/list", body))
+	assert.Equal(t, []string{"vmcp-ns:/tmpl/file:///docs/{path}"}, chainListItems(t, "resources/templates/list", body))
 }
 
 // TestCallBindingReal_ListCallHiddenUnhealthy checks, against the real core,

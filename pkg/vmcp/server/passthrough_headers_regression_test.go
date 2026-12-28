@@ -205,7 +205,7 @@ func TestPassthroughHeaders_AbsentHeaderIsNotForwarded(t *testing.T) {
 		"name":      "echo",
 		"arguments": map[string]any{"input": "echo-input"},
 	}
-	readResource := map[string]any{"uri": passthroughResourceURI}
+	readResource := map[string]any{"uri": "vmcp-ns:/real-backend/" + passthroughResourceURI}
 
 	// The cases share one session and run in order, so the session creator's
 	// values are always available to leak into a later request.

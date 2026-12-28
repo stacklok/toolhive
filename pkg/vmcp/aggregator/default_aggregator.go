@@ -415,8 +415,9 @@ func (a *defaultAggregator) resolveConflicts(
 	// deterministic across runs (map iteration order is not). See
 	// capability_conflicts.go for the per-type policies.
 	backendIDs := slices.Sorted(maps.Keys(capabilities))
-	resolved.Resources = resolveResourceConflicts(backendIDs, capabilities)
-	resolved.ResourceTemplates = resolveResourceTemplateConflicts(backendIDs, capabilities)
+	namespace := a.namespacesResourceURIs()
+	resolved.Resources = resolveResourceConflicts(backendIDs, capabilities, namespace)
+	resolved.ResourceTemplates = resolveResourceTemplateConflicts(backendIDs, capabilities, namespace)
 	resolved.Prompts = resolvePromptConflicts(a.promptNaming, backendIDs, capabilities)
 
 	for _, caps := range capabilities {
@@ -535,6 +536,7 @@ func (a *defaultAggregator) MergeCapabilities(
 	// a duplicate out of both the routing table and the advertised list
 	// (first wins, loudly) rather than silently overwriting the earlier
 	// routing entry.
+	routingTable.NamespaceResourceURIs = a.namespacesResourceURIs()
 	resources := mergeResources(ctx, resolved.Resources, registry, routingTable)
 	templates := mergeResourceTemplates(ctx, resolved.ResourceTemplates, registry, routingTable)
 	prompts := mergePrompts(ctx, resolved.Prompts, registry, routingTable)
@@ -823,12 +825,13 @@ func mergeResources(
 				"backend", resource.BackendID, "resource", resource.URI)
 			routingTable.Resources[resource.URI] = &vmcp.BackendTarget{
 				WorkloadID:             resource.BackendID,
-				OriginalCapabilityName: resource.URI,
+				OriginalCapabilityName: backendResourceURI(routingTable, resource.BackendID, resource.URI),
 			}
 		} else {
 			target := vmcp.BackendToTarget(backend)
-			// Store the original resource URI for forwarding to backend
-			target.OriginalCapabilityName = resource.URI
+			// Store the original resource URI for forwarding to backend.
+			// Under prefix namespacing the advertised URI wraps the backend URI.
+			target.OriginalCapabilityName = backendResourceURI(routingTable, resource.BackendID, resource.URI)
 			routingTable.Resources[resource.URI] = target
 		}
 	}
@@ -988,4 +991,24 @@ func (a *defaultAggregator) shouldAdvertiseTool(backendID, originalToolName stri
 
 	// No filter configured, advertise the tool
 	return true
+}
+
+// namespacesResourceURIs reports whether resource and template URIs are
+// advertised in the backend-namespaced form. The prefix strategy, and the
+// default when no strategy is configured, namespace URIs. Priority and manual
+// keep the locator dedupe.
+func (a *defaultAggregator) namespacesResourceURIs() bool {
+	return a.strategy == "" || a.strategy == vmcp.ConflictStrategyPrefix
+}
+
+// backendResourceURI returns the URI the backend itself uses. A namespaced
+// advertised URI is unwrapped only when it names this backend.
+func backendResourceURI(routingTable *vmcp.RoutingTable, backendID, advertised string) string {
+	if routingTable == nil || !routingTable.NamespaceResourceURIs {
+		return advertised
+	}
+	if id, original, ok := vmcp.SplitNamespacedResourceURI(advertised); ok && id == backendID {
+		return original
+	}
+	return advertised
 }

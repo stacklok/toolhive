@@ -591,8 +591,8 @@ func chainListEntry(backend, method string) string {
 var chainWant = map[string]string{
 	"tools/list":               "alpha_echo",
 	"prompts/list":             "alpha_review",
-	"resources/list":           "file:///alpha/readme",
-	"resources/templates/list": "file:///alpha/{path}",
+	"resources/list":           "vmcp-ns:/alpha/file:///alpha/readme",
+	"resources/templates/list": "vmcp-ns:/alpha/file:///alpha/{path}",
 }
 
 // TestCallBindingIDJAG_ListCall runs a list-call entry through AS-1 and AS-2

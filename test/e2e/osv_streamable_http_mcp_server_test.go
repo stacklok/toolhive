@@ -396,7 +396,7 @@ var _ = Describe("OsvStreamableHttpMcpServer", Label("mcp", "mcp-protocol", "str
 				}
 
 				GinkgoWriter.Printf("Note: thv accepted the OSV stdio start: %s\n", stdout)
-				// OSV does not serve stdio, so the workload restart-loops and never
+				// OSV does not serve stdio, so the workload exits or restart-loops and never
 				// reaches running. Wait for its container instead, so the removal
 				// below cannot race the detached start (#7043).
 				By("Waiting for the stdio workload's container to exist")

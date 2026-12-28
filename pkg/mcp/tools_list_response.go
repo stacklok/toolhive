@@ -266,11 +266,12 @@ func (m toolsListMessage) encode(tools []json.RawMessage) ([]byte, error) {
 }
 
 // withOverride returns the tool as the backend sent it, with its name and
-// description set to those of processed where they differ.
-func (item toolsListItem) withOverride(processed SimpleTool) (json.RawMessage, error) {
+// description set to those of processed where they differ, and the configured
+// annotation fields merged into the backend object.
+func (item toolsListItem) withOverride(processed SimpleTool, annotations []JSONObjectMember) (json.RawMessage, error) {
 	nameChanged := processed.Name != item.name
 	descriptionChanged := processed.Description != "" && processed.Description != item.description
-	if !nameChanged && !descriptionChanged {
+	if !nameChanged && !descriptionChanged && len(annotations) == 0 {
 		return item.raw, nil
 	}
 	members := slices.Clone(item.members)
@@ -285,7 +286,46 @@ func (item toolsListItem) withOverride(processed SimpleTool) (json.RawMessage, e
 			return nil, err
 		}
 	}
+	if len(annotations) != 0 {
+		if members, err = mergeToolAnnotations(members, annotations); err != nil {
+			return nil, err
+		}
+	}
 	return EncodeJSONObjectMembers(nil, members, nil)
+}
+
+// mergeToolAnnotations edits raw members rather than decoding the backend into
+// a typed struct: unconfigured hints and extension fields must survive intact.
+func mergeToolAnnotations(members []JSONObjectMember, fields []JSONObjectMember) ([]JSONObjectMember, error) {
+	raw, ok, err := UniqueCanonicalMember(members, "annotations")
+	if err != nil {
+		return nil, err
+	}
+	var base []JSONObjectMember
+	if ok && !bytes.Equal(raw, []byte("null")) {
+		base, err = DecodeJSONObjectMembers(raw)
+		if err != nil {
+			return nil, fmt.Errorf("decoding tool annotations: %w", err)
+		}
+	}
+	for _, field := range fields {
+		if _, _, err := UniqueCanonicalMember(base, field.Name); err != nil {
+			return nil, err
+		}
+		base = setRawMember(base, field.Name, field.Value)
+		// Like vMCP, update the top-level title preferred by MCP clients too.
+		if field.Name == "title" {
+			if _, _, err := UniqueCanonicalMember(members, "title"); err != nil {
+				return nil, err
+			}
+			members = setRawMember(members, "title", field.Value)
+		}
+	}
+	encoded, err := EncodeJSONObjectMembers(nil, base, nil)
+	if err != nil {
+		return nil, err
+	}
+	return setRawMember(members, "annotations", encoded), nil
 }
 
 // setJSONStringMember sets the member named name to the JSON string value,
@@ -296,11 +336,15 @@ func setJSONStringMember(members []JSONObjectMember, name, value string) ([]JSON
 	if err != nil {
 		return nil, err
 	}
+	return setRawMember(members, name, encoded), nil
+}
+
+func setRawMember(members []JSONObjectMember, name string, encoded json.RawMessage) []JSONObjectMember {
 	if i := canonicalMemberIndex(members, name); i >= 0 {
 		members[i].Value = encoded
-		return members, nil
+		return members
 	}
-	return append(members, JSONObjectMember{Name: name, Value: encoded}), nil
+	return append(members, JSONObjectMember{Name: name, Value: encoded})
 }
 
 // sseLine is one line of an event stream: its text, which keeps the CR of a

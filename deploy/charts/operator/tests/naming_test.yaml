@@ -63,3 +63,14 @@ tests:
       - isKind: { of: RoleBinding }
       - equal: { path: metadata.name, value: custom-operator-manager-rolebinding }
       - equal: { path: roleRef.name, value: custom-operator-manager-role }
+
+  - it: names namespace-scoped Roles from the fullname helper
+    template: clusterrole/role.yaml
+    set:
+      fullnameOverride: custom-operator
+      operator.rbac.scope: namespace
+      operator.rbac.allowedNamespaces: [team-a]
+      operator.features.storageVersionMigrator: false
+    asserts:
+      - isKind: { of: Role }
+      - equal: { path: metadata.name, value: custom-operator-manager-role }

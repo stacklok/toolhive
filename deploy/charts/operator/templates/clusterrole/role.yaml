@@ -1,7 +1,36 @@
+{{- $rules := (.Files.Get "files/rbac/role.yaml" | fromYaml).rules }}
+{{- if eq .Values.operator.rbac.scope "cluster" }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: {{ include "toolhive-operator.fullname" . }}-manager-role
 rules:
-{{- (.Files.Get "files/rbac/role.yaml" | fromYaml).rules | toYaml | nindent 0 }}
+{{- $rules | toYaml | nindent 0 }}
+{{- end }}
+
+{{- if eq .Values.operator.rbac.scope "namespace" }}
+{{- /*
+CustomResourceDefinitions are cluster-scoped, so a namespaced Role cannot grant
+them. Only the StorageVersionMigrator uses these rules, and it requires
+operator.rbac.scope=cluster (see validate-features.yaml).
+*/}}
+{{- $namespacedRules := list }}
+{{- range $rules }}
+{{- if not (has "apiextensions.k8s.io" .apiGroups) }}
+{{- $namespacedRules = append $namespacedRules . }}
+{{- end }}
+{{- end }}
+{{- range .Values.operator.rbac.allowedNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "toolhive-operator.fullname" $ }}-manager-role
+  namespace: {{ . }}
+  labels:
+    {{- include "toolhive.labels" $ | nindent 4 }}
+rules:
+{{- $namespacedRules | toYaml | nindent 0 }}
+{{- end }}
+{{- end }}

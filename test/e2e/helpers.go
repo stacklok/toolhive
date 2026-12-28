@@ -225,8 +225,8 @@ func WaitForMCPServer(config *TestConfig, serverName string, timeout time.Durati
 
 // WaitForWorkloadContainer waits until the named workload's container exists,
 // for a workload that is not expected to reach running (for example one that
-// restart-loops). It returns an error if the timeout expires first, with the
-// last `thv logs` failure and its stderr.
+// exits immediately or restart-loops). It returns an error if the timeout
+// expires first, with the last `thv logs` failure and its stderr.
 //
 // Removing a workload before its detached start has created the container
 // returns at once, and the start then creates the workload's network after the
@@ -234,8 +234,12 @@ func WaitForMCPServer(config *TestConfig, serverName string, timeout time.Durati
 // and `thv logs` succeeds only once the container exists, so a caller that
 // waits on this before removing the workload cannot race the start.
 //
-// As in WaitForMCPServer, a workload that reports error fails the wait at once,
-// since that status is terminal.
+// A workload that enters error before its container is created fails the wait
+// at once, since that status is terminal. Reading workload status before
+// running `thv logs` avoids a false failure when a container exits so quickly
+// that attach fails (e.g. HTTP 409 or container not running) and transitions
+// the workload to error: because error is set after the container was created,
+// `thv logs` still observes the existing container and returns nil.
 func WaitForWorkloadContainer(config *TestConfig, serverName string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -246,17 +250,18 @@ func WaitForWorkloadContainer(config *TestConfig, serverName string, timeout tim
 	var lastErr error
 	for {
 		workload, err := findWorkload(config, serverName)
-		if err == nil && workload != nil && workload.Status == rt.WorkloadStatusError {
-			DebugServerState(config, serverName)
-			return fmt.Errorf("workload %s entered terminal status %q: %s",
-				serverName, workload.Status, workload.StatusContext)
-		}
 
 		_, stderr, logsErr := NewTHVCommand(config, "logs", serverName).RunWithTimeout(listTimeout)
 		if logsErr == nil {
 			return nil
 		}
 		lastErr = fmt.Errorf("thv logs %s: %w (stderr: %s)", serverName, logsErr, strings.TrimSpace(stderr))
+
+		if err == nil && workload != nil && workload.Status == rt.WorkloadStatusError {
+			DebugServerState(config, serverName)
+			return fmt.Errorf("workload %s entered terminal status %q (%s); %w",
+				serverName, workload.Status, workload.StatusContext, lastErr)
+		}
 
 		select {
 		case <-ctx.Done():

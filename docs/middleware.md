@@ -983,7 +983,11 @@ mode writes the differences described in
   `includeResponseData` and `maxDataSize`: an error is found whenever the
   `error` key and the opening `{` of its object fall within them, and the code
   and message are recorded when they too were read in full, otherwise they are
-  `0` and empty. Bodies on an SSE stream are not inspected. When a response is
+  `0` and empty. In a `text/event-stream` response, detection reads the first
+  512 bytes of each event's data instead, one event after another until one is
+  an error, so notifications the server sends before its response do not hide
+  it. A stream opened with a `GET`, where the responses of the legacy SSE
+  transport arrive, is not inspected. When a response is
   cut short by a handler panic (including `http.ErrAbortHandler` when a client
   disconnects mid-response), the audit middleware still records the event in a
   `defer` — with outcome `failure` for `http.ErrAbortHandler` and `error` for

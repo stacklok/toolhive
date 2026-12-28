@@ -834,6 +834,35 @@ func TestEventsStream_ClientLeftAudit(t *testing.T) {
 	}
 }
 
+// TestToolCall_ErrorOverSSEAudited pins the audit record of a tools/call that
+// the server answers with a JSON-RPC error, behind the MCP parser as in a real
+// chain. A client that accepts SSE, as MCP clients do, gets the answer as an
+// event stream, and the call is still an application error, not a success.
+func TestToolCall_ErrorOverSSEAudited(t *testing.T) {
+	t.Parallel()
+	logs := &syncBuffer{}
+	auditor, err := audit.NewAuditorWithTransport(&audit.Config{}, "streamable-http",
+		audit.WithLogger(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.Level(-100)}))))
+	require.NoError(t, err)
+	b := startEventsBackend(t, 0,
+		types.NamedMiddleware{Name: "audit", Function: auditor.Middleware},
+		types.NamedMiddleware{Name: mcp.ParserMiddlewareType, Function: mcp.ParsingMiddleware})
+
+	frames := b.openSSE(t.Context(), t, rpcBody(`7`, "tools/call", `{"name":"clock-tick"}`))
+	req, _ := b.nextRequest(t)
+	resp, err := jsonrpc2.NewResponse(req.ID, nil, jsonrpc2.NewError(-32000, "backend refused"))
+	require.NoError(t, err)
+	b.send(t, resp)
+	require.Contains(t, nextFrame(t, frames), "error")
+	requireStreamEnded(t, frames)
+
+	require.Eventually(t, func() bool { return len(auditRecords(t, logs.String())) > 0 },
+		5*time.Second, 10*time.Millisecond, "the call's audit record")
+	record := auditRecords(t, logs.String())[0]
+	assert.Equal(t, audit.EventTypeMCPToolCall, record["type"])
+	assert.Equal(t, audit.OutcomeApplicationError, record["outcome"])
+}
+
 // auditRecords returns the audit records among the JSON log lines in logs.
 func auditRecords(t *testing.T, logs string) []map[string]any {
 	t.Helper()

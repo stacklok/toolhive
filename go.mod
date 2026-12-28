@@ -89,7 +89,7 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.opentelemetry.io/proto/otlp v1.12.0
-	go.starlark.net v0.0.0-20261204002516-d911e04ae551
+	go.starlark.net v0.0.0-20261221180255-43101ead1d42
 	go.uber.org/mock v0.6.0
 	go.uber.org/zap v1.28.0
 	go.yaml.in/yaml/v3 v3.0.6

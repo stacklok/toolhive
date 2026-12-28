@@ -129,6 +129,31 @@ func assertWithheld(t *testing.T, recorder *httptest.ResponseRecorder, eventStre
 	assert.Equal(t, errorBody, recorder.Body.String())
 }
 
+// TestListToolAnnotationOverrides exercises the raw JSON merge on both list transports.
+func TestListToolAnnotationOverrides(t *testing.T) {
+	t.Parallel()
+	opts := []ToolMiddlewareOption{
+		withToolOverride("a", ToolOverride{Annotations: &ToolAnnotationsOverride{
+			Title: new(""), ReadOnlyHint: new(false), DestructiveHint: new(false),
+		}}),
+		withToolOverride("b", ToolOverride{Name: "renamed", Annotations: &ToolAnnotationsOverride{
+			OpenWorldHint: new(false), IdempotentHint: new(true),
+		}}),
+	}
+	const untouched = `{"name":"other","title":"original","annotations":{ "readOnlyHint":true },"inputSchema":{}}`
+	const source = listPrefix + `{"tools":[{"name":"a","title":"old","annotations":{"readOnlyHint":true,"idempotentHint":true,"extra":9007199254740993}},` +
+		`{"name":"b","title":"keep"},` + untouched + `],"nextCursor":"page2"}}`
+	const expected = listPrefix + `{"tools":[{"name":"a","title":"","annotations":{"readOnlyHint":false,"idempotentHint":true,"extra":9007199254740993,"title":"","destructiveHint":false}},` +
+		`{"name":"renamed","title":"keep","annotations":{"idempotentHint":true,"openWorldHint":false}},` + untouched + `],"nextCursor":"page2"}}`
+	for _, transport := range toolsListTransports {
+		t.Run(transport.name, func(t *testing.T) {
+			t.Parallel()
+			got := serveThroughListMiddleware(t, opts, http.StatusOK, transport.contentType, transport.render(source))
+			assert.Equal(t, strings.TrimSpace(transport.render(expected)), strings.TrimSpace(got))
+		})
+	}
+}
+
 // TestListToolsFilterWithholdsAmbiguousToolsLists covers responses that are,
 // or that some client could read as, a tools list but that do not resolve to
 // one unambiguous list. That includes any data that starts like a JSON object

@@ -352,8 +352,6 @@ func runConfigToCreateRequest(runConfig *runner.RunConfig) *createRequest {
 		headers = runConfig.RemoteAuthConfig.Headers
 	}
 
-	authzConfigPath := ""
-
 	// Convert ToolsOverride from runner.ToolOverride to API toolOverride
 	var toolsOverride map[string]toolOverride
 	if runConfig.ToolsOverride != nil {
@@ -389,7 +387,7 @@ func runConfigToCreateRequest(runConfig *runner.RunConfig) *createRequest {
 			Secrets:            secretParams,
 			Volumes:            runConfig.Volumes,
 			Transport:          string(runConfig.Transport),
-			AuthzConfig:        authzConfigPath,
+			AuthzConfig:        runConfig.AuthzConfigPath,
 			OIDC:               oidcConfig,
 			PermissionProfile:  runConfig.PermissionProfile,
 			ProxyMode:          string(runConfig.ProxyMode),

@@ -316,6 +316,33 @@ var _ = Describe("Skills API", Label("api", "api-registry", "skills", "e2e"), fu
 			Expect(result.Errors).To(BeEmpty())
 		})
 
+		It("should warn about hidden Unicode characters", func() {
+			By("Creating a skill with a bidirectional override in SKILL.md")
+			skillDir := filepath.Join(GinkgoT().TempDir(), "api-hidden-unicode")
+			Expect(os.MkdirAll(skillDir, 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(
+				"---\nname: api-hidden-unicode\ndescription: test\n---\n# Hidden\u202e\n",
+			), 0o644)).To(Succeed())
+
+			By("Validating the skill")
+			resp := validateSkill(apiServer, skillDir)
+			defer resp.Body.Close()
+			Expect(resp.StatusCode).To(Equal(http.StatusOK))
+
+			By("Verifying the skill is valid with one warning")
+			var result validationResultResponse
+			Expect(json.NewDecoder(resp.Body).Decode(&result)).To(Succeed())
+			Expect(result.Valid).To(BeTrue())
+			Expect(result.Warnings).To(HaveLen(1))
+			Expect(result.Findings).To(ConsistOf(validationFinding{
+				Severity: "warning",
+				Rule:     "hidden-unicode",
+				File:     "SKILL.md",
+				Line:     5,
+				Message:  result.Warnings[0],
+			}))
+		})
+
 		It("should report invalid when SKILL.md is missing", func() {
 			By("Creating an empty directory")
 			emptyDir := GinkgoT().TempDir()

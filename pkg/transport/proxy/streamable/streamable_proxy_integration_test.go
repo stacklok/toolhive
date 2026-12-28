@@ -232,6 +232,7 @@ func TestModernLoadDoesNotAccumulateState(t *testing.T) {
 	assert.Zero(t, proxy.sessionManager.Count(), "Modern requests must never register a session")
 	assert.Zero(t, syncMapLen(&proxy.waiters), "waiters must be fully cleaned up once all responses are delivered")
 	assert.Zero(t, syncMapLen(&proxy.idRestore), "idRestore must be fully cleaned up once all responses are delivered")
+	assert.Zero(t, proxy.cancels.size(), "the cancellation index must drop every request its response answered")
 
 	http.DefaultClient.CloseIdleConnections()
 	assert.Eventually(t, func() bool {

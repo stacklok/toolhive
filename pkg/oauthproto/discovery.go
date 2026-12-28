@@ -353,6 +353,9 @@ func IssuersEqual(expected, got string) bool {
 // AuthorizationServerMetadata represents the OAuth 2.0 Authorization Server Metadata
 // per RFC 8414. This is the base structure that OIDC Discovery extends.
 type AuthorizationServerMetadata struct {
+	// IDTokenSigningAlgsSupported retains OIDC signing algorithms when consuming upstream metadata.
+	IDTokenSigningAlgsSupported []string `json:"id_token_signing_alg_values_supported,omitempty"`
+
 	// Issuer is the authorization server's issuer identifier (REQUIRED per RFC 8414).
 	Issuer string `json:"issuer"`
 

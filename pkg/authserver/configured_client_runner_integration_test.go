@@ -151,6 +151,17 @@ func (r tokenResult) str(t *testing.T, key string) string {
 	return value
 }
 
+// newIsolatedHTTPClient returns an HTTP client backed by a dedicated
+// transport with keep-alive disabled so parallel httptest.Server.Close calls
+// (which drain http.DefaultTransport) cannot break requests in this package.
+func newIsolatedHTTPClient(checkRedirect func(*http.Request, []*http.Request) error) *http.Client {
+	return &http.Client{
+		Timeout:       10 * time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: checkRedirect,
+	}
+}
+
 func postToken(t *testing.T, serverURL string, auth clientAuth, values url.Values) tokenResult {
 	t.Helper()
 	return postTokenWithHeader(t, serverURL, auth, values, nil)
@@ -189,7 +200,7 @@ func postTokenWithHeader(t *testing.T, serverURL string, auth clientAuth, values
 	if auth.secret != "" || auth.emptyBasic {
 		request.SetBasicAuth(auth.clientID, auth.secret)
 	}
-	response, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
+	response, err := newIsolatedHTTPClient(nil).Do(request)
 	require.NoError(t, err)
 	defer func() {
 		_, _ = io.Copy(io.Discard, response.Body)
@@ -212,9 +223,8 @@ func authorizeProbe(t *testing.T, serverURL, clientID string) (int, string) {
 		"code_challenge":        {servercrypto.ComputePKCEChallenge(servercrypto.GeneratePKCEVerifier())},
 		"code_challenge_method": {"S256"},
 	}
-	response, err := (&http.Client{
-		Timeout:       10 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	response, err := newIsolatedHTTPClient(func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}).Get(serverURL + "/oauth/authorize?" + query.Encode())
 	require.NoError(t, err)
 	defer func() {
@@ -386,7 +396,7 @@ func fetchDiscovery(t *testing.T, serverURL string) oauthproto.AuthorizationServ
 
 func fetchDiscoveryAt(t *testing.T, discoveryURL string) oauthproto.AuthorizationServerMetadata {
 	t.Helper()
-	response, err := http.Get(discoveryURL)
+	response, err := newIsolatedHTTPClient(nil).Get(discoveryURL)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, response.Body.Close()) }()
 	require.Equal(t, http.StatusOK, response.StatusCode)

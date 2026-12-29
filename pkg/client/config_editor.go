@@ -43,7 +43,6 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/tailscale/hujson"
-	"github.com/tidwall/gjson"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/stacklok/toolhive/pkg/fileutils"
@@ -95,11 +94,13 @@ func (jcu *JSONConfigUpdater) Upsert(serverName string, data MCPServer) error {
 			content = []byte("{}")
 		}
 
-		content = ensurePathExists(content, jcu.MCPServersPathPrefix)
-
 		v, err := hujson.Parse(content)
 		if err != nil {
 			return fmt.Errorf("failed to parse JSON: %w", err)
+		}
+
+		if err := ensurePathExists(&v, jcu.MCPServersPathPrefix); err != nil {
+			return err
 		}
 
 		dataJSON, err := json.Marshal(data)
@@ -576,79 +577,34 @@ func (tmu *TOMLMapConfigUpdater) buildServerEntry(data MCPServer) map[string]any
 	return entry
 }
 
-// ensurePathExists ensures that the path exists in the JSON content
-// and returns the updated content.
-// For example:
-//   - if the path is "/mcp/servers",
-//     the function will ensure that the path "/mcp/servers" exists
-//     and returns the updated content.
-//   - if the path is "/mcpServers",
-//     the function will ensure that the path "/mcpServers" exists
-//     and returns the updated content.
+// ensurePathExists modifies v so that every object along path exists, creating
+// the missing ones as empty objects. For example, for "/mcp/servers" it creates
+// "/mcp" and then "/mcp/servers" if they are missing.
 //
-// This is necessary because the MCP client config file is a JSON object,
-// and we need to ensure that the path exists before we can add a new key to it.
-func ensurePathExists(content []byte, path string) []byte {
-	// Special case: if path is root ("/"), just return everything (formatted)
+// This is necessary because a JSON patch can only add a key to an object that
+// exists.
+//
+// Existence is checked on the parsed document, not on the file's text, because
+// client config files may contain comments. A lookup that is misled by a comment
+// would report an existing object as missing, and the "add" below would then
+// replace it, deleting the servers it holds.
+func ensurePathExists(v *hujson.Value, path string) error {
+	// The root always exists.
 	if path == "/" {
-		v, _ := hujson.Parse(content)
-		formatted, _ := hujson.Format(v.Pack())
-		return formatted
+		return nil
 	}
 
-	segments := strings.Split(path, "/")
-
-	// Navigate through the JSON structure
-	var pathSoFarForPatch string
-	var pathSoFarForRetrieval string
-	for i, segment := range segments[:] {
-		// we want to skip the first segments because it is the root
-		if path[0] == '/' && (i == 0) {
+	var pathSoFar string
+	for segment := range strings.SplitSeq(strings.TrimPrefix(path, "/"), "/") {
+		pathSoFar += "/" + segment
+		if v.Find(pathSoFar) != nil {
 			continue
 		}
 
-		// We build the path up to this segment so that we can check if it exists
-		// and if it doesn't, we can create it as an empty object.
-		// The "/" is added to the path for the patch operation because the path
-		// is a JSON pointer, and JSON pointers are prefixed with "/".
-		// The "." is added to the path for the retrieval operation.
-		// - gjson (used for retrieval) treats `.` as a special (traversal) character,
-		// so any json keys which contain `.` must have the `.` "escaped" with a single
-		// '\'. In it, key `a.b` would be matched by `a\.b` but not `a.b`.
-		// - hujson (used for the patch) treats "." and "\" as ordinary characters in a
-		// json key. In it, key `a.b` would be matched by `a.b` but not `a\.b`.
-		// So we need to "escape" json keys this way for retrieval, but not for patch.
-		if len(pathSoFarForPatch) == 0 {
-			pathSoFarForPatch = "/" + segment
-			pathSoFarForRetrieval = strings.ReplaceAll(segment, ".", `\.`)
-		} else {
-			pathSoFarForPatch = pathSoFarForPatch + "/" + segment
-			pathSoFarForRetrieval = pathSoFarForRetrieval + "." + strings.ReplaceAll(segment, ".", `\.`)
+		patch := fmt.Sprintf(`[{ "op": "add", "path": "%s", "value": {} }]`, pathSoFar)
+		if err := v.Patch([]byte(patch)); err != nil {
+			return fmt.Errorf("failed to create %s in JSON: %w", pathSoFar, err)
 		}
-
-		// We retrieve the segment from the content so that we can check if it exists
-		// and if it doesn't, we can create it as an empty object. If it does exist,
-		// we can skip the patch operation onto the next segment.
-		segmentPath := gjson.GetBytes(content, pathSoFarForRetrieval).Raw
-		if segmentPath != "" {
-			continue
-		}
-
-		// Create a JSON patch to add an empty object at this path
-		patch := fmt.Sprintf(`[{ "op": "add", "path": "%s", "value": {} }]`, pathSoFarForPatch)
-
-		// Parse the current content and apply the patch
-		v, _ := hujson.Parse(content)
-		err := v.Patch([]byte(patch))
-		if err != nil {
-			slog.Error("failed to patch file", "error", err)
-		}
-
-		// Update the content with the patched version
-		content = v.Pack()
 	}
-	// Parse the updated content with hujson to maintain formatting
-	v, _ := hujson.Parse(content)
-	formatted, _ := hujson.Format(v.Pack())
-	return formatted
+	return nil
 }

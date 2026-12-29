@@ -9,11 +9,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tailscale/hujson"
 	"github.com/tidwall/gjson"
 	"go.yaml.in/yaml/v3"
 )
@@ -224,6 +225,112 @@ func getMCPServerFromFile(t *testing.T, configPath string, key string) MCPServer
 	return testMcpServer
 }
 
+// Client config files may contain comments. A comment must neither hide the
+// servers the user already has, which would delete them, nor be mistaken for
+// the servers object itself.
+func TestUpsertMCPServer_ConfigWithComments(t *testing.T) {
+	t.Parallel()
+
+	const existing = `"existing": {"url": "http://localhost:1/mcp"}`
+
+	tests := []struct {
+		name         string
+		content      string
+		wantExisting bool
+	}{
+		{
+			name:         "QuotesInLineComment",
+			content:      "{\n  // the \"work\" servers\n  \"mcpServers\": {" + existing + "}\n}",
+			wantExisting: true,
+		},
+		{
+			name:         "BraceInComment",
+			content:      "{\n  // }\n  \"mcpServers\": {" + existing + "}\n}",
+			wantExisting: true,
+		},
+		{
+			name:         "BraceInCommentBeforeRoot",
+			content:      "// {see the docs}\n{\n  \"mcpServers\": {" + existing + "}\n}",
+			wantExisting: true,
+		},
+		{
+			name:         "BracketInCommentInsideEarlierMember",
+			content:      "{\n  \"inputs\": [\n    // [\n  ],\n  \"mcpServers\": {" + existing + "}\n}",
+			wantExisting: true,
+		},
+		{
+			name:    "ServersOnlyInComment",
+			content: "{\n  // \"mcpServers\": {" + existing + "}\n}",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			configPath := filepath.Join(t.TempDir(), "mcp.json")
+			require.NoError(t, os.WriteFile(configPath, []byte(tt.content), 0600))
+
+			jcu := JSONConfigUpdater{Path: configPath, MCPServersPathPrefix: "/mcpServers"}
+			require.NoError(t, jcu.Upsert("added", MCPServer{Url: "http://localhost:2/mcp"}))
+
+			content, err := os.ReadFile(configPath)
+			require.NoError(t, err)
+			standardized, err := hujson.Standardize(content)
+			require.NoError(t, err)
+
+			var config struct {
+				MCPServers map[string]MCPServer `json:"mcpServers"`
+			}
+			require.NoError(t, json.Unmarshal(standardized, &config))
+
+			want := map[string]MCPServer{"added": {Url: "http://localhost:2/mcp"}}
+			if tt.wantExisting {
+				want["existing"] = MCPServer{Url: "http://localhost:1/mcp"}
+			}
+			assert.Equal(t, want, config.MCPServers)
+		})
+	}
+}
+
+// A config file that cannot be updated must be reported and left as it is.
+func TestUpsertMCPServer_LeavesFileUnchangedOnError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{
+			name:    "MalformedAfterServers",
+			content: `{"mcpServers": {"existing": {"url": "http://localhost:1/mcp"}}, "other": [1 2], "last": 1}`,
+			wantErr: "failed to parse JSON",
+		},
+		{
+			name:    "RootIsNotAnObject",
+			content: `[]`,
+			wantErr: "failed to create /mcpServers in JSON",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			configPath := filepath.Join(t.TempDir(), "mcp.json")
+			require.NoError(t, os.WriteFile(configPath, []byte(tt.content), 0600))
+
+			jcu := JSONConfigUpdater{Path: configPath, MCPServersPathPrefix: "/mcpServers"}
+			require.ErrorContains(t, jcu.Upsert("added", MCPServer{Url: "http://localhost:2/mcp"}), tt.wantErr)
+
+			content, err := os.ReadFile(configPath)
+			require.NoError(t, err)
+			assert.Equal(t, tt.content, string(content))
+		})
+	}
+}
+
 func TestEnsurePathExists(t *testing.T) {
 	t.Parallel()
 
@@ -275,11 +382,12 @@ func TestEnsurePathExists(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := ensurePathExists(tt.content, tt.path)
+			v, err := hujson.Parse(tt.content)
+			require.NoError(t, err)
+			require.NoError(t, ensurePathExists(&v, tt.path))
 
-			if !reflect.DeepEqual(result, tt.expectedResult) {
-				t.Errorf("JSON config content = %v, want %v", result, tt.expectedResult)
-			}
+			v.Format()
+			assert.Equal(t, string(tt.expectedResult), string(v.Pack()))
 		})
 	}
 }

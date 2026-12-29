@@ -178,6 +178,14 @@ func GetProcessOnPort(port int) (int, error) {
 	return 0, nil
 }
 
+// validateContainerPort checks that a container port from a port specification is a usable TCP port.
+func validateContainerPort(portSpec string, containerPort int) error {
+	if containerPort < 1 || containerPort > MaxPort {
+		return fmt.Errorf("invalid container port in spec '%s': must be between 1 and %d", portSpec, MaxPort)
+	}
+	return nil
+}
+
 // ParsePortSpec parses a port specification string in the format "hostPort:containerPort" or just "containerPort".
 // Returns the host port string and container port integer.
 // If only a container port is provided, a random available host port is selected.
@@ -194,13 +202,21 @@ func ParsePortSpec(portSpec string) (string, int, error) {
 		containerPortStr := parts[1]
 
 		// Verify host port is a valid integer (or empty string if we supported random host port with :, but here we expect explicit)
-		if _, err := strconv.Atoi(hostPortStr); err != nil {
+		hostPort, err := strconv.Atoi(hostPortStr)
+		if err != nil {
 			return "", 0, fmt.Errorf("invalid host port in spec '%s': %w", portSpec, err)
+		}
+		// Host port 0 stays valid: the container runtime then picks a free port.
+		if hostPort < 0 || hostPort > MaxPort {
+			return "", 0, fmt.Errorf("invalid host port in spec '%s': must be between 0 and %d", portSpec, MaxPort)
 		}
 
 		containerPort, err := strconv.Atoi(containerPortStr)
 		if err != nil {
 			return "", 0, fmt.Errorf("invalid container port in spec '%s': %w", portSpec, err)
+		}
+		if err := validateContainerPort(portSpec, containerPort); err != nil {
+			return "", 0, err
 		}
 
 		return hostPortStr, containerPort, nil
@@ -209,6 +225,9 @@ func ParsePortSpec(portSpec string) (string, int, error) {
 	// Try parsing as just container port
 	containerPort, err := strconv.Atoi(portSpec)
 	if err == nil {
+		if err := validateContainerPort(portSpec, containerPort); err != nil {
+			return "", 0, err
+		}
 		// Find a random available host port
 		hostPort := FindAvailable()
 		if hostPort == 0 {

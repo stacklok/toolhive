@@ -952,10 +952,7 @@ func addToolFilterMiddlewares(
 
 	overrides := make(map[string]mcp.ToolOverride)
 	for actualName, tool := range toolsOverride {
-		overrides[actualName] = mcp.ToolOverride{
-			Name:        tool.Name,
-			Description: tool.Description,
-		}
+		overrides[actualName] = mcp.ToolOverride(tool)
 	}
 
 	toolFilterParams := mcp.ToolFilterMiddlewareParams{
@@ -1376,8 +1373,8 @@ func (b *runConfigBuilder) validateConfig(imageMetadata *regtypes.ImageMetadata)
 	}
 
 	for toolName, tool := range c.ToolsOverride {
-		if tool.Name == "" && tool.Description == "" {
-			return fmt.Errorf("tool override for %s must have either Name or Description set", toolName)
+		if tool.Name == "" && tool.Description == "" && tool.Annotations == nil {
+			return fmt.Errorf("tool override for %s must have either Name or Description set when Annotations is absent", toolName)
 		}
 	}
 

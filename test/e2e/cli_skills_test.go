@@ -83,6 +83,29 @@ var _ = Describe("Skills CLI", Label("api", "cli", "skills", "e2e"), func() {
 			}))
 		})
 
+		It("should warn about hidden Unicode characters without failing", func() {
+			skillDir := filepath.Join(GinkgoT().TempDir(), "cli-hidden-unicode")
+			Expect(os.MkdirAll(skillDir, 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(
+				"---\nname: cli-hidden-unicode\ndescription: test\n---\n# Hidden\U000E0068\U000E0069\n",
+			), 0o644)).To(Succeed())
+
+			stdout, _ := thvSkillCmd("validate", "--format", "json", skillDir).ExpectSuccess()
+
+			var result validationResultResponse
+			Expect(json.Unmarshal([]byte(stdout), &result)).To(Succeed())
+			Expect(result.Valid).To(BeTrue())
+			Expect(result.Warnings).To(HaveLen(1))
+			Expect(result.Warnings[0]).To(ContainSubstring("U+E0068"))
+			Expect(result.Findings).To(ConsistOf(validationFinding{
+				Severity: "warning",
+				Rule:     "hidden-unicode",
+				File:     "SKILL.md",
+				Line:     5,
+				Message:  result.Warnings[0],
+			}))
+		})
+
 		It("should report error findings in JSON output for an invalid skill", func() {
 			emptyDir := GinkgoT().TempDir()
 

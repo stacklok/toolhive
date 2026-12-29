@@ -1103,7 +1103,7 @@ func TestInstallUserScopeReportsSkippedSiblingDependencies(t *testing.T) {
 			svc := New(store, WithPathResolver(pr), WithInstaller(inst))
 			result, err := svc.Install(t.Context(), skills.InstallOptions{
 				Name:      tt.skillName,
-				LayerData: makeLayerData(t),
+				LayerData: makeLayerDataFromSkillMD(t, tt.skillMD),
 				Digest:    "sha256:abc",
 				Scope:     skills.ScopeUser,
 			})

@@ -93,6 +93,10 @@ type InstallOptions struct {
 	// reads SKILL.md back from disk only when it embeds. Internal use only —
 	// NOT exposed via HTTP API.
 	RequiresMode RequiresMode `json:"-"`
+	// Requires lists the toolhive.requires dependencies the artifact's
+	// SKILL.md declares, read when the artifact is fetched. Internal use
+	// only — NOT exposed via HTTP API.
+	Requires []Dependency `json:"-"`
 	// FormerEmbedded is the trust state the lock recorded for the embedded
 	// dependencies of RequiredByParent, which now installs them as siblings.
 	// The entry whose Name matches the resolved skill is enforced when no

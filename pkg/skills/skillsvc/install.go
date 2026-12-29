@@ -199,7 +199,7 @@ func (s *service) installByName(
 		}
 		applyDecisionToOpts(&opts, decision)
 	}
-	opts.RequiresMode = skills.RequiresModeFromLayer(opts.LayerData)
+	hydrateLayerRequires(&opts)
 
 	result, err := s.installWithExtraction(ctx, opts, scope)
 	if err != nil {
@@ -495,6 +495,43 @@ func (s *service) mergeRequiredByOnly(
 	return &skills.InstallResult{Skill: existing}, nil
 }
 
+// hydrateLayerRequires reads the toolhive.requires dependencies and
+// toolhive.requires-mode declared by the layer's SKILL.md, so a user-scope
+// install can report skipped dependencies without re-reading SKILL.md from
+// disk. A layer it cannot read or parse keeps the default sibling mode and no
+// declared dependencies.
+func hydrateLayerRequires(opts *skills.InstallOptions) {
+	parsed, err := skills.ParseLayerSkillMD(opts.LayerData)
+	if err != nil {
+		opts.RequiresMode = skills.RequiresModeSibling
+		return
+	}
+	opts.RequiresMode = parsed.RequiresMode
+	opts.Requires = parsed.Requires
+}
+
+// finishUserScopeRequires completes a user-scoped install's dependency
+// handling: embedded-mode installs embed the dependencies, while sibling-mode
+// installs cannot track them and record which ones were skipped.
+func (s *service) finishUserScopeRequires(
+	ctx context.Context,
+	opts skills.InstallOptions,
+	result *skills.InstallResult,
+) error {
+	if opts.RequiresMode == skills.RequiresModeEmbedded {
+		return s.embedForUser(ctx, opts, result.Skill)
+	}
+	if len(opts.Requires) == 0 {
+		return nil
+	}
+	refs := make([]string, 0, len(opts.Requires))
+	for _, dep := range opts.Requires {
+		refs = append(refs, dep.Reference)
+	}
+	result.SkippedDependencies = refs
+	return nil
+}
+
 // installAndRegister registers the just-installed skill in the target group
 // and, for project-scope installs, records it — and any toolhive.requires
 // dependencies — in the project's toolhive.lock.yaml. If group registration
@@ -561,13 +598,9 @@ func (s *service) installAndRegister(
 	}
 	addedToGroup = added
 
-	if !lockScoped && opts.RequiresMode == skills.RequiresModeEmbedded {
-		if err := s.embedForUser(ctx, opts, result.Skill); err != nil {
+	if !lockScoped {
+		if err := s.finishUserScopeRequires(ctx, opts, result); err != nil {
 			return nil, errors.Join(fmt.Errorf("embedding dependencies: %w", err), rollback(false))
-		}
-	} else if !lockScoped {
-		if skipped := skippedSiblingDependencies(s.pathResolver, result.Skill); len(skipped) > 0 {
-			result.SkippedDependencies = skipped
 		}
 	}
 

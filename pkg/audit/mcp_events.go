@@ -186,4 +186,9 @@ const (
 	// MetadataExtraKeyOperationID is the key for the operation ID of the call
 	// that a request admitted after its token expired belongs to
 	MetadataExtraKeyOperationID = "operation_id"
+	// MetadataExtraKeyCredentialPassthrough is the key for the credential header
+	// names the request carried and the proxy forwards verbatim to backends.
+	// Names only, never values.
+	//nolint:gosec // G101: this is an audit metadata key name, not a credential value
+	MetadataExtraKeyCredentialPassthrough = "credential_header_passthrough"
 )

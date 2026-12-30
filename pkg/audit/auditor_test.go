@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -44,6 +45,82 @@ func TestAuditor_CloseDoesNotCloseStdout(t *testing.T) {
 	require.NoError(t, auditor.Close())
 	_, err := os.Stdout.Write(nil)
 	require.NoError(t, err, "Close() must not close os.Stdout")
+}
+
+func TestAuditorCredentialPassthroughMetadata(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		configured []string
+		reqHeaders map[string]string
+		want       []string // nil means the key must be absent
+	}{
+		{
+			name:       "not configured records nothing",
+			reqHeaders: map[string]string{"Authorization": "Bearer t"},
+		},
+		{
+			name:       "configured but header absent records nothing",
+			configured: []string{"Authorization"},
+		},
+		{
+			name:       "records only the names present on the request",
+			configured: []string{"Authorization", "Cookie"},
+			reqHeaders: map[string]string{"Authorization": "Bearer t"},
+			want:       []string{"Authorization"},
+		},
+		{
+			name:       "non-canonical configuration still matches",
+			configured: []string{"authorization"},
+			reqHeaders: map[string]string{"Authorization": "Bearer t"},
+			want:       []string{"Authorization"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			auditor, err := NewAuditorWithTransport(&Config{}, "sse",
+				WithCredentialPassthroughHeaders(tt.configured))
+			require.NoError(t, err)
+
+			req := httptest.NewRequest("POST", "/test", nil)
+			for k, v := range tt.reqHeaders {
+				req.Header.Set(k, v)
+			}
+
+			event := &AuditEvent{}
+			auditor.addMetadata(event, req, time.Millisecond, &responseWriter{})
+
+			got, ok := event.Metadata.Extra[MetadataExtraKeyCredentialPassthrough]
+			if tt.want == nil {
+				assert.False(t, ok, "credential passthrough key must be absent")
+				return
+			}
+			require.True(t, ok)
+			assert.Equal(t, tt.want, got)
+			// The credential value itself must never reach the event.
+			assert.NotContains(t, fmt.Sprint(event.Metadata.Extra), "Bearer t")
+		})
+	}
+}
+
+func TestAuditorCredentialPassthroughOnStreamOpen(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	auditor, err := NewAuditorWithTransport(&Config{}, "streamable-http",
+		WithLogger(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: LevelAudit}))),
+		WithCredentialPassthroughHeaders([]string{"Authorization"}))
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer t")
+	auditor.logSSEConnectionEvent(req, EventSource{}, http.StatusOK)
+
+	assert.Contains(t, buf.String(), `"credential_header_passthrough":["Authorization"]`)
+	assert.NotContains(t, buf.String(), "Bearer t")
 }
 
 func TestAuditorMiddlewareDisabled(t *testing.T) {

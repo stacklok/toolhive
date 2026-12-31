@@ -486,6 +486,10 @@ thv run https://remote-mcp-server.com \
   --remote-auth-timeout 2m
 ```
 
+With `--remote-auth-skip-browser`, detached `thv run` and `thv restart` print the login URL to standard error.
+The command waits up to 30 seconds for the URL, or less if the authentication timeout is shorter.
+If the workload starts without a login, nothing is printed. If no URL arrives, check the log path printed by the command. Pressing Ctrl-C during this wait leaves the workload running.
+
 ### Registry Configuration
 
 Remote servers can be configured in the registry with OAuth settings:

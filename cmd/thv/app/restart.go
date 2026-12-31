@@ -73,6 +73,8 @@ func restartCmdFunc(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create workload manager: %w", err)
 	}
+	workloadManager.OAuthOutput = os.Stderr
+	defer workloadManager.WaitForOAuthPrompts(ctx)
 
 	if restartAll {
 		return restartAllContainers(ctx, workloadManager, restartForeground)

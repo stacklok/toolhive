@@ -27,6 +27,14 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/process"
+)
+
+// Manual login prompts shared with the detached CLI parent.
+const (
+	PromptFileEnv      = "TOOLHIVE_OAUTH_PROMPT_FILE"
+	ManualURLPrompt    = "Please open this URL in your browser: "
+	WaitingForCallback = "Waiting for OAuth callback"
 )
 
 // Config contains configuration for OAuth authentication
@@ -329,10 +337,17 @@ func (f *Flow) Start(ctx context.Context, skipBrowser bool) (*TokenResult, error
 			_, _ = fmt.Fprintf(f.output, "Please manually open this URL in your browser: %s\n", authURL)
 		}
 	} else {
-		_, _ = fmt.Fprintf(f.output, "Please open this URL in your browser: %s\n", authURL)
+		_, _ = fmt.Fprintln(f.output, ManualURLPrompt+authURL)
+		if path := os.Getenv(PromptFileEnv); path != "" && process.IsDetached() {
+			// Never recreate a file the parent has already removed.
+			if file, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+				_, _ = fmt.Fprintln(file, authURL)
+				_ = file.Close()
+			}
+		}
 	}
 
-	_, _ = fmt.Fprintln(f.output, "Waiting for OAuth callback")
+	_, _ = fmt.Fprintln(f.output, WaitingForCallback)
 
 	// Set up signal handling for graceful shutdown
 	sigChan := make(chan os.Signal, 1)

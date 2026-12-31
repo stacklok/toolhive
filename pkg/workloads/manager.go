@@ -10,18 +10,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adrg/xdg"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/stacklok/toolhive-core/httperr"
+	"github.com/stacklok/toolhive/pkg/auth/oauth"
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/config"
 	ct "github.com/stacklok/toolhive/pkg/container"
@@ -101,6 +104,11 @@ type Manager interface {
 
 // DefaultManager is the default implementation of the Manager interface.
 type DefaultManager struct {
+	// OAuthOutput opts the CLI into collecting prompts for WaitForOAuthPrompts.
+	OAuthOutput io.Writer
+	oauthMu     sync.Mutex
+	prompts     []oauthPrompt
+
 	runtime        rt.Runtime
 	statuses       statuses.StatusManager
 	configProvider config.Provider
@@ -733,6 +741,88 @@ func (d *DefaultManager) RunWorkloadDetached(ctx context.Context, runConfig *run
 	return nil
 }
 
+type oauthPrompt struct {
+	name, path, logPath string
+	child               *os.Process
+	timeout             time.Duration
+}
+
+func (d *DefaultManager) newOAuthPrompt(rc *runner.RunConfig, logPath string) oauthPrompt {
+	auth := rc.RemoteAuthConfig
+	if d.OAuthOutput == nil || rc.RemoteURL == "" || auth == nil || !auth.SkipBrowser ||
+		auth.BearerToken != "" || auth.BearerTokenFile != "" {
+		return oauthPrompt{}
+	}
+	file, err := os.CreateTemp("", "thv-oauth-*")
+	if err != nil {
+		slog.Warn("OAuth prompt unavailable, check workload log", "path", logPath)
+		return oauthPrompt{}
+	}
+	_ = file.Close()
+	timeout := 30 * time.Second
+	if auth.Timeout > 0 {
+		timeout = min(timeout, auth.Timeout)
+	}
+	return oauthPrompt{name: rc.BaseName, path: file.Name(), logPath: logPath, timeout: timeout}
+}
+
+// WaitForOAuthPrompts displays manual login links after all launches and import
+// transactions have returned. Cancelling the wait leaves the children running.
+func (d *DefaultManager) WaitForOAuthPrompts(ctx context.Context) {
+	var group sync.WaitGroup
+	start := time.Now()
+	for _, p := range d.prompts {
+		group.Go(func() {
+			defer p.remove()
+			defer func() { _ = p.child.Release() }()
+			wait, cancel := context.WithDeadline(ctx, start.Add(p.timeout))
+			defer cancel()
+			url, running := d.readOAuthURL(wait, p)
+			if running {
+				return // Signed in without a prompt, for example with a cached token.
+			}
+			d.oauthMu.Lock()
+			defer d.oauthMu.Unlock()
+			if _, err := networking.ParseHTTPURL(url); err == nil && wait.Err() == nil && !childExited(p.child) {
+				_, _ = fmt.Fprintf(d.OAuthOutput, "%s%s\n%s\n", oauth.ManualURLPrompt, url, oauth.WaitingForCallback)
+			} else {
+				_, _ = fmt.Fprintln(d.OAuthOutput, "Check workload log for OAuth login:", p.logPath)
+			}
+		})
+	}
+	group.Wait()
+	d.prompts = nil
+}
+
+func (d *DefaultManager) readOAuthURL(ctx context.Context, p oauthPrompt) (url string, running bool) {
+	for ctx.Err() == nil && !childExited(p.child) {
+		data, _ := os.ReadFile(p.path)
+		snap, exists, _ := d.WorkloadStatusSnapshot(ctx, p.name)
+		if exists && snap.ProcessID == p.child.Pid && snap.Status != rt.WorkloadStatusStarting {
+			return "", snap.Status == rt.WorkloadStatusRunning
+		}
+		if url, complete := strings.CutSuffix(string(data), "\n"); complete {
+			return url, false
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return "", false
+}
+
+func (p oauthPrompt) remove() {
+	// Windows may refuse deletion while the child is closing its writer.
+	for range 10 {
+		if err := os.Remove(p.path); err == nil || os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	slog.Warn("Unable to remove OAuth prompt file", "path", p.path)
+}
+
 // spawnDetached is the production implementation of detachedProcessSpawner.
 // It re-execs the current binary with `start <basename> --foreground` and
 // detaches it from the calling process via setsid (Unix) or a detached
@@ -767,8 +857,7 @@ func (d *DefaultManager) spawnDetached(ctx context.Context, runConfig *runner.Ru
 				slog.Warn("failed to close log file", "error", err)
 			}
 		}()
-		// Keeping this log at INFO level until https://github.com/stacklok/toolhive/issues/3377 is fixed
-		slog.Info("logging to", "path", logFilePath)
+		slog.Debug("logging to", "path", logFilePath)
 	}
 
 	// Use the start command to start the detached process
@@ -824,13 +913,24 @@ func (d *DefaultManager) spawnDetached(ctx context.Context, runConfig *runner.Ru
 		return 0, fmt.Errorf("failed to create workload status: %w", err)
 	}
 
+	prompt := d.newOAuthPrompt(runConfig, logFilePath)
+	detachedCmd.Env = append(detachedCmd.Env, oauth.PromptFileEnv+"="+prompt.path)
 	if err := detachedCmd.Start(); err != nil {
 		if statusErr := d.statuses.SetWorkloadStatus(ctx, runConfig.BaseName, rt.WorkloadStatusError, err.Error()); statusErr != nil {
 			slog.Warn("Failed to set workload status to error", "workload", runConfig.BaseName, "error", statusErr)
 		}
+		if prompt.path != "" {
+			prompt.remove()
+		}
 		return 0, err
 	}
 
+	if prompt.path != "" {
+		prompt.child = detachedCmd.Process
+		d.oauthMu.Lock()
+		d.prompts = append(d.prompts, prompt)
+		d.oauthMu.Unlock()
+	}
 	return detachedCmd.Process.Pid, nil
 }
 

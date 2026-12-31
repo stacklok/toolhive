@@ -708,6 +708,24 @@ func TestResolveTransportType(t *testing.T) {
 			expected:       defaultTransportType,
 		},
 		{
+			name:           "remote metadata transport used when no flag",
+			runFlags:       &RunFlags{},
+			serverMetadata: &regtypes.RemoteServerMetadata{BaseServerMetadata: regtypes.BaseServerMetadata{Transport: "sse"}},
+			expected:       "sse",
+		},
+		{
+			name:           "remote metadata with empty transport returns default",
+			runFlags:       &RunFlags{},
+			serverMetadata: &regtypes.RemoteServerMetadata{},
+			expected:       defaultTransportType,
+		},
+		{
+			name:           "typed nil remote metadata returns default",
+			runFlags:       &RunFlags{},
+			serverMetadata: regtypes.ServerMetadata((*regtypes.RemoteServerMetadata)(nil)),
+			expected:       defaultTransportType,
+		},
+		{
 			name:           "explicit flag overrides even with nil metadata",
 			runFlags:       &RunFlags{Transport: "streamable-http"},
 			serverMetadata: nil,

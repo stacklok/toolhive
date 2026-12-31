@@ -138,9 +138,13 @@ func newFilterTestServer(
 
 // filterNoRedirectClient returns a client that surfaces each redirect instead
 // of following it, so the test can inspect which upstream the chain picks.
+// It uses a dedicated transport with keep-alive disabled so parallel
+// httptest.Server.Close calls (which drain http.DefaultTransport) cannot break
+// connections reused across authorization and consent legs.
 func filterNoRedirectClient() *http.Client {
 	return &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

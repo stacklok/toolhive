@@ -36,6 +36,13 @@ func NewOAuthClient(baseURL string) *OAuthClient {
 		baseURL: baseURL,
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
+			// A dedicated transport with keep-alive disabled avoids sharing
+			// http.DefaultTransport: every httptest.Server.Close in parallel
+			// tests calls CloseIdleConnections on http.DefaultTransport, which
+			// can break a pooled connection this client reuses across OAuth
+			// legs. Disabling keep-alive also avoids leaking idle connections
+			// without requiring callers to close the client.
+			Transport: &http.Transport{DisableKeepAlives: true},
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				// Don't follow redirects - we want to inspect them
 				return http.ErrUseLastResponse

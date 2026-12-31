@@ -19,6 +19,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -2249,6 +2250,51 @@ func TestIntrospectGoogleToken(t *testing.T) {
 				if claims[key] != expectedValue {
 					t.Errorf("Expected claim %s to be %v, got %v", key, expectedValue, claims[key])
 				}
+			}
+		})
+	}
+}
+
+// The tokeninfo URL carries the access token in its query, and callers send the
+// error text back in the 401 response.
+func TestGoogleProvider_RequestErrorOmitsAccessToken(t *testing.T) {
+	t.Parallel()
+
+	const token = "opaque-access-token"
+
+	server := httptest.NewServer(nil)
+	server.Close() // so that no call gets an answer
+
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	t.Cleanup(cancelExpired)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	tests := []struct {
+		name        string
+		ctx         context.Context
+		wantIs      error
+		wantTimeout bool
+	}{
+		{name: "connection refused", ctx: t.Context()},
+		{name: "deadline exceeded", ctx: expired, wantIs: context.DeadlineExceeded, wantTimeout: true},
+		{name: "canceled", ctx: canceled, wantIs: context.Canceled},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := NewGoogleProvider(server.URL).IntrospectToken(tt.ctx, token)
+
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), token)
+			var urlErr *url.Error
+			require.ErrorAs(t, err, &urlErr)
+			require.Equal(t, server.URL, urlErr.URL, "the error should still name the endpoint")
+			require.Equal(t, tt.wantTimeout, urlErr.Timeout())
+			if tt.wantIs != nil {
+				require.ErrorIs(t, err, tt.wantIs)
 			}
 		})
 	}

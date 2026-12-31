@@ -2568,3 +2568,13 @@ solutions:
   authorizer type exactly.
 - Use `authorizers.RegisteredTypes()` to see which authorizer types are
   available.
+
+## Offline Cedar policy calibration (Piton)
+
+If you want to verify that candidate Cedar policies won't falsely block legitimate agent tool calls before rolling out enforcement in ToolHive—or pin MCP `tools/list` schemas with split SHA-256 hashes in CI—you can use [Piton](https://github.com/gaussian-labs/piton) (MIT, offline, 2 runtime dependencies) to replay recorded OTel JSONL spans and compile calibrated `.cedar` policies:
+
+```bash
+uvx piton-cli replay --config piton.yaml --traces traces.jsonl --strict --export cedar > toolhive-policies.cedar
+```
+
+See the [ToolHive + Piton integration guide](https://github.com/gaussian-labs/piton/blob/main/docs/integrations/stacklok-toolhive.md) for Cedar `Long` vs. `decimal("...")` typing notes and CI SARIF setup.

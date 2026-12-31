@@ -2644,9 +2644,13 @@ func setupTestServerWithMockOIDC(t *testing.T, m *mockoidc.MockOIDC, extraOpts .
 }
 
 // noRedirectClient returns an HTTP client that does not follow redirects.
+// It uses a dedicated transport with keep-alive disabled so parallel
+// httptest.Server.Close calls (which drain http.DefaultTransport) cannot break
+// connections reused across authorization and consent legs.
 func noRedirectClient() *http.Client {
 	return &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

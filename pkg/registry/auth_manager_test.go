@@ -11,6 +11,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/config"
 	configmocks "github.com/stacklok/toolhive/pkg/config/mocks"
+	"github.com/stacklok/toolhive/pkg/registry/auth"
 )
 
 func TestDefaultAuthManager_UnsetAuth(t *testing.T) {
@@ -108,11 +109,24 @@ func TestDefaultAuthManager_GetAuthInfo(t *testing.T) {
 				OAuth: &config.RegistryOAuthConfig{
 					Issuer:                "https://auth.example.com",
 					ClientID:              "my-client",
-					CachedRefreshTokenRef: "REGISTRY_OAUTH_aabbccdd",
+					CachedRefreshTokenRef: auth.DeriveSecretKey("", "https://auth.example.com"),
 				},
 			},
 			wantAuthType:      config.RegistryAuthTypeOAuth,
 			wantHasCachedToks: true,
+		},
+		{
+			name: "returns oauth type without cached tokens when the ref belongs to another registry",
+			registryAuth: config.RegistryAuth{
+				Type: config.RegistryAuthTypeOAuth,
+				OAuth: &config.RegistryOAuthConfig{
+					Issuer:                "https://auth.example.com",
+					ClientID:              "my-client",
+					CachedRefreshTokenRef: auth.DeriveSecretKey("https://other.example.com", "https://auth.example.com"),
+				},
+			},
+			wantAuthType:      config.RegistryAuthTypeOAuth,
+			wantHasCachedToks: false,
 		},
 		{
 			name: "returns oauth type without cached tokens when OAuth section is nil",
@@ -179,7 +193,7 @@ func TestDefaultAuthManager_GetAuthStatus(t *testing.T) {
 				OAuth: &config.RegistryOAuthConfig{
 					Issuer:                "https://auth.example.com",
 					ClientID:              "my-client",
-					CachedRefreshTokenRef: "REGISTRY_OAUTH_aabbccdd",
+					CachedRefreshTokenRef: auth.DeriveSecretKey("", "https://auth.example.com"),
 				},
 			},
 			wantStatus:   AuthStatusAuthenticated,

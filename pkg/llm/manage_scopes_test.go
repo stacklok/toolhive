@@ -117,7 +117,7 @@ func secretsNeverUsed(t *testing.T) SecretsProviderFunc {
 
 func cachedTokenProvider() *stubConfigUpdater {
 	p := configuredSetupProvider()
-	p.cfg.OIDC.CachedRefreshTokenRef = "LLM_OAUTH_12345678"
+	p.cfg.OIDC.CachedRefreshTokenRef = DeriveSecretKey(p.cfg.GatewayURL, p.cfg.OIDC.Issuer)
 	p.cfg.OIDC.CachedTokenExpiry = time.Now().Add(time.Hour)
 	return p
 }
@@ -198,6 +198,30 @@ func TestConfigSet_ScopeChange(t *testing.T) {
 	})
 }
 
+func TestConfigSet_ServerChange(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		opts SetOptions
+	}{
+		{"another gateway", SetOptions{GatewayURL: "https://other.example.com"}},
+		{"another issuer", SetOptions{Issuer: "https://other-auth.example.com"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			provider := cachedTokenProvider()
+
+			err := ConfigSet(context.Background(), &bytes.Buffer{}, provider, tt.opts, secretsNeverUsed(t))
+
+			require.NoError(t, err)
+			assert.Empty(t, provider.cfg.OIDC.CachedRefreshTokenRef)
+			assert.True(t, provider.cfg.OIDC.CachedTokenExpiry.IsZero())
+		})
+	}
+}
+
 func TestSetup_ScopeChange(t *testing.T) {
 	t.Parallel()
 
@@ -228,6 +252,21 @@ func TestSetup_ScopeChange(t *testing.T) {
 		assert.True(t, deleted)
 		assert.Equal(t, []string{"offline_access", "a"}, provider.cfg.OIDC.Scopes)
 		assert.Contains(t, errOut, "Scopes changed")
+	})
+
+	t.Run("another gateway drops the reference, but only after login", func(t *testing.T) {
+		t.Parallel()
+		provider := cachedTokenProvider()
+		login := func(context.Context, *Config) error {
+			assert.NotEmpty(t, provider.cfg.OIDC.CachedRefreshTokenRef, "a failed login must not cost the old session")
+			return nil
+		}
+
+		_, err := run(cursor(), provider, SetOptions{GatewayURL: "https://other.example.com"}, "",
+			login, secretsNeverUsed(t))
+
+		require.NoError(t, err)
+		assert.Empty(t, provider.cfg.OIDC.CachedRefreshTokenRef)
 	})
 
 	t.Run("an unchanged scope set keeps the session", func(t *testing.T) {

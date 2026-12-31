@@ -81,9 +81,15 @@ type Options struct {
 	SkipBrowser bool
 	// KeyProvider returns the secrets-provider key for the refresh token.
 	// May be called multiple times per Token() invocation; must be deterministic
-	// and free of side effects. Typically returns a cached config ref if set,
-	// otherwise derives a key from url+issuer.
+	// and free of side effects. Derive it from url+issuer (see DeriveSecretKey),
+	// not from a saved reference, so that a token is only ever read for the server
+	// it was issued for.
 	KeyProvider func() string
+	// CachedRef is the refresh-token key saved in the config, if any. It is used
+	// only to find an entry that an earlier release stored for the same url+issuer
+	// under a shorter key (see RefMatchesKey), which is then moved to the key that
+	// KeyProvider returns.
+	CachedRef string
 	// ConfigPersister is called when a new refresh token is persisted (login or
 	// rotation). May be nil to skip config persistence.
 	ConfigPersister ConfigPersister
@@ -278,12 +284,26 @@ func (t *OAuthTokenSource) tryRestoreFromCache(ctx context.Context) error {
 		return fmt.Errorf("no secrets provider available")
 	}
 	key := t.opts.KeyProvider()
+	var moveErr error
+	if ref := t.opts.CachedRef; ref != key && RefMatchesKey(ref, key) {
+		// The access token cached beside it is not moved: it is short-lived, and
+		// the refresh below replaces it.
+		moveErr = secrets.MigrateSystemKeys(
+			ctx, t.opts.SecretsProvider, []secrets.KeyMigration{{OldKey: ref, NewKey: key}},
+		)
+	}
 	refreshToken, err := t.opts.SecretsProvider.GetSecret(ctx, key)
 	if err != nil {
 		if secrets.IsNotFoundError(err) {
+			if moveErr != nil {
+				return fmt.Errorf("moving the cached refresh token to its new key: %w", moveErr)
+			}
 			return errCacheMiss
 		}
 		return fmt.Errorf("reading cached refresh token: %w", err)
+	}
+	if moveErr != nil {
+		slog.Warn("failed to finish moving the cached refresh token to its new key", "error", moveErr)
 	}
 	if refreshToken == "" {
 		return errCacheMiss
@@ -456,9 +476,7 @@ func (t *OAuthTokenSource) makeTokenPersister(key string) remote.TokenPersister 
 		// token minted against the now-rotated refresh token. Order is intentional:
 		// the refresh token (durable) is written first, then the AT cache is cleared.
 		// Use key+"_AT" directly rather than accessTokenCacheKey() to guarantee we
-		// clear the same key that was just persisted — ConfigPersister may have
-		// updated CachedRefreshTokenRef, which would change KeyProvider's return
-		// value and cause accessTokenCacheKey() to resolve a different key.
+		// clear the same key that was just persisted.
 		// We write "" rather than calling DeleteSecret for provider compatibility.
 		if err := t.opts.SecretsProvider.SetSecret(ctx, key+"_AT", ""); err != nil {
 			slog.Warn("failed to invalidate access-token cache after refresh token rotation",
@@ -518,12 +536,27 @@ func (t *OAuthTokenSource) cacheAccessToken(ctx context.Context, token string, e
 	}
 }
 
+// keyHashBytes is how much of the SHA-256 hash DeriveSecretKey keeps. Earlier
+// releases kept only legacyKeyHashBytes.
+const (
+	keyHashBytes       = 16
+	legacyKeyHashBytes = 4
+)
+
 // DeriveSecretKey computes a secrets-provider key for an OAuth refresh token.
-// The formula is: <prefix><8 hex chars> where the hex is derived from
-// sha256(resourceURL + "\x00" + issuer)[:4].
+// The formula is: <prefix><32 hex chars> where the hex is derived from
+// sha256(resourceURL + "\x00" + issuer)[:16].
 func DeriveSecretKey(prefix, resourceURL, issuer string) string {
 	h := sha256.Sum256([]byte(resourceURL + "\x00" + issuer))
-	return prefix + hex.EncodeToString(h[:4])
+	return prefix + hex.EncodeToString(h[:keyHashBytes])
+}
+
+// RefMatchesKey reports whether ref, a refresh-token key saved in the config,
+// was derived from the same prefix, URL, and issuer as key, which must come from
+// DeriveSecretKey. It also accepts the shorter key that earlier releases derived.
+func RefMatchesKey(ref, key string) bool {
+	return ref == key || (strings.HasPrefix(key, ref) &&
+		len(key)-len(ref) == hex.EncodedLen(keyHashBytes-legacyKeyHashBytes))
 }
 
 // LLMAccessTokenEnvVar returns the environment-variable name under which the

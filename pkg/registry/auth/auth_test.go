@@ -46,7 +46,7 @@ func TestDeriveSecretKey(t *testing.T) {
 			require.Equal(t, "REGISTRY_OAUTH_", key[:len("REGISTRY_OAUTH_")])
 
 			suffix := key[len("REGISTRY_OAUTH_"):]
-			require.Len(t, suffix, 8)
+			require.Len(t, suffix, 32)
 
 			for _, c := range suffix {
 				require.True(t,
@@ -55,7 +55,7 @@ func TestDeriveSecretKey(t *testing.T) {
 			}
 
 			h := sha256.Sum256([]byte(tt.registryURL + "\x00" + tt.issuer))
-			expected := "REGISTRY_OAUTH_" + hex.EncodeToString(h[:4])
+			expected := "REGISTRY_OAUTH_" + hex.EncodeToString(h[:16])
 			require.Equal(t, expected, key)
 		})
 	}
@@ -206,36 +206,51 @@ func TestToken_NilSecretsProvider_ReturnsActionableError(t *testing.T) {
 	assert.False(t, errors.Is(tokErr, ErrRegistryAuthRequired))
 }
 
-// ── KeyProvider uses CachedRefreshTokenRef when set ───────────────────────────
+// ── KeyProvider is bound to the registry URL and issuer ───────────────────────
 
-// When CachedRefreshTokenRef is set, Token() must look up that exact key.
-func TestToken_UsesCachedRefreshTokenRef(t *testing.T) {
+// Token() must look up only keys derived from the configured registry URL and
+// issuer, whatever CachedRefreshTokenRef says.
+func TestToken_ReadsOnlyKeysOfConfiguredRegistry(t *testing.T) {
 	t.Parallel()
 
-	ctrl := gomock.NewController(t)
-	t.Cleanup(ctrl.Finish)
-	mock := secretsmocks.NewMockProvider(ctrl)
+	const registryURL = "https://registry.example.com"
+	const issuer = "https://auth.example.com"
+	const legacyLen = len("REGISTRY_OAUTH_") + 8
+	key := DeriveSecretKey(registryURL, issuer)
+	otherKey := DeriveSecretKey("https://other-registry.example.com", issuer)
 
-	const persistedKey = "my-cached-ref-key"
-	// Expect the AT cache key and the base key — both derived from persistedKey.
-	mock.EXPECT().
-		GetSecret(gomock.Any(), persistedKey+"_AT").
-		Return("", errors.New("not found"))
-	mock.EXPECT().
-		GetSecret(gomock.Any(), persistedKey).
-		Return("", errors.New("not found"))
+	tests := []struct {
+		name      string
+		ref       string
+		wantReads []string
+	}{
+		{"reference for another registry", otherKey, []string{key + "_AT", key}},
+		{"reference for another registry from an earlier release", otherKey[:legacyLen], []string{key + "_AT", key}},
+		// The extra reads are the attempt to move the entry to the new key.
+		{"reference from an earlier release", key[:legacyLen], []string{key + "_AT", key, key[:legacyLen], key}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	src, err := NewTokenSource(
-		&config.RegistryOAuthConfig{
-			Issuer:                "https://auth.example.com",
-			ClientID:              "c",
-			CachedRefreshTokenRef: persistedKey,
-		},
-		"https://registry.example.com", mock, false,
-	)
-	require.NoError(t, err)
-	_, _ = src.Token(context.Background())
-	// Mock expectations verify the correct key was used.
+			var reads []string
+			mock := secretsmocks.NewMockProvider(gomock.NewController(t))
+			mock.EXPECT().GetSecret(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, name string) (string, error) {
+					reads = append(reads, name)
+					return "", errors.New("not found")
+				}).AnyTimes()
+
+			src, err := NewTokenSource(
+				&config.RegistryOAuthConfig{Issuer: issuer, ClientID: "c", CachedRefreshTokenRef: tt.ref},
+				registryURL, mock, false,
+			)
+			require.NoError(t, err)
+			_, tokErr := src.Token(context.Background())
+			require.ErrorIs(t, tokErr, ErrRegistryAuthRequired)
+			assert.Equal(t, tt.wantReads, reads)
+		})
+	}
 }
 
 // When CachedRefreshTokenRef is empty, Token() derives the key from URL+issuer.

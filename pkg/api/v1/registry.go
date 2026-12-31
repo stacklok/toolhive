@@ -597,6 +597,17 @@ func (rr *RegistryRoutes) updateRegistry(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Validate the auth request before anything is saved. Otherwise a rejected one
+	// would leave the new URL beside the auth settings of the previous registry.
+	var applyAuth func(*config.Config) error
+	if req.Auth != nil {
+		var err error
+		if applyAuth, err = validateAuthUpdate(r.Context(), req.Auth); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
 	// Process the registry URL/path update.
 	var responseType string
 	registryType, err := rr.processRegistryUpdate(&req)
@@ -621,7 +632,7 @@ func (rr *RegistryRoutes) updateRegistry(w http.ResponseWriter, r *http.Request)
 	// Always overwrite auth: if auth is provided, set it; if not, clear it.
 	// This prevents stale tokens from being sent to the wrong registry server.
 	if req.Auth != nil {
-		if err := rr.processAuthUpdate(r.Context(), req.Auth); err != nil {
+		if err := rr.configProvider.UpdateConfig(applyAuth); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -687,16 +698,17 @@ func updateRegistryConfigFromRequest(req *UpdateRegistryRequest) *regpkg.UpdateR
 	return cfg
 }
 
-// processAuthUpdate validates and applies OAuth configuration for registry auth.
-func (rr *RegistryRoutes) processAuthUpdate(ctx context.Context, authReq *UpdateRegistryAuthRequest) error {
+// validateAuthUpdate validates the OAuth configuration for registry auth and
+// returns the config update that applies it.
+func validateAuthUpdate(ctx context.Context, authReq *UpdateRegistryAuthRequest) (func(*config.Config) error, error) {
 	if authReq.Issuer == "" || authReq.ClientID == "" {
-		return fmt.Errorf("auth.issuer and auth.client_id are required")
+		return nil, fmt.Errorf("auth.issuer and auth.client_id are required")
 	}
-	authMgr := regpkg.NewAuthManager(rr.configProvider)
-	if err := authMgr.SetOAuthAuth(ctx, authReq.Issuer, authReq.ClientID, authReq.Audience, authReq.Scopes); err != nil {
-		return fmt.Errorf("failed to configure registry auth: %w", err)
+	applyAuth, err := auth.ConfigureOAuth(ctx, authReq.Issuer, authReq.ClientID, authReq.Audience, authReq.Scopes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to configure registry auth: %w", err)
 	}
-	return nil
+	return applyAuth, nil
 }
 
 // processRegistryUpdate processes the registry update based on request type

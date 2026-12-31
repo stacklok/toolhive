@@ -89,10 +89,7 @@ func (c *DefaultAuthManager) GetAuthInfo() (string, bool) {
 		return "", false
 	}
 
-	hasCachedTokens := cfg.RegistryAuth.OAuth != nil &&
-		cfg.RegistryAuth.OAuth.CachedRefreshTokenRef != ""
-
-	return cfg.RegistryAuth.Type, hasCachedTokens
+	return cfg.RegistryAuth.Type, auth.HasCachedToken(cfg)
 }
 
 // GetAuthStatus returns the auth status and auth type for API responses.

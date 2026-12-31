@@ -370,13 +370,37 @@ func runForeground(ctx context.Context, workloadManager workloads.Manager, runne
 	// There's room for improvement in the factoring here.
 	// Shutdown and cancellation logic is unnecessarily spread across two goroutines.
 	err := <-errCh
-	if !process.IsDetached() && !shouldSkipForegroundCleanup(err, runnerConfig.Deployer) {
+	if !process.IsDetached() &&
+		!shouldSkipForegroundCleanup(err, runnerConfig.Deployer) &&
+		!isWorkloadStoppingOrStopped(workloadManager, runnerConfig.BaseName) {
 		// #nosec G706 -- BaseName is from our config
 		slog.Info(fmt.Sprintf("RunWorkload Exited. Error: %v, stopping server %q", err, runnerConfig.BaseName))
 		cleanupAndWait(workloadManager, runnerConfig.BaseName)
 	}
 	return err
 
+}
+
+// isWorkloadStoppingOrStopped reports whether the workload was stopped
+// externally (for example via `thv stop`). In that case, foreground exit must
+// preserve the workload's stopped state instead of deleting it.
+func isWorkloadStoppingOrStopped(workloadManager workloads.Manager, name string) bool {
+	if workloadManager == nil || name == "" {
+		return false
+	}
+
+	lookupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	workload, err := workloadManager.GetWorkload(lookupCtx, name)
+	if err != nil {
+		slog.Debug("failed to check workload status before foreground cleanup",
+			"workload", name, "error", err)
+		return false
+	}
+
+	return workload.Status == runtime.WorkloadStatusStopping ||
+		workload.Status == runtime.WorkloadStatusStopped
 }
 
 // shouldSkipForegroundCleanup reports whether err came from a failed
@@ -568,7 +592,9 @@ func runImportedConfigNonPersistent(
 		runErr = workloadManager.RunWorkloadDetached(ctx, runConfig)
 	}
 	if runErr != nil && !errors.Is(runErr, runner.ErrContainerExitedRestartNeeded) {
-		if runFlags.Foreground && !process.IsDetached() && !shouldSkipForegroundCleanup(runErr, runConfig.Deployer) {
+		if runFlags.Foreground && !process.IsDetached() &&
+			!shouldSkipForegroundCleanup(runErr, runConfig.Deployer) &&
+			!isWorkloadStoppingOrStopped(workloadManager, runConfig.BaseName) {
 			cleanupAndWait(workloadManager, runConfig.BaseName)
 		}
 		importtx.CleanupMigratedSecrets(ctx, migratedSecrets)

@@ -190,6 +190,111 @@ func TestShouldSkipForegroundCleanup(t *testing.T) {
 	assert.False(t, shouldSkipForegroundCleanup(nil, stubAtomicRollbackDeployer{}))
 }
 
+func TestRunForeground(t *testing.T) {
+	tests := []struct {
+		name              string
+		detachedEnv       string
+		runErr            error
+		getWorkloadStatus runtime.WorkloadStatus
+		getWorkloadErr    error
+		expectGetWorkload bool
+		expectDelete      bool
+	}{
+		{
+			name:              "skips delete when workload is stopping via thv stop",
+			getWorkloadStatus: runtime.WorkloadStatusStopping,
+			expectGetWorkload: true,
+			expectDelete:      false,
+		},
+		{
+			name:              "skips delete when workload is already stopped via thv stop",
+			getWorkloadStatus: runtime.WorkloadStatusStopped,
+			expectGetWorkload: true,
+			expectDelete:      false,
+		},
+		{
+			name:              "deletes workload on foreground interrupt when status is running",
+			getWorkloadStatus: runtime.WorkloadStatusRunning,
+			expectGetWorkload: true,
+			expectDelete:      true,
+		},
+		{
+			name:              "deletes workload on foreground interrupt when status is unhealthy",
+			getWorkloadStatus: runtime.WorkloadStatusUnhealthy,
+			expectGetWorkload: true,
+			expectDelete:      true,
+		},
+		{
+			name:              "deletes workload when status lookup fails",
+			getWorkloadErr:    errors.New("status unavailable"),
+			expectGetWorkload: true,
+			expectDelete:      true,
+		},
+		{
+			name:              "skips cleanup in detached mode",
+			detachedEnv:       "1",
+			expectGetWorkload: false,
+			expectDelete:      false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(process.ToolHiveDetachedEnv, tt.detachedEnv)
+
+			ctrl := gomock.NewController(t)
+			mockMgr := workloadMocks.NewMockManager(ctrl)
+
+			cfg := &runner.RunConfig{
+				Name:     "fetch-foreground",
+				BaseName: "fetch-foreground",
+			}
+
+			// Simulate signal cancellation (SIGTERM/SIGINT cancels parent ctx before RunWorkload returns).
+			ctx, cancel := context.WithCancel(context.Background())
+			mockMgr.EXPECT().RunWorkload(ctx, cfg).DoAndReturn(func(_ context.Context, _ *runner.RunConfig) error {
+				cancel()
+				return tt.runErr
+			})
+
+			if tt.expectGetWorkload {
+				mockMgr.EXPECT().GetWorkload(gomock.Any(), "fetch-foreground").DoAndReturn(
+					func(lookupCtx context.Context, _ string) (core.Workload, error) {
+						assert.NoError(t, lookupCtx.Err(), "status check must use a fresh non-cancelled context")
+						if tt.getWorkloadErr != nil {
+							return core.Workload{}, tt.getWorkloadErr
+						}
+						return core.Workload{
+							Name:   "fetch-foreground",
+							Status: tt.getWorkloadStatus,
+						}, nil
+					},
+				)
+			}
+
+			if tt.expectDelete {
+				mockMgr.EXPECT().DeleteWorkloads(gomock.Any(), []string{"fetch-foreground"}).Return(
+					func() error { return nil }, nil,
+				)
+			}
+
+			err := runForeground(ctx, mockMgr, cfg)
+			if tt.runErr != nil {
+				require.ErrorIs(t, err, tt.runErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+
+	t.Run("isWorkloadStoppingOrStopped handles nil manager and empty name", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockMgr := workloadMocks.NewMockManager(ctrl)
+		assert.False(t, isWorkloadStoppingOrStopped(nil, "fetch-foreground"))
+		assert.False(t, isWorkloadStoppingOrStopped(mockMgr, ""))
+	})
+}
+
 func TestValidateImportedConfigContainerConflict(t *testing.T) {
 	t.Parallel()
 

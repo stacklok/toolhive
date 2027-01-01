@@ -45,6 +45,9 @@ type ListOptions struct {
 	// Limit is the maximum number of servers to retrieve per page (default: 100)
 	Limit int
 
+	// MaxPages limits the total number of pages to fetch. If 0, paginate until cursor is empty.
+	MaxPages int
+
 	// UpdatedSince filters servers updated after this RFC3339 timestamp
 	UpdatedSince string
 
@@ -134,8 +137,9 @@ func (c *mcpRegistryClient) ListServers(ctx context.Context, opts *ListOptions) 
 
 	var allServers []*v0.ServerJSON
 	cursor := ""
+	pageCount := 0
 
-	// Pagination loop - continue until no more cursors
+	// Pagination loop - continue until no more cursors or max pages reached
 	for {
 		servers, nextCursor, err := c.fetchServersPage(ctx, cursor, opts)
 		if err != nil {
@@ -143,6 +147,7 @@ func (c *mcpRegistryClient) ListServers(ctx context.Context, opts *ListOptions) 
 		}
 
 		allServers = append(allServers, servers...)
+		pageCount++
 
 		// Check if we have more pages
 		if nextCursor == "" {
@@ -150,6 +155,11 @@ func (c *mcpRegistryClient) ListServers(ctx context.Context, opts *ListOptions) 
 		}
 
 		cursor = nextCursor
+
+		// Respect MaxPages limit
+		if opts.MaxPages > 0 && pageCount >= opts.MaxPages {
+			break
+		}
 
 		// Safety limit: prevent infinite loops
 		if len(allServers) > 10000 {

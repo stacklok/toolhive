@@ -2114,6 +2114,26 @@
         },
         "type": "object"
       },
+      "McpToolAnnotationsOverride": {
+        "properties": {
+          "destructiveHint": {
+            "type": "boolean"
+          },
+          "idempotentHint": {
+            "type": "boolean"
+          },
+          "openWorldHint": {
+            "type": "boolean"
+          },
+          "readOnlyHint": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "MiddlewareConfig": {
         "properties": {
           "parameters": {
@@ -4476,6 +4496,10 @@
       },
       "RunnerToolOverride": {
         "properties": {
+          "annotations": {
+            "$ref": "#/components/schemas/McpToolAnnotationsOverride",
+            "description": "Annotations replaces only the specified backend annotation fields."
+          },
           "description": {
             "description": "Description is the redefined description of the tool",
             "type": "string"

@@ -27,6 +27,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/container/templates"
 	"github.com/stacklok/toolhive/pkg/groups"
+	"github.com/stacklok/toolhive/pkg/ignore"
 	"github.com/stacklok/toolhive/pkg/labels"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/registry"
@@ -475,6 +476,10 @@ func (s *WorkloadService) BuildFullRunConfig(
 		options = append(options, runOptionsKeptOnEdit(persisted, transportType)...)
 	}
 
+	// .thvignore processing, so paths hidden from `thv run` workloads are hidden
+	// from API workloads too.
+	options = append(options, runner.WithIgnoreConfig(ignoreConfigFor(persisted)))
+
 	// Configure middleware from flags
 	options = append(options,
 		runner.WithMiddlewareFromFlags(
@@ -887,7 +892,6 @@ func runOptionsKeptOnEdit(persisted *runner.RunConfig, transportType string) []r
 		runner.WithAllowedOrigins(slices.Clone(persisted.AllowedOrigins)),
 		runner.WithStrictProtocolValidation(persisted.StrictProtocolValidation),
 		runner.WithEndpointPrefix(persisted.EndpointPrefix),
-		runner.WithIgnoreConfig(persisted.IgnoreConfig),
 		// Stateless only fits streamable HTTP: the runner refuses to start a
 		// stateless stdio workload, and the proxy answers 405 to the GET that
 		// opens an SSE stream. An edit to either transport drops the flag.
@@ -943,4 +947,16 @@ func keepOIDCSettings(cfg, persisted *auth.TokenValidatorConfig) {
 	cfg.TokenHeader = persisted.TokenHeader
 	cfg.AllowPrivateIP = persisted.AllowPrivateIP
 	cfg.InsecureAllowHTTP = persisted.InsecureAllowHTTP
+}
+
+// ignoreConfigFor returns the .thvignore settings of a created or edited
+// workload. An edit keeps the persisted settings, which only `thv run` can set.
+// A create, or an edit of a workload saved without any, gets the `thv run`
+// defaults: global patterns on, overlays not printed.
+func ignoreConfigFor(persisted *runner.RunConfig) *ignore.Config {
+	if persisted != nil && persisted.IgnoreConfig != nil {
+		kept := *persisted.IgnoreConfig
+		return &kept
+	}
+	return &ignore.Config{LoadGlobal: true}
 }

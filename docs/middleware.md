@@ -356,7 +356,7 @@ before any event is sent. See [Authorization framework](authz.md) for the user-f
 This middleware enables two key features for controlling tool visibility and presentation:
 
 1. **Tool Filtering**: Restricts which tools are available to clients, allowing administrators to expose only a subset of tools provided by the MCP server
-2. **Tool Override**: Allows renaming tools and modifying their descriptions as presented to clients, while maintaining correct routing to the actual underlying tools
+2. **Tool Override**: Allows renaming tools and modifying their descriptions and annotations as presented to clients, while maintaining correct routing to the actual underlying tools. For `MCPServer` and `MCPRemoteProxy`, `MCPToolConfig.spec.toolsOverride` can set `annotations` without a rename. Only specified fields replace backend values, including explicit `false`. A `title` override also sets the tool’s top-level `title`, as for vMCP.
 
 **Implementation Notes**:
 
@@ -983,7 +983,11 @@ mode writes the differences described in
   `includeResponseData` and `maxDataSize`: an error is found whenever the
   `error` key and the opening `{` of its object fall within them, and the code
   and message are recorded when they too were read in full, otherwise they are
-  `0` and empty. Bodies on an SSE stream are not inspected. When a response is
+  `0` and empty. In a `text/event-stream` response, detection reads the first
+  512 bytes of each event's data instead, one event after another until one is
+  an error, so notifications the server sends before its response do not hide
+  it. A stream opened with a `GET`, where the responses of the legacy SSE
+  transport arrive, is not inspected. When a response is
   cut short by a handler panic (including `http.ErrAbortHandler` when a client
   disconnects mid-response), the audit middleware still records the event in a
   `defer` — with outcome `failure` for `http.ErrAbortHandler` and `error` for

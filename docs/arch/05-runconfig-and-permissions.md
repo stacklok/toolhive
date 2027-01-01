@@ -211,6 +211,10 @@ a trailing `/` matches directories only. Patterns that reach outside the
 mount, or match the mount itself, are skipped with a warning. A mount of a
 single file has no ignore file and is mounted as is.
 
+Workloads created through the API get the same processing, with global
+patterns on. An edit through the API keeps the ignore settings the workload
+was saved with, and a workload saved without any gets those defaults.
+
 The workload is not started when a listed path cannot be hidden: when an
 ignore file exists but cannot be read, holds a malformed pattern (the error
 names the file and line), or when the empty file or directory for an overlay

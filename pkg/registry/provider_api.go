@@ -63,8 +63,10 @@ func NewAPIRegistryProvider(apiURL string, allowPrivateIp bool, tokenSource auth
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		// Try to list servers with a small limit to verify API functionality
-		_, err = client.ListServers(ctx, &api.ListOptions{Limit: 1})
+		// Try to list servers with a small limit to verify API functionality.
+		// Use MaxPages: 1 to ensure we only fetch a single page and avoid
+		// paginating the entire catalog on large registries.
+		_, err = client.ListServers(ctx, &api.ListOptions{Limit: 1, MaxPages: 1})
 		if err != nil {
 			if errors.Is(err, api.ErrRegistryUnauthorized) {
 				return nil, fmt.Errorf(

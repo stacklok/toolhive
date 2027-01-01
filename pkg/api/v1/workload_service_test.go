@@ -616,6 +616,59 @@ func TestBuildFullRunConfig_KeepsPersistedInstructions(t *testing.T) {
 	}
 }
 
+// TestBuildFullRunConfig_AppliesIgnoreConfig verifies that workloads created or
+// edited through the API get the same .thvignore processing as `thv run`.
+func TestBuildFullRunConfig_AppliesIgnoreConfig(t *testing.T) {
+	t.Parallel()
+
+	const testImage = "test-image"
+	cliDefault := &ignore.Config{LoadGlobal: true}
+	tests := []struct {
+		name      string
+		persisted *runner.RunConfig
+		want      *ignore.Config
+	}{
+		{name: "create uses the CLI default", persisted: nil, want: cliDefault},
+		{name: "edit without a persisted config uses the CLI default", persisted: &runner.RunConfig{}, want: cliDefault},
+		{
+			name:      "edit keeps the persisted config",
+			persisted: &runner.RunConfig{IgnoreConfig: &ignore.Config{LoadGlobal: false, PrintOverlays: true}},
+			want:      &ignore.Config{LoadGlobal: false, PrintOverlays: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			mockGroupManager := groupsmocks.NewMockManager(ctrl)
+			mockGroupManager.EXPECT().Exists(gomock.Any(), "default").Return(true, nil)
+			mockRetriever := func(
+				_ context.Context,
+				_ string, _ string, _ string, _ string,
+				_ *templates.RuntimeConfig,
+			) (string, regtypes.ServerMetadata, error) {
+				return testImage, &regtypes.ImageMetadata{Image: testImage}, nil
+			}
+			service := &WorkloadService{
+				groupManager:      mockGroupManager,
+				imageRetriever:    mockRetriever,
+				imagePuller:       func(_ context.Context, _ string) error { return nil },
+				configProvider:    config.NewPathProvider(t.TempDir() + "/config.yaml"),
+				imageVerification: retriever.VerifyImageWarn,
+			}
+			req := &createRequest{
+				Name:          "testserver",
+				updateRequest: updateRequest{Image: testImage},
+			}
+
+			runConfig, err := service.BuildFullRunConfig(context.Background(), req, 0, tt.persisted)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, runConfig.IgnoreConfig)
+		})
+	}
+}
+
 // TestUpdateWorkloadFromRequest_KeepsAuthzAuditTokenExchangeAndWebhooks verifies
 // that a GET-then-PUT round trip keeps the protections the API cannot set
 // itself: authorization, audit, token exchange and webhooks.

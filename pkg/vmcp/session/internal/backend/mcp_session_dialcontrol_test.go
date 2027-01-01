@@ -5,9 +5,12 @@ package backend
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -176,4 +179,54 @@ func TestBackendBaseTransport(t *testing.T) {
 	for _, tr := range []*http.Transport{shared, hooked} {
 		assert.Equal(t, int64(vmcp.MaxBackendResponseHeaderBytes), tr.MaxResponseHeaderBytes)
 	}
+}
+
+// TestHTTPConnector_TrustsBackendCABundle proves the session connector trusts
+// the backend's custom CA (CABundleData and CABundlePath) the same way the
+// client path does: a TLS server signed by a private CA is reached, while a
+// target without the CA fails verification before any request is served.
+func TestHTTPConnector_TrustsBackendCABundle(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(caPath, caPEM, 0o600))
+
+	connect := func(target *vmcp.BackendTarget) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sess, _, _ := NewHTTPConnector(newTestRegistry(t))(ctx, target, nil, "", nil)
+		if sess != nil {
+			_ = sess.Close()
+		}
+	}
+	newTarget := func() *vmcp.BackendTarget {
+		return &vmcp.BackendTarget{
+			WorkloadID:    "tls-backend",
+			WorkloadName:  "tls-backend",
+			BaseURL:       srv.URL,
+			TransportType: "streamable-http",
+		}
+	}
+
+	connect(newTarget())
+	require.Zero(t, hits.Load(), "without the CA the TLS handshake must fail before any request")
+
+	withData := newTarget()
+	withData.CABundleData = caPEM
+	connect(withData)
+	assert.Positive(t, hits.Load(), "CABundleData must be trusted by the session connector")
+
+	hits.Store(0)
+	withPath := newTarget()
+	withPath.CABundlePath = caPath
+	connect(withPath)
+	assert.Positive(t, hits.Load(), "CABundlePath must be trusted by the session connector")
 }

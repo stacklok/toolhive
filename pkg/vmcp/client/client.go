@@ -10,8 +10,6 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +18,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -308,46 +305,11 @@ func newBackendTransport(
 	caBundleData []byte,
 	dialControl func(network, address string, c syscall.RawConn) error,
 ) (*http.Transport, error) {
-	t := networking.CloneDefaultTransportWithDialControl(dialControl)
+	t, err := networking.NewTransportWithCABundle(caBundlePath, caBundleData, dialControl)
+	if err != nil {
+		return nil, err
+	}
 	t.MaxResponseHeaderBytes = vmcp.MaxBackendResponseHeaderBytes
-
-	// Resolve CA certificate PEM data: caBundleData takes precedence over caBundlePath
-	var caPEM []byte
-	switch {
-	case len(caBundleData) > 0:
-		caPEM = caBundleData
-	case caBundlePath != "":
-		var err error
-		caPEM, err = os.ReadFile(caBundlePath) //nolint:gosec // CA bundle path is validated by config validator (no path traversal)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read CA bundle from %s: %w", caBundlePath, err)
-		}
-	}
-
-	if len(caPEM) > 0 {
-		caCertPool, err := x509.SystemCertPool()
-		if err != nil {
-			// Fall back to empty pool if system certs can't be loaded
-			caCertPool = x509.NewCertPool()
-		}
-
-		if !caCertPool.AppendCertsFromPEM(caPEM) {
-			source := "inline data"
-			if len(caBundleData) == 0 && caBundlePath != "" {
-				source = caBundlePath
-			}
-			return nil, fmt.Errorf("failed to parse CA certificate from %s", source)
-		}
-
-		if t.TLSClientConfig == nil {
-			t.TLSClientConfig = &tls.Config{}
-		} else {
-			t.TLSClientConfig = t.TLSClientConfig.Clone()
-		}
-		t.TLSClientConfig.RootCAs = caCertPool
-		t.TLSClientConfig.MinVersion = tls.VersionTLS12
-	}
-
 	return t, nil
 }
 

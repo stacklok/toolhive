@@ -26,6 +26,7 @@ func TestProcessBackendTools_AnnotationsAndOutputSchema(t *testing.T) {
 		wantNames        []string
 		wantAnnotations  *vmcp.ToolAnnotations
 		wantOutputSchema map[string]any
+		wantMeta         map[string]any
 	}{
 		{
 			name:      "preserves Annotations and OutputSchema through overrides",
@@ -45,6 +46,9 @@ func TestProcessBackendTools_AnnotationsAndOutputSchema(t *testing.T) {
 						ReadOnlyHint: boolPtr(true),
 						Title:        "My Tool",
 					},
+					Meta: map[string]any{
+						"io.example/activityTitle": "Listing items",
+					},
 					BackendID: "backend1",
 				},
 			},
@@ -56,6 +60,9 @@ func TestProcessBackendTools_AnnotationsAndOutputSchema(t *testing.T) {
 			},
 			wantCount: 1,
 			wantNames: []string{"renamed_tool1"},
+			wantMeta: map[string]any{
+				"io.example/activityTitle": "Listing items",
+			},
 			wantAnnotations: &vmcp.ToolAnnotations{
 				ReadOnlyHint: boolPtr(true),
 				Title:        "My Tool",
@@ -312,6 +319,8 @@ func TestProcessBackendTools_AnnotationsAndOutputSchema(t *testing.T) {
 					require.NotNil(t, tool.OutputSchema, "expected non-nil OutputSchema")
 					assert.Equal(t, tt.wantOutputSchema["type"], tool.OutputSchema["type"])
 				}
+
+				assert.Equal(t, tt.wantMeta, tool.Meta)
 			}
 		})
 	}

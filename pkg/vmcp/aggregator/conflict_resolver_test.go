@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
@@ -611,4 +614,51 @@ func TestNewConflictResolver(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConflictResolvers_PreserveToolMeta(t *testing.T) {
+	t.Parallel()
+
+	metaGH := map[string]any{"io.example/activityTitle": "from github"}
+	metaJira := map[string]any{"io.example/activityTitle": "from jira"}
+	toolsByBackend := map[string][]vmcp.Tool{
+		"github": {
+			{Name: "create_issue", Description: "GH", BackendID: "github", Meta: metaGH},
+			{Name: "unique_gh", BackendID: "github", Meta: metaGH},
+		},
+		"jira": {
+			{Name: "create_issue", Description: "Jira", BackendID: "jira", Meta: metaJira},
+		},
+	}
+
+	t.Run("prefix", func(t *testing.T) {
+		t.Parallel()
+		resolver := NewPrefixConflictResolver("{workload}_")
+		resolved, err := resolver.ResolveToolConflicts(context.Background(), toolsByBackend)
+		require.NoError(t, err)
+		assert.Equal(t, metaGH, resolved["github_create_issue"].Meta)
+		assert.Equal(t, metaJira, resolved["jira_create_issue"].Meta)
+	})
+
+	t.Run("priority", func(t *testing.T) {
+		t.Parallel()
+		resolver, err := NewPriorityConflictResolver([]string{"github", "jira"})
+		require.NoError(t, err)
+		resolved, err := resolver.ResolveToolConflicts(context.Background(), toolsByBackend)
+		require.NoError(t, err)
+		assert.Equal(t, metaGH, resolved["create_issue"].Meta, "winner's Meta must survive collisions")
+		assert.Equal(t, metaGH, resolved["unique_gh"].Meta)
+	})
+
+	t.Run("manual", func(t *testing.T) {
+		t.Parallel()
+		resolver, err := NewManualConflictResolver(nil)
+		require.NoError(t, err)
+		noConflict := map[string][]vmcp.Tool{
+			"github": {{Name: "unique_gh", BackendID: "github", Meta: metaGH}},
+		}
+		resolved, err := resolver.ResolveToolConflicts(context.Background(), noConflict)
+		require.NoError(t, err)
+		assert.Equal(t, metaGH, resolved["unique_gh"].Meta)
+	})
 }

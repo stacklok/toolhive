@@ -160,6 +160,32 @@ func TestScopeChallengeMetadataAndDiscovery(t *testing.T) {
 	require.NotPanics(t, func() { (&Server{}).annotateScopeTool(&mcp.Tool{}) })
 }
 
+func TestCallBindingListItems_AnnotatesMappedToolsAndStripsBackendSecuritySchemes(t *testing.T) {
+	t.Parallel()
+
+	backendMeta := map[string]any{
+		"io.example/activityTitle": "Listing items",
+		"securitySchemes":          []any{map[string]any{"type": "oauth2", "scopes": []any{"read"}}},
+	}
+	s := &Server{
+		core: &fakeCore{tools: []vmcp.Tool{
+			{Name: "echo", BackendID: "s", InputSchema: map[string]any{"type": "object"}, Meta: backendMeta},
+			{Name: "plain", BackendID: "s", InputSchema: map[string]any{"type": "object"}, Meta: backendMeta},
+		}},
+		config: scopeChallengeFixture("http"),
+	}
+	items, err := s.callBindingListItems(t.Context(), nil, "tools/list", "s")
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+
+	require.JSONEq(t,
+		`{"io.example/activityTitle":"Listing items","securitySchemes":[{"type":"oauth2","scopes":["write"]}]}`,
+		metaOf(t, items[0]), "mapped tool gets vMCP's securitySchemes")
+	require.JSONEq(t,
+		`{"io.example/activityTitle":"Listing items"}`,
+		metaOf(t, items[1]), "unmapped tool strips backend securitySchemes and keeps custom meta")
+}
+
 func TestScopeChallengeLegacyOrdinaryDenial(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"http", "tool-result", "auto"} {

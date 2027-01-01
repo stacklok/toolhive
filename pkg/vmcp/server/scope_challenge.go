@@ -110,7 +110,7 @@ func (s *Server) annotateScopeTool(tool *mcp.Tool) {
 	if tool.Meta != nil {
 		maps.Copy(fields, tool.Meta.AdditionalFields)
 	}
-	fields["securitySchemes"] = []any{map[string]any{
+	fields[vmcp.SecuritySchemesMetaKey] = []any{map[string]any{
 		"type": "oauth2", "scopes": slices.Clone(s.config.ScopeAuthorization.Tools[tool.Name]),
 	}}
 	meta := mcp.NewMetaFromMap(fields)

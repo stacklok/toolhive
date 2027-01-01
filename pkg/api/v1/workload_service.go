@@ -27,6 +27,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/container/templates"
 	"github.com/stacklok/toolhive/pkg/groups"
+	"github.com/stacklok/toolhive/pkg/ignore"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/registry"
 	"github.com/stacklok/toolhive/pkg/runner"
@@ -469,6 +470,10 @@ func (s *WorkloadService) BuildFullRunConfig(
 		options = append(options, runner.WithInstructions(persisted.Instructions))
 	}
 
+	// .thvignore processing, so paths hidden from `thv run` workloads are hidden
+	// from API workloads too.
+	options = append(options, runner.WithIgnoreConfig(ignoreConfigFor(persisted)))
+
 	// Configure middleware from flags
 	options = append(options,
 		runner.WithMiddlewareFromFlags(
@@ -870,4 +875,16 @@ func persistedTokenExchange(persisted *runner.RunConfig) *tokenexchange.Config {
 		return params.TokenExchangeConfig
 	}
 	return nil
+}
+
+// ignoreConfigFor returns the .thvignore settings of a created or edited
+// workload. An edit keeps the persisted settings, which only `thv run` can set.
+// A create, or an edit of a workload saved without any, gets the `thv run`
+// defaults: global patterns on, overlays not printed.
+func ignoreConfigFor(persisted *runner.RunConfig) *ignore.Config {
+	if persisted != nil && persisted.IgnoreConfig != nil {
+		kept := *persisted.IgnoreConfig
+		return &kept
+	}
+	return &ignore.Config{LoadGlobal: true}
 }

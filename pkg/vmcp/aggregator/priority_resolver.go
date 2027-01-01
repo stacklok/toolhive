@@ -75,6 +75,7 @@ func (r *PriorityConflictResolver) ResolveToolConflicts(
 				InputSchema:               candidate.Tool.InputSchema,
 				OutputSchema:              candidate.Tool.OutputSchema,
 				Annotations:               candidate.Tool.Annotations,
+				Meta:                      candidate.Tool.Meta,
 				BackendID:                 candidate.BackendID,
 				ConflictResolutionApplied: vmcp.ConflictStrategyPriority,
 			}
@@ -107,6 +108,7 @@ func (r *PriorityConflictResolver) ResolveToolConflicts(
 			InputSchema:               winner.Tool.InputSchema,
 			OutputSchema:              winner.Tool.OutputSchema,
 			Annotations:               winner.Tool.Annotations,
+			Meta:                      winner.Tool.Meta,
 			BackendID:                 winner.BackendID,
 			ConflictResolutionApplied: vmcp.ConflictStrategyPriority,
 		}

@@ -175,6 +175,9 @@ type ResolvedTool struct {
 	// Annotations describes behavioral hints for the tool (optional).
 	Annotations *vmcp.ToolAnnotations
 
+	// Meta holds non-reserved backend tool metadata (_meta), or nil when absent.
+	Meta map[string]any
+
 	// BackendID identifies the backend providing this tool.
 	BackendID string
 

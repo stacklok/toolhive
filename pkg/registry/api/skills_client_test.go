@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	thvregistry "github.com/stacklok/toolhive-core/registry/types"
@@ -433,6 +434,39 @@ func TestSkillsClient_SearchSkills(t *testing.T) {
 			require.Len(t, result.Skills, tt.wantCount)
 		})
 	}
+}
+
+// TestSkillsClient_SearchSkillsPagination verifies that SearchSkills
+// auto-paginates through all available pages. Install by name filters the
+// search results for an exact match, so a skill on a later page would be
+// reported as not found, and a same-named skill in another namespace would not
+// be reported as ambiguous.
+func TestSkillsClient_SearchSkillsPagination(t *testing.T) {
+	t.Parallel()
+
+	pages := map[string]skillsListResponse{
+		"":      {Skills: []*thvregistry.Skill{{Namespace: "io.github.a", Name: "review", Version: "1.0.0"}}},
+		"page2": {Skills: []*thvregistry.Skill{{Namespace: "io.github.b", Name: "review", Version: "2.0.0"}}},
+	}
+	first := pages[""]
+	first.Metadata.NextCursor = "page2"
+	pages[""] = first
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The query must be sent with every page, not only the first one.
+		assert.Equal(t, "review", r.URL.Query().Get("search"))
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(pages[r.URL.Query().Get("cursor")]))
+	}))
+	defer server.Close()
+
+	client := newTestSkillsClient(t, server)
+	result, err := client.SearchSkills(t.Context(), "review")
+	require.NoError(t, err)
+	require.Len(t, result.Skills, 2, "both pages should be concatenated")
+	require.Equal(t, "io.github.a", result.Skills[0].Namespace)
+	require.Equal(t, "io.github.b", result.Skills[1].Namespace)
+	require.Empty(t, result.NextCursor)
 }
 
 func TestSkillsClient_ListSkillVersions(t *testing.T) {

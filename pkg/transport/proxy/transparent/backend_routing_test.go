@@ -151,11 +151,13 @@ func TestConsentCookieRedirectAndRecovery(t *testing.T) {
 		}))
 		t.Cleanup(stale.Close)
 		fresh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			assertCookies(t, r)
 			hits++
 			body, _ := io.ReadAll(r.Body)
 			if strings.Contains(string(body), `"initialize"`) {
+				assert.Empty(t, r.Cookies(), "recovery initialize must not forward cookies")
 				w.Header().Set("Mcp-Session-Id", uuid.NewString())
+			} else {
+				assertCookies(t, r)
 			}
 			w.WriteHeader(http.StatusOK)
 		}))

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 
@@ -108,20 +109,27 @@ func requestAnnotationScope(r *http.Request) (annotationScope, bool) {
 	if err != nil || sessionID == "" {
 		return annotationScope{}, false
 	}
-	return newAnnotationScope(r, sessionID)
+	return newAnnotationScope(r, sessionID, r.URL.Path)
 }
 
-// newAnnotationScope returns the scope of sessionID for the caller of r. The
-// binding is part of the scope, so another caller presenting the same session id
-// never reads the owner's hints.
-func newAnnotationScope(r *http.Request, sessionID string) (annotationScope, bool) {
+// newAnnotationScope returns the scope of sessionID on endpointPath for the
+// caller of r. The binding and normalized endpoint path are part of the scope,
+// so another caller or another endpoint path presenting the same session id
+// never reads or writes the session's hints.
+func newAnnotationScope(r *http.Request, sessionID, endpointPath string) (annotationScope, bool) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	binding, err := sessionbinding.FromIdentity(identity)
 	if err != nil {
 		return annotationScope{}, false
 	}
-	// The length prefix keeps the binding and the session id apart.
-	return sha256.Sum256(fmt.Appendf(nil, "%d:%s%s", len(binding), binding, sessionID)), true
+	normPath := normalizeAnnotationPath(endpointPath)
+	// Length prefixes keep the binding, endpoint path, and session id apart.
+	return sha256.Sum256(fmt.Appendf(nil, "%d:%s%d:%s%s", len(binding), binding, len(normPath), normPath, sessionID)), true
+}
+
+// normalizeAnnotationPath returns the cleaned absolute path for p.
+func normalizeAnnotationPath(p string) string {
+	return path.Clean("/" + p)
 }
 
 // isModernRequest reports whether r uses the stateless 2026-07-28 MCP revision,
@@ -137,17 +145,26 @@ func isModernRequest(r *http.Request) bool {
 	return revision == mcpparser.RevisionModern
 }
 
-// endpointSessionID returns the session id in the URL of a legacy SSE endpoint
-// event. It reports false when the URL does not parse or carries no session id,
-// or conflicting ones.
-func endpointSessionID(endpoint string) (string, bool) {
-	u, err := url.Parse(endpoint)
+// endpointSession returns the session id and normalized message endpoint path
+// from the URL of a legacy SSE endpoint event, resolving relative URLs against
+// base when provided. It reports false when the URL does not parse or carries
+// no session id, or conflicting ones.
+func endpointSession(base *url.URL, endpoint string) (string, string, bool) {
+	var (
+		u   *url.URL
+		err error
+	)
+	if base != nil {
+		u, err = base.Parse(endpoint)
+	} else {
+		u, err = url.Parse(endpoint)
+	}
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	sessionID, err := sessionbinding.ResolveRequestID(&http.Request{URL: u})
 	if err != nil || sessionID == "" {
-		return "", false
+		return "", "", false
 	}
-	return sessionID, true
+	return sessionID, normalizeAnnotationPath(u.Path), true
 }

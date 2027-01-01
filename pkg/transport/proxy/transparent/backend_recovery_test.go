@@ -449,3 +449,173 @@ func TestPodBackendURLHTTPSFallback(t *testing.T) {
 	assert.Equal(t, "https://mcp.example.com/mcp", got,
 		"HTTPS target must not be rewritten to a pod IP")
 }
+
+// TestSessionEndpointPathBinding verifies that sessions are bound to the MCP
+// endpoint path they were initialized on and refuse requests to other paths.
+func TestSessionEndpointPathBinding(t *testing.T) {
+	t.Parallel()
+
+	t.Run("streamable HTTP refuses other paths", func(t *testing.T) {
+		t.Parallel()
+		sid := uuid.NewString()
+		var backendHits int
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			backendHits++
+			if r.Header.Get("Mcp-Session-Id") == "" {
+				w.Header().Set("Mcp-Session-Id", sid)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+		}))
+		t.Cleanup(backend.Close)
+
+		proxy, _ := startProxy(t, backend.URL)
+
+		initReq := httptest.NewRequest(http.MethodPost, "http://proxy/mcp",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+		initReq.Header.Set("Content-Type", "application/json")
+		initRec := httptest.NewRecorder()
+		proxy.server.Handler.ServeHTTP(initRec, initReq)
+		require.Equal(t, http.StatusOK, initRec.Code)
+		require.Equal(t, sid, initRec.Header().Get("Mcp-Session-Id"))
+
+		// Same path succeeds.
+		okReq := httptest.NewRequest(http.MethodPost, "http://proxy/mcp",
+			strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`))
+		okReq.Header.Set("Content-Type", "application/json")
+		okReq.Header.Set("Mcp-Session-Id", sid)
+		okRec := httptest.NewRecorder()
+		proxy.server.Handler.ServeHTTP(okRec, okReq)
+		assert.Equal(t, http.StatusOK, okRec.Code)
+
+		// Different path is refused before reaching the backend.
+		hitsBefore := backendHits
+		otherReq := httptest.NewRequest(http.MethodPost, "http://proxy/other",
+			strings.NewReader(`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`))
+		otherReq.Header.Set("Content-Type", "application/json")
+		otherReq.Header.Set("Mcp-Session-Id", sid)
+		otherRec := httptest.NewRecorder()
+		proxy.server.Handler.ServeHTTP(otherRec, otherReq)
+		assert.Equal(t, http.StatusNotFound, otherRec.Code)
+		assert.Equal(t, hitsBefore, backendHits, "refused request must not reach backend")
+
+		// GET on a different path is also refused.
+		otherGet := httptest.NewRequest(http.MethodGet, "http://proxy/other", nil)
+		otherGet.Header.Set("Mcp-Session-Id", sid)
+		otherGetRec := httptest.NewRecorder()
+		proxy.server.Handler.ServeHTTP(otherGetRec, otherGet)
+		assert.Equal(t, http.StatusNotFound, otherGetRec.Code)
+		assert.Equal(t, hitsBefore, backendHits)
+	})
+
+	t.Run("legacy SSE binds to endpoint event path", func(t *testing.T) {
+		t.Parallel()
+		sid := uuid.NewString()
+		var backendPosts int
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/sse" {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "event: endpoint\ndata: /messages?session_id="+sid+"\n\n")
+				return
+			}
+			backendPosts++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+		}))
+		t.Cleanup(backend.Close)
+
+		proxy := NewTransparentProxyWithOptions(
+			"127.0.0.1", 0, backend.URL,
+			nil, nil, nil, false, false, "sse",
+			nil, nil, nil, "", false, nil,
+		)
+		require.NoError(t, proxy.Start(t.Context()))
+		t.Cleanup(func() { _ = proxy.Stop(t.Context()) })
+
+		// Open legacy SSE stream to register the session.
+		sseReq := httptest.NewRequest(http.MethodGet, "http://proxy/sse", nil)
+		sseRec := httptest.NewRecorder()
+		proxy.server.Handler.ServeHTTP(sseRec, sseReq)
+		require.Equal(t, http.StatusOK, sseRec.Code)
+		require.Contains(t, sseRec.Body.String(), "/messages?session_id="+sid)
+
+		// POST to the message endpoint succeeds.
+		msgReq := httptest.NewRequest(http.MethodPost, "http://proxy/messages?session_id="+sid,
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+		msgReq.Header.Set("Content-Type", "application/json")
+		msgRec := httptest.NewRecorder()
+		proxy.server.Handler.ServeHTTP(msgRec, msgReq)
+		assert.Equal(t, http.StatusOK, msgRec.Code)
+		assert.Equal(t, 1, backendPosts)
+
+		// POST to another path is refused.
+		otherReq := httptest.NewRequest(http.MethodPost, "http://proxy/other?session_id="+sid,
+			strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`))
+		otherReq.Header.Set("Content-Type", "application/json")
+		otherRec := httptest.NewRecorder()
+		proxy.server.Handler.ServeHTTP(otherRec, otherReq)
+		assert.Equal(t, http.StatusNotFound, otherRec.Code)
+		assert.Equal(t, 1, backendPosts)
+	})
+}
+
+// TestBackendRecoveryReplaysOriginalInitURIAndHeaders verifies that transparent
+// recovery re-initializes with the original initialize URI and allowlisted
+// headers rather than the triggering request's URI and arbitrary headers.
+func TestBackendRecoveryReplaysOriginalInitURIAndHeaders(t *testing.T) {
+	t.Parallel()
+
+	var capturedInitURI string
+	var capturedInitHeaders http.Header
+	newBackendSID := uuid.NewString()
+
+	fresh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), `"initialize"`) {
+			capturedInitURI = r.URL.RequestURI()
+			capturedInitHeaders = r.Header.Clone()
+			w.Header().Set("Mcp-Session-Id", newBackendSID)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(fresh.Close)
+
+	clientSID := uuid.NewString()
+	sess := session.NewProxySession(clientSID)
+	sess.SetMetadata(sessionMetadataBackendURL, "http://10.0.0.5:8080")
+	sess.SetMetadata(sessionMetadataInitBody, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+	sess.SetMetadata(sessionMetadataInitURI, "/mcp?mode=readonly")
+	sess.SetMetadata(sessionMetadataInitHeaders, marshalInitHeaders(http.Header{
+		"Accept":               []string{"application/json, text/event-stream"},
+		"Mcp-Protocol-Version": []string{"2025-03-26"},
+		"User-Agent":           []string{"orig-client/1.0"},
+		"X-Init-Only":          []string{"not-allowlisted"},
+	}))
+	store := newRecoveryStore(t, sess)
+
+	r := newRecovery(fresh.URL, store, http.DefaultTransport.RoundTrip)
+	req, err := http.NewRequest(http.MethodPost, fresh.URL+"/mcp?mode=write",
+		strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call"}`))
+	require.NoError(t, err)
+	req.Header.Set("Mcp-Session-Id", clientSID)
+	req.Header.Set("Authorization", "Bearer fresh-token")
+	req.Header.Set("X-Evil-Header", "injected")
+	req.Header.Set("Accept", "text/plain")
+
+	resp, err := r.reinitializeAndReplay(req, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call"}`))
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.NoError(t, resp.Body.Close())
+
+	assert.Equal(t, "/mcp?mode=readonly", capturedInitURI)
+	assert.Equal(t, "application/json, text/event-stream", capturedInitHeaders.Get("Accept"))
+	assert.Equal(t, "2025-03-26", capturedInitHeaders.Get("MCP-Protocol-Version"))
+	assert.Equal(t, "orig-client/1.0", capturedInitHeaders.Get("User-Agent"))
+	assert.Equal(t, "Bearer fresh-token", capturedInitHeaders.Get("Authorization"))
+	assert.Equal(t, "application/json", capturedInitHeaders.Get("Content-Type"))
+	assert.Empty(t, capturedInitHeaders.Get("X-Evil-Header"))
+	assert.Empty(t, capturedInitHeaders.Get("X-Init-Only"))
+}

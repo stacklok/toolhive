@@ -362,7 +362,7 @@ func printTextServerInfo(name string, server types.ServerMetadata) {
 	fmt.Printf("  thv run %s\n", name)
 }
 
-// truncateString truncates a string to the specified length and adds "..." if truncated
+// truncateString truncates a string to at most maxLen bytes, including the "..." added if truncated
 // It also sanitizes the string by replacing newlines and multiple spaces with single spaces
 func truncateString(s string, maxLen int) string {
 	// Replace newlines and tabs with spaces
@@ -381,5 +381,6 @@ func truncateString(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	// ToValidUTF8 drops the partial rune the byte cut can leave behind.
+	return strings.ToValidUTF8(s[:maxLen-3], "") + "..."
 }

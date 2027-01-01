@@ -233,6 +233,10 @@ func runSingleServer(ctx context.Context, runFlags *RunFlags, serverOrImage stri
 	if err != nil {
 		return fmt.Errorf("failed to create workload manager: %w", err)
 	}
+	if manager, ok := workloadManager.(*workloads.DefaultManager); ok {
+		manager.OAuthOutput = os.Stderr
+		defer manager.WaitForOAuthPrompts(ctx)
+	}
 
 	if runFlags.Name == "" {
 		runFlags.Name = getworkloadDefaultName(ctx, serverOrImage)
@@ -538,6 +542,10 @@ func runFromConfigFile(ctx context.Context) error {
 	workloadManager, err := workloads.NewManagerFromRuntime(rt)
 	if err != nil {
 		return fmt.Errorf("failed to create workload manager: %w", err)
+	}
+	if manager, ok := workloadManager.(*workloads.DefaultManager); ok {
+		manager.OAuthOutput = os.Stderr
+		defer manager.WaitForOAuthPrompts(ctx)
 	}
 
 	// Enforce policy in the main process before saving state or spawning a

@@ -27,7 +27,9 @@ import (
 //
 // The policies deliberately differ per type:
 //
-//   - Resource URIs and template strings are LOCATORS, not names. The client
+//   - Resource URIs and template strings are LOCATORS, not names. Under the
+//     prefix strategy they are still namespaced (see resolveResourceConflicts);
+//     the dedupe below applies to priority and manual. The client
 //     passes them back verbatim (resources/read, resources/subscribe,
 //     completion refs), backends emit them in notifications and embedded
 //     resource contents, and a template-matched read forwards the client's
@@ -117,13 +119,47 @@ import (
 
 // resolveResourceConflicts de-duplicates resources by URI across backends.
 // backendIDs supplies the deterministic (sorted) iteration order.
+//
+// Under the prefix strategy, namespace is true: each URI is rewritten to name
+// its workload, so backends that share a URI both stay reachable. Other
+// strategies keep the locator dedupe described in the file header.
 func resolveResourceConflicts(
 	backendIDs []string,
 	capabilities map[string]*BackendCapabilities,
+	namespace bool,
 ) []vmcp.Resource {
+	if namespace {
+		return namespaceResources(backendIDs, capabilities)
+	}
 	return dedupeByKey(backendIDs, capabilities, "resource",
 		func(caps *BackendCapabilities) []vmcp.Resource { return caps.Resources },
 		func(resource vmcp.Resource) string { return resource.URI })
+}
+
+// namespaceResources advertises every resource under a URI that names its
+// backend. An exact duplicate within one backend is dropped: both copies would
+// advertise and route identically.
+func namespaceResources(
+	backendIDs []string,
+	capabilities map[string]*BackendCapabilities,
+) []vmcp.Resource {
+	seen := make(map[string]struct{})
+	var out []vmcp.Resource
+	for _, backendID := range backendIDs {
+		for _, resource := range capabilities[backendID].Resources {
+			advertised := resource
+			advertised.URI = vmcp.NamespaceResourceURI(backendID, resource.URI)
+			if _, duplicate := seen[advertised.URI]; duplicate {
+				slog.Warn("backend advertises the same resource URI twice, dropping later duplicate",
+					"backend", backendID, "uri", resource.URI)
+				continue
+			}
+			seen[advertised.URI] = struct{}{}
+			out = append(out, advertised)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].URI < out[j].URI })
+	return out
 }
 
 // resolveResourceTemplateConflicts de-duplicates resource templates by URI
@@ -132,10 +168,40 @@ func resolveResourceConflicts(
 func resolveResourceTemplateConflicts(
 	backendIDs []string,
 	capabilities map[string]*BackendCapabilities,
+	namespace bool,
 ) []vmcp.ResourceTemplate {
+	if namespace {
+		return namespaceResourceTemplates(backendIDs, capabilities)
+	}
 	return dedupeByKey(backendIDs, capabilities, "resource_template",
 		func(caps *BackendCapabilities) []vmcp.ResourceTemplate { return caps.ResourceTemplates },
 		func(template vmcp.ResourceTemplate) string { return template.URITemplate })
+}
+
+// namespaceResourceTemplates is namespaceResources for URI templates. The
+// wrapper is literal text in front of the template, so RFC 6570 expressions
+// stay in place and an expanded read matches the namespaced template.
+func namespaceResourceTemplates(
+	backendIDs []string,
+	capabilities map[string]*BackendCapabilities,
+) []vmcp.ResourceTemplate {
+	seen := make(map[string]struct{})
+	var out []vmcp.ResourceTemplate
+	for _, backendID := range backendIDs {
+		for _, template := range capabilities[backendID].ResourceTemplates {
+			advertised := template
+			advertised.URITemplate = vmcp.NamespaceResourceURI(backendID, template.URITemplate)
+			if _, duplicate := seen[advertised.URITemplate]; duplicate {
+				slog.Warn("backend advertises the same resource template twice, dropping later duplicate",
+					"backend", backendID, "uri_template", template.URITemplate)
+				continue
+			}
+			seen[advertised.URITemplate] = struct{}{}
+			out = append(out, advertised)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].URITemplate < out[j].URITemplate })
+	return out
 }
 
 // resolvePromptConflicts forms every prompt's advertised name per the naming

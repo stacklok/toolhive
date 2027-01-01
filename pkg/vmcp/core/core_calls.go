@@ -185,6 +185,9 @@ func (c *coreVMCP) CallTool(
 		return nil, c.connectAnswer(ctx, identity, target.WorkloadID, name, err)
 	}
 	result.BackendID = target.WorkloadID
+	if agg.RoutingTable != nil && agg.RoutingTable.NamespaceResourceURIs {
+		namespaceContentURIs(result.Content, target.WorkloadID)
+	}
 	return result, nil
 }
 
@@ -300,11 +303,21 @@ func (c *coreVMCP) ReadResource(
 	}
 	// Pass the advertised URI; the backend client owns the single translation to
 	// the backend's capability name (client.go:874), matching CallTool.
-	result, err := c.backendClient.ReadResource(ctx, target, uri)
+	// A template route leaves OriginalCapabilityName empty, so a namespaced
+	// expanded URI is unwrapped here before that translation.
+	forwardURI := uri
+	namespaced := agg.RoutingTable != nil && agg.RoutingTable.NamespaceResourceURIs
+	if namespaced {
+		forwardURI = vmcp.BackendResourceURI(target, uri, true)
+	}
+	result, err := c.backendClient.ReadResource(ctx, target, forwardURI)
 	if err != nil {
 		return nil, err
 	}
 	result.BackendID = target.WorkloadID
+	if namespaced {
+		namespaceReadContents(result, target.WorkloadID)
+	}
 	return result, nil
 }
 
@@ -343,6 +356,9 @@ func (c *coreVMCP) GetPrompt(
 		return nil, err
 	}
 	result.BackendID = target.WorkloadID
+	if agg.RoutingTable != nil && agg.RoutingTable.NamespaceResourceURIs {
+		namespacePromptContents(result, target.WorkloadID)
+	}
 	return result, nil
 }
 
@@ -399,6 +415,9 @@ func (c *coreVMCP) Complete(
 				return emptyCompletion(), nil
 			}
 			return nil, fmt.Errorf("routing resource %q for completion: %w", ref.URI, err)
+		}
+		if agg.RoutingTable != nil && agg.RoutingTable.NamespaceResourceURIs {
+			ref.URI = vmcp.BackendResourceURI(target, ref.URI, true)
 		}
 		return c.backendClient.Complete(ctx, target, ref, argName, argValue, contextArgs)
 

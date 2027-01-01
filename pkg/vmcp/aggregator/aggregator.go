@@ -112,14 +112,16 @@ type ResolvedCapabilities struct {
 	// Map key is the resolved tool name, value contains original name and backend.
 	Tools map[string]*ResolvedTool
 
-	// Resources are de-duplicated by URI: a URI advertised by multiple backends
-	// appears once, from the backend earliest in sorted-backend-ID order. URIs
-	// are locators the client passes back verbatim, so they are never rewritten.
-	// See resolveResourceConflicts.
+	// Resources are de-duplicated by URI under the priority and manual
+	// strategies: a URI advertised by multiple backends appears once, from the
+	// backend earliest in sorted-backend-ID order. Under the prefix strategy
+	// each URI is namespaced with its workload instead, so duplicates stay
+	// reachable. See resolveResourceConflicts.
 	Resources []vmcp.Resource
 
-	// ResourceTemplates are de-duplicated by URI template string, with the same
-	// locator-identity policy as Resources. See resolveResourceTemplateConflicts.
+	// ResourceTemplates follow the same policy as Resources: deduplicated under
+	// priority and manual, namespaced under prefix. See
+	// resolveResourceTemplateConflicts.
 	ResourceTemplates []vmcp.ResourceTemplate
 
 	// Prompts are conflict-resolved by name: by default every prompt is

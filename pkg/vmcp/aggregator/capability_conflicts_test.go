@@ -104,7 +104,11 @@ func TestDefaultAggregator_ResolveConflicts_ResourceAndTemplateDedup(t *testing.
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			agg := NewDefaultAggregator(nil, nil, nil, nil)
+			// Priority keeps the locator dedupe. The default prefix strategy
+			// namespaces resource URIs instead (see #7791).
+			agg := NewDefaultAggregator(nil, nil, &config.AggregationConfig{
+				ConflictResolution: vmcp.ConflictStrategyPriority,
+			}, nil)
 
 			// Repeat: map iteration order is re-randomized per call, and the
 			// dedup winner must not depend on it.
@@ -461,7 +465,9 @@ func TestDefaultAggregator_AggregateCapabilities_CollisionRouting(t *testing.T) 
 		mockClient := mocks.NewMockBackendClient(ctrl)
 		expectListCapabilities(mockClient, capsByID)
 
-		agg := NewDefaultAggregator(mockClient, nil, nil, nil)
+		agg := NewDefaultAggregator(mockClient, nil, &config.AggregationConfig{
+			ConflictResolution: vmcp.ConflictStrategyPriority,
+		}, nil)
 		result, err := agg.AggregateCapabilities(context.Background(), backends)
 		require.NoError(t, err)
 
@@ -520,7 +526,9 @@ func TestDefaultAggregator_ResolveConflicts_DuplicateAtPageBoundary(t *testing.T
 		}},
 	}
 
-	agg := NewDefaultAggregator(nil, nil, nil, nil)
+	agg := NewDefaultAggregator(nil, nil, &config.AggregationConfig{
+		ConflictResolution: vmcp.ConflictStrategyPriority,
+	}, nil)
 	resolved, err := agg.ResolveConflicts(context.Background(), capabilities)
 	require.NoError(t, err)
 

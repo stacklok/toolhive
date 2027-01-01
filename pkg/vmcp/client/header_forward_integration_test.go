@@ -21,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	vmcpclient "github.com/stacklok/toolhive/pkg/vmcp/client"
 	"github.com/stacklok/toolhive/pkg/vmcp/headerforward"
 	"github.com/stacklok/toolhive/pkg/vmcp/internal/useragent"
@@ -84,6 +85,56 @@ func TestHeaderForward_EndToEnd_ThroughHTTPBackendClient(t *testing.T) {
 		"plaintext header must be forwarded by the e2e factory wiring")
 	assert.Equal(t, secretVal, captured.headers.Get("X-Api-Key"),
 		"secret-backed header must be resolved via EnvironmentProvider and forwarded")
+}
+
+// TestForwardedAuthorization_ThroughHTTPBackendClient pins which backends receive
+// a forwarded Authorization under Config.AllowCredentialHeaderPassthrough.
+func TestForwardedAuthorization_ThroughHTTPBackendClient(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		injectedHeader string
+		wantAuth       string
+	}{
+		{name: "strategy sets Authorization: the caller's never reaches the backend", injectedHeader: "Authorization", wantAuth: "from-strategy"},
+		{name: "strategy sets another header: the caller's reaches the backend", injectedHeader: "X-API-Key", wantAuth: "Bearer caller"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			captured := newCapturingMCPServer(t)
+			t.Cleanup(captured.server.Close)
+			registry := auth.NewDefaultOutgoingAuthRegistry()
+			require.NoError(t, registry.RegisterStrategy(authtypes.StrategyTypeHeaderInjection, strategies.NewHeaderInjectionStrategy()))
+			backendClient, err := vmcpclient.NewHTTPBackendClient(registry)
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			ctx = headerforward.WithForwardedHeaders(ctx, map[string]string{"Authorization": "Bearer caller"})
+
+			// Only the headers that reach the backend matter, not the call result.
+			_, _ = backendClient.CallTool(ctx, &vmcp.BackendTarget{
+				WorkloadID:    "forwarded-authorization",
+				WorkloadName:  "forwarded-authorization",
+				BaseURL:       captured.server.URL,
+				TransportType: "streamable-http",
+				AuthConfig: &authtypes.BackendAuthStrategy{
+					Type:            authtypes.StrategyTypeHeaderInjection,
+					HeaderInjection: &authtypes.HeaderInjectionConfig{HeaderName: tt.injectedHeader, HeaderValue: "from-strategy"},
+				},
+			}, "anything", map[string]any{}, nil, nil)
+
+			captured.mu.Lock()
+			defer captured.mu.Unlock()
+			require.NotEmpty(t, captured.headers, "test server received no requests")
+			assert.Equal(t, tt.wantAuth, captured.headers.Get("Authorization"))
+			assert.Equal(t, "from-strategy", captured.headers.Get(tt.injectedHeader))
+		})
+	}
 }
 
 // capturingMCPServer is a minimal HTTP server that records the headers of

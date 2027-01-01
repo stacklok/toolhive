@@ -224,6 +224,20 @@ type Config struct {
 	// either spec.instructions or this field, not both.
 	// +optional
 	Instructions *instructions.Config `json:"instructions,omitempty" yaml:"instructions,omitempty"`
+
+	// AllowCredentialHeaderPassthrough opts in to listing Authorization and Cookie
+	// in PassthroughHeaders. Defaults to false, which rejects them at startup.
+	//
+	// A forwarded header reaches every backend whose outgoing auth strategy does
+	// not set that same header. A header_injection backend that sets X-API-Key
+	// still receives the caller's Authorization, and Cookie reaches every backend
+	// because no strategy sets it.
+	//
+	// Only enable it when a trusted upstream mints per-backend, audience-scoped
+	// credentials: vMCP cannot check that the caller's token was ever intended for
+	// the backends it reaches.
+	// +optional
+	AllowCredentialHeaderPassthrough bool `json:"allowCredentialHeaderPassthrough,omitempty" yaml:"allowCredentialHeaderPassthrough,omitempty"` //nolint:lll
 }
 
 // IncomingAuthConfig configures client authentication to the virtual MCP server.

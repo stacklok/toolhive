@@ -16,7 +16,9 @@ import (
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	vmcpauth "github.com/stacklok/toolhive/pkg/vmcp/auth"
+	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
+	"github.com/stacklok/toolhive/pkg/vmcp/headerforward"
 	"github.com/stacklok/toolhive/pkg/vmcp/internal/useragent"
 )
 
@@ -208,6 +210,55 @@ func TestHTTPSession_AppliesHeaderForwardToPostInitializeRequests(t *testing.T) 
 		assert.Contains(t, err.Error(), "restricted",
 			"connector must reject restricted header names in HeaderForward config")
 	})
+}
+
+// TestHTTPSession_ForwardedAuthorization pins which backends receive a forwarded
+// Authorization under Config.AllowCredentialHeaderPassthrough.
+func TestHTTPSession_ForwardedAuthorization(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		injectedHeader string
+		wantAuth       string
+	}{
+		{name: "strategy sets Authorization: the caller's never reaches the backend", injectedHeader: "Authorization", wantAuth: "from-strategy"},
+		{name: "strategy sets another header: the caller's reaches the backend", injectedHeader: "X-API-Key", wantAuth: "Bearer caller"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			fb := &fakeBackend{advertiseTools: true, tools: []mcp.Tool{{Name: "echo"}}}
+			registry := vmcpauth.NewDefaultOutgoingAuthRegistry()
+			require.NoError(t, registry.RegisterStrategy(authtypes.StrategyTypeHeaderInjection, strategies.NewHeaderInjectionStrategy()))
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			ctx = headerforward.WithForwardedHeaders(ctx, map[string]string{"Authorization": "Bearer caller"})
+
+			sess, _, err := NewHTTPConnector(registry)(ctx, &vmcp.BackendTarget{
+				WorkloadID:    "forwarded-authorization",
+				WorkloadName:  "forwarded-authorization",
+				BaseURL:       newFakeBackend(t, fb),
+				TransportType: "streamable-http",
+				AuthConfig: &authtypes.BackendAuthStrategy{
+					Type:            authtypes.StrategyTypeHeaderInjection,
+					HeaderInjection: &authtypes.HeaderInjectionConfig{HeaderName: tt.injectedHeader, HeaderValue: "from-strategy"},
+				},
+			}, nil, "", nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sess.Close() })
+			_, err = sess.CallTool(ctx, "echo", map[string]any{}, nil)
+			require.NoError(t, err)
+
+			got := fb.headersFor(string(mcp.MethodToolsCall))
+			require.NotNil(t, got, "backend never received a tools/call request")
+			assert.Equal(t, tt.wantAuth, got.Get("Authorization"))
+			assert.Equal(t, "from-strategy", got.Get(tt.injectedHeader))
+		})
+	}
 }
 
 // TestHTTPSession_HeaderForward_ResolvesSecretsFromEnv asserts that an

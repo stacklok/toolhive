@@ -629,6 +629,12 @@ func (*httpBackendClient) newSSEClient(
 // forwards (passthroughHeaders or headerForward) wins over the vMCP default.
 // The nesting order is load-bearing: identity MUST wrap auth so the fresh
 // per-request identity is on the context before an auth strategy reads it (#5323).
+//
+// SECURITY: header-forward wrapping authentication, and header-forward skipping
+// headers already set, each keep a caller's forwarded Authorization off backends
+// whose strategy sets their own (see Config.AllowCredentialHeaderPassthrough).
+// Losing both leaks it.
+//
 // The transport is isolated per call so each client gets its own connection pool,
 // preventing stale keep-alive connections from one backend affecting others.
 //

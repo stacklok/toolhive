@@ -669,6 +669,10 @@ func createMCPClient(
 	// rejected at resolve time by resolveHeaderForward, so user-supplied
 	// HeaderForward cannot inject them in the first place.
 	// The per-transport sections below may add a size-limiting wrapper on top.
+	//
+	// SECURITY: this order, and header-forward skipping headers already set, each
+	// keep a caller's forwarded Authorization off backends whose strategy sets
+	// their own (see Config.AllowCredentialHeaderPassthrough). Losing both leaks it.
 	var base http.RoundTripper = backendBaseTransport(dialControl)
 	base = &authRoundTripper{
 		base:         base,

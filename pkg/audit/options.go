@@ -20,6 +20,8 @@ type options struct {
 	logger          *slog.Logger
 	actorResolver   coreaudit.ActorResolver
 	refusalLimiter  *coreaudit.RefusalLimiter
+
+	credentialPassthroughHeaders []string
 }
 
 // WithLogger makes the auditor write every event it logs to logger, at
@@ -41,6 +43,16 @@ func WithLogger(logger *slog.Logger) Option {
 		if logger != nil {
 			o.logger = logger
 		}
+	}
+}
+
+// WithCredentialPassthroughHeaders names the credential headers the proxy
+// forwards verbatim to backends. Each event of a request that carries one records
+// its name under MetadataExtraKeyCredentialPassthrough, never its value. It
+// applies to the Auditor only.
+func WithCredentialPassthroughHeaders(names []string) Option {
+	return func(o *options) {
+		o.credentialPassthroughHeaders = names
 	}
 }
 

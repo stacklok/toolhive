@@ -82,6 +82,9 @@ type Auditor struct {
 	builder *eventBuilder
 	// refusalLimiter bounds the refusals of builder mode; nil writes each.
 	refusalLimiter *coreaudit.RefusalLimiter
+	// credentialPassthroughHeaders are the credential headers forwarded to
+	// backends; see WithCredentialPassthroughHeaders.
+	credentialPassthroughHeaders []string
 }
 
 // NewAuditorWithTransport creates a new Auditor with the given configuration and transport information.
@@ -113,6 +116,8 @@ func NewAuditorWithTransport(config *Config, transportType string, opts ...Optio
 		subjectEnricher: o.subjectEnricher,
 		builder:         newEventBuilder(cmp.Or(config.Component, ComponentToolHive), o),
 		refusalLimiter:  o.refusalLimiter,
+
+		credentialPassthroughHeaders: o.credentialPassthroughHeaders,
 	}, nil
 }
 
@@ -901,6 +906,21 @@ func (a *Auditor) addMetadata(event *AuditEvent, r *http.Request, duration time.
 	stampAdmittedAfterExpiry(r, event)
 	stampTraceContext(r.Context(), event)
 	stampRequestID(r.Context(), event)
+	a.stampCredentialPassthrough(r, event)
+}
+
+// stampCredentialPassthrough records the names of the forwarded credential
+// headers that r carries, never their values. It adds nothing when there are none.
+func (a *Auditor) stampCredentialPassthrough(r *http.Request, event *AuditEvent) {
+	var present []string
+	for _, name := range a.credentialPassthroughHeaders {
+		if r.Header.Get(name) != "" {
+			present = append(present, http.CanonicalHeaderKey(name))
+		}
+	}
+	if len(present) > 0 {
+		event.Metadata.Extra[MetadataExtraKeyCredentialPassthrough] = present
+	}
 }
 
 // stampAdmittedAfterExpiry marks the event of a request whose access token the
@@ -1101,6 +1121,7 @@ func (a *Auditor) logSSEConnectionEvent(r *http.Request, source EventSource, sta
 	stampAdmittedAfterExpiry(r, event)
 	stampTraceContext(r.Context(), event)
 	stampRequestID(r.Context(), event)
+	a.stampCredentialPassthrough(r, event)
 
 	if a.builder != nil {
 		a.logBuilt(r, event, r.URL.Path, refused, denialReason)

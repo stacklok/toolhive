@@ -65,8 +65,9 @@ type VirtualMCPServerSpec struct {
 	// PassthroughHeaders is an allowlist of incoming client request header names
 	// forwarded verbatim to all backends (e.g. an API key the backend resolves to
 	// a user). Takes precedence over config.PassthroughHeaders. Names must not be
-	// restricted headers (Host, hop-by-hop, X-Forwarded-*). Forwarded headers are
-	// attacker-influenceable unless a trusted upstream sets them.
+	// restricted headers (Host, hop-by-hop, X-Forwarded-*). Authorization and
+	// Cookie additionally require allowCredentialHeaderPassthrough. Forwarded
+	// headers are attacker-influenceable unless a trusted upstream sets them.
 	// +optional
 	// +listType=atomic
 	PassthroughHeaders []string `json:"passthroughHeaders,omitempty"`
@@ -78,6 +79,23 @@ type VirtualMCPServerSpec struct {
 	// without changing the server. Set this or config.instructions, not both.
 	// +optional
 	Instructions *instructions.Config `json:"instructions,omitempty"`
+
+	// AllowCredentialHeaderPassthrough opts in to listing Authorization and Cookie
+	// in passthroughHeaders. Defaults to false, which rejects them at startup.
+	// Host, hop-by-hop, Transfer-Encoding, Content-Length and X-Forwarded-* stay
+	// rejected regardless. Enabling it here also enables
+	// config.allowCredentialHeaderPassthrough, and never disables it.
+	//
+	// A forwarded header reaches every backend whose outgoing auth strategy does
+	// not set that same header. A header_injection backend that sets X-API-Key
+	// still receives the caller's Authorization, and Cookie reaches every backend
+	// because no strategy sets it.
+	//
+	// Only enable it when a trusted upstream mints per-backend, audience-scoped
+	// credentials: Virtual MCP cannot check that the caller's token was ever
+	// intended for the backends it reaches.
+	// +optional
+	AllowCredentialHeaderPassthrough bool `json:"allowCredentialHeaderPassthrough,omitempty"`
 
 	// ServiceType specifies the Kubernetes service type for the Virtual MCP server
 	// +kubebuilder:validation:Enum=ClusterIP;NodePort;LoadBalancer

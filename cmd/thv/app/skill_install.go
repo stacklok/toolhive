@@ -133,6 +133,15 @@ func printInstallTrust(result *skills.InstallResult) {
 	default:
 		fmt.Printf("Installed %s\n", name)
 	}
+	if len(result.SkippedDependencies) > 0 {
+		noun := "dependencies"
+		if len(result.SkippedDependencies) == 1 {
+			noun = "dependency"
+		}
+		fmt.Fprintf(os.Stderr,
+			"Warning: user-scoped install skipped %s %s: %s (use --scope project or toolhive.requires-mode: embedded to install them)\n",
+			skills.RequiresModeSibling, noun, strings.Join(result.SkippedDependencies, ", "))
+	}
 }
 
 // parseSkillInstallClients splits a comma-separated --clients flag value.

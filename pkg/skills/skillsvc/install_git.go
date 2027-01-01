@@ -91,6 +91,7 @@ func (s *service) installFromGit(
 	opts.Reference = gitURL
 	opts.Digest = resolved.CommitHash
 	opts.RequiresMode = resolved.SkillConfig.RequiresMode
+	opts.Requires = resolved.SkillConfig.Requires
 
 	if opts.Version == "" && resolved.SkillConfig.Version != "" {
 		opts.Version = resolved.SkillConfig.Version

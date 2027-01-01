@@ -30,6 +30,16 @@ func makeLayerData(t *testing.T) []byte {
 	return data
 }
 
+func makeLayerDataFromSkillMD(t *testing.T, skillMD []byte) []byte {
+	t.Helper()
+	files := []ociskills.FileEntry{
+		{Path: "SKILL.md", Content: skillMD, Mode: 0644},
+	}
+	data, err := ociskills.CompressTar(files, ociskills.DefaultTarOptions(), ociskills.DefaultGzipOptions())
+	require.NoError(t, err)
+	return data
+}
+
 func tempDir(t *testing.T) string {
 	t.Helper()
 	realTmpDir, _ := filepath.EvalSymlinks(t.TempDir())

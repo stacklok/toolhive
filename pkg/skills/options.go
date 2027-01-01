@@ -93,6 +93,10 @@ type InstallOptions struct {
 	// reads SKILL.md back from disk only when it embeds. Internal use only —
 	// NOT exposed via HTTP API.
 	RequiresMode RequiresMode `json:"-"`
+	// Requires lists the toolhive.requires dependencies the artifact's
+	// SKILL.md declares, read when the artifact is fetched. Internal use
+	// only — NOT exposed via HTTP API.
+	Requires []Dependency `json:"-"`
 	// FormerEmbedded is the trust state the lock recorded for the embedded
 	// dependencies of RequiredByParent, which now installs them as siblings.
 	// The entry whose Name matches the resolved skill is enforced when no
@@ -183,6 +187,10 @@ type InstallResult struct {
 	// Unsigned reports that the install was recorded as an explicit
 	// unsigned exception.
 	Unsigned bool `json:"unsigned,omitempty"`
+	// SkippedDependencies lists toolhive.requires references declared by the
+	// skill that were not installed (for example, sibling-mode dependencies
+	// on a user-scoped install, which has no lock file to track ownership).
+	SkippedDependencies []string `json:"skipped_dependencies,omitempty"`
 }
 
 // UninstallOptions configures the behavior of the Uninstall operation.

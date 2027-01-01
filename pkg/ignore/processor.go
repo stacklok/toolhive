@@ -524,37 +524,38 @@ func (p *Processor) ensureArtifactDir() (string, error) {
 // directory. It returns an error only for a malformed pattern.
 func (*Processor) getMatchingPaths(dir, pattern string) ([]string, error) {
 	var matchingPaths []string
+	seen := make(map[string]struct{})
+	add := func(path string) {
+		if _, ok := seen[path]; !ok {
+			seen[path] = struct{}{}
+			matchingPaths = append(matchingPaths, path)
+		}
+	}
 
-	// Handle directory patterns (ending with /)
-	if strings.HasSuffix(pattern, "/") {
-		dirPattern := strings.TrimSuffix(pattern, "/")
-		targetPath := filepath.Join(dir, dirPattern)
-		if info, err := os.Stat(targetPath); err == nil && info.IsDir() {
-			return []string{targetPath}, nil
-		}
-		// Literal directory did not match; glob the trimmed pattern but keep
-		// only directories, since a trailing slash marks a directory-only
-		// pattern. This lets wildcard directory patterns such as "secrets-*/"
-		// or "*.egg-info/" match their directories.
-		matches, err := filepath.Glob(filepath.Join(escapeGlob(dir), dirPattern))
-		if err != nil {
-			return nil, err
-		}
-		for _, match := range matches {
-			if info, err := os.Stat(match); err == nil && info.IsDir() {
-				matchingPaths = append(matchingPaths, match)
+	// A path named exactly like the pattern is a match, but never the only
+	// one: the glob is always evaluated as well, so a file literally named
+	// "*.pem" cannot shadow the real "*.pem" matches.
+	dirOnly := strings.HasSuffix(pattern, "/")
+	trimmed := strings.TrimSuffix(pattern, "/")
+	targetPath := filepath.Join(dir, trimmed)
+	if info, err := os.Stat(targetPath); err == nil && (!dirOnly || info.IsDir()) {
+		add(targetPath)
+	}
+
+	// A trailing slash marks a directory-only pattern, so keep only
+	// directories. This lets wildcard patterns such as "secrets-*/" or
+	// "*.egg-info/" match their directories.
+	matches, err := filepath.Glob(filepath.Join(escapeGlob(dir), trimmed))
+	if err != nil {
+		return nil, err
+	}
+	for _, match := range matches {
+		if dirOnly {
+			if info, err := os.Stat(match); err != nil || !info.IsDir() {
+				continue
 			}
 		}
-		return matchingPaths, nil
+		add(match)
 	}
-
-	// Handle direct file/directory matches
-	targetPath := filepath.Join(dir, pattern)
-	if _, err := os.Stat(targetPath); err == nil {
-		matchingPaths = append(matchingPaths, targetPath)
-		return matchingPaths, nil
-	}
-
-	// Handle glob patterns
-	return filepath.Glob(filepath.Join(escapeGlob(dir), pattern))
+	return matchingPaths, nil
 }

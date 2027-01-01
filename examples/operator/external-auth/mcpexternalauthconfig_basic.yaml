@@ -34,3 +34,7 @@ spec:
     # Optional: Custom header name for extracting external token from incoming requests
     # If not specified, defaults to "Authorization" header
     # externalTokenHeaderName: "X-Upstream-Token"
+
+    # Optional: with externalTokenHeaderName set, also forward the incoming
+    # Authorization header to the MCP server (default: false, it is removed)
+    # keepOriginalAuthorization: true

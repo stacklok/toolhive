@@ -588,6 +588,9 @@ on `init()` registration. Direct proxy callers use the two host constructors.
 - Target audience
 - Scopes
 - Header injection strategy (replace or custom)
+- Whether to keep the incoming `Authorization` header with the custom strategy (`keep_original_authorization`, default `false`)
+
+**Incoming `Authorization` header**: with the custom strategy, the middleware writes the exchanged token to `external_token_header_name` and removes the incoming `Authorization` header, so the MCP server receives only the exchanged token. Earlier releases forwarded both. To keep forwarding the original header, set `keep_original_authorization: true` (`--token-exchange-keep-original-auth` for `thv run` and `thv proxy`, `keepOriginalAuthorization` in an `MCPExternalAuthConfig`). If the custom header is `Authorization` itself, it holds the exchanged token and is never removed.
 
 **Note**: This middleware is registered in `pkg/runner/middleware.go` and can be configured through the standard middleware configuration system or used directly via the proxy command.
 

@@ -332,10 +332,17 @@ type TokenExchangeConfig struct {
 	SubjectTokenType string `json:"subjectTokenType,omitempty"`
 
 	// ExternalTokenHeaderName is the name of the custom header to use for the exchanged token.
-	// If set, the exchanged token will be added to this custom header (e.g., "X-Upstream-Token").
+	// If set, the exchanged token will be added to this custom header (e.g., "X-Upstream-Token"),
+	// and the incoming Authorization header is removed unless keepOriginalAuthorization is true.
 	// If empty or not set, the exchanged token will replace the Authorization header (default behavior).
 	// +optional
 	ExternalTokenHeaderName string `json:"externalTokenHeaderName,omitempty"`
+
+	// KeepOriginalAuthorization forwards the incoming Authorization header to the MCP server
+	// alongside the exchanged token. By default the header is removed, so the server receives
+	// only the exchanged token. It has no effect unless externalTokenHeaderName is set.
+	// +optional
+	KeepOriginalAuthorization bool `json:"keepOriginalAuthorization,omitempty"`
 
 	// SubjectProviderName is the name of the upstream provider whose token is used as the
 	// RFC 8693 subject token instead of identity.Token when performing token exchange.

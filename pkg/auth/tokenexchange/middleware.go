@@ -29,7 +29,8 @@ const (
 const (
 	// HeaderStrategyReplace replaces the Authorization header with the exchanged token
 	HeaderStrategyReplace = "replace"
-	// HeaderStrategyCustom adds the exchanged token to a custom header
+	// HeaderStrategyCustom adds the exchanged token to a custom header and, unless
+	// Config.KeepOriginalAuthorization is set, removes the incoming Authorization header
 	HeaderStrategyCustom = "custom"
 )
 
@@ -83,6 +84,11 @@ type Config struct {
 
 	// ExternalTokenHeaderName is the name of the custom header to use when HeaderStrategy is "custom"
 	ExternalTokenHeaderName string `json:"external_token_header_name,omitempty"`
+
+	// KeepOriginalAuthorization forwards the incoming Authorization header to the MCP server
+	// alongside the exchanged token when HeaderStrategy is "custom". By default the header is
+	// removed, so the server receives only the exchanged token.
+	KeepOriginalAuthorization bool `json:"keep_original_authorization,omitempty"`
 } // @name tokenexchange.Config
 
 // injectionFunc is a function that injects a token into an HTTP request
@@ -97,8 +103,13 @@ func createReplaceInjector() injectionFunc {
 	}
 }
 
-// createCustomInjector creates an injection function that adds the token to a custom header
-func createCustomInjector(headerName string) injectionFunc {
+// createCustomInjector creates an injection function that adds the token to a custom header.
+//
+// It also removes the incoming Authorization header, so that the token the client sent to
+// ToolHive is not forwarded to the MCP server next to the exchanged one. The caller can opt
+// out with keepOriginalAuthorization. When the custom header is itself Authorization
+// (case-insensitive), it already holds the exchanged token and stays in place.
+func createCustomInjector(headerName string, keepOriginalAuthorization bool) injectionFunc {
 	// Validate header name at creation time
 	if headerName == "" {
 		return func(_ *http.Request, _ string) error {
@@ -106,9 +117,14 @@ func createCustomInjector(headerName string) injectionFunc {
 		}
 	}
 
+	stripAuthorization := !keepOriginalAuthorization && http.CanonicalHeaderKey(headerName) != "Authorization"
+
 	return func(r *http.Request, token string) error {
 		slog.Debug("Token exchange successful, adding token to custom header", "header", headerName)
 		r.Header.Set(headerName, fmt.Sprintf("Bearer %s", token))
+		if stripAuthorization {
+			r.Header.Del("Authorization")
+		}
 		return nil
 	}
 }
@@ -208,7 +224,7 @@ func createTokenExchangeMiddleware(
 	case HeaderStrategyReplace:
 		injectToken = createReplaceInjector()
 	case HeaderStrategyCustom:
-		injectToken = createCustomInjector(config.ExternalTokenHeaderName)
+		injectToken = createCustomInjector(config.ExternalTokenHeaderName, config.KeepOriginalAuthorization)
 	default:
 		return nil, fmt.Errorf("%w: invalid header injection strategy %s", errUnknownStrategy, strategy)
 	}

@@ -553,8 +553,10 @@ func TestCreateRunConfigFromMCPServer_WithExternalAuth(t *testing.T) {
 							Name: "oauth-creds",
 							Key:  "client-secret",
 						},
-						Audience: "backend-api",
-						Scopes:   []string{"read", "write"},
+						Audience:                  "backend-api",
+						Scopes:                    []string{"read", "write"},
+						ExternalTokenHeaderName:   "X-Upstream-Token",
+						KeepOriginalAuthorization: true,
 					},
 				},
 			},
@@ -597,6 +599,9 @@ func TestCreateRunConfigFromMCPServer_WithExternalAuth(t *testing.T) {
 				assert.Equal(t, "https://oauth.example.com/token", tokenExchangeConfig["token_url"])
 				assert.Equal(t, "my-client-id", tokenExchangeConfig["client_id"])
 				assert.Equal(t, "backend-api", tokenExchangeConfig["audience"])
+				assert.Equal(t, "custom", tokenExchangeConfig["header_strategy"])
+				assert.Equal(t, "X-Upstream-Token", tokenExchangeConfig["external_token_header_name"])
+				assert.Equal(t, true, tokenExchangeConfig["keep_original_authorization"])
 			},
 		},
 		{

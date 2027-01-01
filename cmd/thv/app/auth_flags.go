@@ -95,6 +95,7 @@ type RemoteAuthFlags struct {
 	TokenExchangeScopes           []string
 	TokenExchangeSubjectTokenType string
 	TokenExchangeHeaderName       string
+	TokenExchangeKeepOriginalAuth bool
 }
 
 // BuildTokenExchangeConfig creates a TokenExchangeConfig from the RemoteAuthFlags.
@@ -137,14 +138,15 @@ func (f *RemoteAuthFlags) BuildTokenExchangeConfig() (*tokenexchange.Config, err
 	}
 
 	return &tokenexchange.Config{
-		TokenURL:                f.TokenExchangeURL,
-		ClientID:                f.TokenExchangeClientID,
-		ClientSecret:            clientSecret,
-		Audience:                f.TokenExchangeAudience,
-		Scopes:                  f.TokenExchangeScopes,
-		SubjectTokenType:        normalizedTokenType,
-		HeaderStrategy:          headerStrategy,
-		ExternalTokenHeaderName: externalTokenHeaderName,
+		TokenURL:                  f.TokenExchangeURL,
+		ClientID:                  f.TokenExchangeClientID,
+		ClientSecret:              clientSecret,
+		Audience:                  f.TokenExchangeAudience,
+		Scopes:                    f.TokenExchangeScopes,
+		SubjectTokenType:          normalizedTokenType,
+		HeaderStrategy:            headerStrategy,
+		ExternalTokenHeaderName:   externalTokenHeaderName,
+		KeepOriginalAuthorization: f.TokenExchangeKeepOriginalAuth,
 	}, nil
 }
 
@@ -207,6 +209,9 @@ func AddRemoteAuthFlags(cmd *cobra.Command, config *RemoteAuthFlags) {
 		"Type of subject token to exchange. Accepts: access_token (default), id_token (required for Google STS)")
 	cmd.Flags().StringVar(&config.TokenExchangeHeaderName, "token-exchange-header-name", "",
 		"Custom header name for injecting exchanged token (default: replaces Authorization header)")
+	cmd.Flags().BoolVar(&config.TokenExchangeKeepOriginalAuth, "token-exchange-keep-original-auth", false,
+		"Also forward the incoming Authorization header to the MCP server when --token-exchange-header-name is set "+
+			"(default false, the header is removed)")
 
 	cmd.MarkFlagsMutuallyExclusive("token-exchange-client-secret", "token-exchange-client-secret-file")
 }

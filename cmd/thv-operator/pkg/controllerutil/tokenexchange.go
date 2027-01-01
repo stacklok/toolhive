@@ -190,13 +190,14 @@ func addTokenExchangeConfig(
 	// Client secret is provided via TOOLHIVE_TOKEN_EXCHANGE_CLIENT_SECRET environment variable
 	// to avoid embedding plaintext secrets in the ConfigMap
 	tokenExchangeConfig := &tokenexchange.Config{
-		TokenURL:                tokenExchangeSpec.TokenURL,
-		ClientID:                tokenExchangeSpec.ClientID,
-		Audience:                tokenExchangeSpec.Audience,
-		Scopes:                  tokenExchangeSpec.Scopes,
-		SubjectTokenType:        normalizedTokenType,
-		HeaderStrategy:          headerStrategy,
-		ExternalTokenHeaderName: tokenExchangeSpec.ExternalTokenHeaderName,
+		TokenURL:                  tokenExchangeSpec.TokenURL,
+		ClientID:                  tokenExchangeSpec.ClientID,
+		Audience:                  tokenExchangeSpec.Audience,
+		Scopes:                    tokenExchangeSpec.Scopes,
+		SubjectTokenType:          normalizedTokenType,
+		HeaderStrategy:            headerStrategy,
+		ExternalTokenHeaderName:   tokenExchangeSpec.ExternalTokenHeaderName,
+		KeepOriginalAuthorization: tokenExchangeSpec.KeepOriginalAuthorization,
 	}
 
 	// Use WithTokenExchangeConfig to add configuration

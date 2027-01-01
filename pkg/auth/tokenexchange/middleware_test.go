@@ -132,7 +132,7 @@ func TestInjectToken(t *testing.T) {
 			expectedAuthHeader: "Bearer new-token",
 		},
 		{
-			name: "custom strategy preserves original and adds custom header",
+			name: "custom strategy removes original and adds custom header",
 			config: Config{
 				HeaderStrategy:          HeaderStrategyCustom,
 				ExternalTokenHeaderName: "X-Upstream-Token",
@@ -140,15 +140,16 @@ func TestInjectToken(t *testing.T) {
 			originalAuthHeader:   "Bearer original-token",
 			newToken:             "new-token",
 			expectError:          false,
-			expectedAuthHeader:   "Bearer original-token",
+			expectedAuthHeader:   "",
 			expectedCustomHeader: "Bearer new-token",
 			customHeaderName:     "X-Upstream-Token",
 		},
 		{
-			name: "custom strategy with different header name",
+			name: "custom strategy keeps original when configured",
 			config: Config{
-				HeaderStrategy:          HeaderStrategyCustom,
-				ExternalTokenHeaderName: "X-External-Auth",
+				HeaderStrategy:            HeaderStrategyCustom,
+				ExternalTokenHeaderName:   "X-External-Auth",
+				KeepOriginalAuthorization: true,
 			},
 			originalAuthHeader:   "Bearer original-token",
 			newToken:             "exchanged-token",
@@ -156,6 +157,17 @@ func TestInjectToken(t *testing.T) {
 			expectedAuthHeader:   "Bearer original-token",
 			expectedCustomHeader: "Bearer exchanged-token",
 			customHeaderName:     "X-External-Auth",
+		},
+		{
+			name: "custom strategy keeps exchanged token when custom header is Authorization",
+			config: Config{
+				HeaderStrategy:          HeaderStrategyCustom,
+				ExternalTokenHeaderName: "authorization",
+			},
+			originalAuthHeader: "Bearer original-token",
+			newToken:           "new-token",
+			expectError:        false,
+			expectedAuthHeader: "Bearer new-token",
 		},
 		{
 			name: "custom strategy missing header name fails",
@@ -197,7 +209,7 @@ func TestInjectToken(t *testing.T) {
 			case HeaderStrategyReplace:
 				injectToken = createReplaceInjector()
 			case HeaderStrategyCustom:
-				injectToken = createCustomInjector(tt.config.ExternalTokenHeaderName)
+				injectToken = createCustomInjector(tt.config.ExternalTokenHeaderName, tt.config.KeepOriginalAuthorization)
 			default:
 				injectToken = func(_ *http.Request, _ string) error {
 					return fmt.Errorf("unsupported header_strategy: %s (valid values: '%s', '%s')",
@@ -229,6 +241,7 @@ func TestCreateTokenExchangeMiddleware_Success(t *testing.T) {
 		name                   string
 		headerStrategy         string
 		customHeaderName       string
+		keepOriginalAuth       bool
 		scopes                 []string
 		expectedAuthHeader     string
 		expectedCustomHeader   string
@@ -246,9 +259,17 @@ func TestCreateTokenExchangeMiddleware_Success(t *testing.T) {
 			headerStrategy:         HeaderStrategyCustom,
 			customHeaderName:       "X-Upstream-Token",
 			scopes:                 nil,
-			expectedAuthHeader:     "Bearer original-token",
+			expectedAuthHeader:     "",
 			expectedCustomHeader:   "Bearer exchanged-token",
 			expectedScopesReceived: "",
+		},
+		{
+			name:                 "custom strategy keeping original authorization",
+			headerStrategy:       HeaderStrategyCustom,
+			customHeaderName:     "X-Upstream-Token",
+			keepOriginalAuth:     true,
+			expectedAuthHeader:   "Bearer original-token",
+			expectedCustomHeader: "Bearer exchanged-token",
 		},
 		{
 			name:                   "with scopes",
@@ -283,13 +304,14 @@ func TestCreateTokenExchangeMiddleware_Success(t *testing.T) {
 			defer exchangeServer.Close()
 
 			config := Config{
-				TokenURL:                exchangeServer.URL,
-				ClientID:                "test-client-id",
-				ClientSecret:            "test-client-secret",
-				Audience:                "https://api.example.com",
-				Scopes:                  tt.scopes,
-				HeaderStrategy:          tt.headerStrategy,
-				ExternalTokenHeaderName: tt.customHeaderName,
+				TokenURL:                  exchangeServer.URL,
+				ClientID:                  "test-client-id",
+				ClientSecret:              "test-client-secret",
+				Audience:                  "https://api.example.com",
+				Scopes:                    tt.scopes,
+				HeaderStrategy:            tt.headerStrategy,
+				ExternalTokenHeaderName:   tt.customHeaderName,
+				KeepOriginalAuthorization: tt.keepOriginalAuth,
 			}
 
 			middleware, err := createTokenExchangeMiddleware(config, nil, defaultEnvGetter)

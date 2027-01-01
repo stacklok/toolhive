@@ -30,6 +30,7 @@ func TestDefaultConfig(t *testing.T) {
 	assert.Empty(t, config.Component)
 	assert.Empty(t, config.EventTypes)
 	assert.Empty(t, config.ExcludeEventTypes)
+	assert.Empty(t, config.AdditionalSubjectClaims)
 }
 
 func TestLoadFromReader(t *testing.T) {
@@ -38,6 +39,7 @@ func TestLoadFromReader(t *testing.T) {
 		"component": "test-component",
 		"eventTypes": ["mcp_tool_call", "mcp_resource_read"],
 		"excludeEventTypes": ["mcp_ping"],
+		"additionalSubjectClaims": ["tenant_id"],
 		"includeRequestData": true,
 		"includeResponseData": false,
 		"maxDataSize": 2048
@@ -49,6 +51,7 @@ func TestLoadFromReader(t *testing.T) {
 	assert.Equal(t, "test-component", config.Component)
 	assert.Equal(t, []string{"mcp_tool_call", "mcp_resource_read"}, config.EventTypes)
 	assert.Equal(t, []string{"mcp_ping"}, config.ExcludeEventTypes)
+	assert.Equal(t, []string{"tenant_id"}, config.AdditionalSubjectClaims)
 	assert.True(t, config.IncludeRequestData)
 	assert.False(t, config.IncludeResponseData)
 	assert.Equal(t, 2048, config.MaxDataSize)

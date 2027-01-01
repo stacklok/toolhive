@@ -57,31 +57,53 @@ var reservedSubjectKeys = map[string]struct{}{
 	SubjectKeyClientVersion: {},
 }
 
-// applySubjectEnricher adds the enricher's subjects to subjects, skipping
-// reserved keys and empty values. It is a no-op when enricher is nil.
-//
-// identity is the caller the auditor resolved, or nil; it is attached to the
-// enricher's context (see withEnricherIdentity). eventType names the event
-// being built, for the panic log. A panic is handled as callEnricher
-// describes, logged at ERROR each time, and adds no subjects: it happens in
-// the enricher call, before any key is merged, so subjects is never
-// half-updated.
-func applySubjectEnricher(
+// mergeAdditionalSubjects adds configured and embedder-supplied subjects to
+// an identity-mode event, leaving its reserved keys to the auditor.
+func mergeAdditionalSubjects(
 	ctx context.Context,
 	enricher SubjectEnricher,
+	claimNames []string,
 	identity *auth.Identity,
 	eventType string,
 	subjects map[string]string,
 ) {
-	if enricher == nil {
+	if enricher == nil && len(claimNames) == 0 {
 		return
 	}
-	for key, value := range callEnricher(withEnricherIdentity(ctx, identity), enricher, eventType, nil) {
+	for key, value := range additionalSubjects(withEnricherIdentity(ctx, identity), enricher, claimNames, eventType, nil) {
 		if _, reserved := reservedSubjectKeys[key]; reserved {
 			continue
 		}
 		subjects[key] = value
 	}
+}
+
+// additionalSubjects preserves the embedder's nonempty values, then fills in
+// selected claims from the authenticated identity. Both audit modes apply
+// their reserved-key rules to the result.
+func additionalSubjects(
+	ctx context.Context, enricher SubjectEnricher, claimNames []string, eventType string, panics *panicLog,
+) map[string]string {
+	var subjects map[string]string
+	if enricher != nil {
+		subjects = callEnricher(ctx, enricher, eventType, panics)
+	}
+	if len(claimNames) == 0 {
+		return subjects
+	}
+	identity, ok := auth.IdentityFromContext(ctx)
+	if !ok {
+		return subjects
+	}
+	if subjects == nil {
+		subjects = make(map[string]string)
+	}
+	for _, name := range claimNames {
+		if value, ok := identity.Claims[name].(string); ok && name != "" && value != "" && subjects[name] == "" {
+			subjects[name] = value
+		}
+	}
+	return subjects
 }
 
 // withEnricherIdentity returns ctx with identity attached for the subject

@@ -71,7 +71,7 @@ func NewWorkflowAuditor(config *Config, opts ...Option) (*WorkflowAuditor, error
 		component:       component,
 		logWriter:       logWriter,
 		subjectEnricher: o.subjectEnricher,
-		builder:         newEventBuilder(component, o),
+		builder:         newEventBuilder(component, o, config.AdditionalSubjectClaims),
 	}, nil
 }
 
@@ -409,7 +409,7 @@ func (w *WorkflowAuditor) extractSubjects(ctx context.Context, eventType string)
 		subjects = extractSubjectsFromIdentity(identity)
 	}
 
-	applySubjectEnricher(ctx, w.subjectEnricher, identity, eventType, subjects)
+	mergeAdditionalSubjects(ctx, w.subjectEnricher, w.config.AdditionalSubjectClaims, identity, eventType, subjects)
 
 	// If no user found, set anonymous
 	if subjects[SubjectKeyUser] == "" {

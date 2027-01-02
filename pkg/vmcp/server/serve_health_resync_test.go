@@ -50,6 +50,7 @@ func TestResyncSessionsOnBackendHealthChange_ResyncsLiveSession(t *testing.T) {
 	}}
 	_, toolsWorker := srv.buildListChangedSink("sess-1", sess, nil, nil)
 	srv.healthResync.add("sess-1", toolsWorker)
+	srv.recordSessionToolBackends("sess-1", map[string]string{"t": "A"})
 
 	srv.resyncSessionsOnBackendHealthChange(1)
 
@@ -209,6 +210,7 @@ func TestResyncSessionsOnBackendHealthChange_PrunesDeadSession(t *testing.T) {
 
 	require.Eventually(t, func() bool { return len(srv.healthResync.snapshot()) == 0 },
 		2*time.Second, 10*time.Millisecond, "dead session must be pruned from the registry")
+	assert.Nil(t, srv.sessionToolBackendsFor("sess-1"), "tool backend map must be dropped with the registry")
 	assert.Equal(t, int32(0), fc.listToolsCalls.Load(), "no re-derivation for a dead session")
 	assert.Equal(t, 0, sess.setToolsCalls())
 }
@@ -276,9 +278,9 @@ func (f *fakeSessionIDManager) Terminate(string) (bool, error) {
 }
 
 // TestPruneOnTerminateSessionIDManager verifies the SDK-facing wrapper
-// deregisters a session's health-resync worker only when the underlying
-// Terminate actually terminated it: a disallowed or failed termination keeps
-// the (still live) session registered.
+// drops per-session Server state (health-resync worker and tool→backend map)
+// only when the underlying Terminate actually terminated it: a disallowed or
+// failed termination keeps the (still live) session registered.
 func TestPruneOnTerminateSessionIDManager(t *testing.T) {
 	t.Parallel()
 
@@ -296,11 +298,12 @@ func TestPruneOnTerminateSessionIDManager(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			var r healthResyncRegistry
-			r.add("sess-1", &listChangedResyncWorker{})
+			srv := &Server{}
+			srv.healthResync.add("sess-1", &listChangedResyncWorker{})
+			srv.recordSessionToolBackends("sess-1", map[string]string{"t": "A"})
 			m := &pruneOnTerminateSessionIDManager{
 				SessionIdManager: &fakeSessionIDManager{terminateNotAllowed: tt.notAllowed, terminateErr: tt.err},
-				registry:         &r,
+				prune:            srv.forgetSessionState,
 			}
 
 			gotNotAllowed, gotErr := m.Terminate("sess-1")
@@ -308,12 +311,54 @@ func TestPruneOnTerminateSessionIDManager(t *testing.T) {
 			assert.Equal(t, tt.notAllowed, gotNotAllowed)
 			assert.Equal(t, tt.err, gotErr)
 			if tt.wantPruned {
-				assert.Empty(t, r.snapshot())
+				assert.Empty(t, srv.healthResync.snapshot())
+				assert.Nil(t, srv.sessionToolBackendsFor("sess-1"))
 			} else {
-				assert.Len(t, r.snapshot(), 1)
+				assert.Len(t, srv.healthResync.snapshot(), 1)
+				assert.Equal(t, map[string]string{"t": "A"}, srv.sessionToolBackendsFor("sess-1"))
 			}
 		})
 	}
+}
+
+// TestForgetSessionState_SweepClearsToolBackends verifies (#6829) that the
+// session-manager sweep hook Serve wires to forgetSessionState drops both the
+// health-resync registration and the tool→backend map when a session is
+// reclaimed because its storage record is gone (TTL expiry or a DELETE on
+// another replica).
+func TestForgetSessionState_SweepClearsToolBackends(t *testing.T) {
+	t.Parallel()
+
+	storage, err := transportsession.NewLocalSessionDataStorage(time.Hour)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storage.Close() })
+
+	ctrl := gomock.NewController(t)
+	factory, _ := newToolSessionFactory(t, ctrl, []vmcp.Tool{{Name: "t"}})
+
+	srv := &Server{}
+	sm, cleanup, err := sessionmanager.New(
+		storage,
+		&sessionmanager.FactoryConfig{Base: factory, SweepInterval: 10 * time.Millisecond},
+		vmcp.NewImmutableRegistry([]vmcp.Backend{}),
+		sessionmanager.WithSweptSessionHook(srv.forgetSessionState),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup(context.Background()) })
+
+	sessionID := sm.Generate()
+	require.NotEmpty(t, sessionID)
+	_, err = sm.CreateSession(context.Background(), sessionID, nil)
+	require.NoError(t, err)
+
+	srv.healthResync.add(sessionID, &listChangedResyncWorker{})
+	srv.recordSessionToolBackends(sessionID, map[string]string{"t": "A"})
+
+	require.NoError(t, storage.Delete(context.Background(), sessionID))
+
+	require.Eventually(t, func() bool {
+		return srv.sessionToolBackendsFor(sessionID) == nil && len(srv.healthResync.snapshot()) == 0
+	}, 2*time.Second, 10*time.Millisecond, "sweep must drop the tool→backend map and health-resync entry")
 }
 
 // registrationStubSessionManager extends stubSessionManager with a working

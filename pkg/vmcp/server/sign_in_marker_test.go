@@ -66,7 +66,7 @@ func TestSignInMarker_RenderedOnListItemsOnly(t *testing.T) {
 		{"core session tools", func(t *testing.T) ([]byte, []byte) {
 			t.Helper()
 			s := &Server{core: &fakeCore{tools: tools}, backendRegistry: vmcp.NewImmutableRegistry(nil)}
-			got, err := s.coreSessionTools(context.Background(), "sid", nil)
+			got, _, err := s.coreSessionTools(context.Background(), "sid", nil)
 			require.NoError(t, err)
 			require.Len(t, got, 2)
 			return mustMarshal(t, got[0].Tool), mustMarshal(t, got[1].Tool)

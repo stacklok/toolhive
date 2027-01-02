@@ -671,3 +671,66 @@ func TestClaudeCodeAdapter_HealthRequiresFullRegistration(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "extraKnownMarketplaces.toolhive path")
 }
+
+// TestClaudeCodeAdapter_ProjectScopeRefusesSymlinkedMarketplaceDir covers a
+// project that commits .claude/plugins/.claude-plugin as a symlink to a
+// directory outside the project. Registering the plugin must fail instead of
+// writing marketplace.json (and its lock file) into the symlink's target.
+func TestClaudeCodeAdapter_ProjectScopeRefusesSymlinkedMarketplaceDir(t *testing.T) {
+	t.Parallel()
+	tempHome := resolvedTempDir(t)
+	a := NewClaudeCodeAdapter(newTestClientManager(t, tempHome))
+
+	base := resolvedTempDir(t)
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(outside, 0o750))
+	projectRoot := filepath.Join(base, "project")
+	pluginsRoot := filepath.Join(projectRoot, ".claude", "plugins")
+	require.NoError(t, os.MkdirAll(pluginsRoot, 0o750))
+	require.NoError(t, os.Symlink(outside, filepath.Join(pluginsRoot, ".claude-plugin")))
+
+	_, err := a.Materialize(context.Background(), plugins.MaterializeRequest{
+		Name: "proj-plugin",
+		LayerData: makePluginLayer(t, []ociskills.FileEntry{
+			{Path: "commands/greet.md", Content: []byte("# greet"), Mode: 0644},
+		}),
+		Scope:       plugins.ScopeProject,
+		ProjectRoot: projectRoot,
+		Components:  plugins.ComponentInventory{"commands": 1},
+	})
+	require.ErrorContains(t, err, "symlink")
+
+	entries, err := os.ReadDir(outside)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "nothing may be written through the symlinked .claude-plugin directory")
+}
+
+// TestClaudeCodeAdapter_ProjectScopeRefusesSymlinkedSettingsLock covers a
+// project that commits .claude/settings.json.lock as a symlink. Enabling the
+// plugin must fail instead of creating the symlink's target.
+func TestClaudeCodeAdapter_ProjectScopeRefusesSymlinkedSettingsLock(t *testing.T) {
+	t.Parallel()
+	tempHome := resolvedTempDir(t)
+	a := NewClaudeCodeAdapter(newTestClientManager(t, tempHome))
+
+	base := resolvedTempDir(t)
+	target := filepath.Join(base, "outside", "created-by-lock")
+	require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o750))
+	projectRoot := filepath.Join(base, "project")
+	require.NoError(t, os.MkdirAll(filepath.Join(projectRoot, ".claude"), 0o750))
+	require.NoError(t, os.Symlink(target, filepath.Join(projectRoot, ".claude", "settings.json.lock")))
+
+	_, err := a.Materialize(context.Background(), plugins.MaterializeRequest{
+		Name: "proj-plugin",
+		LayerData: makePluginLayer(t, []ociskills.FileEntry{
+			{Path: "commands/greet.md", Content: []byte("# greet"), Mode: 0644},
+		}),
+		Scope:       plugins.ScopeProject,
+		ProjectRoot: projectRoot,
+		Components:  plugins.ComponentInventory{"commands": 1},
+	})
+	require.ErrorContains(t, err, "not a regular file")
+
+	_, err = os.Lstat(target)
+	assert.True(t, os.IsNotExist(err), "the symlink target must not be created")
+}

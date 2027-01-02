@@ -87,21 +87,23 @@ func Extract(layerData []byte, targetDir string, force bool) (*ExtractResult, er
 		return nil, fmt.Errorf("archive contains %d files, exceeding limit of %d", len(files), MaxExtractFileCount)
 	}
 
+	// Validate that no existing path component is a symlink before touching
+	// anything. This runs before the forced removal below as well as before
+	// MkdirAll and the writes, so a symlink at a parent directory (for example
+	// one committed to a project) cannot redirect either the removal or the
+	// extraction to an unintended location.
+	if err := ValidatePathNoSymlinks(targetDir); err != nil {
+		return nil, fmt.Errorf("target path validation: %w", err)
+	}
+
 	// Handle existing directory
-	if _, statErr := os.Stat(targetDir); statErr == nil {
+	if _, statErr := os.Lstat(targetDir); statErr == nil {
 		if !force {
 			return nil, fmt.Errorf("target directory %q already exists; use force to overwrite", targetDir)
 		}
 		if err := Remove(targetDir); err != nil {
 			return nil, fmt.Errorf("removing existing directory: %w", err)
 		}
-	}
-
-	// Pre-extraction: validate that no existing path components are symlinks.
-	// This prevents an attacker from placing a symlink at a parent directory
-	// that would cause MkdirAll/writes to follow through to an unintended location.
-	if err := ValidatePathNoSymlinks(targetDir); err != nil {
-		return nil, fmt.Errorf("target path validation: %w", err)
 	}
 
 	if err := os.MkdirAll(targetDir, DirPermissions); err != nil {
@@ -145,19 +147,23 @@ func ExtractPlugin(layerData []byte, targetDir string, force bool) (*ExtractResu
 		return nil, fmt.Errorf("archive contains %d files, exceeding limit of %d", len(files), MaxExtractFileCount)
 	}
 
+	// Validate that no existing path component is a symlink before touching
+	// anything. This runs before the forced removal below as well as before
+	// MkdirAll and the writes, so a symlink at a parent directory (for example
+	// one committed to a project) cannot redirect either the removal or the
+	// extraction to an unintended location.
+	if err := ValidatePathNoSymlinks(targetDir); err != nil {
+		return nil, fmt.Errorf("target path validation: %w", err)
+	}
+
 	// Handle existing directory
-	if _, statErr := os.Stat(targetDir); statErr == nil {
+	if _, statErr := os.Lstat(targetDir); statErr == nil {
 		if !force {
 			return nil, fmt.Errorf("target directory %q already exists; use force to overwrite", targetDir)
 		}
 		if err := Remove(targetDir); err != nil {
 			return nil, fmt.Errorf("removing existing directory: %w", err)
 		}
-	}
-
-	// Pre-extraction: validate that no existing path components are symlinks.
-	if err := ValidatePathNoSymlinks(targetDir); err != nil {
-		return nil, fmt.Errorf("target path validation: %w", err)
 	}
 
 	if err := os.MkdirAll(targetDir, DirPermissions); err != nil {

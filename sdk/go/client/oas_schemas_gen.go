@@ -6379,10 +6379,10 @@ type InstructionsConfig struct {
 	// Value is the text that mode combines with the server's instructions.
 	// Leading and trailing ASCII white space (tab, LF, FF, CR, space) is
 	// dropped, and a value that is only such white space is rejected.
-	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=65536
-	// +kubebuilder:validation:Pattern=`\S`.
+	// +kubebuilder:validation:Pattern=`\S`
+	// +optional.
 	Value OptString `json:"value"`
 }
 

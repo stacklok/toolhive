@@ -55,19 +55,20 @@ func stopVMCPProcess(cmd *exec.Cmd) {
 	}
 }
 
-// launchYardstick starts a yardstick backend on port 8080 in the given group
-// but does not wait for it to become ready.
-func launchYardstick(config *e2e.TestConfig, groupName, backendName string) {
-	launchYardstickOnPort(config, groupName, backendName, 8080)
+// launchYardstick starts a yardstick backend on port 8080 in the given group,
+// with any extra flags for thv run, but does not wait for it to become ready.
+func launchYardstick(config *e2e.TestConfig, groupName, backendName string, runFlags ...string) {
+	launchYardstickOnPort(config, groupName, backendName, 8080, runFlags...)
 }
 
 // launchYardstickOnPort starts a yardstick backend on the given port in the
-// given group but does not wait for it to become ready. The port is passed both
-// as --target-port (so thv's proxy maps to it) and as the -port flag to the
-// yardstick binary (so the server actually listens on that port).
-func launchYardstickOnPort(config *e2e.TestConfig, groupName, backendName string, port int) {
+// given group, with any extra flags for thv run, but does not wait for it to
+// become ready. The port is passed both as --target-port (so thv's proxy maps to
+// it) and as the -port flag to the yardstick binary (so the server actually
+// listens on that port).
+func launchYardstickOnPort(config *e2e.TestConfig, groupName, backendName string, port int, runFlags ...string) {
 	portStr := strconv.Itoa(port)
-	e2e.NewTHVCommand(config,
+	args := append([]string{
 		"run", images.YardstickServerImage,
 		"--name", backendName,
 		"--group", groupName,
@@ -75,14 +76,15 @@ func launchYardstickOnPort(config *e2e.TestConfig, groupName, backendName string
 		"--isolate-network=false",
 		"--target-port", portStr,
 		"--env", "TRANSPORT=streamable-http",
-		"--", "-port", portStr, "-transport", "streamable-http",
-	).ExpectSuccess()
+	}, runFlags...)
+	args = append(args, "--", "-port", portStr, "-transport", "streamable-http")
+	e2e.NewTHVCommand(config, args...).ExpectSuccess()
 }
 
-// startYardstick runs a yardstick backend on port 8080 in the given group and
-// waits for it to be ready.
-func startYardstick(config *e2e.TestConfig, groupName, backendName string) {
-	launchYardstick(config, groupName, backendName)
+// startYardstick runs a yardstick backend on port 8080 in the given group, with
+// any extra flags for thv run, and waits for it to be ready.
+func startYardstick(config *e2e.TestConfig, groupName, backendName string, runFlags ...string) {
+	launchYardstick(config, groupName, backendName, runFlags...)
 	err := e2e.WaitForMCPServer(config, backendName, 120*time.Second)
 	Expect(err).ToNot(HaveOccurred(), fmt.Sprintf("yardstick backend %q should become running", backendName))
 }

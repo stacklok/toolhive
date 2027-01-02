@@ -98,6 +98,10 @@ type BackendCapabilities struct {
 	// transiently; see vmcp.CapabilityList.UnavailableLists.
 	UnavailableLists []string
 
+	// Instructions is the backend's instructions text; see
+	// vmcp.CapabilityList.Instructions.
+	Instructions string
+
 	// Pending is non-nil when this backend answered with no capabilities
 	// because the caller has not yet connected the upstream provider it needs.
 	// It is nil otherwise.
@@ -239,6 +243,12 @@ type AggregatedCapabilities struct {
 	// with every list available, or that failed discovery, has no entry, and
 	// an Aggregator that does not report it leaves it nil.
 	UnavailableLists map[string][]string
+
+	// BackendInstructions maps a backend ID to the instructions text that
+	// backend sent. A backend that sent none has no entry. It is filled before
+	// admission, so a consumer must filter it by admission before exposing it
+	// to a caller. It is set by AggregateCapabilities.
+	BackendInstructions map[string]string
 
 	// Pending maps a backend ID to the authorization it needs. A backend
 	// listed here answered with no capabilities because the caller has not

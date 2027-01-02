@@ -408,7 +408,8 @@ func (c *coreVMCP) ListPrompts(ctx context.Context, identity *auth.Identity) ([]
 }
 
 // Discover aggregates backend capabilities ONCE and derives all four
-// capability-presence flags from that single view, applying the exact same
+// capability-presence flags, and the backends whose instructions the identity
+// may read, from that single view, applying the exact same
 // admission-filter code paths ListTools/ListResources/ListResourceTemplates/
 // ListPrompts each apply independently (advertisedTools+FilterTools,
 // FilterResources, filterResourceTemplates, FilterPrompts). Sharing those
@@ -440,11 +441,16 @@ func (c *coreVMCP) Discover(ctx context.Context, identity *auth.Identity) (Disco
 		return DiscoverCapabilities{}, err
 	}
 
+	admitted := backendIDsOf(tools, resources, templates, prompts)
+	instructions := maps.Clone(agg.BackendInstructions)
+	maps.DeleteFunc(instructions, func(backendID, _ string) bool { return !admitted[backendID] })
+
 	return DiscoverCapabilities{
 		HasTools:             len(tools) > 0,
 		HasResources:         len(resources) > 0,
 		HasResourceTemplates: len(templates) > 0,
 		HasPrompts:           len(prompts) > 0,
+		BackendInstructions:  instructions,
 	}, nil
 }
 
@@ -974,24 +980,35 @@ func (c *coreVMCP) authorizedBackends(
 		return nil, err
 	}
 
-	allowed := make(map[string]struct{})
-	for i := range tools {
-		allowed[tools[i].BackendID] = struct{}{}
-	}
-	for i := range resources {
-		allowed[resources[i].BackendID] = struct{}{}
-	}
-	for i := range prompts {
-		allowed[prompts[i].BackendID] = struct{}{}
-	}
-
+	allowed := backendIDsOf(tools, resources, nil, prompts)
 	out := make([]vmcp.Backend, 0, len(allowed))
 	for i := range all {
-		if _, ok := allowed[all[i].ID]; ok {
+		if allowed[all[i].ID] {
 			out = append(out, all[i])
 		}
 	}
 	return out, nil
+}
+
+// backendIDsOf returns the IDs of the backends that own at least one of the
+// given capabilities.
+func backendIDsOf(
+	tools []vmcp.Tool, resources []vmcp.Resource, templates []vmcp.ResourceTemplate, prompts []vmcp.Prompt,
+) map[string]bool {
+	ids := make(map[string]bool)
+	for i := range tools {
+		ids[tools[i].BackendID] = true
+	}
+	for i := range resources {
+		ids[resources[i].BackendID] = true
+	}
+	for i := range templates {
+		ids[templates[i].BackendID] = true
+	}
+	for i := range prompts {
+		ids[prompts[i].BackendID] = true
+	}
+	return ids
 }
 
 // advertisedTools returns the aggregated backend tools, without those named

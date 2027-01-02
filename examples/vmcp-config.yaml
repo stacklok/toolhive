@@ -119,6 +119,17 @@ aggregation:
           name: "jira_create_issue"
           description: "Create a Jira issue"
 
+# ===== INSTRUCTIONS =====
+# Text that clients commonly add to the model's context when they connect
+instructions:
+  mode: append  # append | prepend | replace (replace cannot be combined with forward)
+  value: "Ask before you change a production system."
+
+  # Also send the instructions of the backends that the client may use.
+  # Only for backends you trust: the text reaches the model as they wrote it.
+  forward:
+    maxLength: 16384  # Most characters of forwarded text; a backend that does not fit is left out
+
 # ===== OPERATIONAL SETTINGS =====
 operational:
   timeouts:

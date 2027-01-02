@@ -68,7 +68,7 @@ func TestSSEClient_PinsMessageEndpointToBackendOrigin(t *testing.T) {
 
 	initCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, _, err = initializeClient(initCtx, c)
+	_, err = initializeClient(initCtx, c)
 	require.Error(t, err, "initialization must fail when the endpoint names another origin")
 	assert.Zero(t, attackerHits.Load(), "no request may reach the host the endpoint event names")
 	assert.False(t, attackerSawSecret.Load(), "the forwarded credential must not reach another origin")

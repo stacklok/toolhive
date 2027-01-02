@@ -189,6 +189,14 @@ spec:
                 type: string
               instructions:
                 properties:
+                  forward:
+                    properties:
+                      maxLength:
+                        default: 16384
+                        maximum: 65536
+                        minimum: 1
+                        type: integer
+                    type: object
                   mode:
                     default: append
                     enum:
@@ -201,9 +209,14 @@ spec:
                     minLength: 1
                     pattern: \S
                     type: string
-                required:
-                - value
                 type: object
+                x-kubernetes-validations:
+                - message: value is required unless forward is set (VirtualMCPServer
+                    only)
+                  rule: has(self.value) || has(self.forward)
+                - message: mode replace would drop the forwarded instructions; use
+                    append or prepend with forward
+                  rule: '!has(self.forward) || !has(self.mode) || self.mode != ''replace'''
               maxRequestBodySize:
                 format: int64
                 minimum: 0
@@ -1083,6 +1096,8 @@ spec:
             - message: oidcConfigRef.tokenHeader is only supported on VirtualMCPServer
               rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)
                 || size(self.oidcConfigRef.tokenHeader) == 0'
+            - message: instructions.forward is only supported on VirtualMCPServer
+              rule: '!has(self.instructions) || !has(self.instructions.forward)'
           status:
             properties:
               authServerConfigHash:
@@ -1465,6 +1480,25 @@ spec:
                   instructions to the model's context, so this adds policy or usage guidance
                   without changing the server.
                 properties:
+                  forward:
+                    description: |-
+                      Forward adds the instructions of a VirtualMCPServer's backends to the
+                      server's instructions, before mode combines them with value. An empty
+                      object turns it on with the defaults, and value may then be left out. A
+                      client receives the instructions of the backends it may use when it
+                      connects, and keeps them until it reconnects. Only a VirtualMCPServer
+                      supports it.
+                    properties:
+                      maxLength:
+                        default: 16384
+                        description: |-
+                          MaxLength is the most characters the forwarded text may have, including
+                          the line that names each backend. The instructions of a backend that do
+                          not fit are left out whole, never cut.
+                        maximum: 65536
+                        minimum: 1
+                        type: integer
+                    type: object
                   mode:
                     default: append
                     description: |-
@@ -1487,9 +1521,14 @@ spec:
                     minLength: 1
                     pattern: \S
                     type: string
-                required:
-                - value
                 type: object
+                x-kubernetes-validations:
+                - message: value is required unless forward is set (VirtualMCPServer
+                    only)
+                  rule: has(self.value) || has(self.forward)
+                - message: mode replace would drop the forwarded instructions; use
+                    append or prepend with forward
+                  rule: '!has(self.forward) || !has(self.mode) || self.mode != ''replace'''
               maxRequestBodySize:
                 description: |-
                   MaxRequestBodySize is the maximum inbound MCP proxy request body size in bytes.
@@ -3159,6 +3198,8 @@ spec:
             - message: oidcConfigRef.tokenHeader is only supported on VirtualMCPServer
               rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)
                 || size(self.oidcConfigRef.tokenHeader) == 0'
+            - message: instructions.forward is only supported on VirtualMCPServer
+              rule: '!has(self.instructions) || !has(self.instructions.forward)'
           status:
             description: MCPServerStatus defines the observed state of MCPServer
             properties:

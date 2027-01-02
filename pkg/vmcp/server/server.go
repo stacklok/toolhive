@@ -384,6 +384,11 @@ type Server struct {
 	// owner's DELETE can cancel them (open_requests.go).
 	openRequests openRequests
 
+	// leftOutInstructions holds the ID of each backend whose instructions did
+	// not fit in the forwarded text, so that each is logged once
+	// (instructions.go).
+	leftOutInstructions sync.Map
+
 	// optimizerFactory builds a per-session optimizer over the core's advertised
 	// tools. Set only when the optimizer is enabled (nil otherwise). When non-nil,
 	// session registration advertises find_tool/
@@ -819,9 +824,11 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	// the request a response answers. vMCP serves Streamable HTTP only, so
 	// LegacySSE stays unset: of its GET streams, the middleware reads only
 	// one a GET with Last-Event-ID resumes, which may replay a result.
+	// The text instructions.forward adds goes into initialize results here;
+	// dispatchModernDiscover puts it into its own result.
 	if s.config.Instructions != nil {
-		instructionsMiddleware, err := mcpparser.NewInstructionsMiddleware(
-			mcpparser.InstructionsMiddlewareParams{Instructions: *s.config.Instructions})
+		instructionsMiddleware, err := mcpparser.NewInstructionsMiddleware(mcpparser.InstructionsMiddlewareParams{
+			Instructions: *s.config.Instructions, Forwarded: s.initializeInstructions})
 		if err != nil {
 			return nil, fmt.Errorf("invalid instructions configuration: %w", err)
 		}

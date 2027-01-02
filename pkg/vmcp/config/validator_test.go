@@ -1930,6 +1930,7 @@ func TestValidator_ValidateInstructions(t *testing.T) {
 		{name: "valid", instructions: &instructions.Config{Mode: instructions.ModePrepend, Value: "policy"}},
 		{name: "unknown mode", instructions: &instructions.Config{Mode: "after", Value: "policy"}, errMsg: "instructions: invalid instructions mode"},
 		{name: "empty value", instructions: &instructions.Config{}, errMsg: "instructions: instructions value must not be empty"},
+		{name: "forward without a value", instructions: &instructions.Config{Forward: &instructions.Forward{}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

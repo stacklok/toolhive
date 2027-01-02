@@ -72,4 +72,39 @@ var _ = Describe("CEL and schema validation for VirtualMCPServer instructions",
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("spec.instructions.value"))
 		})
+
+		It("accepts forward without a value and sets its defaults", func() {
+			vmcp := newVirtualMCPServerWithInstructions(
+				"vmcp-instructions-forward", &instructions.Config{Forward: &instructions.Forward{}}, nil)
+			Expect(k8sClient.Create(ctx, vmcp)).To(Succeed())
+			Expect(vmcp.Spec.Instructions).To(Equal(&instructions.Config{
+				Mode:    instructions.ModeAppend,
+				Forward: &instructions.Forward{MaxLength: instructions.DefaultForwardLength},
+			}))
+		})
+
+		// Admission and Validate must agree, or a resource is admitted whose
+		// vMCP does not start.
+		DescribeTable("rejects what Validate rejects", func(name string, cfg instructions.Config, message string) {
+			Expect(cfg.Validate()).NotTo(Succeed())
+			for level, vmcp := range map[string]*mcpv1beta1.VirtualMCPServer{
+				"top":    newVirtualMCPServerWithInstructions(name+"-top", cfg.DeepCopy(), nil),
+				"config": newVirtualMCPServerWithInstructions(name+"-config", nil, cfg.DeepCopy()),
+			} {
+				err := k8sClient.Create(ctx, vmcp)
+				Expect(err).To(HaveOccurred(), level)
+				Expect(err.Error()).To(ContainSubstring(message), level)
+			}
+		},
+			Entry("neither a value nor forward", "vmcp-instructions-empty",
+				instructions.Config{Mode: instructions.ModeAppend}, "value is required unless forward is set"),
+			Entry("forward together with mode replace", "vmcp-instructions-replace",
+				instructions.Config{Mode: instructions.ModeReplace, Value: "policy", Forward: &instructions.Forward{}},
+				"mode replace would drop the forwarded instructions"),
+			Entry("a forward length over the bound", "vmcp-instructions-maxlength",
+				instructions.Config{Forward: &instructions.Forward{MaxLength: instructions.MaxForwardLength + 1}},
+				"instructions.forward.maxLength"),
+			Entry("a negative forward length", "vmcp-instructions-minlength",
+				instructions.Config{Forward: &instructions.Forward{MaxLength: -1}}, "instructions.forward.maxLength"),
+		)
 	})

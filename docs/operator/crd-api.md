@@ -1030,7 +1030,26 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `mode` _[mcp.instructions.Mode](#mcpinstructionsmode)_ | Mode says how value combines with the instructions the server returns.<br />replace returns value alone. append returns the server's instructions,<br />a blank line, and value. prepend returns value, a blank line, and the<br />server's instructions. When the server returns no instructions, every<br />mode returns value alone. | append | Enum: [replace append prepend] <br />Optional: \{\} <br /> |
-| `value` _string_ | Value is the text that mode combines with the server's instructions.<br />Leading and trailing ASCII white space (tab, LF, FF, CR, space) is<br />dropped, and a value that is only such white space is rejected. |  | MaxLength: 65536 <br />MinLength: 1 <br />Pattern: `\S` <br />Required: \{\} <br /> |
+| `value` _string_ | Value is the text that mode combines with the server's instructions.<br />Leading and trailing ASCII white space (tab, LF, FF, CR, space) is<br />dropped, and a value that is only such white space is rejected. |  | MaxLength: 65536 <br />MinLength: 1 <br />Pattern: `\S` <br />Optional: \{\} <br /> |
+| `forward` _[mcp.instructions.Forward](#mcpinstructionsforward)_ | Forward adds the instructions of a VirtualMCPServer's backends to the<br />server's instructions, before mode combines them with value. An empty<br />object turns it on with the defaults, and value may then be left out. A<br />client receives the instructions of the backends it may use when it<br />connects, and keeps them until it reconnects. Only a VirtualMCPServer<br />supports it. |  | Optional: \{\} <br /> |
+
+
+#### mcp.instructions.Forward
+
+
+
+Forward makes a VirtualMCPServer add the instructions of its backends to its
+own. They reach the model's context as the backends wrote them, so use it
+only with backends you trust.
+
+
+
+_Appears in:_
+- [mcp.instructions.Config](#mcpinstructionsconfig)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `maxLength` _integer_ | MaxLength is the most characters the forwarded text may have, including<br />the line that names each backend. The instructions of a backend that do<br />not fit are left out whole, never cut. | 16384 | Maximum: 65536 <br />Minimum: 1 <br />Optional: \{\} <br /> |
 
 
 

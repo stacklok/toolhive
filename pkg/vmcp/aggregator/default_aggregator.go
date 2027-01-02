@@ -195,6 +195,7 @@ func (a *defaultAggregator) QueryCapabilities(ctx context.Context, backend vmcp.
 		SupportsLogging:   capabilities.SupportsLogging,
 		SupportsSampling:  capabilities.SupportsSampling,
 		UnavailableLists:  capabilities.UnavailableLists,
+		Instructions:      capabilities.Instructions,
 	}
 
 	span.SetAttributes(
@@ -714,6 +715,22 @@ func unavailableLists(capabilities map[string]*BackendCapabilities) map[string][
 	return out
 }
 
+// backendInstructions maps each queried backend that sent instructions to
+// them, or returns nil when none did.
+func backendInstructions(capabilities map[string]*BackendCapabilities) map[string]string {
+	var out map[string]string
+	for id, caps := range capabilities {
+		if caps.Instructions == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[id] = caps.Instructions
+	}
+	return out
+}
+
 // pendingBackends maps each queried backend that is pending upstream
 // authorization to its error, or returns nil when none is.
 func pendingBackends(capabilities map[string]*BackendCapabilities) map[string]*authtypes.DelegatedAuthRequiredError {
@@ -783,6 +800,7 @@ func (a *defaultAggregator) AggregateCapabilities(
 	// Update metadata with backend count
 	aggregated.Metadata.BackendCount = len(backends)
 	aggregated.UnavailableLists = unavailableLists(capabilities)
+	aggregated.BackendInstructions = backendInstructions(capabilities)
 
 	span.SetAttributes(
 		attribute.Int("aggregated.backends", aggregated.Metadata.BackendCount),

@@ -6,6 +6,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -27,18 +28,20 @@ func TestLoadUpstreamTokens_Outcomes(t *testing.T) {
 
 	bound := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: admissionAudience}
 	github := upstreamtoken.UpstreamCredential{AccessToken: "gh-token", IDToken: "gh-id"}
+	timeout := fmt.Errorf("%w: %w", upstreamtoken.ErrRefreshFailed, context.DeadlineExceeded)
 
 	tests := []struct {
-		name         string
-		creds        map[string]upstreamtoken.UpstreamCredential
-		failed       map[string]error
-		readerErr    error
-		wantStorage  bool
-		wantReauth   bool
-		wantFailed   []string
-		wantStored   []string
-		wantTokens   map[string]string
-		wantIDTokens map[string]string
+		name            string
+		creds           map[string]upstreamtoken.UpstreamCredential
+		failed          map[string]error
+		readerErr       error
+		wantStorage     bool
+		wantReauth      bool
+		wantUnavailable bool
+		wantFailed      []string
+		wantStored      []string
+		wantTokens      map[string]string
+		wantIDTokens    map[string]string
 	}{
 		{
 			name:         "credentials are projected",
@@ -56,6 +59,19 @@ func TestLoadUpstreamTokens_Outcomes(t *testing.T) {
 			name:       "failed providers are reported sorted",
 			creds:      map[string]upstreamtoken.UpstreamCredential{"github": github},
 			failed:     map[string]error{"zeta": upstreamtoken.ErrRefreshFailed, "alpha": upstreamtoken.ErrRefreshFailed},
+			wantReauth: true,
+			wantFailed: []string{"alpha", "zeta"},
+		},
+		{
+			name:            "transient refresh failures keep the session and report the providers sorted",
+			creds:           map[string]upstreamtoken.UpstreamCredential{"github": github},
+			failed:          map[string]error{"zeta": timeout, "alpha": timeout},
+			wantUnavailable: true,
+			wantFailed:      []string{"alpha", "zeta"},
+		},
+		{
+			name:       "one other failure beside a transient one is a reauth",
+			failed:     map[string]error{"zeta": timeout, "alpha": upstreamtoken.ErrRefreshFailed},
 			wantReauth: true,
 			wantFailed: []string{"alpha", "zeta"},
 		},
@@ -92,12 +108,21 @@ func TestLoadUpstreamTokens_Outcomes(t *testing.T) {
 			err := bound.LoadUpstreamTokens(context.Background(), reader, token, identity)
 
 			var reauth *UpstreamReauthRequiredError
+			var unavailable *UpstreamRefreshUnavailableError
 			switch {
 			case tt.wantStorage:
 				require.ErrorIs(t, err, ErrUpstreamStorageUnavailable)
 				require.ErrorIs(t, err, tt.readerErr)
 				require.NotContains(t, err.Error(), tsid)
+			case tt.wantUnavailable:
+				require.ErrorIs(t, err, ErrUpstreamRefreshUnavailable)
+				require.NotErrorIs(t, err, ErrUpstreamReauthRequired)
+				require.NotErrorIs(t, err, ErrUpstreamStorageUnavailable)
+				require.ErrorAs(t, err, &unavailable)
+				require.Equal(t, tt.wantFailed, unavailable.FailedProviders)
+				require.NotContains(t, err.Error(), tsid)
 			case tt.wantReauth:
+				require.NotErrorIs(t, err, ErrUpstreamRefreshUnavailable)
 				require.ErrorIs(t, err, ErrUpstreamReauthRequired)
 				require.ErrorAs(t, err, &reauth)
 				require.Equal(t, tt.wantFailed, reauth.FailedProviders)

@@ -74,6 +74,33 @@ func (*UpstreamReauthRequiredError) Is(target error) bool {
 	return target == ErrUpstreamReauthRequired
 }
 
+// ErrUpstreamRefreshUnavailable is matched (errors.Is) by the
+// *UpstreamRefreshUnavailableError that AdmissionPolicy.LoadUpstreamTokens
+// returns when providers failed to refresh and every failure is transient.
+// TokenValidator answers HTTP 503.
+var ErrUpstreamRefreshUnavailable = errors.New("upstream token refresh temporarily unavailable")
+
+// UpstreamRefreshUnavailableError reports a token session whose upstream
+// refresh failed only transiently, such as with a network error, a timeout, or
+// a 5xx or 429 from the provider's token endpoint
+// (upstreamtoken.IsTransientRefreshFailure is true for every failure). The
+// stored rows are kept, so the client must not be sent to sign in again. It
+// never carries the tsid.
+type UpstreamRefreshUnavailableError struct {
+	// FailedProviders lists, sorted, the providers whose refresh failed.
+	FailedProviders []string
+}
+
+// Error implements error.
+func (*UpstreamRefreshUnavailableError) Error() string {
+	return ErrUpstreamRefreshUnavailable.Error()
+}
+
+// Is reports whether target is ErrUpstreamRefreshUnavailable.
+func (*UpstreamRefreshUnavailableError) Is(target error) bool {
+	return target == ErrUpstreamRefreshUnavailable
+}
+
 // LoadUpstreamTokens loads the upstream credentials of the token session for an
 // identity that Identity built from t, and fills identity.UpstreamTokens and
 // identity.UpstreamIDTokens. TokenValidator calls it with the same effect.
@@ -138,6 +165,10 @@ func (*UpstreamReauthRequiredError) Is(target error) bool {
 // *UpstreamReauthRequiredError, which matches ErrUpstreamReauthRequired, when
 // any provider failed to refresh or the session holds no usable access token
 // for any provider. TokenValidator answers 401 with an invalid_token challenge.
+// When providers failed to refresh and every failure is transient
+// (upstreamtoken.IsTransientRefreshFailure), it returns an
+// *UpstreamRefreshUnavailableError instead, which matches
+// ErrUpstreamRefreshUnavailable, and TokenValidator answers 503.
 // The function never writes a response and never chooses a challenge. The tsid
 // appears only in DEBUG logs; this function never adds it to a returned error
 // or a WARN line.
@@ -217,8 +248,16 @@ func (p AdmissionPolicy) loadUpstreamCredentials(
 
 	// Conservative policy: any provider refresh failure rejects the entire
 	// request. A per-backend check would need routing context not available here.
+	// The answer is 401, unless every failure is transient: the rows are then
+	// kept and the request fails as a service failure.
 	if len(failed) > 0 {
-		return &UpstreamReauthRequiredError{FailedProviders: slices.Sorted(maps.Keys(failed))}
+		providers := slices.Sorted(maps.Keys(failed))
+		if slices.ContainsFunc(slices.Collect(maps.Values(failed)), func(err error) bool {
+			return !upstreamtoken.IsTransientRefreshFailure(err)
+		}) {
+			return &UpstreamReauthRequiredError{FailedProviders: providers}
+		}
+		return &UpstreamRefreshUnavailableError{FailedProviders: providers}
 	}
 	if creds == nil {
 		return nil

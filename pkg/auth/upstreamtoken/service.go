@@ -281,7 +281,8 @@ func (s *InProcessService) GetValidTokensForUser(
 // are refreshed transparently; providers whose access token cannot be refreshed
 // are included in the returned failed map, keyed by provider name with the
 // refresh error as the value, so downstream middleware can return a clean 401
-// for the access-token use case. The IDToken on a returned entry is
+// for the access-token use case, or a 503 when every failure is transient
+// (IsTransientRefreshFailure). The IDToken on a returned entry is
 // the rotated ID token when a refresh produced one (OIDC Core 1.0 §12.2),
 // otherwise the original JWT captured at the initial OIDC login; it is not
 // independently validated for freshness and may be empty if the upstream login
@@ -350,7 +351,9 @@ func (s *InProcessService) GetAllUpstreamCredentials(
 
 // credentialFor returns the usable credential for one stored row, refreshing it
 // when the access token is expired or the ID token needs rotating. A refresh
-// failure is logged here and returned so the caller records it as failed.
+// failure is returned so the caller records it as failed. It is logged here
+// unless it is transient (IsTransientRefreshFailure): refreshOrFail has logged
+// that one, and it does not end the provider's connection.
 func (s *InProcessService) credentialFor(
 	ctx context.Context, sessionID, providerName string, tokens *storage.UpstreamTokens,
 ) (UpstreamCredential, error) {
@@ -359,11 +362,13 @@ func (s *InProcessService) credentialFor(
 		if s.shouldRefreshForIDToken(ctx, sessionID, providerName, tokens) {
 			cred, idErr := s.refreshForIDToken(ctx, sessionID, providerName, tokens, true, "")
 			if idErr != nil {
-				slog.WarnContext(ctx, "upstream credential unusable after a failed refresh; provider will require re-authentication",
-					"session_id", sessionID,
-					"provider", providerName,
-					"error", idErr,
-				)
+				if !IsTransientRefreshFailure(idErr) {
+					slog.WarnContext(ctx, "upstream credential unusable after a failed refresh; provider will require re-authentication",
+						"session_id", sessionID,
+						"provider", providerName,
+						"error", idErr,
+					)
+				}
 				return UpstreamCredential{}, idErr
 			}
 			return *cred, nil
@@ -377,11 +382,13 @@ func (s *InProcessService) credentialFor(
 	// Token is expired — attempt refresh.
 	refreshed, refreshErr := s.refreshOrFail(ctx, sessionID, providerName, tokens, true, "", false)
 	if refreshErr != nil {
-		slog.WarnContext(ctx, "upstream token refresh failed; provider will require re-authentication",
-			"session_id", sessionID,
-			"provider", providerName,
-			"error", refreshErr,
-		)
+		if !IsTransientRefreshFailure(refreshErr) {
+			slog.WarnContext(ctx, "upstream token refresh failed; provider will require re-authentication",
+				"session_id", sessionID,
+				"provider", providerName,
+				"error", refreshErr,
+			)
+		}
 		return UpstreamCredential{}, refreshErr
 	}
 	// refreshOrFail carries through the rotated ID token when the provider

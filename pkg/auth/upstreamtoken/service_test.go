@@ -7,8 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -18,9 +21,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	storagemocks "github.com/stacklok/toolhive/pkg/authserver/storage/mocks"
+	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 )
 
 func TestInProcessService_GetValidTokens(t *testing.T) {
@@ -972,6 +977,131 @@ func TestInProcessService_GetAllUpstreamCredentials_IDTokenRefreshRemovedRow(t *
 	assert.Empty(t, creds)
 	require.Len(t, failed, 1)
 	assert.ErrorIs(t, failed["entra"], ErrRefreshFailed)
+}
+
+// warnRecorder is a slog handler that keeps the message of each record at WARN
+// or above.
+type warnRecorder struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (*warnRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (r *warnRecorder) WithAttrs([]slog.Attr) slog.Handler     { return r }
+func (r *warnRecorder) WithGroup(string) slog.Handler          { return r }
+func (r *warnRecorder) Handle(_ context.Context, rec slog.Record) error {
+	if rec.Level < slog.LevelWarn {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.msgs = append(r.msgs, rec.Message)
+	return nil
+}
+
+func (r *warnRecorder) messages() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.msgs)
+}
+
+// TestInProcessService_GetAllUpstreamCredentials_ReauthWarningOnlyWhenNotTransient
+// pins that a refresh failure that is not transient is logged at WARN as one
+// that makes the provider require re-authentication, and a transient one is
+// not, both when an expired access token triggered the refresh and when only an
+// expired ID token did.
+//
+//nolint:paralleltest // slog.SetDefault is process-global
+func TestInProcessService_GetAllUpstreamCredentials_ReauthWarningOnlyWhenNotTransient(t *testing.T) {
+	unavailable := &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}}
+
+	tests := []struct {
+		name string
+		// accessTokenTTL is the stored access token's remaining lifetime; a
+		// negative one makes the access token trigger the refresh, a positive
+		// one leaves only the expired ID token to trigger it.
+		accessTokenTTL    time.Duration
+		refreshTakes      time.Duration
+		refreshErr        error
+		rowRemoved        bool
+		wantReauthWarning bool
+	}{
+		{
+			name:           "expired access token, token endpoint answered 503",
+			accessTokenTTL: -time.Hour,
+			refreshErr:     unavailable,
+		},
+		{
+			name:              "expired access token, refresh grant rejected",
+			accessTokenTTL:    -time.Hour,
+			refreshErr:        fmt.Errorf("token refresh: %w", upstream.ErrGrantRejected),
+			wantReauthWarning: true,
+		},
+		{
+			name:           "expired ID token, token endpoint answered 503 after the access token expired",
+			accessTokenTTL: time.Minute,
+			refreshTakes:   2 * time.Minute,
+			refreshErr:     unavailable,
+		},
+		{
+			name:              "expired ID token, token endpoint answered 503 and the refresh removed the row",
+			accessTokenTTL:    30 * time.Minute,
+			refreshErr:        unavailable,
+			rowRemoved:        true,
+			wantReauthWarning: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rec := &warnRecorder{}
+				previous := slog.Default()
+				slog.SetDefault(slog.New(rec))
+				t.Cleanup(func() { slog.SetDefault(previous) })
+
+				row := &storage.UpstreamTokens{
+					ProviderID:   "entra",
+					AccessToken:  "access-token",
+					RefreshToken: "refresh-token",
+					IDToken:      signedIDToken(t, time.Now().Add(-10*time.Minute)),
+					ExpiresAt:    time.Now().Add(tt.accessTokenTTL),
+				}
+				ctrl := gomock.NewController(t)
+				mockStorage := storagemocks.NewMockUpstreamTokenStorage(ctrl)
+				allowRowIDResolution(mockStorage)
+				mockStorage.EXPECT().GetAllUpstreamTokens(gomock.Any(), "session-1").
+					Return(map[string]*storage.UpstreamTokens{"entra": row}, nil)
+				if tt.rowRemoved {
+					mockStorage.EXPECT().GetUpstreamTokens(gomock.Any(), "session-1", "entra").
+						Return(nil, storage.ErrNotFound)
+				}
+				mockRefresher := storagemocks.NewMockUpstreamTokenRefresher(ctrl)
+				mockRefresher.EXPECT().RefreshAndStore(gomock.Any(), "session-1", row).
+					DoAndReturn(func(context.Context, string, *storage.UpstreamTokens) (*storage.UpstreamTokens, error) {
+						time.Sleep(tt.refreshTakes)
+						return nil, tt.refreshErr
+					})
+
+				creds, failed, err := NewInProcessService(mockStorage, mockRefresher).
+					GetAllUpstreamCredentials(t.Context(), "session-1")
+
+				require.NoError(t, err)
+				assert.Empty(t, creds)
+				require.ErrorIs(t, failed["entra"], ErrRefreshFailed)
+				require.Equal(t, !tt.wantReauthWarning, IsTransientRefreshFailure(failed["entra"]))
+				msgs := rec.messages()
+				assert.Contains(t, msgs, "upstream token refresh failed")
+				reauth := slices.DeleteFunc(msgs, func(msg string) bool {
+					return !strings.Contains(msg, "provider will require re-authentication")
+				})
+				if tt.wantReauthWarning {
+					assert.Len(t, reauth, 1)
+				} else {
+					assert.Empty(t, reauth)
+				}
+			})
+		})
+	}
 }
 
 func TestIDTokenExpired(t *testing.T) {

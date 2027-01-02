@@ -69,7 +69,9 @@ type TokenReader interface {
 	// upstream IDP rejected the refresh) to the reason, using the same sentinel
 	// errors as Service.GetValidTokens. Those providers are omitted from the
 	// creds map. Callers should treat a non-empty failed map as a signal to
-	// return HTTP 401 + WWW-Authenticate so the client can re-authenticate. An
+	// return HTTP 401 + WWW-Authenticate so the client can re-authenticate,
+	// unless every failure is transient (upstreamtoken.IsTransientRefreshFailure):
+	// the stored rows are then kept and the answer is HTTP 503. An
 	// upstream that definitively rejected the refresh (the IdP answered
 	// invalid_grant, or an equivalent code that oautherr.IsRejectedRefreshGrant
 	// accepts) satisfies errors.Is(err, upstream.ErrGrantRejected); a

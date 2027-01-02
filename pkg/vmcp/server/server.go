@@ -775,8 +775,9 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	// Upstream token refresh failures are detected inside AuthMiddleware itself:
 	// GetAllUpstreamCredentials returns a non-empty failed-provider map when
 	// any upstream refresh fails, and the middleware short-circuits with
-	// HTTP 401 + WWW-Authenticate. Audit wraps auth, so those 401s (and every
-	// other rejection from the inner chain) still produce an audit event; the
+	// HTTP 401 + WWW-Authenticate, or with HTTP 503 when every failure is
+	// transient. Audit wraps auth, so those answers (and every other rejection
+	// from the inner chain) still produce an audit event; the
 	// authenticated identity and parsed MCP data are read back through the
 	// holder carriers (auth.IdentityHolder, mcp.ParsedRequestHolder) that the
 	// inner auth/parser middlewares fill.

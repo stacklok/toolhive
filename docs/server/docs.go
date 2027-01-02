@@ -5912,6 +5912,9 @@ const docTemplate = `{
                         },
                         "type": "array",
                         "uniqueItems": false
+                    },
+                    "sentinel_auth": {
+                        "$ref": "#/components/schemas/storage.ACLUserRunConfig"
                     }
                 },
                 "type": "object"

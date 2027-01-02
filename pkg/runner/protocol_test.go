@@ -88,6 +88,21 @@ func TestPackageNameToImageName(t *testing.T) {
 			expected: "github-com-user-repo",
 		},
 		{
+			name:     "pypi package with extra and pin",
+			input:    "package[extra]==1.0",
+			expected: "package-extra---1-0",
+		},
+		{
+			name:     "package with trailing extra",
+			input:    "package[cli]",
+			expected: "package-cli",
+		},
+		{
+			name:     "go module with build metadata",
+			input:    "github.com/user/repo@v2.0.0+incompatible",
+			expected: "github-com-user-repo-v2-0-0-incompatible",
+		},
+		{
 			name:     "package with version",
 			input:    "github.com/user/repo@v1.0.0",
 			expected: "github-com-user-repo-v1-0-0",

@@ -781,3 +781,21 @@ func TestPackageNameIsQuotedInRunInstructions(t *testing.T) {
 		})
 	}
 }
+
+func TestGetDockerfileTemplateUVXExecutableName(t *testing.T) {
+	t.Parallel()
+
+	for _, pkg := range []string{"package==1.0", "package~=1.0", "package[extra]", "package[extra]==1.0", "package[extra]@1.0"} {
+		t.Run(pkg, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := GetDockerfileTemplate(TransportTypeUVX, TemplateData{MCPPackage: pkg})
+			if err != nil {
+				t.Fatalf("GetDockerfileTemplate() error = %v", err)
+			}
+			if !strings.Contains(got, "exec 'package'") {
+				t.Errorf("ENTRYPOINT does not run the 'package' executable for %q", pkg)
+			}
+		})
+	}
+}

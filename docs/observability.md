@@ -110,6 +110,7 @@ maintaining the modular architecture of ToolHive's middleware system.
 | `--otel-env-vars` | string[] | `nil` | Environment variables to include in spans (comma-separated) |
 | `--otel-custom-attributes` | string | `""` | Custom resource attributes (`key1=value1,key2=value2`) |
 | `--otel-use-legacy-attributes` | bool | `true` | Emit legacy attribute names alongside new OTEL semantic convention names |
+| `--otel-omit-tool-call-content` | bool | `false` | Leave tool-call arguments and backend error messages off spans (see [Leaving tool-call content off spans](#leaving-tool-call-content-off-spans)) |
 
 ### Configuration File
 
@@ -664,6 +665,30 @@ span, the latest outcome replaces earlier values (last write wins).
 Argument values under keys that look sensitive (containing `password`, `token`,
 `secret`, `key`, `auth`, `credential`, or `private`, case-insensitive) are
 replaced with `[REDACTED]` at any nesting depth, including inside arrays.
+
+#### Leaving tool-call content off spans
+
+Tool arguments are recorded by default. If your tool calls carry content that
+must not reach the trace backend, such as message text, set
+`omitToolCallContent: true` under `openTelemetry.tracing` in the
+`MCPTelemetryConfig`, or pass `--otel-omit-tool-call-content` to `thv run`.
+With it set:
+
+- a `tools/call` span carries no `gen_ai.tool.call.arguments` (nor the legacy
+  `mcp.tool.arguments`);
+- a failed vMCP backend call keeps the `Error` status with the fixed
+  description `backend call failed` instead of the error message, and records
+  no `exception` event, because a backend's error message can quote the call's
+  arguments;
+- a failed vMCP workflow (`core.ExecuteWorkflow`) does the same with the fixed
+  description `workflow execution failed`, because a step's error can quote its
+  arguments or the tool's error output;
+- the optimizer spans do the same with the fixed description
+  `optimizer call failed`, and `optimizer.FindTool` carries no
+  `tool_description` attribute.
+
+Tool names, methods, status codes, and metrics stay as they are. The setting
+applies to every server or VirtualMCPServer that references the configuration.
 
 **For `prompts/get`:**
 

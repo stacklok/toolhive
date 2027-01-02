@@ -159,6 +159,7 @@ thv run [flags] SERVER_OR_IMAGE_OR_PROTOCOL [-- ARGS...]
       --otel-insecure[=true|false]                         Connect to the OpenTelemetry endpoint using HTTP instead of HTTPS (default false)
       --otel-metrics-enabled[=true|false]                  Enable OTLP metrics export (when OTLP endpoint is configured) (default true)
       --otel-metrics-on-transport-port[=true|false]        Also serve Prometheus /metrics on the transport port, alongside the diagnostics port. Deprecated: this is a migration aid and the default will become false; see https://github.com/stacklok/toolhive/issues/6384 for the timeline. Move scrapers to the diagnostics port and set this to false to verify. (default true)
+      --otel-omit-tool-call-content[=true|false]           Leave tool-call arguments and backend error messages off spans
       --otel-sample-unsampled-parents[=true|false]         Sample requests whose incoming trace context is marked as not sampled at --otel-sampling-rate instead of recording no span for them
       --otel-sampling-rate float                           OpenTelemetry trace sampling rate (0.0-1.0) (default 0.1)
       --otel-service-name string                           OpenTelemetry service name (defaults to thv-<workload-name>)

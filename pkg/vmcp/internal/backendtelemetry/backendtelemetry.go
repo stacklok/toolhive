@@ -31,6 +31,11 @@ import (
 
 const (
 	instrumentationName = "github.com/stacklok/toolhive/pkg/vmcp"
+
+	// failedCallStatus is the span status description of a failed backend call
+	// when error text is omitted. The error message can quote the call's
+	// arguments, and its Go type names only the wrapper the client built.
+	failedCallStatus = "backend call failed"
 )
 
 var (
@@ -62,12 +67,16 @@ func RecordRevisionReclassification(ctx context.Context) {
 
 // MonitorBackends decorates the backend client so it records telemetry on each method call.
 // It also emits a gauge for the number of backends discovered once, since the number of backends is static.
+// When omitErrorText is true, a failed call's span records a fixed text as its
+// status description instead of the error message, and no exception event; see
+// telemetry.Config.OmitToolCallContent.
 func MonitorBackends(
 	ctx context.Context,
 	meterProvider metric.MeterProvider,
 	tracerProvider trace.TracerProvider,
 	backends []vmcp.Backend,
 	backendClient vmcp.BackendClient,
+	omitErrorText bool,
 ) (vmcp.BackendClient, error) {
 	meter := meterProvider.Meter(instrumentationName)
 
@@ -125,6 +134,7 @@ func MonitorBackends(
 		toolErrorsTotal:         toolErrorsTotal,
 		requestsDuration:        requestsDuration,
 		clientOperationDuration: clientOperationDuration,
+		omitErrorText:           omitErrorText,
 	}, nil
 }
 
@@ -137,6 +147,9 @@ type telemetryBackendClient struct {
 	toolErrorsTotal         metric.Int64Counter
 	requestsDuration        metric.Float64Histogram
 	clientOperationDuration metric.Float64Histogram
+
+	// omitErrorText keeps error messages off spans; see MonitorBackends.
+	omitErrorText bool
 }
 
 var _ vmcp.BackendClient = telemetryBackendClient{}
@@ -252,8 +265,12 @@ func (t telemetryBackendClient) record(
 			t.clientOperationDuration.Record(ctx, duration.Seconds(), specMetricAttrsWithError)
 
 			t.errorsTotal.Add(ctx, 1, legacyMetricAttrs)
-			span.RecordError(*err)
-			span.SetStatus(codes.Error, (*err).Error())
+			if t.omitErrorText {
+				span.SetStatus(codes.Error, failedCallStatus)
+			} else {
+				span.RecordError(*err)
+				span.SetStatus(codes.Error, (*err).Error())
+			}
 		} else {
 			t.clientOperationDuration.Record(ctx, duration.Seconds(), specMetricAttrs)
 		}

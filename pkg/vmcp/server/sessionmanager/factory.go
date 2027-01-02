@@ -25,6 +25,12 @@ import (
 
 const instrumentationName = "github.com/stacklok/toolhive/pkg/vmcp"
 
+// failedOptimizerCallStatus is the span status description of a failed
+// optimizer.FindTool or optimizer.CallTool when tool-call content is omitted.
+// The error message can quote the tool description or the called tool's
+// arguments.
+const failedOptimizerCallStatus = "optimizer call failed"
+
 // defaultCacheCapacity is the fallback used when FactoryConfig.CacheCapacity is
 // zero (the Go zero value). This ensures the cache is always bounded; omitting
 // CacheCapacity from a config does not silently enable unbounded growth.
@@ -139,6 +145,7 @@ func resolveOptimizer(cfg *FactoryConfig) (
 				cfg.TelemetryProvider.MeterProvider(),
 				cfg.TelemetryProvider.TracerProvider(),
 				factory,
+				cfg.TelemetryProvider.OmitToolCallContent(),
 			)
 			if err != nil {
 				return nil, nil, fmt.Errorf("failed to monitor optimizer: %w", err)
@@ -158,6 +165,7 @@ func resolveOptimizer(cfg *FactoryConfig) (
 				cfg.TelemetryProvider.MeterProvider(),
 				cfg.TelemetryProvider.TracerProvider(),
 				factory,
+				cfg.TelemetryProvider.OmitToolCallContent(),
 			)
 			if err != nil {
 				if cleanupErr := rawCleanup(context.Background()); cleanupErr != nil {
@@ -174,10 +182,15 @@ func resolveOptimizer(cfg *FactoryConfig) (
 
 // monitorOptimizer wraps an optimizer factory so that every Optimizer instance
 // produced by it is decorated with telemetry (metrics + traces).
+// When omitToolCallContent is true, the optimizer.FindTool span carries no
+// tool_description attribute, and a failed call's span records a fixed text as
+// its status description instead of the error message, and no exception event;
+// see telemetry.Config.OmitToolCallContent.
 func monitorOptimizer(
 	meterProvider metric.MeterProvider,
 	tracerProvider trace.TracerProvider,
 	factory func(context.Context, []mcpserver.ServerTool) (optimizer.Optimizer, error),
+	omitToolCallContent bool,
 ) (func(context.Context, []mcpserver.ServerTool) (optimizer.Optimizer, error), error) {
 	meter := meterProvider.Meter(instrumentationName)
 
@@ -280,6 +293,7 @@ func monitorOptimizer(
 			callToolErrors:      callToolErrors,
 			callToolNotFound:    callToolNotFound,
 			callToolDuration:    callToolDuration,
+			omitToolCallContent: omitToolCallContent,
 		}, nil
 	}
 
@@ -300,6 +314,10 @@ type telemetryOptimizer struct {
 	callToolErrors   metric.Int64Counter
 	callToolNotFound metric.Int64Counter
 	callToolDuration metric.Float64Histogram
+
+	// omitToolCallContent keeps the tool description and error messages off
+	// spans; see monitorOptimizer.
+	omitToolCallContent bool
 }
 
 var _ optimizer.Optimizer = (*telemetryOptimizer)(nil)
@@ -309,9 +327,11 @@ var _ optimizer.Optimizer = (*telemetryOptimizer)(nil)
 const callToolOutcomeURLElicitationRequired = "url_elicitation_required"
 
 func (t *telemetryOptimizer) FindTool(ctx context.Context, input optimizer.FindToolInput) (*optimizer.FindToolOutput, error) {
-	ctx, span := t.tracer.Start(ctx, "optimizer.FindTool",
-		trace.WithAttributes(attribute.String("tool_description", input.ToolDescription)),
-	)
+	var spanOpts []trace.SpanStartOption
+	if !t.omitToolCallContent {
+		spanOpts = append(spanOpts, trace.WithAttributes(attribute.String("tool_description", input.ToolDescription)))
+	}
+	ctx, span := t.tracer.Start(ctx, "optimizer.FindTool", spanOpts...)
 	defer span.End()
 
 	start := time.Now()
@@ -324,8 +344,7 @@ func (t *telemetryOptimizer) FindTool(ctx context.Context, input optimizer.FindT
 
 	if err != nil {
 		t.findToolErrors.Add(ctx, 1)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		t.failSpan(span, err)
 		return nil, err
 	}
 
@@ -360,8 +379,7 @@ func (t *telemetryOptimizer) CallTool(ctx context.Context, input optimizer.CallT
 			return nil, err
 		}
 		t.callToolErrors.Add(ctx, 1, metricAttrs)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		t.failSpan(span, err)
 		return nil, err
 	}
 
@@ -370,4 +388,16 @@ func (t *telemetryOptimizer) CallTool(ctx context.Context, input optimizer.CallT
 	}
 
 	return result, nil
+}
+
+// failSpan marks span as failed with err. With tool-call content omitted, the
+// status description is failedOptimizerCallStatus and no exception event is
+// recorded.
+func (t *telemetryOptimizer) failSpan(span trace.Span, err error) {
+	if t.omitToolCallContent {
+		span.SetStatus(codes.Error, failedOptimizerCallStatus)
+		return
+	}
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
 }

@@ -543,7 +543,7 @@ func (m *HTTPMiddleware) addMethodSpecificAttributes(span trace.Span, parsedMCP 
 		}
 		span.SetAttributes(attribute.String("gen_ai.operation.name", "execute_tool"))
 
-		sanitizedArgs := m.sanitizeArguments(parsedMCP.Arguments)
+		sanitizedArgs := m.toolCallArguments(parsedMCP.Arguments)
 		if sanitizedArgs != "" {
 			span.SetAttributes(attribute.String("gen_ai.tool.call.arguments", sanitizedArgs))
 		}
@@ -650,6 +650,15 @@ func parseRemoteAddr(remoteAddr string) (string, int) {
 		return host, 0
 	}
 	return host, port
+}
+
+// toolCallArguments returns the sanitized arguments to record on a tools/call
+// span, or "" when the configuration leaves tool-call content off spans.
+func (m *HTTPMiddleware) toolCallArguments(arguments map[string]interface{}) string {
+	if m.config.OmitToolCallContent {
+		return ""
+	}
+	return m.sanitizeArguments(arguments)
 }
 
 // sanitizeArguments converts arguments to a safe string representation.

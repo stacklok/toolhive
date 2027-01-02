@@ -6,6 +6,7 @@ package sessionmanager
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
 	mcpserver "github.com/stacklok/toolhive-core/mcpcompat/server"
+	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/vmcp/optimizer"
 	"github.com/stacklok/toolhive/pkg/vmcp/server/internal/wireerr"
 )
@@ -324,7 +327,7 @@ func TestTelemetryOptimizer(t *testing.T) {
 				return fake, nil
 			}
 
-			wrappedFactory, err := monitorOptimizer(meterProvider, tracerProvider, factory)
+			wrappedFactory, err := monitorOptimizer(meterProvider, tracerProvider, factory, false)
 			require.NoError(t, err)
 
 			opt, err := wrappedFactory(context.Background(), nil)
@@ -368,7 +371,7 @@ func TestTelemetryOptimizer_CallToolSpan(t *testing.T) {
 				},
 			}
 			wrappedFactory, err := monitorOptimizer(sdkmetric.NewMeterProvider(), tracerProvider,
-				func(_ context.Context, _ []mcpserver.ServerTool) (optimizer.Optimizer, error) { return fake, nil })
+				func(_ context.Context, _ []mcpserver.ServerTool) (optimizer.Optimizer, error) { return fake, nil }, false)
 			require.NoError(t, err)
 			opt, err := wrappedFactory(context.Background(), nil)
 			require.NoError(t, err)
@@ -384,6 +387,88 @@ func TestTelemetryOptimizer_CallToolSpan(t *testing.T) {
 				assert.Contains(t, spans[0].Attributes(), outcome)
 			} else {
 				assert.NotContains(t, spans[0].Attributes(), outcome)
+			}
+		})
+	}
+}
+
+// TestTelemetryOptimizer_OmitToolCallContent pins that the optimizer spans read
+// the telemetry provider's OmitToolCallContent setting: unless it is on,
+// optimizer.FindTool carries the tool_description it was called with, and a
+// failed FindTool or CallTool records the error message and an exception
+// event; with it on, FindTool carries no tool_description, and a failed call
+// records the fixed description "optimizer call failed" and no event. The
+// status code is Error either way.
+func TestTelemetryOptimizer_OmitToolCallContent(t *testing.T) {
+	t.Parallel()
+
+	const (
+		description = "send a message to my wife"
+		errText     = `backend rejected message "meet me at 7"`
+	)
+
+	findTool := func(opt optimizer.Optimizer) error {
+		_, err := opt.FindTool(context.Background(), optimizer.FindToolInput{ToolDescription: description})
+		return err
+	}
+	callTool := func(opt optimizer.Optimizer) error {
+		_, err := opt.CallTool(context.Background(), optimizer.CallToolInput{ToolName: "send_message"})
+		return err
+	}
+
+	tests := []struct {
+		name            string
+		omit            bool
+		call            func(optimizer.Optimizer) error
+		wantDescription string
+		wantEvents      int
+		wantToolDesc    bool
+	}{
+		{name: "FindTool unset", call: findTool, wantDescription: errText, wantEvents: 1, wantToolDesc: true},
+		{name: "FindTool set", omit: true, call: findTool, wantDescription: "optimizer call failed"},
+		{name: "CallTool unset", call: callTool, wantDescription: errText, wantEvents: 1},
+		{name: "CallTool set", omit: true, call: callTool, wantDescription: "optimizer call failed"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			recorder := tracetest.NewSpanRecorder()
+			tracerProvider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			t.Cleanup(func() { require.NoError(t, tracerProvider.Shutdown(context.Background())) })
+
+			fake := &fakeOptimizer{
+				findToolFn: func(_ context.Context, _ optimizer.FindToolInput) (*optimizer.FindToolOutput, error) {
+					return nil, errors.New(errText)
+				},
+				callToolFn: func(_ context.Context, _ optimizer.CallToolInput) (*mcp.CallToolResult, error) {
+					return nil, errors.New(errText)
+				},
+			}
+			factory, _, err := resolveOptimizer(&FactoryConfig{
+				OptimizerFactory: func(_ context.Context, _ []mcpserver.ServerTool) (optimizer.Optimizer, error) {
+					return fake, nil
+				},
+				TelemetryProvider: telemetry.NewProviderFromOTel(
+					telemetry.Config{OmitToolCallContent: tc.omit}, tracerProvider, metricnoop.NewMeterProvider()),
+			})
+			require.NoError(t, err)
+			opt, err := factory(context.Background(), nil)
+			require.NoError(t, err)
+
+			require.Error(t, tc.call(opt))
+
+			spans := recorder.Ended()
+			require.Len(t, spans, 1)
+			assert.Equal(t, codes.Error, spans[0].Status().Code)
+			assert.Equal(t, tc.wantDescription, spans[0].Status().Description)
+			assert.Len(t, spans[0].Events(), tc.wantEvents)
+			toolDesc := attribute.String("tool_description", description)
+			if tc.wantToolDesc {
+				assert.Contains(t, spans[0].Attributes(), toolDesc)
+			} else {
+				assert.NotContains(t, spans[0].Attributes(), toolDesc)
 			}
 		})
 	}

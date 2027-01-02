@@ -355,6 +355,28 @@ func TestNormalizeMCPTelemetryConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "tracing omitToolCallContent is mapped",
+			spec: &v1beta1.MCPTelemetryConfigSpec{
+				OpenTelemetry: &v1beta1.MCPTelemetryOTelConfig{
+					Enabled:  true,
+					Endpoint: "collector.monitoring:4318",
+					Tracing: &v1beta1.OpenTelemetryTracingConfig{
+						Enabled:             true,
+						SamplingRate:        "1.0",
+						OmitToolCallContent: true,
+					},
+				},
+			},
+			defaultServiceName: "test-server",
+			expected: &telemetry.Config{
+				Endpoint:            "collector.monitoring:4318",
+				ServiceName:         "test-server",
+				TracingEnabled:      true,
+				SamplingRate:        "1",
+				OmitToolCallContent: true,
+			},
+		},
+		{
 			name: "prometheus config with MetricsOnTransportPort false",
 			spec: &v1beta1.MCPTelemetryConfigSpec{
 				Prometheus: &v1beta1.PrometheusConfig{Enabled: true, MetricsOnTransportPort: boolPtr(false)},

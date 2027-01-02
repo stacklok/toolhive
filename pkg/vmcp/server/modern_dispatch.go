@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
@@ -92,6 +93,15 @@ func (s *Server) dispatchModern(w http.ResponseWriter, r *http.Request, parsed *
 	case methodServerDiscover:
 		s.dispatchModernDiscover(ctx, w, parsed, identity)
 	case "tools/call":
+		// Checked here rather than in dispatchModernToolCall because the check
+		// needs the request headers; a non-object arguments shape is left to
+		// dispatchModernToolCall's own -32602.
+		if !hasNonObjectArguments(parsed.Params) {
+			if err := s.checkModernParamHeaders(ctx, r.Header, parsed, identity); err != nil {
+				mcpparser.WriteClassificationError(w, parsed.ID, err)
+				return
+			}
+		}
 		s.dispatchModernToolCall(ctx, w, parsed, identity)
 	case "resources/read":
 		s.dispatchModernResourceRead(ctx, w, parsed, identity)
@@ -351,6 +361,36 @@ func (s *Server) dispatchModernToolCall(
 		}
 	}
 	writeModernResult(w, parsed.ID, newModernCallToolResult(result, s.config.Name, s.config.Version))
+}
+
+// checkModernParamHeaders validates a Modern tools/call's Mcp-Param-* headers
+// against its arguments (SEP-2243), using the x-mcp-header annotations of the
+// tool as advertised to identity. A mismatch, a header missing for a present
+// argument, or a header sent for an absent or null one returns a
+// *mcpparser.RequestHeaderMismatchError (-32020, HTTP 400).
+//
+// vMCP drops the client's Mcp-Param-* headers on egress and derives new ones
+// from the body (core.paramHeadersFor), so a backend always receives a
+// consistent request and cannot detect a mismatch itself. A component in front
+// of vMCP that routes or authorizes on these headers would otherwise act on a
+// different value than vMCP's authorization and the backend do.
+//
+// The tool list is the same identity-filtered view tools/list returns, so a
+// rejection reveals nothing about a tool the caller cannot see. A tool missing
+// from it, or a list that fails, is left to core.CallTool, which answers
+// either with its own error.
+func (s *Server) checkModernParamHeaders(
+	ctx context.Context, header http.Header, parsed *mcpparser.ParsedMCPRequest, identity *auth.Identity,
+) error {
+	tools, err := s.core.ListTools(ctx, identity)
+	if err != nil {
+		return nil
+	}
+	idx := slices.IndexFunc(tools, func(t vmcp.Tool) bool { return t.Name == parsed.ResourceID })
+	if idx < 0 {
+		return nil
+	}
+	return mcpparser.CheckParamHeaders(tools[idx].InputSchema, parsed.Arguments, header)
 }
 
 // dispatchModernResourceRead re-homes authzCallGate's resources/read branch

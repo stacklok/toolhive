@@ -386,16 +386,16 @@ func ParseWWWAuthenticate(header string) (*AuthInfo, error) {
 
 	// Check for OAuth/Bearer authentication
 	// Note: We don't split by comma because Bearer parameters can contain commas in quoted values
-	if strings.HasPrefix(header, "Bearer") {
+	if params, ok := cutAuthScheme(header, "Bearer"); ok {
 		authInfo := &AuthInfo{Type: "Bearer"}
-		parseWWWAuthenticateParams(authInfo, strings.TrimSpace(strings.TrimPrefix(header, "Bearer")), true)
+		parseWWWAuthenticateParams(authInfo, params, true)
 		return authInfo, nil
 	}
 
 	// Check for OAuth-specific schemes
-	if strings.HasPrefix(header, "OAuth") {
+	if params, ok := cutAuthScheme(header, "OAuth"); ok {
 		authInfo := &AuthInfo{Type: "OAuth"}
-		parseWWWAuthenticateParams(authInfo, strings.TrimSpace(strings.TrimPrefix(header, "OAuth")), false)
+		parseWWWAuthenticateParams(authInfo, params, false)
 		return authInfo, nil
 	}
 
@@ -408,6 +408,16 @@ func ParseWWWAuthenticate(header string) (*AuthInfo, error) {
 	}
 
 	return nil, fmt.Errorf("no supported authentication type found in header: %s", header)
+}
+
+// cutAuthScheme reports whether header starts with the given authentication
+// scheme and returns the parameters that follow it. Scheme names are
+// case-insensitive (RFC 9110 Section 11.1).
+func cutAuthScheme(header, scheme string) (string, bool) {
+	if len(header) < len(scheme) || !strings.EqualFold(header[:len(scheme)], scheme) {
+		return "", false
+	}
+	return strings.TrimSpace(header[len(scheme):]), true
 }
 
 func parseWWWAuthenticateParams(authInfo *AuthInfo, params string, includeErrors bool) {

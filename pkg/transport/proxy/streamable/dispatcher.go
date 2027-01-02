@@ -27,6 +27,7 @@ const (
 	methodEventsStream         = "events/stream"
 	methodEventsListChanged    = "notifications/events/list_changed"
 	methodCancelled            = "notifications/cancelled"
+	methodSubscriptionsListen  = "subscriptions/listen"
 )
 
 // listChangedNotificationMethods is the set of server->client notification
@@ -76,19 +77,22 @@ func (p *HTTPProxy) dispatchResponses() {
 // its correct destination based on m.Method, per the shared-backend routing
 // design (see #5744 and docs/arch/03-transport-architecture.md):
 //
-//   - */list_changed (listChangedNotificationMethods): GLOBAL, no
-//     session-specific payload -- broadcast to every connected session's
-//     standalone GET stream.
 //   - notifications/progress: request-scoped -- delivered ONLY to the
 //     originating request's POST-SSE stream, via routeProgress's
 //     progress-token correlation. Never broadcast or fanned out.
+//   - notifications/events/* other than list_changed, and anything else with a
+//     _meta subscriptionId tag: stream-scoped -- delivered ONLY to the
+//     events/stream or subscriptions/listen request the tag names, if that
+//     stream takes the method, via routeSubscriptionNotification. Never fanned
+//     out, so it is checked before the methods below: a tagged list_changed
+//     does not reach the sessions' standalone GET streams.
+//   - */list_changed (listChangedNotificationMethods): GLOBAL, no
+//     session-specific payload -- broadcast to every connected session's
+//     standalone GET stream.
 //   - notifications/resources/updated: subscription-scoped -- delivered ONLY
 //     to sessions currently subscribed to the notification's uri, via
 //     routeResourceUpdated.
-//   - notifications/events/* other than list_changed: stream-scoped --
-//     delivered ONLY to the events/stream request its _meta subscriptionId tag
-//     names, via routeSubscriptionNotification. Never fanned out.
-//   - notifications/message (logging): SECURE-DROP. The shared backend is one
+//   - untagged notifications/message (logging): SECURE-DROP. The shared backend is one
 //     process serving every session; a log message it emits carries no
 //     session attribution, so there is no way to deliver it to the session
 //     that caused it without either guessing or leaking it to every other
@@ -97,14 +101,14 @@ func (p *HTTPProxy) dispatchResponses() {
 //   - anything else: dropped, logged at Debug.
 func (p *HTTPProxy) routeNotification(m *jsonrpc2.Request) {
 	switch {
-	case listChangedNotificationMethods[m.Method]:
-		p.serverStreams.broadcast(m)
 	case m.Method == methodProgress:
 		p.routeProgress(m)
+	case isSubscriptionStreamNotification(m.Method) || hasSubscriptionTag(m.Params):
+		p.routeSubscriptionNotification(m)
+	case listChangedNotificationMethods[m.Method]:
+		p.serverStreams.broadcast(m)
 	case m.Method == methodResourcesUpdated:
 		p.routeResourceUpdated(m)
-	case isSubscriptionStreamNotification(m.Method):
-		p.routeSubscriptionNotification(m)
 	case m.Method == methodLoggingMessage:
 		// SECURE-DROP: shared-backend log content is unattributable to any
 		// one session and forwarding it (to all sessions, or a guessed one)
